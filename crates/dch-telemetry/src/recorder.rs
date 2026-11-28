@@ -415,6 +415,15 @@ struct Runner {
     /// is told the truth about the drain rather than losing its answer to
     /// an overwritten sender.
     surplus_stops: Vec<Sender<ShutdownReport>>,
+
+    /// Whether a dispatch is on the stack.
+    ///
+    /// The invariant that keeps the drain a loop: a dispatch writes and
+    /// returns, and never drains or delivers — the callers do. Checked
+    /// under `debug_assert`, so a regression that re-enters the drain
+    /// fails the suite in a debug build rather than the process in the
+    /// field, where a deep enough nesting would overflow the stack.
+    dispatching: bool,
 }
 
 impl Runner {
@@ -450,6 +459,7 @@ impl Runner {
             reported_dropped: 0,
             stop: None,
             surplus_stops: Vec::new(),
+            dispatching: false,
         }
     }
 
@@ -479,6 +489,7 @@ impl Runner {
                     let mut batch = vec![record];
                     self.drain(&mut batch);
                     self.dispatch(&mut batch);
+                    self.settle();
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -535,14 +546,13 @@ impl Runner {
 
     /// Everything still queued, dispatched in bounded batches.
     ///
-    /// The shutdown drain, and the first thing every tick does: it runs
-    /// once the loop has ended, whether a stop request came or every
-    /// handle was dropped, and it does not return while anything is
-    /// queued. On a tick, and before the notices are delivered after a
-    /// dispatch, it makes sure no queued record with a smaller sequence
-    /// number is left behind when the recorder stamps a record of its own
-    /// — a sink's failure stamps one while a producer may still be
-    /// queueing behind the batch — so the file stays in `seq` order.
+    /// Everything queued, dispatched in bounded batches, until the queue
+    /// is observed empty: the shutdown drain, the first thing every tick
+    /// does, and the body of [`settle`](Self::settle).
+    ///
+    /// A loop rather than anything nested — each batch is dispatched and
+    /// the queue asked again — so a producer that keeps refilling the
+    /// queue costs iterations, never stack.
     fn drain_all(&mut self) {
         loop {
             let mut batch = Vec::new();
@@ -565,11 +575,19 @@ impl Runner {
     /// trailing records land in the old session's file; the sinks are
     /// rekeyed; and the records from it on get the new session even when
     /// a producer stamped them before the switch was published. Then the
-    /// rest goes to every active sink, the
-    /// recorder's own notices are delivered, and a batch that ended a run
-    /// or a turn flushes the sinks, so a reader never waits for the
-    /// interval to see a turn's end.
+    /// rest goes to every active sink, and a batch that ended a run or a
+    /// turn flushes the sinks, so a reader never waits for the interval
+    /// to see a turn's end. The recorder's own notices — a sink's failure,
+    /// a drop report — are left pending for [`settle`](Self::settle), which
+    /// delivers them once the queue behind the batch is written; a
+    /// dispatch never drains or delivers itself, so no frame of the
+    /// thread's stack waits on how long producers keep the queue full.
     fn dispatch(&mut self, batch: &mut [Record]) {
+        debug_assert!(
+            !self.dispatching,
+            "a dispatch must not nest: the callers drain, the dispatch writes"
+        );
+        self.dispatching = true;
         let mut switches: Vec<(usize, Uuid)> = Vec::new();
         for (index, record) in batch.iter_mut().enumerate() {
             self.redactor.scrub_and_cap(&mut record.data);
@@ -596,18 +614,25 @@ impl Runner {
             start = index;
         }
         self.write_to_sinks(batch.get(start..).unwrap_or(&[]));
-        // A sink's failure above stamped a notice with the next sequence
-        // number while a producer may still have queued a record behind
-        // this batch; the queue is drained here so that record is written
-        // before the notice, and the file stays in `seq` order.
-        self.drain_all();
-        self.deliver_pending();
         let ended_something = batch
             .iter()
             .any(|record| matches!(record.kind, Kind::RunEnd | Kind::TurnEnd));
         if ended_something {
             self.flush_all();
         }
+        self.dispatching = false;
+    }
+
+    /// Dispatch everything queued behind a batch, then deliver the notices.
+    ///
+    /// The drain is a loop, never a recursion: a dispatch leaves its
+    /// notices pending and returns, this takes the next bounded batch, and
+    /// only when the queue is observed empty are the pending notices
+    /// written — after every record with a smaller sequence number than
+    /// theirs, so the file stays in `seq` order.
+    fn settle(&mut self) {
+        self.drain_all();
+        self.deliver_pending();
     }
 
     /// Learn the session a `run.start` names, and stamp it forward.
@@ -808,6 +833,7 @@ impl Runner {
             kind: Kind::TelemetryDropped,
             turn: None,
             call_id: None,
+            span: None,
             data,
         });
         self.distribute(std::slice::from_ref(&notice));
@@ -843,6 +869,7 @@ impl Runner {
             kind: Kind::MetricsSnapshot,
             turn: None,
             call_id: None,
+            span: None,
             data,
         });
         self.distribute(std::slice::from_ref(&notice));
@@ -924,6 +951,7 @@ fn sink_failed(
         kind: Kind::TelemetrySink,
         turn: None,
         call_id: None,
+        span: None,
         data,
     }));
 }
@@ -954,6 +982,7 @@ mod tests {
             kind,
             turn: None,
             call_id: None,
+            span: None,
             data: json!({}),
         }
     }
@@ -986,6 +1015,7 @@ mod tests {
                                 kind: Kind::TurnEnd,
                                 turn: Some(thread),
                                 call_id: None,
+                                span: None,
                                 data: json!({ "i": i }),
                             }),
                             Recorded::Queued
@@ -1419,6 +1449,7 @@ mod tests {
             Recorder::spawn(on_options(), vec![Box::new(SharedSink(Arc::clone(&sink)))]);
         let mut parts = one(Kind::ToolCall);
         parts.call_id = Some("sk-live-0123456789abcdef");
+        parts.span = Some("sk-live-0123456789abcdef");
         let _taken = handle.record(parts);
         let report = handle.shutdown(Duration::from_secs(5));
         if let Some(join) = join {
@@ -1427,6 +1458,11 @@ mod tests {
         assert!(report.flushed, "{report:?}");
         let taken = sink.records();
         let call_id = taken[0].call_id.as_deref().expect("the call id is there");
+        assert_eq!(
+            taken[0].span.as_deref(),
+            Some("[REDACTED:api_key]"),
+            "the envelope's span path is scrubbed like the call id"
+        );
         assert_eq!(
             call_id, "[REDACTED:api_key]",
             "a secret in an envelope string is hidden before any sink sees it"
@@ -1543,6 +1579,7 @@ mod tests {
             kind: Kind::RunStart,
             turn: None,
             call_id: None,
+            span: None,
             data: json!({ "session": SESSION_X.to_string() }),
         })))
         .expect("the runner is listening");
@@ -1556,18 +1593,21 @@ mod tests {
                 kind: Kind::RunEnd,
                 turn: None,
                 call_id: None,
+                span: None,
                 data: json!({}),
             }),
             shared.stamp(Parts {
                 kind: Kind::RunStart,
                 turn: None,
                 call_id: None,
+                span: None,
                 data: json!({ "session": SESSION_Y.to_string() }),
             }),
             shared.stamp(Parts {
                 kind: Kind::TurnEnd,
                 turn: Some(1),
                 call_id: None,
+                span: None,
                 data: json!({}),
             }),
         ] {
@@ -1647,6 +1687,7 @@ mod tests {
             kind: Kind::RunStart,
             turn: None,
             call_id: None,
+            span: None,
             data: json!({ "session": SESSION_X.to_string() }),
         });
         for _ in 0..5 {

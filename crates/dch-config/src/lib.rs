@@ -394,7 +394,7 @@ mod tests {
         assert_eq!(c.runner.compact_threshold, 80);
         assert_eq!(c.runner.compactor, CompactorSelection::Qa);
         assert_eq!(c.runner.permission_mode, PermissionMode::Auto);
-        assert_eq!(c.telemetry.level, "info");
+        assert_eq!(c.telemetry.level, "off");
         assert!(c.security.redact_secrets);
     }
 

@@ -211,6 +211,44 @@ pub struct Args {
     /// config layer, evaluated ahead of remembered approvals.
     #[arg(long, value_name = "NAME")]
     pub permissions_preset: Option<String>,
+
+    /// Record this run with the flight recorder at `DETAIL`, into a file.
+    ///
+    /// Alone, `--telemetry` means `full`: the run's shape, every path
+    /// event, the model's and the tools' content under the captured
+    /// classes, and the engine's spans with their fields, written as
+    /// JSONL under the telemetry directory. `--telemetry=lifecycle`,
+    /// `=full` or `=trace` names a level; `off` is refused, as the flag
+    /// exists to record. It overrides `[telemetry] detail` and, when
+    /// the configuration lists no sink, guarantees a file sink.
+    #[arg(
+        long,
+        value_name = "DETAIL",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "full",
+        value_parser = parse_telemetry_detail,
+        help_heading = "Telemetry"
+    )]
+    pub telemetry: Option<dch_config::DetailConfig>,
+}
+
+/// Parse one `--telemetry` spelling onto [`dch_config::DetailConfig`].
+///
+/// The configuration's own spellings, less `off`: the flag exists to
+/// record, and a spelling that records nothing would be a typo that
+/// costs the run its telemetry in silence.
+///
+/// # Errors
+///
+/// `off`, and any spelling the configuration's own detail does not
+/// know; the message names what was written.
+fn parse_telemetry_detail(text: &str) -> Result<dch_config::DetailConfig, String> {
+    if text == "off" {
+        return Err("off is not a recording level; one of lifecycle, full, trace".to_string());
+    }
+    text.parse()
+        .map_err(|_| format!("unknown detail level {text:?}"))
 }
 
 /// Parse one `--permission-mode` spelling onto [`CliPermissionMode`],
@@ -380,6 +418,36 @@ mod tests {
         assert_eq!(args.verbose, 0);
         assert!(!args.quiet);
         assert_eq!(args.done_file, None);
+        assert_eq!(args.telemetry, None, "and no telemetry unless asked");
+    }
+
+    #[test]
+    fn the_telemetry_flag_names_a_level_and_refuses_off() {
+        // Alone the flag means `full`; a level is named with `=`; `off`
+        // and an unknown word are refused by name, since a spelling that
+        // records nothing would cost the run its telemetry in silence.
+        assert_eq!(
+            parse(&["--telemetry"]).unwrap().telemetry,
+            Some(dch_config::DetailConfig::Full)
+        );
+        assert_eq!(
+            parse(&["--telemetry=trace"]).unwrap().telemetry,
+            Some(dch_config::DetailConfig::Trace)
+        );
+        assert_eq!(
+            parse(&["--telemetry=lifecycle"]).unwrap().telemetry,
+            Some(dch_config::DetailConfig::Lifecycle)
+        );
+        let off = parse(&["--telemetry=off"]).unwrap_err();
+        assert!(
+            off.to_string().contains("off is not a recording level"),
+            "the error names the refused word: {off}"
+        );
+        let junk = parse(&["--telemetry=everything"]).unwrap_err();
+        assert!(
+            junk.to_string().contains("everything"),
+            "and the unknown one: {junk}"
+        );
     }
 
     #[test]

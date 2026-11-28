@@ -42,7 +42,7 @@ max_tool_output_chars = 65536
 techs = []
 
 [telemetry]
-level = "info"
+level = "off"
 json_logs = false
 detail = "off"
 capture = [

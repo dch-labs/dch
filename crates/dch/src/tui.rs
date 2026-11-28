@@ -40,8 +40,12 @@ mod transcript;
 ///
 /// Returns the exit code for any failure: 1 for construction or
 /// session-level failures, 0 for a clean quit.
-pub async fn run_tui(args: &Args, control: ResumeControl) -> u8 {
-    match Box::pin(run_tui_session(args, control)).await {
+pub async fn run_tui(
+    args: &Args,
+    control: ResumeControl,
+    install: std::sync::Arc<crate::telemetry::TracingInstall>,
+) -> u8 {
+    match Box::pin(run_tui_session(args, control, &install)).await {
         Ok(()) => 0,
         Err(message) => {
             crate::signals::report(&format!("dch: {message}"));

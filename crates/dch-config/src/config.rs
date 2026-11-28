@@ -655,7 +655,7 @@ redact_secrets = false
         assert_eq!(c.api.base_url, "");
         assert_eq!(c.display.theme, "dch");
         assert_eq!(c.runner.permission_mode, PermissionMode::Auto);
-        assert_eq!(c.telemetry.level, "info");
+        assert_eq!(c.telemetry.level, "off");
     }
 
     #[test]

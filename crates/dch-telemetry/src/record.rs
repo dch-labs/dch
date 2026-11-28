@@ -130,6 +130,18 @@ macro_rules! catalog {
                 }
             }
 
+            /// The kind a wire name spells, or `None` for one the catalog
+            /// does not hold.
+            ///
+            /// The inverse of [`Kind::name`]: the relay reads a `kind` field
+            /// off a `tracing` event and looks it up here, so an emitter that
+            /// misspells a kind is relayed as a plain `trace.event` rather
+            /// than failing the run.
+            #[must_use]
+            pub fn from_name(name: &str) -> Option<Kind> {
+                Self::ALL.iter().copied().find(|kind| kind.name() == name)
+            }
+
             /// The area of dch the record describes.
             ///
             /// The group the kind belongs to; the wire name's prefix
@@ -412,11 +424,12 @@ pub struct Record {
     pub call_id: Option<String>,
 
     /// The enclosing `tracing` span path, when the record came through the
-    /// relay.
+    /// relay or its producer named one.
     ///
-    /// Written by the relay, never by a producer: the chain of `tracing`
-    /// spans open when the event was lifted, outermost first. `None` on
-    /// every typed record and on an event raised outside any span.
+    /// The chain of `tracing` spans open when the event was lifted,
+    /// outermost first, joined with ` > `; filled from [`Parts::span`], so
+    /// a producer that knows its span may set it too. `None` on every
+    /// typed record that does not, and on an event raised outside any span.
     pub span: Option<String>,
 
     /// What happened.
@@ -485,7 +498,7 @@ impl Record {
             session,
             turn: parts.turn,
             call_id: parts.call_id.map(str::to_owned),
-            span: None,
+            span: parts.span.map(str::to_owned),
             kind: parts.kind,
             data: parts.data,
         }
@@ -515,6 +528,13 @@ pub struct Parts<'a> {
     ///
     /// Borrowed for the stamping, which copies it into the envelope.
     pub call_id: Option<&'a str>,
+
+    /// The enclosing span path, when the producer knows one.
+    ///
+    /// Borrowed for the stamping, which copies it into the envelope's
+    /// `span`. The relay fills it with the chain of `tracing` spans open
+    /// at the event; a typed producer usually leaves it `None`.
+    pub span: Option<&'a str>,
 
     /// The payload, before scrubbing and capping.
     ///
@@ -699,6 +719,7 @@ mod tests {
             kind: Kind::ToolResult,
             turn: Some(4),
             call_id: Some("call_7"),
+            span: None,
             data: serde_json::json!({ "bytes": 12 }),
         };
         let record = Record::stamped(parts.clone(), 4112, ts, 8_241_123_000, Some(session));

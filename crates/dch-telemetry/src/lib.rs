@@ -1,6 +1,8 @@
 //! The flight recorder for dch: the record vocabulary, the recorder thread
 //! that scrubs and batches records off the engine's and the UI's threads,
-//! the handle producers write through, and the sinks that persist them.
+//! the handle producers write through, the tracing relay that lifts the
+//! engine's spans and events into records, and the sinks that persist
+//! them.
 //!
 //! Producers call [`TelemetryHandle::record`] and never wait; the recorder
 //! thread owns the scrubbing, the capping and the sinks; and with the
@@ -30,13 +32,15 @@ pub mod private_file;
 pub mod record;
 pub mod recorder;
 pub mod redact;
+pub mod relay;
 pub mod sink;
 #[cfg(test)]
 mod test_support;
 
 pub use config::{Capture, ContentPolicy, Detail, Redaction, SinkOptions, TelemetryOptions};
 pub use handle::TelemetryHandle;
-pub use record::{Kind, Record};
+pub use record::{Kind, Parts, Record};
 pub use recorder::{Recorder, ShutdownReport};
+pub use relay::RelayLayer;
 pub use sink::file::FileSink;
 pub use sink::{Sink, SinkError};

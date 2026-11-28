@@ -178,18 +178,41 @@ impl CannedServer {
         )
     }
 
+    /// An SSE server whose every response carries the three rate-limit
+    /// headers the provider's forensics read, so each response emits one
+    /// forensics event with the figures sent here: limit 100, remaining
+    /// 50, reset 7 — above the provider's low-water mark, so no warning
+    /// event joins them.
+    pub fn sse_with_rate_limits(bodies: Vec<String>) -> Self {
+        Self::start_split(
+            bodies
+                .into_iter()
+                .map(|body| CannedResponse {
+                    content_type: "text/event-stream".to_string(),
+                    body,
+                    delay: std::time::Duration::ZERO,
+                })
+                .collect(),
+            false,
+            None,
+            "x-ratelimit-limit: 100\r\nx-ratelimit-remaining: 50\r\nx-ratelimit-reset: 7\r\n"
+                .to_string(),
+        )
+    }
+
     fn start(responses: Vec<CannedResponse>, repeat_last: bool) -> Self {
-        Self::start_split(responses, repeat_last, None)
+        Self::start_split(responses, repeat_last, None, String::new())
     }
 
     fn start_with_nonstream(responses: Vec<CannedResponse>, nonstream: CannedResponse) -> Self {
-        Self::start_split(responses, false, Some(nonstream))
+        Self::start_split(responses, false, Some(nonstream), String::new())
     }
 
     fn start_split(
         responses: Vec<CannedResponse>,
         repeat_last: bool,
         nonstream: Option<CannedResponse>,
+        head_extra: String,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("ephemeral bind");
         let port = listener.local_addr().expect("bound address").port();
@@ -223,9 +246,10 @@ impl CannedServer {
                     })
                     .to_string();
                     let head = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{extra}\
                          Content-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
+                        body.len(),
+                        extra = head_extra
                     );
                     stream.write_all(head.as_bytes()).ok();
                     stream.write_all(body.as_bytes()).ok();
@@ -235,10 +259,11 @@ impl CannedServer {
                     && let Some(response) = nonstream.as_ref()
                 {
                     let head = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\n\
+                        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\n{extra}Content-Length: {}\r\n\
                          Connection: close\r\n\r\n",
                         response.content_type,
-                        response.body.len()
+                        response.body.len(),
+                        extra = head_extra
                     );
                     if response.delay > std::time::Duration::ZERO {
                         std::thread::sleep(response.delay);
@@ -252,10 +277,11 @@ impl CannedServer {
                         std::thread::sleep(response.delay);
                     }
                     let head = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\n\
+                        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\n{extra}Content-Length: {}\r\n\
                          Connection: close\r\n\r\n",
                         response.content_type,
-                        response.body.len()
+                        response.body.len(),
+                        extra = head_extra
                     );
                     stream.write_all(head.as_bytes()).ok();
                     stream.write_all(response.body.as_bytes()).ok();
@@ -444,6 +470,16 @@ impl Sandbox {
     /// settles on.
     pub fn sessions_dir(&self) -> PathBuf {
         self.home.path().join(".dch").join("sessions")
+    }
+
+    /// The sandbox's home, where the binary makes `.dch`.
+    pub fn home(&self) -> PathBuf {
+        self.home.path().to_path_buf()
+    }
+
+    /// The telemetry root under the home, when a run made one.
+    pub fn telemetry_dir(&self) -> PathBuf {
+        self.home.path().join(".dch").join("telemetry")
     }
 
     /// The recorded provider request bodies so far.
@@ -680,6 +716,11 @@ impl Sandbox {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // The binary reads `RUST_LOG` at install: an exported value in the
+        // developer's or CI's shell would turn a log on under every
+        // scenario, so the child starts without it and a scenario that
+        // wants a log sets it through `extra`.
+        command.env_remove("RUST_LOG");
         for (key, value) in extra {
             command.env(key, value);
         }

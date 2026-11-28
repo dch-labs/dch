@@ -35,9 +35,14 @@ const MAX_FIELD_BYTES_FLOOR: usize = 256;
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TelemetryConfig {
-    /// Log level string, e.g. `"info"`.
+    /// The log level when `RUST_LOG` names none.
     ///
-    /// A level name understood by the logging frontend. Defaults to `"info"`.
+    /// A level name the log filter understands — `trace`, `debug`, `info`,
+    /// `warn`, `error` — or `off`, the default, which asks for no log and
+    /// keeps the quiet contract: with the variable unset and the level at
+    /// `off`, nothing is installed and nothing prints. `RUST_LOG`, when it
+    /// is set, names the filter for the run's length and this setting only
+    /// changes the log's shape. The settings screen shows and edits it.
     pub level: String,
 
     /// Emit structured JSON logs instead of human-readable text.
@@ -504,7 +509,7 @@ fn default_langfuse_host() -> String {
 impl Default for TelemetryConfig {
     fn default() -> Self {
         Self {
-            level: "info".to_string(),
+            level: "off".to_string(),
             json_logs: false,
             detail: DetailConfig::Off,
             capture: default_capture(),
@@ -896,7 +901,7 @@ host = "https://us.cloud.langfuse.com"
         assert_eq!(config.telemetry.queue, 65_536);
         assert_eq!(config.telemetry.flush_ms, 200);
         assert_eq!(config.telemetry.snapshot_secs, 30);
-        assert_eq!(config.telemetry.level, "info");
+        assert_eq!(config.telemetry.level, "off", "the default asks for no log");
         assert!(!config.telemetry.json_logs);
     }
 

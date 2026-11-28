@@ -216,9 +216,20 @@ pub async fn run_headless(
     args: &Args,
     startup_bridge: crate::signals::CancelBridge,
     control: crate::resume::ResumeControl,
+    install: std::sync::Arc<crate::telemetry::TracingInstall>,
 ) -> u8 {
     let inherited_mode = capture_marker_mode(args.done_file.as_ref());
-    finish_pipeline(run_headless_inner(args, startup_bridge, inherited_mode, None, control).await)
+    finish_pipeline(
+        run_headless_inner(
+            args,
+            startup_bridge,
+            inherited_mode,
+            None,
+            control,
+            &install,
+        )
+        .await,
+    )
 }
 
 /// Run the headless pipeline with the session transcript rooted at
@@ -235,6 +246,7 @@ pub(crate) async fn run_headless_rooted(
     control: crate::resume::ResumeControl,
 ) -> u8 {
     let inherited_mode = capture_marker_mode(args.done_file.as_ref());
+    let install = std::sync::Arc::new(crate::telemetry::detached_install());
     finish_pipeline(
         run_headless_inner(
             args,
@@ -242,6 +254,7 @@ pub(crate) async fn run_headless_rooted(
             inherited_mode,
             Some(saver_root),
             control,
+            &install,
         )
         .await,
     )
@@ -299,6 +312,7 @@ async fn run_headless_inner(
     inherited_mode: Option<std::fs::Permissions>,
     saver_root: Option<std::path::PathBuf>,
     control: crate::resume::ResumeControl,
+    install: &crate::telemetry::TracingInstall,
 ) -> Result<HeadlessOutcome, HeadlessOutcome> {
     if let crate::resume::ResumeControl::Fresh {
         warn: Some(warning),
@@ -328,6 +342,7 @@ async fn run_headless_inner(
         inherited_mode.as_ref(),
         &control,
         saver_root.as_deref(),
+        install,
     )
     .await
     {
@@ -346,6 +361,8 @@ async fn run_headless_inner(
         streams_answer,
         resumed_compactions,
         compaction_counter,
+        // Bound, not discarded: the recorder lives to the end of the run.
+        telemetry: _telemetry,
     } = built;
 
     let session_id = resolve_session_id(&control, &runner);
@@ -644,6 +661,15 @@ struct ConstructedRun {
     /// [`ConstructedRun::resumed_compactions`] produce is the count
     /// the machine snapshot persists.
     compaction_counter: std::sync::Arc<std::sync::atomic::AtomicU32>,
+
+    /// The run's recorder, kept alive as long as the run.
+    ///
+    /// Started when the configuration was resolved; the recorder lives
+    /// while its handle does, and dropping it with the run drains the
+    /// queue and flushes the sinks, waiting for the drain when it drops.
+    /// Disabled for a run at `off`, which costs the run one branch per
+    /// call site.
+    telemetry: crate::telemetry::Recorder,
 }
 
 /// Resolve the prompt, load the config, and build the runner.
@@ -671,6 +697,7 @@ async fn construct_run(
     inherited_mode: Option<&std::fs::Permissions>,
     control: &crate::resume::ResumeControl,
     saver_root: Option<&std::path::Path>,
+    install: &crate::telemetry::TracingInstall,
 ) -> Result<ConstructedRun, HeadlessOutcome> {
     let prompt = resolve_prompt_nonblocking(args)
         .await
@@ -678,6 +705,12 @@ async fn construct_run(
 
     let (config, _config_base, _config_file) = resolve_session_config_pair(args, control)
         .map_err(|message| construction_failure(args, message, inherited_mode))?;
+    let telemetry = crate::telemetry::Recorder(crate::telemetry::configure(
+        install,
+        &config,
+        args,
+        &crate::telemetry::Instance::now(),
+    ));
 
     let verbosity = resolve_verbosity(args);
     let streams_answer = !matches!(verbosity, Verbosity::Quiet);
@@ -752,6 +785,7 @@ async fn construct_run(
         streams_answer,
         resumed_compactions,
         compaction_counter: observer.compaction_counter(),
+        telemetry,
     })
 }
 
@@ -2379,6 +2413,7 @@ mod tests {
                 &args,
                 crate::signals::install_construction_handler(|| {}),
                 fresh_control(),
+                std::sync::Arc::new(crate::telemetry::detached_install()),
             )
             .await,
             0
@@ -2640,6 +2675,7 @@ mod tests {
             &parse(&flags),
             crate::signals::install_construction_handler(|| {}),
             fresh_control(),
+            std::sync::Arc::new(crate::telemetry::detached_install()),
         )
         .await;
         let mut writable = std::fs::metadata(dir.path()).unwrap().permissions();
@@ -2687,6 +2723,7 @@ mod tests {
             &parse(&flags),
             crate::signals::install_construction_handler(|| {}),
             fresh_control(),
+            std::sync::Arc::new(crate::telemetry::detached_install()),
         )
         .await;
         assert_eq!(code, 1, "the malformed config must fail construction");

@@ -97,10 +97,11 @@ const LOOPCTL_GIT_URL: &str = "https://github.com/dch-labs/loopctl.git";
 /// Rule 4 enforces this set against `cargo metadata`, and the tests
 /// hold the binary's own manifest to it — a widening edits this list
 /// and every check reads the same names.
-const BINARY_DCH_DEPS: [&str; 5] = [
+const BINARY_DCH_DEPS: [&str; 6] = [
     "dch-config",
     "dch-loop",
     "dch-permissions",
+    "dch-telemetry",
     "dch-tools",
     "dch-tui",
 ];
@@ -379,9 +380,10 @@ impl<'a> Checker<'a> {
     /// Rule 4: the exact `dch-*` dependency sets of `dch-loop` and `dch`.
     ///
     /// These two are the composition points, so their edges are fixed
-    /// rather than merely constrained — configuration and tools beneath
-    /// the loop, the three assembled crates beneath the binary. Anything
-    /// else violates this rule even where rules 1 to 3 would allow it.
+    /// rather than merely constrained — configuration, permissions and
+    /// tools beneath the loop; the six crates beneath the binary, the
+    /// recorder among them. Anything else violates this rule even where
+    /// rules 1 to 3 would allow it.
     fn rule_exact_dch_dep_sets(&self) -> Vec<Violation> {
         let mut out = Vec::new();
         let dch_loop_expected = vec![
@@ -825,6 +827,7 @@ mod tests {
                     "dch-config",
                     "dch-loop",
                     "dch-permissions",
+                    "dch-telemetry",
                     "dch-tools",
                     "dch-tui",
                     "loopctl",
@@ -904,7 +907,7 @@ mod tests {
         );
         assert!(
             !bridge_declared_in(
-                "note = \"the header [patch.\"https://github.com/dch-labs/loopctl.git\"] is retired\""
+                "note = 'the header [patch.\"https://github.com/dch-labs/loopctl.git\"] is retired'"
             ),
             "the header's text inside a string value is not a declaration"
         );
@@ -1196,8 +1199,8 @@ mod tests {
 
     #[test]
     fn the_exemptions_compare_as_paths_not_bytes() {
-        // Finding D: the exemption must hold however the host's
-        // walker spells a separator. Path equality compares
+        // The exemption must hold however the host's walker spells a
+        // separator. Path equality compares
         // components — repeated separators collapse, and on Windows
         // the native backslash form equals this constant's forward
         // slashes — where the old byte comparison flagged the

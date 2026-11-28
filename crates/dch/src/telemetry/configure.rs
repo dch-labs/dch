@@ -1,0 +1,526 @@
+//! The conversion of `[telemetry]` into the recorder's options, and the
+//! one call that starts the recorder and loads the layers once the
+//! configuration is known.
+//!
+//! The conversion is pure — a configuration, the flags and what the
+//! process knows about itself go in, the options come out — so every
+//! rule it applies is pinned without a recorder. The call itself builds
+//! the sinks the options name, spawns the recorder, and replaces the
+//! subscriber's slot with the log layer as `json_logs` asks for it and
+//! the relay over the recorder's handle.
+
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+use dch_config::{CaptureConfig, DchConfig, DetailConfig, SinkConfig};
+use dch_telemetry::config::{
+    FileSinkOptions, HttpSinkOptions, LangfuseSinkOptions, OtlpSinkOptions,
+};
+use dch_telemetry::{
+    Capture, Detail, FileSink, Recorder, Redaction, RelayLayer, Sink, SinkOptions, TelemetryHandle,
+    TelemetryOptions,
+};
+
+use super::install::{ExportLayers, TracingInstall};
+use crate::args::Args;
+
+/// What one process knows about itself when it configures the recorder.
+///
+/// The pid and the start time name the staging directory the file sink
+/// writes under until a session is known, so two processes never share
+/// one; the config directory is where the default telemetry root lives.
+pub(crate) struct Instance {
+    /// The process id.
+    ///
+    /// Half of the staging name: two processes starting in the same
+    /// millisecond still stage under different directories.
+    pub pid: u32,
+
+    /// When the process started.
+    ///
+    /// The other half of the staging name, in Unix milliseconds; the
+    /// wall clock rather than a monotonic one, so the name reads as a
+    /// time in a directory listing.
+    pub started: DateTime<Utc>,
+
+    /// The directory `.dch` resolves to for this run.
+    ///
+    /// Where the file sink puts its `telemetry` tree when the
+    /// configuration names no directory; handed in because the crate
+    /// cannot read the configuration itself.
+    pub config_dir: PathBuf,
+}
+
+impl Instance {
+    /// This process, read now.
+    ///
+    /// The one construction the binary makes: the pid from the OS, the
+    /// start from the clock, the config directory from the home. Read at
+    /// `configure`, so a run's staging name carries the moment its
+    /// recorder started rather than the moment the process launched.
+    pub(crate) fn now() -> Self {
+        Self {
+            pid: std::process::id(),
+            started: Utc::now(),
+            config_dir: dch_config::config_dir(),
+        }
+    }
+
+    /// The staging name: the pid and the start time in Unix milliseconds.
+    ///
+    /// One directory name, no separators, so the file sink can make it
+    /// under `pending/` without validating a path; the sink suffixes a
+    /// counter of its own for a session switch within the process.
+    fn staging_name(&self) -> String {
+        format!("{}-{}", self.pid, self.started.timestamp_millis())
+    }
+}
+
+/// Build the recorder's options from the configuration and the flags.
+///
+/// The one place `[telemetry]` becomes [`TelemetryOptions`]: the detail
+/// and the capture classes map one to one, `--telemetry` overrides the
+/// detail and guarantees a file sink, a detail above `off` with no sink
+/// listed means the default file sink, the redaction follows
+/// `redact_secrets`, and every buffer and timer is carried over as the
+/// configuration validated it.
+pub(crate) fn options_from(
+    config: &DchConfig,
+    args: &Args,
+    instance: &Instance,
+) -> TelemetryOptions {
+    let detail = effective_detail(config, args);
+    let mut options = TelemetryOptions::defaults();
+    options.policy.detail = detail;
+    options.policy.capture = config
+        .telemetry
+        .capture
+        .iter()
+        .copied()
+        .map(capture_of)
+        .collect();
+    options.redaction = if config.security.redact_secrets {
+        Redaction::Common
+    } else {
+        Redaction::Off
+    };
+    options.max_field_bytes = config.telemetry.max_field_bytes;
+    options.queue = config.telemetry.queue;
+    options.flush_ms = config.telemetry.flush_ms;
+    options.snapshot_secs = config.telemetry.snapshot_secs;
+    options.sinks = sinks_from(config, detail, instance);
+    options
+}
+
+/// The detail in force: the flag's, else the configuration's.
+///
+/// The flag wins outright, not as a floor: `--telemetry=lifecycle` on a
+/// configuration at `full` records at `lifecycle`, because the operator
+/// asked for that run and nothing else.
+fn effective_detail(config: &DchConfig, args: &Args) -> Detail {
+    args.telemetry
+        .map_or_else(|| detail_of(config.telemetry.detail), detail_of)
+}
+
+/// The crate's detail, from the configuration's spelling.
+///
+/// The two crates cannot share the type — the recorder may not depend
+/// on the configuration — so the four levels are mapped by hand here,
+/// once, where a new level on either side fails to compile.
+fn detail_of(detail: DetailConfig) -> Detail {
+    match detail {
+        DetailConfig::Off => Detail::Off,
+        DetailConfig::Lifecycle => Detail::Lifecycle,
+        DetailConfig::Full => Detail::Full,
+        DetailConfig::Trace => Detail::Trace,
+    }
+}
+
+/// The crate's capture class, from the configuration's spelling.
+///
+/// One arm per class, for the same reason as [`detail_of`]: the boundary
+/// forbids the shared type, and an exhaustive match keeps the two lists
+/// the same length.
+fn capture_of(class: CaptureConfig) -> Capture {
+    match class {
+        CaptureConfig::Prompts => Capture::Prompts,
+        CaptureConfig::Responses => Capture::Responses,
+        CaptureConfig::ToolIo => Capture::ToolIo,
+        CaptureConfig::Deltas => Capture::Deltas,
+        CaptureConfig::Input => Capture::Input,
+        CaptureConfig::Env => Capture::Env,
+    }
+}
+
+/// The sinks the configuration lists, or the default file sink.
+///
+/// None listed with a detail above `off` means one file sink with every
+/// option at its default — the rule the configuration's docs point at.
+/// The export sinks are carried as they are; which of them this build
+/// can open is decided when the sinks are built, not here.
+fn sinks_from(config: &DchConfig, detail: Detail, instance: &Instance) -> Vec<SinkOptions> {
+    let sinks: Vec<SinkOptions> = config
+        .telemetry
+        .sinks
+        .iter()
+        .map(|sink| sink_of(sink, instance))
+        .collect();
+    if sinks.is_empty() && detail > Detail::Off {
+        return vec![SinkOptions::File(FileSinkOptions::new(
+            instance.staging_name(),
+        ))];
+    }
+    sinks
+}
+
+/// One configured sink, in the crate's vocabulary.
+///
+/// A file sink carries its four knobs across as they are; the three
+/// export sinks carry nothing yet, since their exporters are not built
+/// and their options have no fields to fill.
+fn sink_of(sink: &SinkConfig, instance: &Instance) -> SinkOptions {
+    match sink {
+        SinkConfig::File {
+            dir,
+            rotate_mb,
+            keep_sessions,
+            max_session_mb,
+        } => SinkOptions::File(FileSinkOptions {
+            dir: dir.clone(),
+            instance: instance.staging_name(),
+            rotate_mb: *rotate_mb,
+            keep_sessions: *keep_sessions,
+            max_session_mb: *max_session_mb,
+        }),
+        SinkConfig::Http { .. } => SinkOptions::Http(HttpSinkOptions::default()),
+        SinkConfig::Otlp { .. } => SinkOptions::Otlp(OtlpSinkOptions::default()),
+        SinkConfig::Langfuse { .. } => SinkOptions::Langfuse(LangfuseSinkOptions::default()),
+    }
+}
+
+/// Start the recorder and load the layers: the one call each mode makes
+/// once its configuration is known.
+///
+/// The sinks the options name are built, the recorder is spawned over
+/// them, and the slot is replaced with the log layer as `json_logs` asks
+/// for it and, when the recorder is live, the relay over its handle. A
+/// run at `off` builds no sink at all — no directory, no file — and gets
+/// the disabled handle back. A sink this build cannot open is skipped
+/// with one warning naming it, said once the relay stands so the run's
+/// own file records it, and reported to the operator too, since a sink
+/// that could not open is telemetry silently off for the run.
+pub(crate) fn configure(
+    install: &TracingInstall,
+    config: &DchConfig,
+    args: &Args,
+    instance: &Instance,
+) -> TelemetryHandle {
+    let options = options_from(config, args, instance);
+    let mut said: Vec<(&'static str, String)> = Vec::new();
+    let sinks = if options.policy.detail == Detail::Off {
+        Vec::new()
+    } else {
+        build_sinks(&options, &instance.config_dir, &mut said)
+    };
+    let (handle, _join) = Recorder::spawn(options, sinks);
+    install.rebuild_log_layer(config.telemetry.json_logs, &config.telemetry.level);
+    if handle.is_on() {
+        let relay: ExportLayers = vec![Box::new(RelayLayer::new(handle.clone()))];
+        install.set_layers(relay);
+    }
+    // Said only now: a warning emitted while the sinks were built would
+    // reach no relay — none stands yet — and with no log requested, no one.
+    for (sink, reason) in said {
+        skipped(sink, &reason);
+    }
+    handle
+}
+
+/// The sinks built and opened, in the options' order, with every sink
+/// left out said into `said`.
+///
+/// A file sink that cannot open its file is skipped — a telemetry tree
+/// that cannot be made must not fail the run — and the three export sinks
+/// are skipped until their exporters are built; each leaves its name and
+/// its reason with the caller, to be said once the recorder and its relay
+/// stand.
+fn build_sinks(
+    options: &TelemetryOptions,
+    config_dir: &Path,
+    said: &mut Vec<(&'static str, String)>,
+) -> Vec<Box<dyn Sink>> {
+    let mut sinks: Vec<Box<dyn Sink>> = Vec::new();
+    for option in &options.sinks {
+        match option {
+            SinkOptions::File(file) => match FileSink::new(file, config_dir) {
+                Ok(sink) => sinks.push(Box::new(sink)),
+                Err(err) => said.push((
+                    "file",
+                    format!("the file sink could not be opened and is skipped: {err}"),
+                )),
+            },
+            SinkOptions::Http(_) => said.push((
+                "http",
+                "this sink is not built in this build and is skipped".to_string(),
+            )),
+            SinkOptions::Otlp(_) => said.push((
+                "otlp",
+                "this sink is not built in this build and is skipped".to_string(),
+            )),
+            SinkOptions::Langfuse(_) => said.push((
+                "langfuse",
+                "this sink is not built in this build and is skipped".to_string(),
+            )),
+        }
+    }
+    sinks
+}
+
+/// Say one skipped sink: a warning the relay lifts into the run's file,
+/// and a line to the operator.
+///
+/// On the `dch::telemetry` target with `kind = "telemetry.sink"`, so a
+/// relay that stands takes it as a record of the run that asked for the
+/// sink, and the log names it when `RUST_LOG` is set. The operator's line
+/// goes through [`crate::signals::report`], which reaches the terminal
+/// before the TUI opens whatever the log was asked for. One of each per
+/// sink, never one per record: the configuration is read once.
+fn skipped(sink: &'static str, reason: &str) {
+    tracing::warn!(
+        target: "dch::telemetry",
+        kind = "telemetry.sink",
+        sink,
+        reason,
+        "a configured sink is skipped"
+    );
+    crate::signals::report(&format!("dch: the {sink} sink: {reason}"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser as _;
+
+    use crate::telemetry::test_support::Buffer;
+
+    /// A configuration with the given `[telemetry]` tables appended.
+    fn config_with(section: &str) -> DchConfig {
+        DchConfig::from_toml_str(section).expect("the configuration parses")
+    }
+
+    /// Flags parsed from the given words after the program name.
+    fn flags(words: &[&str]) -> Args {
+        let mut all = vec!["dch"];
+        all.extend_from_slice(words);
+        Args::try_parse_from(all).expect("the flags parse")
+    }
+
+    /// An instance under a temporary config directory.
+    fn instance_under(dir: &Path) -> Instance {
+        Instance {
+            pid: 42,
+            started: DateTime::from_timestamp_millis(1_700_000_000_000).expect("a time"),
+            config_dir: dir.to_path_buf(),
+        }
+    }
+
+    /// The one file sink in `options`, or a panic naming what was there.
+    fn only_file(options: &TelemetryOptions) -> FileSinkOptions {
+        let [SinkOptions::File(file)] = options.sinks.as_slice() else {
+            panic!("one file sink expected: {:?}", options.sinks);
+        };
+        file.clone()
+    }
+
+    #[test]
+    fn the_flag_overrides_the_config_and_adds_the_file_sink() {
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = config_with("[telemetry]\ndetail = \"off\"\n");
+        let options = options_from(&config, &flags(&["--telemetry"]), &instance);
+        assert_eq!(options.policy.detail, Detail::Full);
+        let file = only_file(&options);
+        assert_eq!(file, FileSinkOptions::new(instance.staging_name()));
+        assert_eq!(options.queue, 65_536);
+        assert_eq!(options.flush_ms, 200);
+        assert_eq!(options.snapshot_secs, 30);
+    }
+
+    #[test]
+    fn the_flag_names_its_level() {
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = config_with("[telemetry]\ndetail = \"full\"\n");
+        let options = options_from(&config, &flags(&["--telemetry=lifecycle"]), &instance);
+        assert_eq!(options.policy.detail, Detail::Lifecycle);
+    }
+
+    #[test]
+    fn no_sinks_and_off_build_a_disabled_handle() {
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = config_with("[telemetry]\ndetail = \"off\"\n");
+        let options = options_from(&config, &flags(&[]), &instance);
+        assert!(options.sinks.is_empty(), "no sink at off");
+        let install = TracingInstall::detached(false, None);
+        let handle = configure(&install, &config, &flags(&[]), &instance);
+        assert!(!handle.is_on(), "the disabled handle");
+        assert_eq!(install.swaps(), 0, "no layer is set");
+        assert_eq!(install.layer_count(), 0);
+    }
+
+    #[test]
+    fn sinks_without_a_detail_mean_the_file_sink() {
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = config_with("[telemetry]\ndetail = \"lifecycle\"\n");
+        let options = options_from(&config, &flags(&[]), &instance);
+        let file = only_file(&options);
+        assert_eq!(file.dir, None, "the default directory");
+        assert_eq!(file.rotate_mb, 64);
+        assert_eq!(file.keep_sessions, 50);
+        assert_eq!(file.max_session_mb, 256);
+
+        let config = config_with(
+            "[telemetry]\ndetail = \"lifecycle\"\n[[telemetry.sinks]]\ntype = \"file\"\ndir = \"/tmp/dch-telemetry\"\nrotate_mb = 8\n",
+        );
+        let options = options_from(&config, &flags(&[]), &instance);
+        let file = only_file(&options);
+        assert_eq!(file.dir.as_deref(), Some(Path::new("/tmp/dch-telemetry")));
+        assert_eq!(file.rotate_mb, 8, "the configured size is carried");
+    }
+
+    #[test]
+    fn redaction_follows_redact_secrets() {
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = config_with("[telemetry]\ndetail = \"full\"\n");
+        assert_eq!(
+            options_from(&config, &flags(&[]), &instance).redaction,
+            Redaction::Common,
+            "on by default"
+        );
+        let config =
+            config_with("[telemetry]\ndetail = \"full\"\n[security]\nredact_secrets = false\n");
+        assert_eq!(
+            options_from(&config, &flags(&[]), &instance).redaction,
+            Redaction::Off
+        );
+    }
+
+    #[test]
+    fn an_export_sink_this_build_lacks_is_skipped_with_one_warning() {
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = config_with(
+            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"http\"\nurl = \"https://logs.example/x\"\n",
+        );
+        let options = options_from(&config, &flags(&[]), &instance);
+        assert!(
+            matches!(options.sinks.as_slice(), [SinkOptions::Http(_)]),
+            "the conversion carries it; the build decides"
+        );
+
+        let buffer = Buffer::default();
+        let capture = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(buffer.clone())
+            .finish();
+        let install = TracingInstall::detached(false, None);
+        let handle = tracing::subscriber::with_default(capture, || {
+            configure(&install, &config, &flags(&[]), &instance)
+        });
+        let text = buffer.text();
+        let warnings: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("kind=\"telemetry.sink\""))
+            .collect();
+        assert_eq!(warnings.len(), 1, "exactly one warning: {text}");
+        assert!(warnings[0].contains("sink=\"http\""), "{text}");
+        assert!(handle.is_on(), "the recorder runs for the other records");
+        assert_eq!(install.layer_count(), 1, "the relay alone");
+        assert!(
+            !dir.path().join("telemetry").exists(),
+            "no file sink was built for an http-only configuration"
+        );
+        assert!(
+            handle.shutdown(std::time::Duration::from_secs(2)).flushed,
+            "and the recorder the pin started is stopped"
+        );
+    }
+
+    #[test]
+    fn a_configured_sink_at_off_builds_nothing() {
+        // `off` means no recorder, no thread, no files — a sink the
+        // configuration lists notwithstanding: the tree is never made.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config =
+            config_with("[telemetry]\ndetail = \"off\"\n[[telemetry.sinks]]\ntype = \"file\"\n");
+        let install = TracingInstall::detached(false, None);
+        let handle = configure(&install, &config, &flags(&[]), &instance);
+        assert!(!handle.is_on(), "the disabled handle");
+        assert_eq!(install.swaps(), 0, "no layer is set");
+        assert!(
+            !dir.path().join("telemetry").exists(),
+            "not even an empty directory is left behind"
+        );
+    }
+
+    #[test]
+    fn json_logs_swaps_the_log_layer_in_place() {
+        // With a log requested, `json_logs = true` rebuilds the log layer
+        // in the JSON shape at configure — one swap into the log slot —
+        // whatever the detail, since the log is the operator's own ask.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let install = TracingInstall::detached(false, Some(std::ffi::OsStr::new("dch=info")));
+        let config = config_with("[telemetry]\ndetail = \"off\"\njson_logs = true\n");
+        let handle = configure(&install, &config, &flags(&[]), &instance);
+        assert!(!handle.is_on(), "off is off");
+        assert_eq!(install.swaps(), 1, "the log layer alone was swapped");
+        assert_eq!(install.layer_count(), 1, "and the log slot holds one layer");
+
+        let plain = config_with("[telemetry]\ndetail = \"off\"\n");
+        let install = TracingInstall::detached(false, Some(std::ffi::OsStr::new("dch=info")));
+        let _ = configure(&install, &plain, &flags(&[]), &instance);
+        assert_eq!(
+            install.swaps(),
+            1,
+            "rebuilt in the text shape just the same"
+        );
+    }
+
+    #[test]
+    fn a_file_sink_that_cannot_open_is_reported_and_the_recorder_runs_on() {
+        // A file sink whose directory cannot be made is skipped with one
+        // warning and one line to the operator; the recorder still runs
+        // for the records the other sinks, if any, would take.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, b"not a directory").expect("a file where the sink wants a tree");
+        let config = config_with(&format!(
+            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"file\"\ndir = \"{}\"\n",
+            blocked.join("telemetry").display()
+        ));
+        let buffer = Buffer::default();
+        let capture = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(buffer.clone())
+            .finish();
+        let install = TracingInstall::detached(false, None);
+        let handle = tracing::subscriber::with_default(capture, || {
+            configure(&install, &config, &flags(&[]), &instance)
+        });
+        let text = buffer.text();
+        assert!(
+            text.contains("kind=\"telemetry.sink\"") && text.contains("sink=\"file\""),
+            "one warning names the file sink: {text}"
+        );
+        assert!(handle.is_on(), "the recorder runs on");
+        assert!(handle.shutdown(std::time::Duration::from_secs(2)).flushed);
+    }
+}

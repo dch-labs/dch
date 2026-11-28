@@ -499,6 +499,7 @@ mod tests {
                 kind: Kind::TurnEnd,
                 turn: None,
                 call_id: None,
+                span: None,
                 data: serde_json::json!({}),
             }),
             Recorded::Skipped

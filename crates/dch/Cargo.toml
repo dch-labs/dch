@@ -30,6 +30,9 @@ name = "smoke"
 name = "stdin_task_combine"
 
 [[test]]
+name = "telemetry"
+
+[[test]]
 name = "tui_signal_restore"
 
 [[test]]
@@ -68,6 +71,7 @@ dch-loop = { workspace = true }
 dch-tui = { workspace = true }
 dch-config = { workspace = true }
 dch-tools   = { workspace = true }
+dch-telemetry = { workspace = true }
 loopctl    = { workspace = true }
 clap       = { workspace = true }
 tokio      = { workspace = true, features = ["signal", "net", "io-util"] }

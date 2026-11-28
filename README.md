@@ -197,6 +197,7 @@ Common options:
 | `--reasoning-effort LEVEL` | Override the configured thinking budget for this run |
 | `--no-redact` | Disable secrets redaction for this run |
 | `--done-file PATH` | Write a JSON completion status to PATH (single-run mode) |
+| `--telemetry[=DETAIL]` | Record this run with the flight recorder: `full` alone, or `lifecycle`, `full` or `trace` named; into a file under the telemetry directory when the configuration lists no sink |
 | `-v, --verbose` / `-q, --quiet` | Adjust verbosity — repeat `-v` to step up (`-v` narrates a single run, `-vv` adds token and duration detail; in the TUI the flags set the initial tool-line verbosity). A single-run invocation is quiet by default |
 
 Themes: `dch` (the house palette and the default — an
@@ -639,11 +640,17 @@ and listing (`--resume` / `--list-sessions`), single-run
 mode with exit codes and done-files, the tool set above, MCP
 attachment, roles, fallback models, permission gating (mode ×
 category enforcement with the TUI approval overlay and
-`--permission-mode`), signal handling, and the `[telemetry]`
-configuration section — detail levels, capture classes, and the
-file, HTTP, OTLP and Langfuse sinks, validated at load, with the
-detail level editable from the settings screen (the recorder that
-acts on it is not wired in yet).
+`--permission-mode`), signal handling, and the flight recorder:
+`--telemetry` or `[telemetry] detail` records, into a private JSONL
+file under `~/.dch/telemetry/`, the engine's own spans (`agent.run`,
+`agent.turn`, `agent.tool`), the provider's rate-limit forensics, and —
+at `full` or `trace` — every admitted `tracing` event on the `dch::*`
+and loopctl targets; the detail level is editable from the settings
+screen, and `[telemetry] level` installs a log when `RUST_LOG` names
+none (the HTTP, OTLP and Langfuse export sinks are accepted and not
+built; the typed run records — session, run and turn boundaries, tool
+calls, permission decisions — and the path events arrive with the tool
+capture middleware and the session envelope, the next pieces).
 
 ## License
 

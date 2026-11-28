@@ -480,9 +480,19 @@ async fn close_the_session_run(
 ///
 /// Returns a human-readable message when terminal initialization
 /// fails or the session's runner cannot be constructed.
-pub(crate) async fn run_tui_session(args: &Args, control: ResumeControl) -> Result<(), String> {
+pub(crate) async fn run_tui_session(
+    args: &Args,
+    control: ResumeControl,
+    install: &crate::telemetry::TracingInstall,
+) -> Result<(), String> {
     report_startup_warn(&control);
     let (config, config_base, config_file) = resolve_session_config_pair(args, &control)?;
+    let _telemetry = crate::telemetry::Recorder(crate::telemetry::configure(
+        install,
+        &config,
+        args,
+        &crate::telemetry::Instance::now(),
+    ));
     let flag_mode = config.runner.permission_mode;
     let workdir = std::env::current_dir().map_err(|err| format!("cannot determine cwd: {err}"))?;
     let state = new_display_state(config.security.redact_secrets);

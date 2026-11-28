@@ -16,6 +16,7 @@ serde_json  = { workspace = true }
 thiserror   = { workspace = true }
 regex       = { workspace = true }
 tracing     = { workspace = true }
+tracing-subscriber = { workspace = true }
 chrono      = { workspace = true }
 uuid        = { workspace = true }
 

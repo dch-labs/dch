@@ -31,6 +31,7 @@ pub fn record(seq: u64, kind: Kind) -> Record {
             kind,
             turn: None,
             call_id: None,
+            span: None,
             data: serde_json::json!({}),
         },
         seq,
