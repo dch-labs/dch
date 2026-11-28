@@ -1,0 +1,578 @@
+//! Secret scrubbing and field caps: what every record passes through on
+//! the recorder thread before any sink sees it.
+//!
+//! Strings are scrubbed first and capped second, so neither the kept
+//! prefix nor the hash a truncated field carries describes a secret.
+
+use loopctl::middleware::redaction::{SecretPattern, SecretPatternSet};
+use regex::Regex;
+use serde_json::{Map, Value};
+
+use crate::config::Redaction;
+
+/// The FNV-1a 64-bit offset basis.
+///
+/// The hash's starting value, from the algorithm's reference; with the
+/// prime below it is what the test vectors pin, so the number in a
+/// fingerprint or a truncated field's hash can be reproduced with any
+/// FNV-1a implementation.
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// The FNV-1a 64-bit prime.
+///
+/// Folded in, wrapping, after every byte. The two constants are the
+/// published 64-bit ones, not chosen here.
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// A bare provider key by prefix: `sk-` and sixteen or more word
+/// characters, the shape OpenAI, Anthropic and the services that imitate
+/// them issue.
+///
+/// Loopctl's common set catches a key beside a name (`api_key=…`) or by
+/// the entropy heuristic, which wants thirty-two characters; a bare
+/// twenty-three-character key in an array or a message matched neither.
+/// The set's own `with_pattern` adds this one, so a key is hidden wherever
+/// it stands.
+const BARE_KEY_PATTERN: &str = r"\bsk-[A-Za-z0-9_-]{16,}\b";
+
+/// The placeholder kind the bare-key pattern redacts under.
+///
+/// Spelled in the `[REDACTED:<kind>]` placeholder, so a reader can tell a
+/// key hidden by its prefix from one hidden by its name.
+const BARE_KEY_KIND: &str = "api_key";
+
+/// A mask for the low 32 bits of a hash, as eight hex digits.
+///
+/// The short form a fingerprint carries: wide enough to tell two secrets
+/// apart in a line of text, and the same width whatever the secret's
+/// length.
+const SHORT_HASH_BITS: u64 = 0xffff_ffff;
+
+/// What one pass over a record changed.
+///
+/// Three counters the recorder keeps for its own figures; the pins read
+/// them to prove the pass ran. A pass that changed nothing reports all
+/// zero, and a record scrubbed and capped reports in both counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RedactionStats {
+    /// The string values the scrubbing rewrote.
+    ///
+    /// Counted per value, whether a pattern or a secret-naming key did it, so
+    /// one record carrying the same secret in three fields counts three; what
+    /// the secret was is nowhere in the count.
+    pub scrubbed_fields: usize,
+
+    /// The bytes the scrubbing removed, in total.
+    ///
+    /// Measured as each field's shrinkage, so a placeholder longer than the
+    /// secret it replaced counts as none for that field rather than as a
+    /// negative number; the sum saturates rather than wrapping.
+    pub scrubbed_bytes: usize,
+
+    /// The string values replaced by the truncation marker.
+    ///
+    /// Counted after the scrubbing, per value; a field both scrubbed and
+    /// capped is in this counter and in `scrubbed_fields` both.
+    pub capped_fields: usize,
+}
+
+/// The scrub and cap pass every record goes through, on the recorder
+/// thread.
+///
+/// Built once per recorder from the options and used from that thread
+/// alone, so it needs no synchronization; a record's `data` is the only
+/// thing it touches, and nothing it does can fail — a value it cannot
+/// improve is left exactly as it was.
+#[derive(Debug)]
+pub struct Redactor {
+    /// loopctl's secret patterns, or `None` when redaction is off.
+    ///
+    /// The set the write guard installs, so the secrets kept out of the
+    /// model's view of tool results are the ones kept out of the files. The
+    /// patterns are compiled once, at construction, and never change.
+    patterns: Option<SecretPatternSet>,
+
+    /// The longest string a field may carry, in bytes, before the truncation
+    /// marker replaces it.
+    ///
+    /// Applied to the scrubbed text, so a secret's removal can bring a field
+    /// under the cap; a field exactly at the cap is kept whole.
+    max_field_bytes: usize,
+}
+
+impl Redactor {
+    /// Build the pass for one recorder from its redaction setting and its
+    /// field cap.
+    ///
+    /// `Redaction::Common` compiles loopctl's common pattern set and adds
+    /// the bare-key prefix pattern to it — a few milliseconds of regex
+    /// compilation, which is why the pass is built once rather than per
+    /// record. `Redaction::Off` builds no set, and the walk still runs,
+    /// since the cap is not optional.
+    #[must_use]
+    pub fn new(redaction: Redaction, max_field_bytes: usize) -> Self {
+        Self {
+            patterns: match redaction {
+                Redaction::Off => None,
+                Redaction::Common => Some(common_patterns()),
+            },
+            max_field_bytes,
+        }
+    }
+
+    /// Scrub and cap every string value of `data` in place, and report what
+    /// changed.
+    ///
+    /// Keys are never rewritten, but they are read: a string value under a
+    /// key that names a secret — `api_key`, `auth_token`, `authorization` —
+    /// is a secret by position and becomes its fingerprint, since a pattern
+    /// that expects the name beside the value cannot see it in structured
+    /// data; a container under such a key is opened and walked like any
+    /// other. Every other string is scrubbed by pattern, then capped. Arrays
+    /// and objects are walked depth first in document order; numbers,
+    /// booleans and nulls are left alone. The stats let a caller tell a
+    /// clean record from a scrubbed one without reading it again.
+    pub fn scrub_and_cap(&self, data: &mut Value) -> RedactionStats {
+        let mut stats = RedactionStats::default();
+        self.walk(data, &mut stats);
+        stats
+    }
+
+    /// The truncation marker for a string over the cap.
+    ///
+    /// A JSON object rather than a string, so no reader mistakes a capped
+    /// field for a whole one: `truncated` is `true`; `bytes` is the original
+    /// length; `hash` is the whole text's FNV-1a as `fnv1a64:<16 hex>`, a
+    /// digest for matching against the engine's and never for integrity; and
+    /// `text` is the leading `max_field_bytes`, cut back to a character
+    /// boundary so no character is split. The hash is of the text as passed
+    /// in — by the time this runs, the caller has already scrubbed it.
+    #[must_use]
+    pub fn cap_text(&self, text: &str) -> Value {
+        let mut cut = self.max_field_bytes.min(text.len());
+        while !text.is_char_boundary(cut) {
+            cut = cut.saturating_sub(1);
+        }
+        let mut marker = Map::new();
+        marker.insert("truncated".to_owned(), Value::Bool(true));
+        marker.insert(
+            "bytes".to_owned(),
+            Value::from(u64::try_from(text.len()).unwrap_or(u64::MAX)),
+        );
+        marker.insert(
+            "hash".to_owned(),
+            Value::String(format!("fnv1a64:{:016x}", fnv1a64(text.as_bytes()))),
+        );
+        marker.insert("text".to_owned(), Value::String(text[..cut].to_owned()));
+        Value::Object(marker)
+    }
+
+    /// Visit every string value of `value`, depth first, through the scrub
+    /// and the cap.
+    ///
+    /// An object's keys route their values: a string under a key that
+    /// names a secret goes down `by_position` when redaction is on, and
+    /// everything else — a container under such a key included — is walked
+    /// on, so `credentials`, `secrets` and the like are opened rather than
+    /// trusted. Arrays and objects are walked in order, so the stats
+    /// reflect the document's own order; every other kind is left as it
+    /// is. Recursion follows the nesting, which `serde_json` bounds when
+    /// it parses.
+    /// Scrub one envelope string by pattern and hold it to the cap.
+    ///
+    /// For the envelope's own string fields — `call_id`, `span` — which
+    /// the walk over `data` never visits: a model-chosen call id or a span
+    /// path carrying a field value gets the same treatment as a payload
+    /// string. A string over the cap becomes the truncation marker rendered
+    /// as JSON, so a reader of the field sees what happened to it. Nothing
+    /// is counted: the stats describe `data`, and these fields are not
+    /// content the policy speaks about.
+    #[must_use]
+    pub fn scrub_text(&self, text: &str) -> String {
+        let mut scrubbed = text.to_owned();
+        if let Some(patterns) = &self.patterns {
+            patterns.scrub(&mut scrubbed);
+        }
+        if scrubbed.len() > self.max_field_bytes {
+            return serde_json::to_string(&self.cap_text(&scrubbed)).unwrap_or_default();
+        }
+        scrubbed
+    }
+
+    /// Visit every string value of `value`, depth first, through the scrub
+    /// and the cap.
+    ///
+    /// An object's keys route their values: a string under a key that
+    /// names a secret goes down `by_position` when redaction is on, and
+    /// everything else — a container under such a key included — is walked
+    /// on, so `credentials`, `secrets` and the like are opened rather than
+    /// trusted. Arrays and objects are walked in order, so the stats
+    /// reflect the document's own order; every other kind is left as it
+    /// is. Recursion follows the nesting, which `serde_json` bounds when
+    /// it parses.
+    fn walk(&self, value: &mut Value, stats: &mut RedactionStats) {
+        match value {
+            Value::String(_) => self.field(value, stats),
+            Value::Array(items) => {
+                for item in items {
+                    self.walk(item, stats);
+                }
+            }
+            Value::Object(map) => {
+                for (key, item) in map.iter_mut() {
+                    if is_secret_key(key)
+                        && matches!(item, Value::String(_))
+                        && self.patterns.is_some()
+                    {
+                        self.by_position(item, stats);
+                    } else {
+                        self.walk(item, stats);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Replace a secret named by its key with its fingerprint.
+    ///
+    /// Only a string under a secret-naming key takes this path, and only
+    /// when redaction is on: `walk` decides both before calling, and the
+    /// guards here are the function's own contract rather than a trust in
+    /// its caller. The whole value goes, whatever it looks like — a secret
+    /// by position is a credential, so there is no partial match to keep —
+    /// and its full length counts as removed.
+    fn by_position(&self, value: &mut Value, stats: &mut RedactionStats) {
+        let Value::String(text) = value else {
+            return;
+        };
+        if self.patterns.is_none() || text.is_empty() {
+            return;
+        }
+        let removed = text.len();
+        let replacement = fingerprint(text);
+        *value = Value::String(replacement);
+        stats.scrubbed_fields = stats.scrubbed_fields.saturating_add(1);
+        stats.scrubbed_bytes = stats.scrubbed_bytes.saturating_add(removed);
+    }
+
+    /// Scrub one string value by pattern, then cap it if it runs long.
+    ///
+    /// The scrub rewrites in place and counts the field and the bytes it
+    /// removed; the cap replaces the value with the truncation marker and
+    /// counts that. Scrubbing first is what makes the cap safe: a secret is
+    /// gone before any prefix is kept or any hash taken.
+    fn field(&self, value: &mut Value, stats: &mut RedactionStats) {
+        let Value::String(text) = value else {
+            return;
+        };
+        if let Some(patterns) = &self.patterns {
+            let before = text.len();
+            if patterns.scrub(text) > 0 {
+                stats.scrubbed_fields = stats.scrubbed_fields.saturating_add(1);
+                stats.scrubbed_bytes = stats
+                    .scrubbed_bytes
+                    .saturating_add(before.saturating_sub(text.len()));
+            }
+        }
+        if text.len() > self.max_field_bytes {
+            *value = self.cap_text(text);
+            stats.capped_fields = stats.capped_fields.saturating_add(1);
+        }
+    }
+}
+
+/// Loopctl's common pattern set with the bare-key prefix pattern added.
+///
+/// The one place the set is built, so every recorder scrubs with the same
+/// patterns; a pattern that fails to compile is dropped rather than
+/// failing the recorder, which the one constant here never does.
+fn common_patterns() -> SecretPatternSet {
+    let set = SecretPatternSet::default_common();
+    match Regex::new(BARE_KEY_PATTERN) {
+        Ok(pattern) => set.with_pattern(SecretPattern {
+            kind: BARE_KEY_KIND,
+            pattern,
+        }),
+        Err(_) => set,
+    }
+}
+
+/// The key shapes that name a secret by position.
+///
+/// Matched anywhere in a lower-cased key, so `client_secret`,
+/// `password_hash` and `aws_access_key_id` all qualify. `token` is
+/// handled apart, in [`is_secret_key`], since it names counts and
+/// libraries as often as credentials.
+const SECRET_KEY_NAMES: [&str; 12] = [
+    "apikey",
+    "api_key",
+    "api-key",
+    "secret",
+    "password",
+    "passwd",
+    "authorization",
+    "credential",
+    "private_key",
+    "privatekey",
+    "access_key",
+    "accesskey",
+];
+
+/// Whether an object key names a secret by position.
+///
+/// The names in [`SECRET_KEY_NAMES`] are matched anywhere in the key,
+/// case-insensitively; `token` must end the key, so `max_tokens` and
+/// `tokenizer` pass while `auth_token` and `session_token` qualify. A
+/// false is a decision too: a value under a key that does not qualify is
+/// left to the pattern scrub alone.
+#[must_use]
+fn is_secret_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key.ends_with("token") || SECRET_KEY_NAMES.iter().any(|name| key.contains(name))
+}
+
+/// Render a secret as a fingerprint: its first four characters, an
+/// ellipsis, and eight hex digits of its FNV-1a hash.
+///
+/// A secret shorter than eight characters shows no prefix at all, only
+/// the hash, since four of six characters would be most of it. The hash
+/// is loopctl's digest for tool results, not a cryptographic one: it lets
+/// a reader match two fingerprints of the same value, and nothing more.
+/// The shape is the `session.config` fingerprint, so a
+/// configuration secret and a record's secret read alike.
+#[must_use]
+pub fn fingerprint(secret: &str) -> String {
+    let short = fnv1a64(secret.as_bytes()) & SHORT_HASH_BITS;
+    if secret.chars().count() >= 8 {
+        let prefix: String = secret.chars().take(4).collect();
+        format!("{prefix}…{short:08x}")
+    } else {
+        format!("{short:08x}")
+    }
+}
+
+/// The FNV-1a 64-bit hash of `bytes`.
+///
+/// Wrapping on every step, as the algorithm defines; the reference
+/// vectors in the tests pin the constants and the fold. Loopctl's digest
+/// for tool results, reused so a fingerprint and a truncated field's hash
+/// can be matched against what the engine already records — for
+/// equality, never for integrity.
+#[must_use]
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(FNV_OFFSET_BASIS, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(FNV_PRIME)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn secret_record() -> Value {
+        serde_json::json!({
+            "tool": "Bash",
+            "nested": [{ "env": "export API_KEY=sk-live-0123456789abcdef" }],
+            "api_key": "sk-live-0123456789abcdef",
+            "n": 7
+        })
+    }
+
+    #[test]
+    fn a_secret_is_scrubbed_before_any_sink_sees_it() {
+        let mut data = secret_record();
+        let stats = Redactor::new(Redaction::Common, 65_536).scrub_and_cap(&mut data);
+        let text = serde_json::to_string(&data).expect("serializes");
+        assert!(
+            !text.contains("sk-live-0123456789abcdef"),
+            "no secret survives: {text}"
+        );
+        assert_eq!(
+            stats.scrubbed_fields, 2,
+            "the free-text form and the value by position: {stats:?}"
+        );
+        assert_eq!(
+            data["api_key"],
+            Value::String(fingerprint("sk-live-0123456789abcdef"))
+        );
+        assert_eq!(
+            data["nested"][0]["env"],
+            Value::String("export API_KEY=[REDACTED:api_key]".to_owned()),
+            "the key is hidden by its prefix; the name it was assigned to is not a secret"
+        );
+        let mut unscrubbed = secret_record();
+        Redactor::new(Redaction::Off, 65_536).scrub_and_cap(&mut unscrubbed);
+        assert!(
+            unscrubbed.to_string().contains("sk-live-0123456789abcdef"),
+            "off means off"
+        );
+        let mut counts =
+            serde_json::json!({ "max_tokens": "unrelated", "tokenizer": "cl100k_base", "n": 7 });
+        Redactor::new(Redaction::Common, 65_536).scrub_and_cap(&mut counts);
+        assert_eq!(
+            counts["max_tokens"],
+            Value::String("unrelated".to_owned()),
+            "a count is not a credential"
+        );
+        assert_eq!(counts["tokenizer"], Value::String("cl100k_base".to_owned()));
+    }
+
+    #[test]
+    fn a_secret_under_a_secret_named_container_is_still_scrubbed() {
+        let long = "x".repeat(100_000);
+        let mut data = serde_json::json!({
+            "credentials": {"openai": {"api_key": "hunter2", "note": long}},
+            "tokens": ["sk-live-0123456789abcdef", long]
+        });
+        let stats = Redactor::new(Redaction::Common, 4_096).scrub_and_cap(&mut data);
+        let text = serde_json::to_string(&data).expect("serializes");
+        assert!(
+            !text.contains("hunter2"),
+            "the nested positional secret: {text}"
+        );
+        assert!(
+            !text.contains("sk-live-0123456789abcdef"),
+            "the pattern secret: {text}"
+        );
+        assert_eq!(
+            data["credentials"]["openai"]["api_key"],
+            Value::String(fingerprint("hunter2"))
+        );
+        assert_eq!(
+            data["tokens"][0],
+            Value::String("[REDACTED:api_key]".to_owned()),
+            "the bare-key pattern's placeholder"
+        );
+        assert_eq!(stats.scrubbed_fields, 2, "{stats:?}");
+        assert_eq!(
+            stats.capped_fields, 2,
+            "both oversized strings, under the container and the array: {stats:?}"
+        );
+    }
+
+    #[test]
+    fn an_oversized_secret_named_value_is_capped_with_redaction_off() {
+        let long = "x".repeat(100_000);
+        let mut data = serde_json::json!({ "api_key": long, "result": long });
+        let stats = Redactor::new(Redaction::Off, 4_096).scrub_and_cap(&mut data);
+        assert_eq!(
+            stats.capped_fields, 2,
+            "the cap is not optional under Off: {stats:?}"
+        );
+        assert!(
+            data["api_key"].is_object(),
+            "the marker replaced the oversized value"
+        );
+        assert_eq!(stats.scrubbed_fields, 0);
+    }
+
+    #[test]
+    fn an_oversized_field_is_truncated_marked_and_hashed() {
+        let redactor = Redactor::new(Redaction::Off, 4_096);
+        let long = "a".repeat(100_000);
+        let mut data = serde_json::json!({ "result": long, "small": "keep" });
+        let stats = redactor.scrub_and_cap(&mut data);
+        assert_eq!(stats.capped_fields, 1);
+        let marker = data
+            .get("result")
+            .and_then(Value::as_object)
+            .expect("the marker is an object");
+        assert_eq!(marker.get("truncated"), Some(&Value::Bool(true)));
+        assert_eq!(marker.get("bytes"), Some(&Value::from(100_000_u64)));
+        assert_eq!(
+            marker.get("hash"),
+            Some(&Value::String(format!(
+                "fnv1a64:{:016x}",
+                fnv1a64(long.as_bytes())
+            ))),
+            "the hash of the whole original"
+        );
+        let kept = marker
+            .get("text")
+            .and_then(Value::as_str)
+            .expect("text is a string");
+        assert_eq!(kept.len(), 4_096);
+        assert_eq!(
+            data.get("small"),
+            Some(&Value::String("keep".to_owned())),
+            "a short field is left alone"
+        );
+
+        let multibyte = "é".repeat(10_000);
+        let marker = redactor.cap_text(&multibyte);
+        let kept = marker
+            .get("text")
+            .and_then(Value::as_str)
+            .expect("text is a string");
+        assert!(
+            kept.len() <= 4_096 && "é".repeat(kept.chars().count()) == kept,
+            "cut on a character boundary"
+        );
+    }
+
+    #[test]
+    fn a_fingerprint_never_shows_more_than_four_leading_characters() {
+        let long = fingerprint("sk-live-0123456789");
+        assert!(long.starts_with("sk-l…"), "{long}");
+        assert_eq!(
+            long.len(),
+            "sk-l…".len() + 8,
+            "four characters, an ellipsis, eight hex digits"
+        );
+        let short = fingerprint("abc123");
+        assert_eq!(
+            short.len(),
+            8,
+            "a six-character secret shows the hash alone: {short}"
+        );
+        assert!(short.chars().all(|c| c.is_ascii_hexdigit()), "{short}");
+        assert_ne!(
+            fingerprint("sk-live-0123456789"),
+            fingerprint("sk-live-0123456788")
+        );
+    }
+
+    #[test]
+    fn an_envelope_string_is_scrubbed_and_capped_like_a_payload() {
+        let redactor = Redactor::new(Redaction::Common, 4_096);
+        assert_eq!(
+            redactor.scrub_text("sk-live-0123456789abcdef"),
+            "[REDACTED:api_key]"
+        );
+        let long = "y".repeat(100_000);
+        let capped = redactor.scrub_text(&long);
+        assert!(
+            capped.contains("\"truncated\":true"),
+            "the marker, as JSON: {capped}"
+        );
+        assert!(capped.contains("\"bytes\":100000"), "{capped}");
+        assert!(
+            capped.len() < 5_000,
+            "and no longer carries the text: {} bytes",
+            capped.len()
+        );
+        assert_eq!(
+            redactor.scrub_text("call_7"),
+            "call_7",
+            "a short clean string is kept whole"
+        );
+        let off = Redactor::new(Redaction::Off, 4_096);
+        assert_eq!(
+            off.scrub_text("sk-live-0123456789abcdef"),
+            "sk-live-0123456789abcdef",
+            "no patterns, no scrub"
+        );
+        assert!(
+            off.scrub_text(&long).contains("\"truncated\":true"),
+            "but the cap holds"
+        );
+    }
+
+    #[test]
+    fn fnv1a64_matches_the_reference_vectors() {
+        assert_eq!(fnv1a64(b""), FNV_OFFSET_BASIS);
+        assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a64(b"foobar"), 0x8594_4171_f739_67e8);
+    }
+}

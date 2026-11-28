@@ -675,6 +675,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "dch-telemetry"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "loopctl",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "dch-tools"
 version = "0.1.0"
 dependencies = [

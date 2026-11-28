@@ -1,0 +1,127 @@
+//! Private directories and append-only files: the creation rules the log
+//! file and the telemetry files share.
+//!
+//! On Unix the directory is `0o700` and the file `0o600`, because the lines
+//! these files gather can carry a session's own words, and the default
+//! creation mask would leave them world-readable beside the sessions they
+//! describe. A file that already exists with broader bits is tightened by
+//! the open, so an earlier, looser creation does not outlive the run that
+//! notices it.
+
+use std::fs::{DirBuilder, File, OpenOptions};
+use std::io;
+use std::path::Path;
+
+/// The mode of a private directory: owner-only.
+///
+/// Applied to every directory the helpers create, and tightened on the leaf
+/// when it already exists.
+const DIR_MODE: u32 = 0o700;
+
+/// The mode of a private file: owner-only, read and write.
+///
+/// Applied on open and tightened on an existing file, so a looser earlier
+/// creation does not outlive the run that notices it.
+const FILE_MODE: u32 = 0o600;
+
+/// Create `path` and its parents, every created directory private to the
+/// owner; a `path` that already exists is tightened.
+///
+/// Every component the call creates gets the mode, not only the last,
+/// since a telemetry tree with a world-readable parent is a world-readable
+/// tree; components that already exist are left as they are, except the
+/// leaf, which is tightened. On a platform without the Unix modes the
+/// call is an ordinary recursive create.
+///
+/// # Errors
+///
+/// The OS error behind a directory that cannot be made or a mode that
+/// cannot be set.
+pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
+    let mut builder = DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(DIR_MODE);
+    }
+    builder.recursive(true).create(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(DIR_MODE))?;
+    }
+    Ok(())
+}
+
+/// Open `path` for appending, creating it private to the owner and
+/// tightening an existing file's mode.
+///
+/// The file is created if absent, opened for appending only, and given
+/// the owner-only mode both at creation and after the open — the second
+/// call is what tightens a file an earlier, looser creation left behind.
+/// Appending is the only write the telemetry files ever do, so nothing
+/// here can truncate what a previous run wrote.
+///
+/// # Errors
+///
+/// The OS error behind a file that cannot be opened or a mode that cannot
+/// be set. It reaches the caller on purpose: an unwritable file must cost
+/// the run that file and nothing else.
+pub fn open_append_private(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(FILE_MODE);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(FILE_MODE))?;
+    }
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn telemetry_files_are_private_to_the_owner() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let nested = dir.path().join("telemetry").join("pending").join("inst");
+        create_private_dir_all(&nested).expect("the directory is made");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = |path: &Path| {
+                std::fs::metadata(path)
+                    .expect("metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777
+            };
+            assert_eq!(mode(&nested), 0o700, "every created directory is private");
+            assert_eq!(mode(&dir.path().join("telemetry")), 0o700);
+            let loose = dir.path().join("loose.jsonl");
+            std::fs::write(&loose, b"earlier\n").expect("a pre-existing file");
+            std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644))
+                .expect("loosened");
+            assert_eq!(mode(&loose), 0o644);
+            let mut file = open_append_private(&loose).expect("reopened");
+            file.write_all(b"later\n").expect("appended");
+            assert_eq!(mode(&loose), 0o600, "tightened by the open");
+            let fresh = dir.path().join("fresh.jsonl");
+            open_append_private(&fresh).expect("created");
+            assert_eq!(mode(&fresh), 0o600, "created private");
+            assert_eq!(
+                std::fs::read_to_string(&loose).expect("read back"),
+                "earlier\nlater\n",
+                "append-only keeps what was there"
+            );
+        }
+    }
+}

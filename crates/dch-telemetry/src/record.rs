@@ -1,0 +1,753 @@
+//! The record vocabulary: the closed list of record kinds, the areas they
+//! belong to, the envelope every sink writes one line of, and the parts a
+//! producer hands the handle.
+//!
+//! The list is closed on purpose — a reader can enumerate it, a pin holds
+//! it to its catalog, and a new kind is one table row here.
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::{Capture, Detail};
+
+/// The area of dch a record describes: the group its kind belongs to.
+///
+/// A reader filters by area before it reads a single payload. The wire
+/// name's prefix follows the area for most kinds but not all: `guard.
+/// repetition` is a `Model` record because it reads the model's output,
+/// and every `queue.*` and `question.*` record is `Guard`. The area is
+/// the catalog's assignment, not the prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Area {
+    /// The session and the process: open, config, resume, switch, close,
+    /// and the signals that ended a run.
+    ///
+    /// Where the run's own story starts and ends: the first records of a
+    /// session and the ones that survive the strictest cap.
+    Session,
+
+    /// A run and its turns: boundaries, history, compaction, fallbacks,
+    /// budgets, and the loop and convergence guards.
+    ///
+    /// The loop's boundaries and its steering — what the engine did turn by
+    /// turn, compaction included.
+    Run,
+
+    /// Model interactions: request shapes, streams, failures, responses,
+    /// deltas, wire forensics, and the repetition guard.
+    ///
+    /// What crossed the wire to a provider and what came back, minus the
+    /// exact bodies a later wire tap adds; the repetition guard lives here
+    /// because it reads the model's output.
+    Model,
+
+    /// Tool calls, results, and the calls that never ran.
+    ///
+    /// Every record about a tool call, whether the call ran, was refused, or
+    /// was denied before dispatch.
+    Tool,
+
+    /// Permission decisions, mode changes, asks and answers.
+    ///
+    /// The policy's verdicts and the user's part in them.
+    Permission,
+
+    /// Steering: redaction and write-target guards, the queue, questions,
+    /// the todo nudge, and provider changes.
+    ///
+    /// The paths dch takes around the engine: what it refused, redirected,
+    /// queued or asked. Wire names in this area keep their own prefixes
+    /// (`queue.*`, `question.*`), so filter by area rather than by prefix.
+    Guard,
+
+    /// The terminal's own hot path: frames, draws, bakes, resizes, input.
+    ///
+    /// What the TUI measures about itself, from one draw to one second of
+    /// frames.
+    Tui,
+
+    /// Telemetry about telemetry and the relayed `tracing` stream.
+    ///
+    /// The recorder's own reports and what the relay lifts out of `tracing`.
+    Telemetry,
+}
+
+macro_rules! class {
+    (-) => {
+        None
+    };
+    ($class:ident) => {
+        Some(Capture::$class)
+    };
+}
+
+/// One table for the whole catalog: a kind's variant, wire name, area,
+/// minimum detail, record-level content class (`-` for none), field gate
+/// (`-` for none), and what the record carries. Every accessor and every
+/// variant's doc is generated from the same row, so the four cannot drift.
+macro_rules! catalog {
+    (
+        $( $variant:ident => $wire:literal, $area:ident, $detail:ident, $class:tt, $gate:tt, $carries:literal ; )*
+    ) => {
+        /// The closed vocabulary of record kinds, one variant per wire name.
+        ///
+        /// A kind names what happened; its accessors say where it belongs,
+        /// from which detail it is recorded, and whether the whole record
+        /// or one of its fields is content. The wire name is the
+        /// `kind` field of every line, and [`Kind::ALL`] is the order the
+        /// catalog lists them in.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        pub enum Kind {
+            $(
+                #[doc = concat!("The `", $wire, "` record: ", $carries, ".")]
+                #[doc = ""]
+                #[doc = concat!(
+                    "A [`Area::", stringify!($area), "`] record from [`Detail::",
+                    stringify!($detail), "`] detail",
+                    gate_doc!($gate),
+                    class_doc!($class),
+                    "."
+                )]
+                #[serde(rename = $wire)]
+                $variant,
+            )*
+        }
+
+        impl Kind {
+            /// Every kind, in catalog order.
+            ///
+            /// The order the table lists them in, which the catalog pin
+            /// checks.
+            pub const ALL: &'static [Kind] = &[ $( Kind::$variant, )* ];
+
+            /// The wire name, the `kind` field of the line.
+            ///
+            /// The same text the serde rename writes.
+            #[must_use]
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $( Kind::$variant => $wire, )*
+                }
+            }
+
+            /// The area of dch the record describes.
+            ///
+            /// The group the kind belongs to; the wire name's prefix
+            /// follows it for most kinds, but `guard.repetition` is a
+            /// `Model` record and `queue.*` are `Guard` records.
+            #[must_use]
+            pub const fn area(self) -> Area {
+                match self {
+                    $( Kind::$variant => Area::$area, )*
+                }
+            }
+
+            /// The lowest detail that records the kind.
+            ///
+            /// Compared with the policy's detail in
+            /// [`crate::config::ContentPolicy::records`].
+            #[must_use]
+            pub const fn min_detail(self) -> Detail {
+                match self {
+                    $( Kind::$variant => Detail::$detail, )*
+                }
+            }
+
+            /// The record-level content class: the whole record is skipped
+            /// unless that class is captured.
+            ///
+            /// This is the record-level class of the catalog:
+            /// [`crate::config::ContentPolicy`] refuses the whole record
+            /// unless the class is captured. A gated field is the other kind,
+            /// [`Kind::field_gate`].
+            #[must_use]
+            pub const fn content_class(self) -> Option<Capture> {
+                match self {
+                    $( Kind::$variant => class!($class), )*
+                }
+            }
+
+            /// The content class gating one field of the record.
+            ///
+            /// The emitter writes the content only when the class is
+            /// captured, and a non-content stand-in otherwise — the
+            /// length, a hash, a count — so a metadata-only policy still
+            /// records that the field existed. The record itself is
+            /// never skipped for its gate; only [`Kind::content_class`]
+            /// does that.
+            #[must_use]
+            pub const fn field_gate(self) -> Option<Capture> {
+                match self {
+                    $( Kind::$variant => class!($gate), )*
+                }
+            }
+
+            /// Whether the record can carry content at all.
+            ///
+            /// True for a record-level class or a gated field alike, which
+            /// is what the session byte cap refuses first: once a session
+            /// has run past its cap, these are the records it stops
+            /// writing while metadata keeps flowing.
+            #[must_use]
+            pub const fn is_content_bearing(self) -> bool {
+                match self {
+                    $( Kind::$variant => is_content!($class, $gate), )*
+                }
+            }
+        }
+    };
+}
+
+macro_rules! class_doc {
+    (-) => {
+        ""
+    };
+    ($class:ident) => {
+        concat!(
+            "; a record of content class [`Capture::",
+            stringify!($class),
+            "`], skipped unless that class is captured"
+        )
+    };
+}
+
+macro_rules! gate_doc {
+    (-) => {
+        ""
+    };
+    ($gate:ident) => {
+        concat!(
+            "; one field is content of class [`Capture::",
+            stringify!($gate),
+            "`], written only when that class is captured"
+        )
+    };
+}
+
+macro_rules! is_content {
+    (-, -) => {
+        false
+    };
+    ($class:tt, $gate:tt) => {
+        true
+    };
+}
+
+catalog! {
+    SessionOpen => "session.open", Session, Lifecycle, -, Env,
+        "process and session facts at start — pid, ppid, mode, argv, version, resume origin; the host environment only when `env` is captured";
+    SessionConfig => "session.config", Session, Full, Env, -,
+        "the effective configuration with secrets replaced by fingerprints";
+    SessionResume => "session.resume", Session, Lifecycle, -, -,
+        "the session id loaded, the messages restored and the remembered permissions";
+    SessionSwitch => "session.switch", Session, Lifecycle, -, -,
+        "the previous and the next session ids when a new session starts in one process";
+    SessionClose => "session.close", Session, Lifecycle, -, -,
+        "the session's totals: runs, turns, tokens, cost, wall time, records by kind, drops, bytes per sink";
+    ProcessSignal => "process.signal", Session, Lifecycle, -, -,
+        "the signal, the phase it arrived in and whether it forced the exit";
+    RunStart => "run.start", Run, Lifecycle, -, -,
+        "the session id the run belongs to, which the recorder keys the sinks on";
+    RunEnd => "run.end", Run, Lifecycle, -, -,
+        "success or error, turns, duration, token totals, context figure and unfinished input";
+    TurnStart => "turn.start", Run, Lifecycle, -, Prompts,
+        "the turn number and the query, or only its length when `prompts` is not captured";
+    TurnEnd => "turn.end", Run, Lifecycle, -, -,
+        "turn, success, duration, usage by kind, stop reason, context tokens, window and cost";
+    TurnHistory => "turn.history", Run, Full, Prompts, -,
+        "the messages added since the previous turn end, role and parts";
+    CompactionPre => "compaction.pre", Run, Lifecycle, -, -,
+        "the reason and the token counts before a compaction";
+    CompactionDone => "compaction.done", Run, Lifecycle, -, -,
+        "tokens before and after, evicted, and the stage that finished";
+    CompactionFailed => "compaction.failed", Run, Lifecycle, -, -,
+        "the stage and the error of a compaction that did not complete";
+    CompactionManual => "compaction.manual", Run, Lifecycle, -, -,
+        "a compaction the user asked for and its outcome";
+    Fallback => "fallback", Run, Lifecycle, -, -,
+        "from, to, turn and the stop reason of a model fallback";
+    ModelSwitch => "model.switch", Run, Lifecycle, -, -,
+        "from and to of a model switch";
+    TransportFallback => "transport.fallback", Run, Lifecycle, -, -,
+        "the transport left and the one taken instead";
+    BudgetWarn => "budget.warn", Run, Lifecycle, -, -,
+        "the dimension, the amount spent and the limit";
+    LoopDetected => "loop.detected", Run, Full, -, -,
+        "the pattern and the action taken";
+    ConvergenceDetected => "convergence.detected", Run, Full, -, -,
+        "the pattern and the action taken";
+    ToolSurface => "tool.surface", Run, Full, -, -,
+        "the tools added, removed or changed";
+    ModelRequestShape => "model.request_shape", Model, Full, -, Prompts,
+        "model, provider family, base-url host, request knobs and the tools advertised; the system prompt only when `prompts` is captured";
+    ModelStream => "model.stream", Model, Lifecycle, -, -,
+        "turn, model, usage, time to first delta and the delta count";
+    ModelFailure => "model.failure", Model, Lifecycle, -, -,
+        "turn, model and the error text";
+    ModelAttemptReset => "model.attempt_reset", Model, Lifecycle, -, -,
+        "turn and attempt of a reset";
+    ModelResponse => "model.response", Model, Full, Responses, -,
+        "the turn's text and usage";
+    ModelTextDelta => "model.text_delta", Model, Full, -, -,
+        "text deltas coalesced into at most one record per 250 ms or 4 KiB";
+    ModelThinkingDelta => "model.thinking_delta", Model, Full, -, -,
+        "thinking deltas coalesced into at most one record per 250 ms or 4 KiB";
+    ModelWire => "model.wire", Model, Lifecycle, -, -,
+        "provider request id and rate-limit figures";
+    ModelAux => "model.aux", Model, Full, -, -,
+        "an out-of-loop request — purpose, model, duration, outcome";
+    GuardRepetition => "guard.repetition", Model, Lifecycle, -, -,
+        "turn, period bytes, repeats and partial text bytes";
+    ToolCall => "tool.call", Tool, Lifecycle, -, ToolIo,
+        "turn, tool, call id and the input, or its bytes and hash when `tool_io` is not captured";
+    ToolResult => "tool.result", Tool, Lifecycle, -, ToolIo,
+        "call id, tool, is_error, duration, result hash and bytes, and the result when `tool_io` is captured";
+    ToolDenied => "tool.denied", Tool, Lifecycle, -, -,
+        "the call id and verdict of a call that never ran";
+    PermissionDecision => "permission.decision", Permission, Lifecycle, -, -,
+        "turn, call id, tool, args digest, verdict, rule, source, pattern and reason";
+    PermissionMode => "permission.mode", Permission, Lifecycle, -, -,
+        "from, to and who asked for a mode change";
+    PermissionAsk => "permission.ask", Permission, Full, -, ToolIo,
+        "tool, category, mode and the prompt's field names; the values only when `tool_io` is captured";
+    PermissionAnswer => "permission.answer", Permission, Full, -, -,
+        "resolution, how long the user took and the rule remembered";
+    GuardRedaction => "guard.redaction", Guard, Full, -, -,
+        "the action and the bytes removed, never the secret";
+    GuardWriteTarget => "guard.write_target", Guard, Full, -, -,
+        "the redirected targets and their count";
+    QueueEnqueue => "queue.enqueue", Guard, Full, -, -,
+        "the kind of queued input and its length";
+    QueueDrain => "queue.drain", Guard, Full, -, -,
+        "how many queued inputs drained";
+    QueueEdit => "queue.edit", Guard, Full, -, -,
+        "the edit made to the queue";
+    QueueRefused => "queue.refused", Guard, Full, -, -,
+        "the queued input refused and why";
+    QuestionAsked => "question.asked", Guard, Full, -, -,
+        "how many questions were asked";
+    QuestionAnswered => "question.answered", Guard, Full, -, -,
+        "the shape of the answer";
+    TodoNudge => "todo.nudge", Guard, Full, -, -,
+        "the reminder's turn and count, relayed as emitted";
+    ProviderChanged => "provider.changed", Guard, Lifecycle, -, -,
+        "from and to of a provider change";
+    TuiFrame => "tui.frame", Tui, Lifecycle, -, -,
+        "per second: draws, animation wakes, worst draw, cycle and input-to-paint percentiles, transcript rows";
+    TuiDraw => "tui.draw", Tui, Trace, -, -,
+        "one draw's duration and cause";
+    TuiBake => "tui.bake", Tui, Full, -, -,
+        "a transcript bake's duration, rows and cause";
+    TuiResize => "tui.resize", Tui, Full, -, -,
+        "columns and rows";
+    TuiInput => "tui.input", Tui, Trace, Input, -,
+        "the key code and modifiers, never the composed text";
+    MetricsSnapshot => "metrics.snapshot", Telemetry, Lifecycle, -, -,
+        "the recorder's own figures: records written, drops, and the bytes each sink has written";
+    TraceEvent => "trace.event", Telemetry, Full, -, -,
+        "level, target, message, fields and span path of a relayed event";
+    TraceSpan => "trace.span", Telemetry, Lifecycle, -, -,
+        "the open or close of a loopctl span with duration and outcome";
+    TelemetryDropped => "telemetry.dropped", Telemetry, Lifecycle, -, -,
+        "records dropped since the last report, by reason";
+    TelemetrySink => "telemetry.sink", Telemetry, Lifecycle, -, -,
+        "a sink opened, rotated, truncated or failed, with the error text";
+}
+
+/// The envelope: one JSON object per line, in `seq` order.
+///
+/// The fields are declared in wire order, which is the order every line
+/// shows them in. `ts` is written as RFC 3339 with exactly six fractional
+/// digits whatever the nanosecond remainder, so a reader never has to
+/// parse two shapes of the same field.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Record {
+    /// Process-wide, gap-free per recorder; a gap means dropped records.
+    ///
+    /// Assigned in queue order under the sending lock, so a reader sorting by
+    /// it sorts by arrival.
+    pub seq: u64,
+
+    /// The wall clock at emission, RFC 3339 with microseconds on the wire.
+    ///
+    /// Stamped by the producer, not the recorder; `ts_us` is the same instant
+    /// as an integer. The serializer below writes it with exactly six
+    /// fractional digits, truncating any nanosecond remainder rather than
+    /// rounding it, so a reader never parses two shapes of one field.
+    pub ts: chrono::DateTime<chrono::Utc>,
+
+    /// The same instant as microseconds since the epoch, exact in a 53-bit
+    /// integer where nanoseconds would not be.
+    ///
+    /// The integer twin of `ts`: the same instant for a reader that sorts
+    /// or diffs without parsing a date, and exact in the 53 bits a
+    /// double-precision number holds. Nanoseconds would not be, which is
+    /// why the field is microseconds. The field is unsigned, so a wall
+    /// clock before 1970 reads 0 here while `ts` still tells the truth.
+    pub ts_us: u64,
+
+    /// Nanoseconds since the recorder started — the only clock safe for
+    /// intervals, since the wall clock can step.
+    ///
+    /// The only clock safe for intervals: the wall clock can step under NTP
+    /// or a suspend, the monotonic one cannot. The difference between two
+    /// records' `mono_ns` is a duration; the difference between their
+    /// `ts_us` is not reliably one.
+    pub mono_ns: u64,
+
+    /// The loop's session id, absent until the first `run.start` names it.
+    ///
+    /// The recorder fills it in for records stamped before it learned the id.
+    pub session: Option<uuid::Uuid>,
+
+    /// The turn the record belongs to, where one applies.
+    ///
+    /// Numbered from one within a run; `None` outside a turn.
+    pub turn: Option<usize>,
+
+    /// The tool call id, where one applies.
+    ///
+    /// The id the model gave the call, so a call and its result can be
+    /// matched.
+    pub call_id: Option<String>,
+
+    /// The enclosing `tracing` span path, when the record came through the
+    /// relay.
+    ///
+    /// Written by the relay, never by a producer: the chain of `tracing`
+    /// spans open when the event was lifted, outermost first. `None` on
+    /// every typed record and on an event raised outside any span.
+    pub span: Option<String>,
+
+    /// What happened.
+    ///
+    /// The kind, from the closed catalog.
+    pub kind: Kind,
+
+    /// The kind's payload; every string in it has been scrubbed and capped.
+    ///
+    /// Scrubbed and capped on the recorder thread, before any sink sees it.
+    pub data: serde_json::Value,
+}
+
+impl Serialize for Record {
+    /// Write the envelope as one JSON object with its fields in wire order.
+    ///
+    /// The order is this method's, field by field, and the wire-order pin
+    /// holds it to the wire order. `ts` is written as the microsecond string
+    /// described on the field; every other field is serde's own rendering.
+    /// Reading the line back is the derived `Deserialize`, which accepts the
+    /// fields in any order.
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct as _;
+        let ts = self
+            .ts
+            .to_rfc3339_opts(chrono::SecondsFormat::Micros, false);
+        let mut state = serializer.serialize_struct("Record", 10)?;
+        state.serialize_field("seq", &self.seq)?;
+        state.serialize_field("ts", &ts)?;
+        state.serialize_field("ts_us", &self.ts_us)?;
+        state.serialize_field("mono_ns", &self.mono_ns)?;
+        state.serialize_field("session", &self.session)?;
+        state.serialize_field("turn", &self.turn)?;
+        state.serialize_field("call_id", &self.call_id)?;
+        state.serialize_field("span", &self.span)?;
+        state.serialize_field("kind", &self.kind)?;
+        state.serialize_field("data", &self.data)?;
+        state.end()
+    }
+}
+
+impl Record {
+    /// Stamp a producer's parts into an envelope.
+    ///
+    /// The stamping is the caller's whole share of the work — sequence,
+    /// both clocks and the session id — so the record that reaches the
+    /// queue is complete, and the recorder thread only scrubs, caps and
+    /// writes.
+    #[must_use]
+    pub fn stamped(
+        parts: Parts<'_>,
+        seq: u64,
+        ts: chrono::DateTime<chrono::Utc>,
+        mono_ns: u64,
+        session: Option<uuid::Uuid>,
+    ) -> Self {
+        let ts_us = u64::try_from(ts.timestamp_micros()).unwrap_or(0);
+        Self {
+            seq,
+            ts,
+            ts_us,
+            mono_ns,
+            session,
+            turn: parts.turn,
+            call_id: parts.call_id.map(str::to_owned),
+            span: None,
+            kind: parts.kind,
+            data: parts.data,
+        }
+    }
+}
+
+/// What a producer hands the handle: the kind, the correlation it knows,
+/// and the payload.
+///
+/// Built on the caller's stack and consumed by `record`: the call id is
+/// borrowed for the stamping, which copies it, and the payload moves
+/// into the envelope as it stands — scrubbing and capping are the
+/// recorder's, so a producer never pays for a large result.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Parts<'a> {
+    /// What happened.
+    ///
+    /// The kind, from the closed catalog.
+    pub kind: Kind,
+
+    /// The turn, when the producer is inside one.
+    ///
+    /// Numbered from one within a run.
+    pub turn: Option<usize>,
+
+    /// The tool call id, when the record is about a call.
+    ///
+    /// Borrowed for the stamping, which copies it into the envelope.
+    pub call_id: Option<&'a str>,
+
+    /// The payload, before scrubbing and capping.
+    ///
+    /// Any JSON; the recorder walks every string in it.
+    pub data: serde_json::Value,
+}
+
+/// The handle's answer to a record: it took the record, or the policy or a
+/// full queue turned it away.
+///
+/// Returned by `record`, which is `#[must_use]` for what it tells:
+/// `Queued` means the record is in the queue, `Skipped` that it is not,
+/// and only the queue-full case is counted as a drop. What the sinks then
+/// do with a queued record is theirs to say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recorded {
+    /// The record is in the queue.
+    ///
+    /// The recorder will hand it to the sinks unless the process ends
+    /// first; whether a sink takes it is the sink's own answer, reported
+    /// as a sink error or a cap refusal when it does not.
+    Queued,
+
+    /// The record was not taken: the policy does not record the kind, the
+    /// handle is disabled, or the queue was full (the last is counted).
+    ///
+    /// Three causes, one answer: the policy does not record the kind, the
+    /// handle is disabled, or the queue was full. Only the last is counted
+    /// — the first two are decisions, not losses.
+    Skipped,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    #[test]
+    fn every_kind_has_a_unique_wire_name_and_round_trips() {
+        assert_eq!(Kind::ALL.len(), 59, "the catalog");
+        let names: BTreeSet<&str> = Kind::ALL.iter().map(|kind| kind.name()).collect();
+        assert_eq!(names.len(), Kind::ALL.len(), "every wire name is unique");
+        for kind in Kind::ALL {
+            let json = serde_json::to_string(kind).expect("a kind serializes");
+            assert_eq!(
+                json,
+                format!("\"{}\"", kind.name()),
+                "serde writes the wire name"
+            );
+            let back: Kind = serde_json::from_str(&json).expect("a kind reads back");
+            assert_eq!(back, *kind);
+        }
+    }
+
+    #[test]
+    fn every_kind_sits_in_its_area_by_the_catalog() {
+        let groups: [(Area, &[&str]); 8] = [
+            (
+                Area::Session,
+                &[
+                    "session.open",
+                    "session.config",
+                    "session.resume",
+                    "session.switch",
+                    "session.close",
+                    "process.signal",
+                ],
+            ),
+            (
+                Area::Run,
+                &[
+                    "run.start",
+                    "run.end",
+                    "turn.start",
+                    "turn.end",
+                    "turn.history",
+                    "compaction.pre",
+                    "compaction.done",
+                    "compaction.failed",
+                    "compaction.manual",
+                    "fallback",
+                    "model.switch",
+                    "transport.fallback",
+                    "budget.warn",
+                    "loop.detected",
+                    "convergence.detected",
+                    "tool.surface",
+                ],
+            ),
+            (
+                Area::Model,
+                &[
+                    "model.request_shape",
+                    "model.stream",
+                    "model.failure",
+                    "model.attempt_reset",
+                    "model.response",
+                    "model.text_delta",
+                    "model.thinking_delta",
+                    "model.wire",
+                    "model.aux",
+                    "guard.repetition",
+                ],
+            ),
+            (Area::Tool, &["tool.call", "tool.result", "tool.denied"]),
+            (
+                Area::Permission,
+                &[
+                    "permission.decision",
+                    "permission.mode",
+                    "permission.ask",
+                    "permission.answer",
+                ],
+            ),
+            (
+                Area::Guard,
+                &[
+                    "guard.redaction",
+                    "guard.write_target",
+                    "queue.enqueue",
+                    "queue.drain",
+                    "queue.edit",
+                    "queue.refused",
+                    "question.asked",
+                    "question.answered",
+                    "todo.nudge",
+                    "provider.changed",
+                ],
+            ),
+            (
+                Area::Tui,
+                &[
+                    "tui.frame",
+                    "tui.draw",
+                    "tui.bake",
+                    "tui.resize",
+                    "tui.input",
+                ],
+            ),
+            (
+                Area::Telemetry,
+                &[
+                    "metrics.snapshot",
+                    "trace.event",
+                    "trace.span",
+                    "telemetry.dropped",
+                    "telemetry.sink",
+                ],
+            ),
+        ];
+        let mut counted = 0;
+        for (area, names) in groups {
+            let mut in_area: Vec<&str> = Kind::ALL
+                .iter()
+                .filter(|kind| kind.area() == area)
+                .map(|kind| kind.name())
+                .collect();
+            in_area.sort_unstable();
+            let mut expected = names.to_vec();
+            expected.sort_unstable();
+            assert_eq!(in_area, expected, "{area:?}");
+            counted += names.len();
+        }
+        assert_eq!(
+            counted,
+            Kind::ALL.len(),
+            "every kind is in exactly one listed group"
+        );
+    }
+
+    #[test]
+    fn the_envelope_serializes_its_fields_in_wire_order() {
+        let ts = chrono::DateTime::parse_from_rfc3339("2026-11-28T09:30:12.345678+00:00")
+            .expect("a valid stamp")
+            .with_timezone(&chrono::Utc);
+        let session =
+            uuid::Uuid::parse_str("98276523-dbf9-4f9a-be98-4a8e9b8b75c0").expect("a uuid");
+        let parts = Parts {
+            kind: Kind::ToolResult,
+            turn: Some(4),
+            call_id: Some("call_7"),
+            data: serde_json::json!({ "bytes": 12 }),
+        };
+        let record = Record::stamped(parts.clone(), 4112, ts, 8_241_123_000, Some(session));
+        let line = serde_json::to_string(&record).expect("the envelope serializes");
+        let keys = [
+            "seq", "ts", "ts_us", "mono_ns", "session", "turn", "call_id", "span", "kind", "data",
+        ];
+        let mut previous = None;
+        for key in keys {
+            let position = line
+                .find(&format!("\"{key}\":"))
+                .unwrap_or_else(|| panic!("`{key}` is on the wire"));
+            if let Some(before) = previous {
+                assert!(
+                    before < position,
+                    "`{key}` follows the wire order in {line}"
+                );
+            }
+            previous = Some(position);
+        }
+        let value: serde_json::Value = serde_json::from_str(&line).expect("the line parses");
+        let object = value.as_object().expect("the envelope is an object");
+        let ts_text = object
+            .get("ts")
+            .and_then(serde_json::Value::as_str)
+            .expect("ts is a string");
+        assert_eq!(
+            ts_text, "2026-11-28T09:30:12.345678+00:00",
+            "RFC 3339 with microseconds"
+        );
+        assert_eq!(
+            object.get("ts_us").and_then(serde_json::Value::as_u64),
+            Some(1_795_858_212_345_678),
+            "microseconds since the epoch of the same instant"
+        );
+        let back: Record = serde_json::from_value(value).expect("the envelope reads back");
+        assert_eq!(back, record);
+        let remainder = chrono::DateTime::parse_from_rfc3339("2026-11-28T09:30:12.345678999+00:00")
+            .expect("a valid stamp")
+            .with_timezone(&chrono::Utc);
+        let truncated = serde_json::to_string(&Record::stamped(
+            parts,
+            4113,
+            remainder,
+            8_241_123_001,
+            None,
+        ))
+        .expect("the envelope serializes");
+        assert!(
+            truncated.contains(r#""ts":"2026-11-28T09:30:12.345678+00:00""#),
+            "the nanosecond remainder is truncated, not rounded: {truncated}"
+        );
+    }
+}

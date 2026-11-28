@@ -1,0 +1,537 @@
+//! The options the recorder and its sinks are built from, and the policy
+//! that decides which records are kept.
+//!
+//! Plain structs with no serde: the binary builds them from its
+//! configuration, so this crate never depends on `dch-config`.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use crate::record::Kind;
+
+/// How much the recorder keeps: the floor under every sink's own policy.
+///
+/// The levels nest — each one records everything the one before it does —
+/// and the order of the variants is that nesting, so the comparison
+/// operators on this type are the "records at least that much" relation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Detail {
+    /// Nothing: no recorder, no thread, no files.
+    ///
+    /// The default. A run with telemetry off pays one branch per call
+    /// site and leaves nothing behind, not even an empty directory.
+    Off,
+
+    /// Session and run boundaries, tool calls and results without content,
+    /// permission decisions, compactions, fallbacks, budget warnings, one
+    /// `tui.frame` per second, metrics snapshots.
+    ///
+    /// The level for a run that wants its shape — what started, what
+    /// ended, what it cost — without its words; the content classes still
+    /// govern the fields this level names. Every kind at `Full` or `Trace`
+    /// is absent here.
+    Lifecycle,
+
+    /// Lifecycle plus every path event, model and tool content, coalesced
+    /// thinking, relayed `DEBUG` events, and loopctl span open and close.
+    ///
+    /// The level `full` names: everything `Lifecycle` records
+    /// plus the path events and the content the captured classes allow. A
+    /// `full` policy with the default capture set is what the file sink
+    /// records.
+    Full,
+
+    /// Full plus raw stream deltas and per-draw UI records.
+    ///
+    /// The per-draw records are the terminal's own hot path, too many to keep
+    /// for a whole session; take this detail for one reproduction and no
+    /// longer.
+    Trace,
+}
+
+/// A class of content a policy can capture; the default at `full` is on
+/// for prompts, responses, tool I/O and the environment, off for deltas
+/// and input.
+///
+/// A class gates either a whole record ([`Kind::content_class`]) or one
+/// field of it ([`Kind::field_gate`]); an emitter asks
+/// [`ContentPolicy::captures`] before it fills the content in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Capture {
+    /// `turn.start.query`, `turn.history`, the system prompt of
+    /// `model.request_shape`.
+    ///
+    /// On by default at `full` for the file sink, and off for every export
+    /// sink until its own list says otherwise: the prompt is the operator's
+    /// words to the model, and the most sensitive field on the wire.
+    Prompts,
+
+    /// `model.response`: the model's text and thinking.
+    ///
+    /// The whole record is of this class, so it is skipped unless the class is
+    /// captured.
+    Responses,
+
+    /// `tool.call.input`, `tool.result.result`, the values of a
+    /// permission prompt.
+    ///
+    /// On by default at `full`: a tool call's arguments and its result are
+    /// what makes a tool record useful, and the caps keep a result
+    /// from growing without bound. A permission prompt's field values ride
+    /// this class too, so they are captured or withheld with it.
+    ToolIo,
+
+    /// Raw `model.text_delta` and `model.thinking_delta`.
+    ///
+    /// Off by default even at `full`: the coalesced deltas are recorded
+    /// regardless, the raw ones only when this is captured.
+    Deltas,
+
+    /// Which keys were pressed (`tui.input`).
+    ///
+    /// Key codes and modifiers, never the composed text; off by default, since
+    /// a session's keystrokes are its operator's own.
+    Input,
+
+    /// Hostname, argv, cwd, terminal, the full configuration.
+    ///
+    /// On for the file sink and off for every export sink: the operator's own
+    /// disk may hold it, a hosted collector may not.
+    Env,
+}
+
+/// The classes captured at `full` by default, before a configuration
+/// narrows or widens them.
+///
+/// Prompts, responses, tool I/O and the environment; deltas and input
+/// stay out until asked for. The set `ContentPolicy::with_default_capture`
+/// starts from, and the one a `capture` key in the configuration edits.
+const DEFAULT_CAPTURE: [Capture; 4] = [
+    Capture::Prompts,
+    Capture::Responses,
+    Capture::ToolIo,
+    Capture::Env,
+];
+
+/// Which records are kept: a detail floor and the content classes allowed
+/// above it.
+///
+/// The record-level decision and the field-level one in one value:
+/// `records` answers the first, `captures` the second. Every sink narrows
+/// a copy of it, and nothing widens one. The binary builds it from
+/// `[telemetry]`, and a disabled handle reports the `off` policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentPolicy {
+    /// The floor: a kind is recorded only from its minimum detail upward.
+    ///
+    /// Compared with [`Kind::min_detail`] under the nesting the type's order
+    /// defines.
+    pub detail: Detail,
+
+    /// The classes a record or a field may carry; anything else is
+    /// skipped or replaced by its stand-in.
+    ///
+    /// A set, so order never matters and a class is either in or out. An
+    /// emitter asks [`ContentPolicy::captures`] before it fills a gated field,
+    /// and a record of a class not in the set is never offered to the
+    /// recorder.
+    pub capture: BTreeSet<Capture>,
+}
+
+impl ContentPolicy {
+    /// The policy that records nothing.
+    ///
+    /// `Off` with no classes: what a disabled handle reports, and the detail
+    /// every export sink starts from.
+    #[must_use]
+    pub fn off() -> Self {
+        Self {
+            detail: Detail::Off,
+            capture: BTreeSet::new(),
+        }
+    }
+
+    /// The policy at `detail` with the default classes captured.
+    ///
+    /// Prompts, responses, tool I/O and the environment on; deltas and input
+    /// off.
+    #[must_use]
+    pub fn with_default_capture(detail: Detail) -> Self {
+        Self {
+            detail,
+            capture: DEFAULT_CAPTURE.into_iter().collect(),
+        }
+    }
+
+    /// Whether a kind is recorded under this policy: the detail is at
+    /// least the kind's minimum, and a record-level content class is
+    /// captured.
+    ///
+    /// The two checks every `record` runs, in this order: the detail floor
+    /// against [`Kind::min_detail`], then the record's own class, if it has
+    /// one, against `capture`. Field gates are not this function's — the
+    /// emitter asks `captures` per field.
+    #[must_use]
+    pub fn records(&self, kind: Kind) -> bool {
+        self.detail >= kind.min_detail()
+            && kind
+                .content_class()
+                .is_none_or(|class| self.captures(class))
+    }
+
+    /// Whether a class of content may be written, for the field gates and
+    /// the emitters that fill them.
+    ///
+    /// The emitter's check, made before a payload is built: a field gated on
+    /// this class is written when it answers true and replaced by its
+    /// non-content stand-in otherwise, and a sink's policy may answer false
+    /// where the global one answers true.
+    #[must_use]
+    pub fn captures(&self, class: Capture) -> bool {
+        self.capture.contains(&class)
+    }
+}
+
+impl Default for ContentPolicy {
+    /// The policy that records nothing.
+    ///
+    /// `Off` with no classes, so a `TelemetryOptions` built field by field and
+    /// never given a policy records nothing by design rather than by luck.
+    fn default() -> Self {
+        Self::off()
+    }
+}
+
+/// How string payloads are scrubbed of secrets before any sink sees them.
+///
+/// Chosen in the configuration and applied on the recorder thread; the caps
+/// apply either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Redaction {
+    /// No scrubbing; the caps still apply. For a collector that scrubs
+    /// downstream and wants the original bytes.
+    ///
+    /// The field cap is not a secrecy measure but a size one, so an
+    /// oversized field is cut all the same; only the pattern set is
+    /// absent, and a secret in a value stays where it is.
+    Off,
+
+    /// loopctl's common secret patterns — the same set the write guard
+    /// installs — applied to every string value of every record.
+    ///
+    /// The default: loopctl's curated patterns and its entropy heuristic — the
+    /// same pass the write guard runs over tool results — so the files and
+    /// the model's view hide the same secrets.
+    #[default]
+    Common,
+}
+
+/// Everything the recorder needs, built by the binary from `[telemetry]`.
+///
+/// Plain data with no serde: the binary reads its configuration and hands this
+/// over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TelemetryOptions {
+    /// The floor policy every sink narrows from.
+    ///
+    /// Each sink's [`SinkOptions::policy`] starts here and takes away; nothing
+    /// adds.
+    pub policy: ContentPolicy,
+
+    /// The secret scrubbing applied on the recorder thread.
+    ///
+    /// Common by default; off only for a collector that scrubs downstream and
+    /// wants the original bytes.
+    pub redaction: Redaction,
+
+    /// The longest string a field may carry; longer ones are truncated
+    /// and marked.
+    ///
+    /// 65,536 by default. A longer string is replaced by the truncation
+    /// marker, which keeps the leading bytes and a hash of the whole, so a
+    /// reader can tell what was cut and find the full text where the
+    /// session stores it.
+    pub max_field_bytes: usize,
+
+    /// The queue's slot count; a full queue drops and counts.
+    ///
+    /// 65,536 by default. A producer never waits on it.
+    pub queue: usize,
+
+    /// How often a quiet recorder flushes its sinks, in milliseconds.
+    ///
+    /// 200 by default: a `SIGKILL` loses at most this much of the run.
+    pub flush_ms: u64,
+
+    /// How often the recorder emits a `metrics.snapshot`, in seconds.
+    ///
+    /// 60 by default; zero switches the snapshot off.
+    pub snapshot_secs: u64,
+
+    /// The sinks, written in order.
+    ///
+    /// An empty list with a detail above `Off` means the default file sink,
+    /// which the binary resolves before it builds these options.
+    pub sinks: Vec<SinkOptions>,
+}
+
+impl TelemetryOptions {
+    /// The plan's defaults with the recorder off and no sink: the binary
+    /// layers its configuration over these.
+    ///
+    /// The plan's figures: a 65,536-slot queue, a 200 ms flush, a 65,536-byte
+    /// field cap, a snapshot every 60 seconds, the common scrubbing, and
+    /// nothing recorded. A table that names a sink or a detail above `off`
+    /// is what turns any of it on.
+    #[must_use]
+    pub fn defaults() -> Self {
+        Self {
+            policy: ContentPolicy::off(),
+            redaction: Redaction::Common,
+            max_field_bytes: 65_536,
+            queue: 65_536,
+            flush_ms: 200,
+            snapshot_secs: 60,
+            sinks: Vec::new(),
+        }
+    }
+}
+
+impl Default for TelemetryOptions {
+    /// The plan's defaults with the recorder off and no sink.
+    ///
+    /// What a configuration that says nothing about telemetry gets: the
+    /// binary layers a `[telemetry]` table over these, and nothing is
+    /// attached to the runner until a sink or a detail says otherwise.
+    fn default() -> Self {
+        Self::defaults()
+    }
+}
+
+/// One sink's configuration, in the vocabulary of the `[[telemetry.sinks]]`
+/// tables the binary reads.
+///
+/// One variant per `type` the `[[telemetry.sinks]]` table accepts. The
+/// binary resolves a table into one of these and then builds the sink
+/// itself; the export variants are empty until their tasks give them
+/// fields, and they narrow the policy as export sinks from the start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SinkOptions {
+    /// The local JSONL file, one directory per session.
+    ///
+    /// Private to the operator, staged until the session's id is known.
+    File(FileSinkOptions),
+
+    /// The HTTP export: records batched and posted to a URL.
+    ///
+    /// Carries no fields yet; a table of type `http` resolves to this, and
+    /// the binary reports the sink as unsupported rather than pretending
+    /// to export.
+    Http(HttpSinkOptions),
+
+    /// The OTLP export: the run as a trace over OTLP.
+    ///
+    /// Carries no fields yet; a table of type `otlp` resolves to this, and
+    /// the binary reports the sink as unsupported rather than pretending
+    /// to export.
+    Otlp(OtlpSinkOptions),
+
+    /// The Langfuse export: LLM-native traces through Langfuse's OTLP
+    /// route.
+    ///
+    /// Carries no fields yet; a table of type `langfuse` resolves to this,
+    /// and the binary reports the sink as unsupported. The OTLP route is
+    /// the one to prefer in any case.
+    Langfuse(LangfuseSinkOptions),
+}
+
+impl SinkOptions {
+    /// The policy this sink records under.
+    ///
+    /// The file sink keeps the global policy as is — it is the operator's
+    /// own disk. An export sink keeps the global detail and **none** of the
+    /// content classes until its own `capture` lists them, which none does
+    /// yet: content leaves the machine only on request.
+    #[must_use]
+    pub fn policy(&self, global: &ContentPolicy) -> ContentPolicy {
+        match self {
+            Self::File(_) => global.clone(),
+            Self::Http(_) | Self::Otlp(_) | Self::Langfuse(_) => ContentPolicy {
+                detail: global.detail,
+                capture: BTreeSet::new(),
+            },
+        }
+    }
+}
+
+/// The file sink's configuration.
+///
+/// What the binary resolves from a `[[telemetry.sinks]]` table of type `file`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileSinkOptions {
+    /// The telemetry directory; `None` means `<config dir>/telemetry`,
+    /// which the binary resolves before it builds the sink.
+    ///
+    /// An absolute path from the configuration; `None` defers to the config
+    /// directory, which the binary passes to the sink, and the sink joins
+    /// `telemetry` onto it when it opens. The
+    /// sink makes the directory private to the operator if it has to make it
+    /// at all.
+    pub dir: Option<PathBuf>,
+
+    /// The staging name a session is written under until its id is known:
+    /// the pid and the start time.
+    ///
+    /// Chosen by the binary so two processes staging at once cannot share a
+    /// directory; the file sink suffixes it with a counter for each session
+    /// switch within the same process.
+    pub instance: String,
+
+    /// The size a file is rotated at, in mebibytes.
+    ///
+    /// 64 by default. The parts are numbered `events.NNNN.jsonl`, and the
+    /// reader concatenates them in that order.
+    pub rotate_mb: u64,
+
+    /// How many session directories the retention keeps.
+    ///
+    /// 50 by default, the newest by modification time; `pending/` is never
+    /// touched.
+    pub keep_sessions: usize,
+
+    /// The byte cap of one session, in mebibytes, after which content
+    /// records are refused and counted.
+    ///
+    /// 256 by default. Once the session's file has grown past it,
+    /// content-bearing records are refused and counted in the drop report
+    /// while metadata keeps flowing, so the session's shape survives even
+    /// when its bulk does not.
+    pub max_session_mb: u64,
+}
+
+impl FileSinkOptions {
+    /// The plan's defaults, under a staging name of the caller's choosing.
+    ///
+    /// A `64 MiB` rotation, 50 sessions kept, a `256 MiB` cap per session, and
+    /// the default directory; the staging name is the caller's because only it
+    /// knows the pid and the start time.
+    #[must_use]
+    pub fn new(instance: String) -> Self {
+        Self {
+            dir: None,
+            instance,
+            rotate_mb: 64,
+            keep_sessions: 50,
+            max_session_mb: 256,
+        }
+    }
+}
+
+/// The HTTP export's configuration.
+///
+/// Carries no fields yet: the endpoint, the headers, the timeout and the
+/// capture list are what it will hold, and a table of type `http`
+/// resolving to it is reported as unsupported rather than exported.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HttpSinkOptions {}
+
+/// The OTLP export's configuration.
+///
+/// Carries no fields yet: the endpoint, the protocol, the metrics mode and
+/// the capture list are what it will hold, and a table of type `otlp`
+/// resolving to it is reported as unsupported rather than exported.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OtlpSinkOptions {}
+
+/// The Langfuse export's configuration.
+///
+/// Carries no fields yet: the endpoint and the keys are what it will
+/// hold, and a table of type `langfuse` resolving to it is reported as
+/// unsupported; the OTLP route to Langfuse is the one to prefer anyway.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LangfuseSinkOptions {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detail_orders_off_below_lifecycle_below_full_below_trace() {
+        let chain = [Detail::Off, Detail::Lifecycle, Detail::Full, Detail::Trace];
+        for pair in chain.windows(2) {
+            assert!(pair[0] < pair[1], "{:?} < {:?}", pair[0], pair[1]);
+        }
+        for detail in chain {
+            let policy = ContentPolicy::with_default_capture(detail);
+            for kind in Kind::ALL.iter().copied() {
+                let expected = detail >= kind.min_detail();
+                assert_eq!(
+                    policy.records(kind),
+                    expected && policy.captures(kind.content_class().unwrap_or(Capture::Prompts)),
+                    "{kind:?} at {detail:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_export_sink_keeps_the_detail_and_no_content_class() {
+        let global = ContentPolicy::with_default_capture(Detail::Full);
+        assert_eq!(
+            SinkOptions::File(FileSinkOptions::new("x".to_string())).policy(&global),
+            global
+        );
+        for sink in [
+            SinkOptions::Http(HttpSinkOptions {}),
+            SinkOptions::Otlp(OtlpSinkOptions {}),
+            SinkOptions::Langfuse(LangfuseSinkOptions {}),
+        ] {
+            let policy = sink.policy(&global);
+            assert_eq!(policy.detail, Detail::Full, "the detail travels");
+            assert!(policy.capture.is_empty(), "and no content class does");
+            assert!(
+                !policy.records(Kind::TurnHistory),
+                "a prompts record stays home"
+            );
+            assert!(!policy.captures(Capture::Env), "the environment stays home");
+            assert!(policy.records(Kind::TurnEnd), "metadata still goes");
+        }
+    }
+
+    #[test]
+    fn coalesced_deltas_are_recorded_at_full_by_default() {
+        let policy = ContentPolicy::with_default_capture(Detail::Full);
+        assert!(
+            policy.records(Kind::ModelTextDelta),
+            "the coalesced form is a `full` record"
+        );
+        assert!(policy.records(Kind::ModelThinkingDelta));
+        assert_eq!(
+            Kind::ModelTextDelta.content_class(),
+            None,
+            "of no content class"
+        );
+        let lifecycle = ContentPolicy::with_default_capture(Detail::Lifecycle);
+        assert!(
+            !lifecycle.records(Kind::ModelTextDelta),
+            "and not a `lifecycle` one"
+        );
+    }
+
+    #[test]
+    fn a_record_level_class_is_skipped_unless_captured() {
+        let mut policy = ContentPolicy {
+            detail: Detail::Full,
+            capture: [Capture::Responses, Capture::ToolIo, Capture::Env]
+                .into_iter()
+                .collect(),
+        };
+        assert!(!policy.records(Kind::TurnHistory), "prompts not captured");
+        policy.capture.insert(Capture::Prompts);
+        assert!(policy.records(Kind::TurnHistory));
+        assert!(
+            policy.records(Kind::TurnEnd),
+            "an ungated record needs no class"
+        );
+    }
+}

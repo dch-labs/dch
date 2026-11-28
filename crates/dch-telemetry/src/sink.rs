@@ -1,0 +1,213 @@
+//! The sink every destination implements, and the per-session byte cap a
+//! sink applies to content.
+//!
+//! A sink is owned by the recorder thread alone: nothing else calls it,
+//! nothing it does can fail the run, and every error it returns is
+//! counted and reported by the recorder, never propagated to a producer.
+
+use uuid::Uuid;
+
+use crate::record::{Kind, Record};
+
+pub mod file;
+
+/// Where a batch of records goes.
+///
+/// The recorder calls the methods in one order — `rekey` when the session
+/// changes, `write_batch` for each batch, `flush` on the interval,
+/// `finish` once at the end — and an error from any of them is the
+/// recorder's to report, never the caller's to see.
+pub trait Sink: Send {
+    /// The sink's name, the key its byte count is reported under.
+    ///
+    /// A `&'static str`: it is written into records, so it cannot be borrowed
+    /// from the sink.
+    fn name(&self) -> &'static str;
+
+    /// Whether the sink takes records of this kind.
+    ///
+    /// Asked of every record in every batch; a sink that takes everything
+    /// answers a constant.
+    fn accepts(&self, kind: Kind) -> bool;
+
+    /// Write a batch, in `seq` order.
+    ///
+    /// Called once per batch per sink, records in `seq` order, never with an
+    /// empty slice. A sink that fails the batch should have written nothing
+    /// of it when it can, so the recorder's count of what was handed over
+    /// stays the truth of what the file holds.
+    ///
+    /// # Errors
+    ///
+    /// [`SinkError::Full`] when the sink's own cap refused some of the
+    /// batch (the rest is written); the destination's error otherwise.
+    fn write_batch(&mut self, records: &[Record]) -> Result<(), SinkError>;
+
+    /// Push what was written to its destination.
+    ///
+    /// Called on the recorder's flush interval and once more just before
+    /// `finish`. A sink that buffers must make every accepted record
+    /// visible to a reader of the destination here; one that writes through
+    /// may do nothing.
+    ///
+    /// # Errors
+    ///
+    /// The destination's error.
+    fn flush(&mut self) -> Result<(), SinkError>;
+
+    /// Learn the session the following records belong to; `None` keeps
+    /// the current one.
+    ///
+    /// Called when a `run.start` names a session different from the one
+    /// the recorder last passed, and only then; `None` means the recorder
+    /// has no session to name and the sink keeps its current one. The
+    /// records that follow belong to the new session.
+    ///
+    /// # Errors
+    ///
+    /// The destination's error — a file that cannot be moved or opened.
+    fn rekey(&mut self, session: Option<Uuid>) -> Result<(), SinkError>;
+
+    /// The last call: flush and make everything written durable.
+    ///
+    /// The last call the sink receives, after a final flush: make everything
+    /// written durable. A sink that cannot must still return, since the
+    /// recorder's shutdown waits on this call within its bound.
+    ///
+    /// # Errors
+    ///
+    /// The destination's error.
+    fn finish(&mut self) -> Result<(), SinkError>;
+
+    /// The records the sink's own cap refused since it opened, for the
+    /// drop report; a sink without a cap refuses nothing.
+    ///
+    /// The recorder reports the difference between two readings as the
+    /// `session_cap` figure of a drop report, so a sink that keeps counting
+    /// keeps being reported.
+    fn refused(&self) -> u64 {
+        0
+    }
+
+    /// The bytes the sink has written since it opened, for the snapshot.
+    ///
+    /// Zero for a sink that does not count.
+    fn bytes_written(&self) -> u64 {
+        0
+    }
+}
+
+/// Why a sink could not take what the recorder handed it.
+///
+/// Reported and counted, never propagated: the recorder may write a
+/// `telemetry.sink` record about it and the run goes on.
+#[derive(Debug, thiserror::Error)]
+pub enum SinkError {
+    /// The destination failed: the OS or the network, with its own words.
+    ///
+    /// The sink stays in the run; a flaky disk may come back.
+    #[error("{0}")]
+    Io(String),
+
+    /// The sink's byte cap for the session is reached: content records
+    /// were refused and counted, everything else was written.
+    ///
+    /// Refusals are counted on the sink (`Sink::refused`) and reported by
+    /// the recorder as the `session_cap` figure of a drop report; the batch
+    /// that triggered it has already written everything else.
+    #[error("the session reached its byte cap")]
+    Full,
+
+    /// The sink took itself out of the run — a configuration the
+    /// destination rejected, or a failure it will not recover from. The
+    /// recorder writes nothing more to it.
+    ///
+    /// The recorder marks the sink inactive and writes nothing more to it,
+    /// not even the notice that says so; the other sinks carry on. The
+    /// text names the reason, as the destination gave it.
+    #[error("{0}")]
+    Disabled(String),
+}
+
+/// The per-session byte cap: what a session has written so far against
+/// its limit, and which records that stops.
+///
+/// Only content-bearing records — a record-level content class or a gated
+/// field — are refused once the cap is reached; metadata keeps flowing so
+/// the session's shape survives in the file even when its bulk does not.
+/// The session's own files hold the full text of a tool result in any
+/// case, so a refused record loses the telemetry copy and nothing else.
+#[derive(Debug)]
+pub struct SessionCap {
+    /// The limit in bytes.
+    ///
+    /// The option is given in mebibytes; this is the same number as the sink
+    /// counts in.
+    limit: u64,
+
+    /// The bytes written so far in the session.
+    ///
+    /// Every line the sink wrote, the envelope included.
+    written: u64,
+
+    /// The content-bearing records refused so far.
+    ///
+    /// Reported as the `session_cap` figure of a drop report.
+    refused: u64,
+}
+
+impl SessionCap {
+    /// A cap of `limit_bytes`; a limit of zero refuses content from the
+    /// first record.
+    ///
+    /// The sink converts its mebibyte option into bytes once and hands the
+    /// number here; nothing is refused until the sink itself has written past
+    /// the limit.
+    #[must_use]
+    pub fn new(limit_bytes: u64) -> Self {
+        Self {
+            limit: limit_bytes,
+            written: 0,
+            refused: 0,
+        }
+    }
+
+    /// Count `bytes` written in this session.
+    ///
+    /// Called once per line, with the line's length.
+    pub fn add(&mut self, bytes: u64) {
+        self.written = self.written.saturating_add(bytes);
+    }
+
+    /// Whether a record of this kind may still be written.
+    ///
+    /// Metadata is always admitted; content only under the limit.
+    #[must_use]
+    pub fn admits(&self, kind: Kind) -> bool {
+        self.written < self.limit || !kind.is_content_bearing()
+    }
+
+    /// Count one refused content record.
+    ///
+    /// Once per refused record, never per batch.
+    pub fn refuse(&mut self) {
+        self.refused = self.refused.saturating_add(1);
+    }
+
+    /// The content records refused so far.
+    ///
+    /// The total since the session opened.
+    #[must_use]
+    pub fn refused(&self) -> u64 {
+        self.refused
+    }
+
+    /// Whether the cap is reached.
+    ///
+    /// True from the first byte over the limit; content is refused from then
+    /// on.
+    #[must_use]
+    pub fn is_full(&self) -> bool {
+        self.written >= self.limit
+    }
+}
