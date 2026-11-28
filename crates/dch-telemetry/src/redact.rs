@@ -123,9 +123,10 @@ impl Redactor {
     /// Scrub and cap every string value of `data` in place, and report what
     /// changed.
     ///
-    /// Keys are never rewritten, but they are read: a string value under a
-    /// key that names a secret — `api_key`, `auth_token`, `authorization` —
-    /// is a secret by position and becomes its fingerprint, since a pattern
+    /// Keys are scrubbed by pattern like any string, and read: a string
+    /// value under a key that names a secret — `api_key`, `auth_token`,
+    /// `authorization` — is a secret by position and becomes its
+    /// fingerprint, since a pattern
     /// that expects the name beside the value cannot see it in structured
     /// data; a container under such a key is opened and walked like any
     /// other. Every other string is scrubbed by pattern, then capped. Arrays
@@ -167,17 +168,6 @@ impl Redactor {
         Value::Object(marker)
     }
 
-    /// Visit every string value of `value`, depth first, through the scrub
-    /// and the cap.
-    ///
-    /// An object's keys route their values: a string under a key that
-    /// names a secret goes down `by_position` when redaction is on, and
-    /// everything else — a container under such a key included — is walked
-    /// on, so `credentials`, `secrets` and the like are opened rather than
-    /// trusted. Arrays and objects are walked in order, so the stats
-    /// reflect the document's own order; every other kind is left as it
-    /// is. Recursion follows the nesting, which `serde_json` bounds when
-    /// it parses.
     /// Scrub one envelope string by pattern and hold it to the cap.
     ///
     /// For the envelope's own string fields — `call_id`, `span` — which
@@ -206,10 +196,13 @@ impl Redactor {
     /// names a secret goes down `by_position` when redaction is on, and
     /// everything else — a container under such a key included — is walked
     /// on, so `credentials`, `secrets` and the like are opened rather than
-    /// trusted. Arrays and objects are walked in order, so the stats
-    /// reflect the document's own order; every other kind is left as it
-    /// is. Recursion follows the nesting, which `serde_json` bounds when
-    /// it parses.
+    /// trusted. A key is external input the same as a value, so it is
+    /// scrubbed by pattern and held to the cap too — a tool-emitted map
+    /// keyed by a token would otherwise carry the token to every sink. Arrays
+    /// are walked in order and objects in their map's key order, so the
+    /// stats count each string once whatever the order; every other kind is
+    /// left as it is. Recursion follows the nesting, which `serde_json`
+    /// bounds when it parses.
     fn walk(&self, value: &mut Value, stats: &mut RedactionStats) {
         match value {
             Value::String(_) => self.field(value, stats),
@@ -219,18 +212,49 @@ impl Redactor {
                 }
             }
             Value::Object(map) => {
-                for (key, item) in map.iter_mut() {
-                    if is_secret_key(key)
+                let entries = std::mem::take(map);
+                let mut scrubbed = serde_json::Map::with_capacity(entries.len());
+                for (mut key, mut item) in entries {
+                    if is_secret_key(&key)
                         && matches!(item, Value::String(_))
                         && self.patterns.is_some()
                     {
-                        self.by_position(item, stats);
+                        self.by_position(&mut item, stats);
                     } else {
-                        self.walk(item, stats);
+                        self.walk(&mut item, stats);
                     }
+                    self.key(&mut key, stats);
+                    scrubbed.insert(key, item);
                 }
+                *map = scrubbed;
             }
             _ => {}
+        }
+    }
+
+    /// Scrub one object key by pattern and hold it to the cap.
+    ///
+    /// The same treatment as a string value, counted in the same stats,
+    /// with one difference forced by the shape: a key over the cap is cut
+    /// at a character boundary rather than replaced by the truncation
+    /// marker, since a key is a string and the marker is an object.
+    fn key(&self, key: &mut String, stats: &mut RedactionStats) {
+        if let Some(patterns) = &self.patterns {
+            let before = key.len();
+            if patterns.scrub(key) > 0 {
+                stats.scrubbed_fields = stats.scrubbed_fields.saturating_add(1);
+                stats.scrubbed_bytes = stats
+                    .scrubbed_bytes
+                    .saturating_add(before.saturating_sub(key.len()));
+            }
+        }
+        if key.len() > self.max_field_bytes {
+            let mut cut = self.max_field_bytes.min(key.len());
+            while !key.is_char_boundary(cut) {
+                cut = cut.saturating_sub(1);
+            }
+            key.truncate(cut);
+            stats.capped_fields = stats.capped_fields.saturating_add(1);
         }
     }
 
@@ -416,6 +440,51 @@ mod tests {
             "a count is not a credential"
         );
         assert_eq!(counts["tokenizer"], Value::String("cl100k_base".to_owned()));
+    }
+
+    #[test]
+    fn a_secret_used_as_an_object_key_never_reaches_a_sink() {
+        // Keys are external input like values: a tool-emitted map keyed by
+        // a token is scrubbed on the key as on a value, counted the same
+        // way, and a key over the cap is cut rather than marked.
+        let mut data = serde_json::json!({
+            "sk-live-0123456789abcdef": "x",
+            "plain": "y",
+            "long": "v"
+        });
+        let long_key = "k".repeat(80);
+        data[long_key.as_str()] = Value::String("z".to_owned());
+        let stats = Redactor::new(Redaction::Common, 65_536).scrub_and_cap(&mut data);
+        let text = serde_json::to_string(&data).expect("serializes");
+        assert!(
+            !text.contains("sk-live-0123456789abcdef"),
+            "a secret in a key is scrubbed as in a value: {text}"
+        );
+        assert_eq!(stats.scrubbed_fields, 1, "the key counts once: {stats:?}");
+        assert!(data.get("plain").is_some(), "other keys stay");
+
+        let mut data = serde_json::json!({ "k": "v" });
+        data[long_key.as_str()] = Value::String("z".to_owned());
+        let stats = Redactor::new(Redaction::Off, 64).scrub_and_cap(&mut data);
+        assert_eq!(stats.capped_fields, 1, "the long key is cut: {stats:?}");
+        let keys: Vec<&str> = data
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert!(
+            keys.iter()
+                .any(|key| key.len() == 64 && key.starts_with('k')),
+            "cut at the cap, not replaced by the marker: {keys:?}"
+        );
+
+        let mut off = serde_json::json!({ "sk-live-0123456789abcdef": "x" });
+        Redactor::new(Redaction::Off, 65_536).scrub_and_cap(&mut off);
+        assert!(
+            off.to_string().contains("sk-live-0123456789abcdef"),
+            "off means off, for keys as for values"
+        );
     }
 
     #[test]

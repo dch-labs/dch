@@ -10,6 +10,7 @@ authors.workspace = true
 description = "TOML configuration loading for dch"
 
 [dependencies]
+serde_json  = { workspace = true }
 dirs = { workspace = true }
 loopctl = { workspace = true }
 serde = { workspace = true }
@@ -18,7 +19,6 @@ toml = { workspace = true }
 dch-permissions = { workspace = true }
 
 [dev-dependencies]
-serde_json = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

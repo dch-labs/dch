@@ -79,12 +79,14 @@ pub trait Sink: Send {
     /// The destination's error.
     fn finish(&mut self) -> Result<(), SinkError>;
 
-    /// The records the sink's own cap refused since it opened, for the
-    /// drop report; a sink without a cap refuses nothing.
+    /// The records the sink's own cap refused since the current session
+    /// began, for the drop report; a sink without a cap refuses nothing.
     ///
     /// The recorder reports the difference between two readings as the
-    /// `session_cap` figure of a drop report, so a sink that keeps counting
-    /// keeps being reported.
+    /// `session_cap` figure of a drop report, and takes a reading before
+    /// every rekey: a sink that starts its counter over with a session has
+    /// the session before reported first, so no refusal is lost to the
+    /// reset.
     fn refused(&self) -> u64 {
         0
     }
@@ -204,8 +206,9 @@ impl SessionCap {
 
     /// Whether the cap is reached.
     ///
-    /// True from the first byte over the limit; content is refused from then
-    /// on.
+    /// True once the written count reaches the limit; content is refused
+    /// from then on, so a record that exactly fills the file is the last
+    /// one admitted.
     #[must_use]
     pub fn is_full(&self) -> bool {
         self.written >= self.limit

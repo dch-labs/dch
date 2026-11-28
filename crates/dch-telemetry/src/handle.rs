@@ -367,9 +367,9 @@ impl TelemetryHandle {
     /// Offer one record to the recorder: the policy check, the stamping,
     /// and one non-blocking send.
     ///
-    /// A kind the policy does not record, a disabled handle, or a full
-    /// queue yields [`Recorded::Skipped`]; only the last is counted, in
-    /// the `telemetry.dropped` report.
+    /// A kind the policy does not record, a disabled handle, or a full or
+    /// closed queue yields [`Recorded::Skipped`]; only the last is counted,
+    /// in the `telemetry.dropped` report.
     ///
     /// The answer is `#[must_use]`: a caller that does not read it still
     /// binds it (`let _taken = …`), since a record skipped is a fact

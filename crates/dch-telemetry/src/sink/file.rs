@@ -10,7 +10,7 @@
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use uuid::Uuid;
 
@@ -238,7 +238,9 @@ impl FileSink {
     ///
     /// [`SinkError::Io`] when the staging directory cannot be made or its
     /// file opened. The sink has nowhere to write without it, so the
-    /// constructor fails rather than returning a sink that drops.
+    /// constructor fails rather than returning a sink that drops. Called
+    /// again by `switch_to`, which opens the fresh file before it touches
+    /// the session state, so a failure there leaves the old session whole.
     fn open_staging(&mut self) -> Result<(), SinkError> {
         let dir = self.staging_dir();
         create_private_dir_all(&dir)?;
@@ -346,14 +348,16 @@ impl FileSink {
     /// Runs on the first rekey only — the open cannot know which session a
     /// resume will name, and deleting it there would lose the history the
     /// resume came for. A second rekey in the same process finds nothing
-    /// to do.
+    /// to do. The sink's own directory, when it still stages, is spared
+    /// from the pending reclamation.
     fn run_retention(&mut self) {
         if self.retention_done {
             return;
         }
         self.retention_done = true;
         if let Some(live) = self.session {
-            retain_newest(&self.root, self.keep_sessions, live);
+            let own = self.writer.as_ref().map(|current| current.dir.as_path());
+            retain_newest(&self.root, self.keep_sessions, live, own, SystemTime::now());
         }
     }
 
@@ -372,18 +376,26 @@ impl FileSink {
     ///
     /// # Errors
     ///
-    /// As `adopt`, plus the sync of the file being left. On failure the
-    /// new session's records land in the fresh staging file, where a later
-    /// rekey finds them.
+    /// As `adopt`, plus the sync of the file being left. The fresh staging
+    /// file is opened before anything is reset: a failure up to that point
+    /// leaves the sink exactly the old session's — its file, its session
+    /// and its cap — so the old session's records keep landing in the old
+    /// session's file, and the next rekey retries the switch. A failure in
+    /// the adoption after it leaves the new session's records in the fresh
+    /// staging file, where a later rekey finds them.
     fn switch_to(&mut self, session: Uuid) -> Result<(), SinkError> {
         if let Some(current) = self.writer.as_mut() {
             current.writer.flush()?;
             current.writer.get_ref().sync_all()?;
         }
-        self.session = None;
+        let earlier_seq = self.staging_seq;
         self.staging_seq = self.staging_seq.saturating_add(1);
+        if let Err(error) = self.open_staging() {
+            self.staging_seq = earlier_seq;
+            return Err(error);
+        }
+        self.session = None;
         self.cap = SessionCap::new(self.cap_limit);
-        self.open_staging()?;
         self.adopt(session)
     }
 
@@ -424,8 +436,10 @@ impl FileSink {
     /// The line is the record's JSON followed by a newline, built in memory
     /// first so its length is known before anything is written: a line
     /// that would carry the live file past the rotation size rotates first
-    /// (unless that size is zero, which never rotates), and a record that
-    /// exactly fills the file is kept whole. The length then feeds three
+    /// — unless that size is zero, which never rotates, or the live file is
+    /// still empty, where a first line larger than the size lands rather
+    /// than an empty file being rotated away — and a record that exactly
+    /// fills the file is kept whole. The length then feeds three
     /// totals — the live file's, for the next rotation decision; the
     /// session cap's; and the sink's lifetime figure for the metrics
     /// snapshot.
@@ -655,18 +669,33 @@ fn next_part(dir: &Path) -> Result<String, SinkError> {
     Ok(format!("events.{next:04}.jsonl"))
 }
 
-/// Apply the retention to `root`: keep the `keep` newest session
-/// directories other than `live`, and delete the rest, as well as may be.
+/// How long after its last write a session stays spared by the retention.
 ///
-/// Newest by the directory's modification time, which a write into the
-/// directory updates. Only directories named like a session id are
-/// candidates, so `pending/`, stray files and anything else in the root
-/// are never touched, and the live session is spared whatever its age, so
-/// resuming a session older than the window keeps its history. An entry
+/// A directory written to within this window may be another process's live
+/// session — two processes do share one telemetry root — so it is never a
+/// candidate, whatever the count; the bound the retention gives is then
+/// the `keep` newest plus at most a day's sessions.
+const RECENT_SESSION: Duration = Duration::from_hours(24);
+
+/// Apply the retention to `root`: keep the `keep` newest session
+/// directories other than `live`, delete the rest, and reclaim stale
+/// staging directories — all as well as may be.
+///
+/// Newest by the last write to the session's events files, which every
+/// append refreshes; the directory's own time would only move on a
+/// structural change and would rank a long session by the hour it began.
+/// A session written to within [`RECENT_SESSION`] is spared whatever the
+/// count, since another process may be writing it, and the live session is
+/// spared whatever its age, so resuming a session older than the window
+/// keeps its history. Under `pending/`, a staging directory nothing has
+/// written to for as long again is removed — a process that died before
+/// its first rekey leaves one behind — save for `own`, the calling sink's.
+/// Only directories named like a session id are session candidates, so
+/// stray files and anything else in the root are never touched. An entry
 /// the sink cannot stat or remove is skipped and noted in the debug log
 /// rather than failing the sink: a telemetry directory it cannot tidy is
 /// still one it can write to.
-fn retain_newest(root: &Path, keep: usize, live: Uuid) {
+fn retain_newest(root: &Path, keep: usize, live: Uuid, own: Option<&Path>, now: SystemTime) {
     let mut sessions: Vec<(SystemTime, PathBuf)> = Vec::new();
     let Ok(entries) = fs::read_dir(root) else {
         return;
@@ -685,8 +714,9 @@ fn retain_newest(root: &Path, keep: usize, live: Uuid) {
         if id == live {
             continue;
         }
-        match entry.metadata().and_then(|meta| meta.modified()) {
-            Ok(modified) => sessions.push((modified, path)),
+        match last_write(&path) {
+            Ok(written) if is_recent(written, now) => {}
+            Ok(written) => sessions.push((written, path)),
             Err(error) => {
                 tracing::debug!(target: "dch::telemetry", %error, path = %path.display(), "retention skipped a session directory it cannot read");
             }
@@ -698,10 +728,75 @@ fn retain_newest(root: &Path, keep: usize, live: Uuid) {
             tracing::debug!(target: "dch::telemetry", %error, path = %path.display(), "retention could not remove a session directory");
         }
     }
+    reclaim_stale_pending(&root.join(PENDING_DIR), own, now);
+}
+
+/// The last write into `dir`: the newest of its events files' times, or
+/// the directory's own when it holds none.
+///
+/// # Errors
+///
+/// The OS error behind a directory that cannot be listed or a time that
+/// cannot be read.
+fn last_write(dir: &Path) -> std::io::Result<SystemTime> {
+    let mut newest: Option<SystemTime> = None;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let path = entry.path();
+        if name.starts_with("events") && path.extension().is_some_and(|ext| ext == "jsonl") {
+            let written = entry.metadata()?.modified()?;
+            newest = Some(newest.map_or(written, |seen| seen.max(written)));
+        }
+    }
+    match newest {
+        Some(written) => Ok(written),
+        None => fs::metadata(dir)?.modified(),
+    }
+}
+
+/// Whether `written` falls inside the recent window ending at `now`.
+///
+/// A time in the future counts as recent: a clock that moved backwards
+/// must not make a live session a candidate.
+fn is_recent(written: SystemTime, now: SystemTime) -> bool {
+    match now.duration_since(written) {
+        Ok(age) => age < RECENT_SESSION,
+        Err(_) => true,
+    }
+}
+
+/// Remove every staging directory under `pending` that nothing has
+/// written to for the recent window, save for `own`.
+fn reclaim_stale_pending(pending: &Path, own: Option<&Path>, now: SystemTime) {
+    let Ok(entries) = fs::read_dir(pending) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() || Some(path.as_path()) == own {
+            continue;
+        }
+        match last_write(&path) {
+            Ok(written) if is_recent(written, now) => {}
+            Ok(_) => {
+                if let Err(error) = fs::remove_dir_all(&path) {
+                    tracing::debug!(target: "dch::telemetry", %error, path = %path.display(), "retention could not remove a stale staging directory");
+                }
+            }
+            Err(error) => {
+                tracing::debug!(target: "dch::telemetry", %error, path = %path.display(), "retention skipped a staging directory it cannot read");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
     use std::time::{Duration, SystemTime};
 
@@ -881,14 +976,15 @@ mod tests {
         )
         .expect("a staged file");
         create_private_dir_all(&root.join("not-a-session")).expect("a stray directory");
-        let base = SystemTime::now() - Duration::from_hours(24);
+        // Beyond the recent window, so every one of them is a candidate.
+        let base = SystemTime::now() - Duration::from_hours(72);
         let ids: Vec<Uuid> = (0..6_u128).map(|i| Uuid::from_u128(0x1000 + i)).collect();
         for (index, id) in ids.iter().enumerate() {
             let path = root.join(id.to_string());
             create_private_dir_all(&path).expect("a session directory");
             std::fs::write(path.join(EVENTS_FILE), b"{}\n").expect("a file inside");
             let when = base + Duration::from_secs(60 * 60 * u64::try_from(index).unwrap_or(0));
-            File::open(&path)
+            File::open(path.join(EVENTS_FILE))
                 .expect("opened")
                 .set_modified(when)
                 .expect("mtime set");
@@ -967,7 +1063,7 @@ mod tests {
             create_private_dir_all(&path).expect("a session directory");
             std::fs::write(path.join(EVENTS_FILE), b"{}\n").expect("a file inside");
             let when = old + Duration::from_secs(3_600 * u64::try_from(index).unwrap_or(0));
-            File::open(&path)
+            File::open(path.join(EVENTS_FILE))
                 .expect("opened")
                 .set_modified(when)
                 .expect("mtime set");
@@ -1055,6 +1151,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_failed_append_leaves_the_file_whole_and_the_retry_appends_once() {
         let dir = tempfile::tempdir().expect("a tempdir");
@@ -1092,6 +1189,7 @@ mod tests {
         assert_eq!(sink.session(), Some(SESSION_X));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_read_only_staging_directory_still_adopts_once() {
         let dir = tempfile::tempdir().expect("a tempdir");
@@ -1169,5 +1267,192 @@ mod tests {
             "no part with a zero size"
         );
         assert_eq!(seqs(&session_dir.join(EVENTS_FILE)).len(), 300);
+    }
+
+    /// A session directory with its events file stamped `write_age` old
+    /// and the directory itself `dir_age` old, for the retention pins.
+    fn aged_session(
+        root: &Path,
+        id: Uuid,
+        dir_age: u64,
+        write_age: u64,
+        now: SystemTime,
+    ) -> PathBuf {
+        let path = root.join(id.to_string());
+        create_private_dir_all(&path).expect("a session directory");
+        std::fs::write(path.join(EVENTS_FILE), b"{}\n").expect("a file inside");
+        let written = now
+            .checked_sub(Duration::from_hours(write_age))
+            .expect("a write time after the epoch");
+        File::open(path.join(EVENTS_FILE))
+            .expect("the file opens")
+            .set_modified(written)
+            .expect("the write time set");
+        let changed = now
+            .checked_sub(Duration::from_hours(dir_age))
+            .expect("a directory time after the epoch");
+        File::open(&path)
+            .expect("the directory opens")
+            .set_modified(changed)
+            .expect("the directory time set");
+        path
+    }
+
+    #[test]
+    fn retention_ranks_sessions_by_their_last_write_not_their_directory() {
+        // A session that kept writing ranks by its events file's time,
+        // which every append refreshes; the directory's own time moves
+        // only on a structural change, and would rank the session by the
+        // hour it began.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let now = SystemTime::now();
+        let written_late = Uuid::from_u128(0x3001);
+        let written_early = Uuid::from_u128(0x3002);
+        aged_session(&root, written_late, 100, 30, now);
+        aged_session(&root, written_early, 10, 40, now);
+        retain_newest(&root, 1, SESSION_X, None, now);
+        assert!(
+            root.join(written_late.to_string()).exists(),
+            "the session written last is the one kept"
+        );
+        assert!(
+            !root.join(written_early.to_string()).exists(),
+            "the one written earlier goes, however recently its directory changed"
+        );
+    }
+
+    #[test]
+    fn retention_spares_a_session_another_process_may_be_writing() {
+        // Two processes share one telemetry root; a session written to
+        // within the recent window may be the other one's live session,
+        // so it is never a candidate whatever the count.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let now = SystemTime::now();
+        let active = Uuid::from_u128(0x3101);
+        let idle = Uuid::from_u128(0x3102);
+        aged_session(&root, active, 0, 1, now);
+        aged_session(&root, idle, 0, 48, now);
+        retain_newest(&root, 0, SESSION_X, None, now);
+        assert!(
+            root.join(active.to_string()).exists(),
+            "a session written to within the window is spared"
+        );
+        assert!(
+            !root.join(idle.to_string()).exists(),
+            "an idle one beyond the window goes at keep 0"
+        );
+    }
+
+    #[test]
+    fn retention_reclaims_stale_staging_directories_but_not_recent_or_own_ones() {
+        // A process that died before its first rekey leaves a staging
+        // directory behind; one nothing has written to for as long as
+        // the recent window is removed, a fresh one is left for the
+        // process still writing it, and the calling sink's own is spared.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let now = SystemTime::now();
+        let mut stale = None;
+        for (name, age) in [("stale-inst", 48_u64), ("fresh-inst", 1), ("own-inst", 48)] {
+            let path = root.join(PENDING_DIR).join(name);
+            create_private_dir_all(&path).expect("a staging directory");
+            std::fs::write(path.join(EVENTS_FILE), b"{}\n").expect("a staged file");
+            File::open(path.join(EVENTS_FILE))
+                .expect("the file opens")
+                .set_modified(now - Duration::from_hours(age))
+                .expect("the write time set");
+            if name == "stale-inst" {
+                stale = Some(path);
+            }
+        }
+        let own = root.join(PENDING_DIR).join("own-inst");
+        retain_newest(&root, 50, SESSION_X, Some(&own), now);
+        assert!(!stale.expect("set").exists(), "the stale one is reclaimed");
+        assert!(
+            root.join(PENDING_DIR).join("fresh-inst").exists(),
+            "a recently written one is left alone"
+        );
+        assert!(own.exists(), "the calling sink's own is spared");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_switch_leaves_the_old_session_whole_and_the_retry_switches() {
+        // The fresh staging file is opened before the session state is
+        // touched: when `pending/` cannot take a new directory, the sink
+        // stays the old session's — file, session and cap — so the old
+        // session's records keep landing in the old session's file, and
+        // the next rekey retries the switch instead of adopting a limbo.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let mut sink = FileSink::new(&options(&root), dir.path()).expect("the sink opens");
+        sink.rekey(Some(SESSION_X))
+            .expect("the first session is adopted");
+        sink.write_batch(&[record(1, Kind::TurnEnd)])
+            .expect("written");
+        let pending = root.join(PENDING_DIR);
+        std::fs::set_permissions(&pending, std::fs::Permissions::from_mode(0o500))
+            .expect("pending left read-only");
+        assert!(
+            sink.rekey(Some(SESSION_Y)).is_err(),
+            "the switch cannot open a staging directory"
+        );
+        assert_eq!(sink.session(), Some(SESSION_X), "still the old session");
+        sink.write_batch(&[record(2, Kind::TurnEnd)])
+            .expect("the old session's file still takes records");
+        sink.flush().expect("flushed to the file");
+        assert_eq!(
+            seqs(&root.join(SESSION_X.to_string()).join(EVENTS_FILE)),
+            [1, 2],
+            "recorded as the old session's, in its own file"
+        );
+        std::fs::set_permissions(&pending, std::fs::Permissions::from_mode(0o700))
+            .expect("pending writable again");
+        sink.rekey(Some(SESSION_Y)).expect("the retry switches");
+        assert_eq!(sink.session(), Some(SESSION_Y));
+        assert_eq!(
+            seqs(&root.join(SESSION_X.to_string()).join(EVENTS_FILE)),
+            [1, 2],
+            "the old session's file is untouched by the switch"
+        );
+        assert!(
+            !root
+                .join(SESSION_X.to_string())
+                .join("events.jsonl")
+                .exists()
+                || root.join(SESSION_Y.to_string()).exists(),
+            "the new session has a directory of its own"
+        );
+    }
+
+    #[test]
+    fn a_resumed_session_continues_its_own_part_numbers() {
+        // A resumed session finds its earlier parts beside its live file
+        // and numbers the next one past the highest of them.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let session_dir = root.join(SESSION_X.to_string());
+        create_private_dir_all(&session_dir).expect("the session directory");
+        std::fs::write(session_dir.join(EVENTS_FILE), b"{}\n").expect("the earlier live file");
+        std::fs::write(session_dir.join("events.0002.jsonl"), b"{}\n").expect("an earlier part");
+        let tiny = FileSinkOptions {
+            rotate_mb: 1,
+            ..options(&root)
+        };
+        let mut sink = FileSink::new(&tiny, dir.path()).expect("the sink opens");
+        sink.rekey(Some(SESSION_X)).expect("resumed");
+        let batch: Vec<Record> = (1..=300_u64).map(|seq| bulky(seq, Kind::TurnEnd)).collect();
+        sink.write_batch(&batch).expect("written");
+        sink.finish().expect("finished");
+        assert!(
+            session_dir.join("events.0003.jsonl").exists(),
+            "the next part is one past the highest existing"
+        );
+        assert!(
+            !session_dir.join("events.0001.jsonl").exists(),
+            "no part is numbered below the earlier ones"
+        );
     }
 }

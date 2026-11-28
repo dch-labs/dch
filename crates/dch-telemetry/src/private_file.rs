@@ -124,4 +124,28 @@ mod tests {
             );
         }
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pre_existing_loose_directory_is_tightened() {
+        // The contract says a path that already exists is tightened: a
+        // directory left world-readable by an earlier, looser creation is
+        // made owner-only by the call, as a loose file is by the open.
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let loose = dir.path().join("telemetry");
+        std::fs::create_dir(&loose).expect("a plain directory");
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755))
+            .expect("widened for the setup");
+        create_private_dir_all(&loose).expect("tightened");
+        assert_eq!(
+            std::fs::metadata(&loose)
+                .expect("the directory is there")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "an existing directory is tightened, not left as it was"
+        );
+    }
 }

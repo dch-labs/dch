@@ -44,7 +44,9 @@ pub use self::config::runner::{
     check_repetition_min_period_bytes,
 };
 pub use self::config::security::SecurityConfig;
-pub use self::config::telemetry::TelemetryConfig;
+pub use self::config::telemetry::{
+    CaptureConfig, DetailConfig, MetricsModeConfig, ProtocolConfig, SinkConfig, TelemetryConfig,
+};
 pub use self::config::{DchConfig, DchConfigError, config_dir};
 
 #[cfg(test)]
@@ -70,6 +72,10 @@ mod tests {
     }
 
     /// The recursion behind [`collect_knobs`], carrying the path so far.
+    ///
+    /// An object contributes each key as a dotted path and descends; an
+    /// array records its own path and marks the segment with `[]` so the
+    /// entries inside are spelled the way the sweep expects them.
     fn walk_knobs(
         value: &serde_json::Value,
         path: &mut Vec<String>,
@@ -142,6 +148,9 @@ mod tests {
     }
 
     /// A dotted TOML path, split into trimmed segments.
+    ///
+    /// Whitespace around the dots is not part of a key, so a header or
+    /// assignment spelled with padding still names the path it spells.
     fn split_path(dotted: &str) -> Vec<String> {
         dotted
             .split('.')
@@ -150,6 +159,13 @@ mod tests {
     }
 
     /// Mark `path` and every table above it as documented.
+    ///
+    /// Each prefix is recorded once, in the spelling the walk gives a key
+    /// at that depth: `[]` after every inner segment `arrays` holds as an
+    /// array, plain otherwise — a prefix's plain spelling serves only to
+    /// look `arrays` up. A `[[telemetry.sinks]]` header thus documents
+    /// `telemetry.sinks` plainly, and a `# type = …` line under it as
+    /// `telemetry.sinks[].type`, exactly the names the walk collects.
     fn record_path(documented: &mut BTreeSet<String>, arrays: &BTreeSet<String>, path: &[String]) {
         for depth in 1..=path.len() {
             let (mut plain, mut qualified) = (Vec::new(), Vec::new());
@@ -194,11 +210,13 @@ mod tests {
         documented_paths(sample, &arrays).contains(path)
     }
 
-    /// The default config plus one role override and one technology.
+    /// The default config plus one role override, one technology, one
+    /// model entry, and one sink of each type.
     ///
     /// The default's nested tables are empty, so a walk of it sees
     /// `role_overrides` but never the fields inside an entry; the
-    /// fixture contributes those names mechanically.
+    /// fixture contributes those names mechanically — the telemetry
+    /// sinks included, so the sweep demands every sink's keys.
     fn config_with_nested_entries() -> DchConfig {
         let mut config = DchConfig::default();
         config.runner.role_overrides.push(RoleOverride {
@@ -216,6 +234,33 @@ mod tests {
             model: "a-hosted-model".to_string(),
             ..ModelProfile::default()
         });
+        config.telemetry.sinks = vec![
+            SinkConfig::File {
+                dir: None,
+                rotate_mb: 64,
+                keep_sessions: 50,
+                max_session_mb: 256,
+            },
+            SinkConfig::Http {
+                url: "https://logs.example.internal/dch/v1/events".to_string(),
+                headers_env: std::collections::BTreeMap::default(),
+                batch_records: 500,
+                batch_secs: 5,
+                timeout_secs: 10,
+                capture: Vec::new(),
+            },
+            SinkConfig::Otlp {
+                endpoint: "http://localhost:4318".to_string(),
+                protocol: ProtocolConfig::Http,
+                metrics: MetricsModeConfig::Pipeline,
+                service_name: "dch".to_string(),
+                headers_env: std::collections::BTreeMap::default(),
+                capture: Vec::new(),
+            },
+            SinkConfig::Langfuse {
+                host: "https://cloud.langfuse.com".to_string(),
+            },
+        ];
         config
     }
 

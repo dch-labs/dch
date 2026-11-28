@@ -44,6 +44,18 @@ techs = []
 [telemetry]
 level = "info"
 json_logs = false
+detail = "off"
+capture = [
+    "prompts",
+    "responses",
+    "tool_io",
+    "env",
+]
+max_field_bytes = 65536
+queue = 65536
+flush_ms = 200
+snapshot_secs = 30
+sinks = []
 
 [security]
 redact_secrets = true

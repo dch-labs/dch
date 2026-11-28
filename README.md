@@ -54,18 +54,23 @@ A terminal-based agentic coding assistant written in Rust, built on the
 
 ```text
 crates/
-├── dch/         # Binary crate — CLI entrypoint, TUI/single-run dispatch, signals
-├── dch-loop/    # Agent-loop wiring: runner, provider, prompt, MCP, console observer
-├── dch-tools/   # Tool implementations (read, write, edit, bash, grep, todo, …)
-├── dch-tui/     # Terminal UI (ratatui) — app loop, markdown pipeline, theming
-└── dch-config/  # Configuration loading (TOML)
-xtask/           # Workspace automation (crate-boundary checks)
+├── dch/            # Binary crate — CLI entrypoint, TUI/single-run dispatch, signals
+├── dch-loop/       # Agent-loop wiring: runner, provider, prompt, MCP, console observer
+├── dch-tools/      # Tool implementations (read, write, edit, bash, grep, todo, …)
+├── dch-tui/        # Terminal UI (ratatui) — app loop, markdown pipeline, theming
+├── dch-config/     # Configuration loading (TOML)
+├── dch-permissions/ # The permission domain: modes, rules, engine, memory, policy seam
+└── dch-telemetry/  # The flight recorder: records, the recorder thread, the sinks
+xtask/              # Workspace automation (crate-boundary checks)
 ```
 
 The dependency graph is strictly layered and enforced in CI
-(`make boundary`): `dch-tools` depends on no workspace crate,
-`dch-tui` on `dch-config` only, `dch-loop` on `dch-config` +
-`dch-tools`, and the `dch` binary on all three.
+(`make boundary`): `dch-permissions`, `dch-tools` and `dch-telemetry`
+depend on no workspace crate (`dch-tools` and `dch-telemetry` on `loopctl`
+alone), `dch-config` on `dch-permissions`, `dch-tui` on `dch-config` and
+`dch-permissions`, `dch-loop` on `dch-config`, `dch-permissions` and
+`dch-tools`, and the `dch` binary on `dch-config`, `dch-loop`,
+`dch-permissions`, `dch-tools` and `dch-tui`.
 
 ## Installation
 
@@ -634,7 +639,11 @@ and listing (`--resume` / `--list-sessions`), single-run
 mode with exit codes and done-files, the tool set above, MCP
 attachment, roles, fallback models, permission gating (mode ×
 category enforcement with the TUI approval overlay and
-`--permission-mode`), signal handling.
+`--permission-mode`), signal handling, and the `[telemetry]`
+configuration section — detail levels, capture classes, and the
+file, HTTP, OTLP and Langfuse sinks, validated at load, with the
+detail level editable from the settings screen (the recorder that
+acts on it is not wired in yet).
 
 ## License
 

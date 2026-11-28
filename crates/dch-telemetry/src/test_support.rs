@@ -15,10 +15,11 @@ use crate::sink::{Sink, SinkError};
 /// milliseconds on both clocks, with no session.
 ///
 /// The stamps are a function of the sequence number alone, so a test can
-/// predict a record's `ts`, `ts_us` and `mono_ns` from `seq`, and two
-/// records never share a timestamp. The payload is an empty object; a
-/// test that needs content sets `data` after the call. A `seq` past the
-/// range `chrono` can represent saturates at `i64::MAX` milliseconds.
+/// predict a record's `ts`, `ts_us` and `mono_ns` from `seq`, and no two
+/// records within `chrono`'s range share a timestamp. The payload is an
+/// empty object; a test that needs content sets `data` after the call. A
+/// `seq` past the range `chrono` can represent stamps the epoch instead,
+/// since no later instant exists to saturate at.
 #[must_use]
 pub fn record(seq: u64, kind: Kind) -> Record {
     let millis = i64::try_from(seq).unwrap_or(i64::MAX);

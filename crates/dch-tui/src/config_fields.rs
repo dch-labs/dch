@@ -20,12 +20,16 @@
 //! leaves are deliberately absent too: `[runner] role` (edited beside its
 //! overrides block), `[api] azure_resource` (part of the provider's own
 //! block), and `[runner] unsafe_paths` (the operator-only containment
-//! opt-out, fixed at runner construction) — the table here is exhaustive
-//! over the keys the surface takes, not over the file's every leaf.
+//! opt-out, fixed at runner construction) — as are the `[telemetry]`
+//! recorder's tuning leaves (`max_field_bytes`, `queue`, `flush_ms`,
+//! `snapshot_secs`), its `capture` list and its `[[telemetry.sinks]]`
+//! tables, which the file edits as a block; only the detail level is
+//! settable here. The table is exhaustive over the keys the surface
+//! takes, not over the file's every leaf.
 
 use dch_config::{
-    ApiType, CaretDisplay, CompactorSelection, DchConfig, DiffLayout, DiffPalette, PathStyle,
-    PermissionMode, StripPosition, StripStyle, TURN_TIMEOUT_FLOOR_SECS, Verbosity,
+    ApiType, CaretDisplay, CompactorSelection, DchConfig, DetailConfig, DiffLayout, DiffPalette,
+    PathStyle, PermissionMode, StripPosition, StripStyle, TURN_TIMEOUT_FLOOR_SECS, Verbosity,
 };
 
 /// How a changed value takes effect, so the command can tell the user
@@ -92,6 +96,7 @@ pub const KEYS: &[&str] = &[
     "max_tool_output_chars",
     "log_level",
     "json_logs",
+    "telemetry_detail",
     "redact_secrets",
 ];
 
@@ -152,6 +157,7 @@ pub fn value_candidates(key: &str) -> Option<&'static [&'static str]> {
             "self_hosted",
         ],
         "verbosity" => &["quiet", "normal", "verbose"],
+        "telemetry_detail" => &["off", "lifecycle", "full", "trace"],
         "strip_position" => &["composer", "top"],
         "strip_style" => &[
             "breathe",
@@ -169,7 +175,13 @@ pub fn value_candidates(key: &str) -> Option<&'static [&'static str]> {
         "diff_palette" => &["classic", "soft", "blue-orange"],
         "compactor" => &["truncating", "qa", "structured", "rolling"],
         "permission_mode" => &["auto", "read_only", "interactive"],
-        "no_color" | "mouse_capture" | "auto_compact" => &["true", "false"],
+        "no_color"
+        | "mouse_capture"
+        | "auto_compact"
+        | "prompt_cache"
+        | "parallel_tool_dispatch"
+        | "json_logs"
+        | "redact_secrets" => &["true", "false"],
         _ => return None,
     })
 }
@@ -217,6 +229,7 @@ pub fn get(config: &DchConfig, key: &str) -> Option<String> {
         "read_max_bytes" => config.runner.read_max_bytes.to_string(),
         "max_tool_output_chars" => config.runner.max_tool_output_chars.to_string(),
         "log_level" => config.telemetry.level.clone(),
+        "telemetry_detail" => name_of(&config.telemetry.detail),
         "json_logs" => config.telemetry.json_logs.to_string(),
         "redact_secrets" => config.security.redact_secrets.to_string(),
         _ => return None,
@@ -357,6 +370,7 @@ pub fn set(config: &mut DchConfig, key: &str, value: &str) -> Result<(), String>
             config.runner.max_tool_output_chars = cap;
         }
         "log_level" => config.telemetry.level = value.to_string(),
+        "telemetry_detail" => config.telemetry.detail = parse::<DetailConfig>(key, value)?,
         "json_logs" => config.telemetry.json_logs = parse::<bool>(key, value)?,
         "redact_secrets" => config.security.redact_secrets = parse::<bool>(key, value)?,
         _ => return Err(format!("no such setting: {key}")),
@@ -517,6 +531,32 @@ mod tests {
                 "{key} should render a current value"
             );
         }
+    }
+
+    #[test]
+    fn the_settings_screen_reads_and_writes_the_detail_setting() {
+        let mut config = DchConfig::default();
+        assert_eq!(get(&config, "telemetry_detail").as_deref(), Some("off"));
+        set(&mut config, "telemetry_detail", "full").expect("full is a level");
+        assert_eq!(config.telemetry.detail, DetailConfig::Full);
+        assert_eq!(get(&config, "telemetry_detail").as_deref(), Some("full"));
+        let err = set(&mut config, "telemetry_detail", "everything")
+            .expect_err("an unknown level is refused");
+        assert!(
+            err.contains("everything"),
+            "the refusal names the value: {err}"
+        );
+        assert_eq!(
+            config.telemetry.detail,
+            DetailConfig::Full,
+            "and leaves the setting alone"
+        );
+        assert_eq!(
+            value_candidates("telemetry_detail"),
+            Some(&["off", "lifecycle", "full", "trace"][..]),
+            "the screen offers every level the file accepts"
+        );
+        assert_eq!(live("telemetry_detail"), Some(Live::Restart));
     }
 
     #[test]
@@ -683,6 +723,29 @@ mod tests {
         );
         assert_eq!(live("max_turns"), Some(Live::Restart));
         assert_eq!(live("compactor"), Some(Live::Restart));
+    }
+
+    #[test]
+    fn every_boolean_key_offers_its_two_words() {
+        // The keys whose `set` arm parses a bool: a completion for any of
+        // them offers exactly the two spellings the arm accepts, so the
+        // table and the setter cannot drift apart one key at a time.
+        for key in [
+            "no_color",
+            "mouse_capture",
+            "auto_compact",
+            "prompt_cache",
+            "parallel_tool_dispatch",
+            "json_logs",
+            "redact_secrets",
+        ] {
+            assert!(KEYS.contains(&key), "{key} is a settable key");
+            assert_eq!(
+                value_candidates(key),
+                Some(&["true", "false"][..]),
+                "{key} offers its two words"
+            );
+        }
     }
 
     #[test]

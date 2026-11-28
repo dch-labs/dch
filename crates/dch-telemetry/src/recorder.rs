@@ -407,6 +407,14 @@ struct Runner {
     ///
     /// Kept until the drain is done, then answered.
     stop: Option<Sender<ShutdownReport>>,
+
+    /// Every stop request that arrived after the one being acted on.
+    ///
+    /// Each carries its own reply channel; they are answered with the
+    /// final report once the recorder has finished, so a second caller
+    /// is told the truth about the drain rather than losing its answer to
+    /// an overwritten sender.
+    surplus_stops: Vec<Sender<ShutdownReport>>,
 }
 
 impl Runner {
@@ -441,6 +449,7 @@ impl Runner {
             session: None,
             reported_dropped: 0,
             stop: None,
+            surplus_stops: Vec::new(),
         }
     }
 
@@ -454,18 +463,18 @@ impl Runner {
     /// After every pass the timers are checked.
     ///
     /// On the way out the queue is drained dry, the drops are reported,
-    /// the pending notices are delivered, every sink is flushed and then
-    /// finished, and a stop request, if one came, is answered with the
-    /// final counters. A caller that stopped waiting before the answer is
-    /// noted in the debug log and nothing more: the exit it asked for has
-    /// happened.
+    /// whatever was queued behind that report is drained too, the pending
+    /// notices are delivered, every sink is flushed and then finished, and
+    /// every stop request is answered with the final counters. A caller
+    /// that stopped waiting before the answer is noted in the debug log
+    /// and nothing more: the exit it asked for has happened.
     fn run(mut self) {
         let started = self.shared.mono();
         let mut last_flush = started;
         let mut last_snapshot = started;
         while self.stop.is_none() {
             match self.rx.recv_timeout(TICK) {
-                Ok(Item::Stop(stop)) => self.stop = Some(stop),
+                Ok(Item::Stop(stop)) => self.take_stop(stop),
                 Ok(Item::Record(record)) => {
                     let mut batch = vec![record];
                     self.drain(&mut batch);
@@ -478,16 +487,33 @@ impl Runner {
         }
         self.drain_all();
         self.report_drops();
+        self.drain_all();
         self.deliver_pending();
         self.flush_all();
         self.finish_all();
-        if let Some(stop) = self.stop.take()
-            && stop.send(self.shared.report(true)).is_err()
-        {
-            tracing::debug!(
-                target: "dch::telemetry",
-                "the shutdown caller stopped waiting before the report"
-            );
+        let mut answerable = std::mem::take(&mut self.surplus_stops);
+        answerable.extend(self.stop.take());
+        for stop in answerable {
+            if stop.send(self.shared.report(true)).is_err() {
+                tracing::debug!(
+                    target: "dch::telemetry",
+                    "a shutdown caller stopped waiting before the report"
+                );
+            }
+        }
+    }
+
+    /// Keep a stop request: the first one for the loop to act on, every
+    /// later one to be answered with the final report once it has.
+    ///
+    /// Two handles may ask the recorder to stop at once, and both replies
+    /// deserve the same truth; a later request never displaces the one
+    /// the loop is already acting on.
+    fn take_stop(&mut self, stop: Sender<ShutdownReport>) {
+        if self.stop.is_some() {
+            self.surplus_stops.push(stop);
+        } else {
+            self.stop = Some(stop);
         }
     }
 
@@ -501,7 +527,7 @@ impl Runner {
         while batch.len() < MAX_BATCH {
             match self.rx.try_recv() {
                 Ok(Item::Record(record)) => batch.push(record),
-                Ok(Item::Stop(stop)) => self.stop = Some(stop),
+                Ok(Item::Stop(stop)) => self.take_stop(stop),
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => return,
             }
         }
@@ -512,9 +538,11 @@ impl Runner {
     /// The shutdown drain, and the first thing every tick does: it runs
     /// once the loop has ended, whether a stop request came or every
     /// handle was dropped, and it does not return while anything is
-    /// queued. On a tick it makes sure no queued record with a smaller
-    /// sequence number is left behind when the recorder stamps a record of
-    /// its own, so the file stays in `seq` order.
+    /// queued. On a tick, and before the notices are delivered after a
+    /// dispatch, it makes sure no queued record with a smaller sequence
+    /// number is left behind when the recorder stamps a record of its own
+    /// — a sink's failure stamps one while a producer may still be
+    /// queueing behind the batch — so the file stays in `seq` order.
     fn drain_all(&mut self) {
         loop {
             let mut batch = Vec::new();
@@ -568,6 +596,11 @@ impl Runner {
             start = index;
         }
         self.write_to_sinks(batch.get(start..).unwrap_or(&[]));
+        // A sink's failure above stamped a notice with the next sequence
+        // number while a producer may still have queued a record behind
+        // this batch; the queue is drained here so that record is written
+        // before the notice, and the file stays in `seq` order.
+        self.drain_all();
         self.deliver_pending();
         let ended_something = batch
             .iter()
@@ -648,15 +681,21 @@ impl Runner {
     ///
     /// Called when a `run.start` names a session other than the one the
     /// recorder knows; the file sink moves its staged file into the
-    /// session's directory on this call. A sink that cannot rekey is
-    /// counted and reported like any other failure, and the run goes on.
+    /// session's directory on this call. The session being left has its
+    /// cap refusals reported first, since a sink that rekeys starts its
+    /// counter over and a difference taken after that would never see
+    /// them. A sink that cannot rekey is counted and reported like any
+    /// other failure, and the run goes on.
     fn rekey_sinks(&mut self, session: Uuid) {
+        self.report_drops();
         let mut said: Vec<Record> = Vec::new();
         for state in &mut self.sinks {
             if state.active
                 && let Err(error) = state.sink.rekey(Some(session))
             {
                 sink_failed(&self.shared, &mut said, state, &error);
+            } else if state.active {
+                state.reported_refused = state.sink.refused();
             }
         }
         self.distribute(&said);
@@ -1651,5 +1690,203 @@ mod tests {
             return Vec::new();
         }
         lines_of(&session_dir.join("events.jsonl"))
+    }
+
+    /// A sink that holds its first batch until a gate opens, fails that
+    /// batch, and keeps every one after it.
+    struct StumblingSink {
+        gate: Arc<Gate>,
+        records: Arc<std::sync::Mutex<Vec<Record>>>,
+        /// Counted as a batch enters `write_batch`, before the gate.
+        batches: Arc<std::sync::atomic::AtomicUsize>,
+        stumbled: std::sync::atomic::AtomicBool,
+    }
+
+    impl StumblingSink {
+        fn new(
+            gate: Arc<Gate>,
+            records: Arc<std::sync::Mutex<Vec<Record>>>,
+            batches: Arc<std::sync::atomic::AtomicUsize>,
+        ) -> Self {
+            Self {
+                gate,
+                records,
+                batches,
+                stumbled: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl Sink for StumblingSink {
+        fn name(&self) -> &'static str {
+            "stumbling"
+        }
+
+        fn accepts(&self, _kind: Kind) -> bool {
+            true
+        }
+
+        fn write_batch(&mut self, records: &[Record]) -> Result<(), SinkError> {
+            self.batches
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.gate.wait(Duration::from_secs(10));
+            if !self
+                .stumbled
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(SinkError::Io("the first batch fails".to_string()));
+            }
+            self.records
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(records);
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+
+        fn rekey(&mut self, _session: Option<uuid::Uuid>) -> Result<(), SinkError> {
+            Ok(())
+        }
+
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_notice_a_failing_sink_stamps_never_precedes_a_queued_record() {
+        // The failure notice takes the next sequence number while a
+        // producer may still have queued a record behind the failing
+        // batch; the queue is drained before the notice is delivered, so
+        // the record with the smaller number is written first.
+        let gate = Arc::new(Gate::default());
+        let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let batches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sink = StumblingSink::new(
+            Arc::clone(&gate),
+            Arc::clone(&records),
+            Arc::clone(&batches),
+        );
+        let (handle, join) = Recorder::spawn(on_options(), vec![Box::new(sink)]);
+        let _taken = handle.record(one(Kind::TurnStart));
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                batches.load(std::sync::atomic::Ordering::SeqCst) == 1
+            }),
+            "the recorder is inside the sink's batch, behind the gate"
+        );
+        // Queued while the sink is still inside the failing batch: the
+        // recorder cannot have drained it yet.
+        let _taken = handle.record(one(Kind::TurnEnd));
+        std::thread::sleep(Duration::from_millis(50));
+        gate.open();
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                records
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .len()
+                    >= 2
+            }),
+            "the queued record and the failure notice both land"
+        );
+        let seqs: Vec<u64> = records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|record| record.seq)
+            .collect();
+        assert_eq!(
+            seqs,
+            (2..=3).collect::<Vec<u64>>(),
+            "the record queued behind the failing batch is written before the notice it caused"
+        );
+        assert!(handle.shutdown(Duration::from_secs(5)).flushed);
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+    }
+
+    #[test]
+    fn a_second_shutdown_during_the_exit_is_answered_with_the_final_report() {
+        // Two handles ask the recorder to stop while it is busy; both
+        // requests are queued, and both callers are told the truth about
+        // the drain: a surplus request is answered too, never left to
+        // learn that its reply channel was dropped.
+        let gate = Arc::new(Gate::default());
+        let sink = Arc::new(RecordingSink::with_behaviour(
+            "slow",
+            Behaviour::Block(Arc::clone(&gate)),
+        ));
+        let (handle, join) =
+            Recorder::spawn(on_options(), vec![Box::new(SharedSink(Arc::clone(&sink)))]);
+        let _taken = handle.record(one(Kind::TurnEnd));
+        assert!(
+            wait_until(Duration::from_secs(5), || sink.batches() == 1),
+            "the recorder is inside the sink's batch"
+        );
+        let (first, second) = (handle.clone(), handle);
+        let first = std::thread::spawn(move || first.shutdown(Duration::from_secs(5)));
+        let second = std::thread::spawn(move || second.shutdown(Duration::from_secs(5)));
+        // Both stop requests are sent before the gate opens: the recorder
+        // is still inside the blocked batch and cannot have read either.
+        std::thread::sleep(Duration::from_millis(100));
+        gate.open();
+        let first = first.join().expect("the first caller returns");
+        let second = second.join().expect("the second caller returns");
+        assert!(first.flushed, "the first stop is answered: {first:?}");
+        assert!(
+            second.flushed,
+            "the surplus stop is answered too: {second:?}"
+        );
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+    }
+
+    #[test]
+    fn the_old_sessions_cap_refusals_are_reported_before_a_rekey() {
+        // A sink that rekeys starts its cap counter over; the refusals of
+        // the session being left are reported first, so they reach a
+        // `telemetry.dropped` record instead of vanishing with the reset.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let file = FileSinkOptions {
+            dir: Some(root.clone()),
+            max_session_mb: 0,
+            ..FileSinkOptions::new("tail".to_string())
+        };
+        let sink = FileSink::new(&file, dir.path()).expect("the file sink opens");
+        let (handle, join) = Recorder::spawn(on_options(), vec![Box::new(sink)]);
+        let _taken = handle.record(Parts {
+            kind: Kind::RunStart,
+            data: json!({ "session": SESSION_X.to_string() }),
+            ..one(Kind::RunStart)
+        });
+        for _ in 0..3 {
+            let _taken = handle.record(one(Kind::ToolCall));
+        }
+        let _taken = handle.record(Parts {
+            kind: Kind::RunStart,
+            data: json!({ "session": SESSION_Y.to_string() }),
+            ..one(Kind::RunStart)
+        });
+        assert!(handle.shutdown(Duration::from_secs(5)).flushed);
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+        let report = lines_of(&root.join(SESSION_Y.to_string()).join("events.jsonl"));
+        let caps: Vec<u64> = report
+            .iter()
+            .filter(|record| record.kind == Kind::TelemetryDropped)
+            .map(|record| record.data["session_cap"].as_u64().expect("a figure"))
+            .collect();
+        assert!(
+            caps.contains(&3),
+            "the three refusals of the session being left are reported: {report:?}"
+        );
     }
 }

@@ -346,7 +346,7 @@ catalog! {
         "the recorder's own figures: records written, drops, and the bytes each sink has written";
     TraceEvent => "trace.event", Telemetry, Full, -, -,
         "level, target, message, fields and span path of a relayed event";
-    TraceSpan => "trace.span", Telemetry, Lifecycle, -, -,
+    TraceSpan => "trace.span", Telemetry, Full, -, -,
         "the open or close of a loopctl span with duration and outcome";
     TelemetryDropped => "telemetry.dropped", Telemetry, Lifecycle, -, -,
         "records dropped since the last report, by reason";
@@ -523,7 +523,7 @@ pub struct Parts<'a> {
 }
 
 /// The handle's answer to a record: it took the record, or the policy or a
-/// full queue turned it away.
+/// full or closed queue turned it away.
 ///
 /// Returned by `record`, which is `#[must_use]` for what it tells:
 /// `Queued` means the record is in the queue, `Skipped` that it is not,
@@ -539,11 +539,13 @@ pub enum Recorded {
     Queued,
 
     /// The record was not taken: the policy does not record the kind, the
-    /// handle is disabled, or the queue was full (the last is counted).
+    /// handle is disabled, or the queue was full or closed (the last two
+    /// are counted).
     ///
     /// Three causes, one answer: the policy does not record the kind, the
-    /// handle is disabled, or the queue was full. Only the last is counted
-    /// — the first two are decisions, not losses.
+    /// handle is disabled, or the queue was full or closed. Only the last
+    /// is counted — the first two are decisions, not losses, and a closed
+    /// queue is a recorder that has stopped taking.
     Skipped,
 }
 

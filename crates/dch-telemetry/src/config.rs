@@ -1,8 +1,8 @@
 //! The options the recorder and its sinks are built from, and the policy
 //! that decides which records are kept.
 //!
-//! Plain structs with no serde: the binary builds them from its
-//! configuration, so this crate never depends on `dch-config`.
+//! Plain structs with no serde: the binary that runs the recorder fills
+//! them from its configuration, so this crate never depends on `dch-config`.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -41,11 +41,12 @@ pub enum Detail {
     /// records.
     Full,
 
-    /// Full plus raw stream deltas and per-draw UI records.
+    /// Full plus per-draw UI records.
     ///
     /// The per-draw records are the terminal's own hot path, too many to keep
     /// for a whole session; take this detail for one reproduction and no
-    /// longer.
+    /// longer. The raw stream deltas are not a record at any level: the
+    /// coalesced ones are recorded at `full`.
     Trace,
 }
 
@@ -81,10 +82,12 @@ pub enum Capture {
     /// this class too, so they are captured or withheld with it.
     ToolIo,
 
-    /// Raw `model.text_delta` and `model.thinking_delta`.
+    /// The raw stream deltas, reserved.
     ///
-    /// Off by default even at `full`: the coalesced deltas are recorded
-    /// regardless, the raw ones only when this is captured.
+    /// No kind in the catalog is gated on this class: the coalesced
+    /// `model.text_delta` and `model.thinking_delta` are recorded at `full`
+    /// whatever it says, so a configuration that lists `deltas` changes no
+    /// record today. Off by default.
     Deltas,
 
     /// Which keys were pressed (`tui.input`).
@@ -265,7 +268,8 @@ pub struct TelemetryOptions {
 
     /// How often the recorder emits a `metrics.snapshot`, in seconds.
     ///
-    /// 60 by default; zero switches the snapshot off.
+    /// 30 by default, the figure the configuration ships; zero switches the
+    /// snapshot off.
     pub snapshot_secs: u64,
 
     /// The sinks, written in order.
@@ -276,13 +280,13 @@ pub struct TelemetryOptions {
 }
 
 impl TelemetryOptions {
-    /// The plan's defaults with the recorder off and no sink: the binary
-    /// layers its configuration over these.
+    /// The defaults with the recorder off and no sink: the binary layers
+    /// its configuration over these.
     ///
-    /// The plan's figures: a 65,536-slot queue, a 200 ms flush, a 65,536-byte
-    /// field cap, a snapshot every 60 seconds, the common scrubbing, and
-    /// nothing recorded. A table that names a sink or a detail above `off`
-    /// is what turns any of it on.
+    /// The figures: a 65,536-slot queue, a 200 ms flush, a 65,536-byte field
+    /// cap, a snapshot every 30 seconds, the common scrubbing, and nothing
+    /// recorded. A table that names a sink or a detail above `off` is what
+    /// turns any of it on.
     #[must_use]
     pub fn defaults() -> Self {
         Self {
@@ -291,14 +295,14 @@ impl TelemetryOptions {
             max_field_bytes: 65_536,
             queue: 65_536,
             flush_ms: 200,
-            snapshot_secs: 60,
+            snapshot_secs: 30,
             sinks: Vec::new(),
         }
     }
 }
 
 impl Default for TelemetryOptions {
-    /// The plan's defaults with the recorder off and no sink.
+    /// The defaults with the recorder off and no sink.
     ///
     /// What a configuration that says nothing about telemetry gets: the
     /// binary layers a `[telemetry]` table over these, and nothing is
@@ -325,23 +329,23 @@ pub enum SinkOptions {
     /// The HTTP export: records batched and posted to a URL.
     ///
     /// Carries no fields yet; a table of type `http` resolves to this, and
-    /// the binary reports the sink as unsupported rather than pretending
-    /// to export.
+    /// a binary that meets one reports the sink as unsupported rather than
+    /// pretending to export.
     Http(HttpSinkOptions),
 
     /// The OTLP export: the run as a trace over OTLP.
     ///
     /// Carries no fields yet; a table of type `otlp` resolves to this, and
-    /// the binary reports the sink as unsupported rather than pretending
-    /// to export.
+    /// a binary that meets one reports the sink as unsupported rather than
+    /// pretending to export.
     Otlp(OtlpSinkOptions),
 
-    /// The Langfuse export: LLM-native traces through Langfuse's OTLP
-    /// route.
+    /// The Langfuse export: LLM-native traces through Langfuse's
+    /// batch-ingest API.
     ///
     /// Carries no fields yet; a table of type `langfuse` resolves to this,
-    /// and the binary reports the sink as unsupported. The OTLP route is
-    /// the one to prefer in any case.
+    /// and a binary that meets one reports the sink as unsupported. The
+    /// OTLP route is the one to prefer in any case.
     Langfuse(LangfuseSinkOptions),
 }
 
@@ -410,7 +414,7 @@ pub struct FileSinkOptions {
 }
 
 impl FileSinkOptions {
-    /// The plan's defaults, under a staging name of the caller's choosing.
+    /// The defaults, under a staging name of the caller's choosing.
     ///
     /// A `64 MiB` rotation, 50 sessions kept, a `256 MiB` cap per session, and
     /// the default directory; the staging name is the caller's because only it
@@ -472,6 +476,41 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_default_capture_set_is_prompts_responses_tool_io_and_env() {
+        // The safety-relevant core of `full`: the operator's words, the
+        // model's answers, tool I/O and the environment are captured, and
+        // the raw deltas and the keystrokes are not, until asked for by name.
+        let policy = ContentPolicy::with_default_capture(Detail::Full);
+        let captured: Vec<Capture> = policy.capture.iter().copied().collect();
+        assert_eq!(
+            captured,
+            vec![
+                Capture::Prompts,
+                Capture::Responses,
+                Capture::ToolIo,
+                Capture::Env
+            ],
+            "exactly these four, in the set's order"
+        );
+        assert!(!policy.captures(Capture::Deltas));
+        assert!(!policy.captures(Capture::Input));
+    }
+
+    #[test]
+    fn span_records_are_recorded_from_full_not_lifecycle() {
+        // The nesting the Detail docs state: `lifecycle` is the run's shape
+        // without the engine's own span open and close; those join at `full`.
+        assert!(
+            !ContentPolicy::with_default_capture(Detail::Lifecycle).records(Kind::TraceSpan),
+            "no span records at lifecycle"
+        );
+        assert!(
+            ContentPolicy::with_default_capture(Detail::Full).records(Kind::TraceSpan),
+            "span records from full"
+        );
     }
 
     #[test]

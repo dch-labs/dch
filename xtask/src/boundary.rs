@@ -187,7 +187,7 @@ impl<'a> Checker<'a> {
         Self { pkgs }
     }
 
-    /// Run the six manifest rules, collecting every violation.
+    /// Run the manifest rules, collecting every violation.
     ///
     /// The rules are independent, so one pass reports every boundary
     /// problem in the manifest rather than stopping at the first; an
@@ -212,11 +212,49 @@ impl<'a> Checker<'a> {
     pub fn check_with_local_bridge(&self, local_bridge: bool) -> Vec<Violation> {
         let mut out = Vec::new();
         out.extend(self.rule_dch_tools_loopctl_only());
+        out.extend(self.rule_dch_telemetry_loopctl_only());
         out.extend(self.rule_dch_permissions_no_dch());
         out.extend(self.rule_dch_tui_exact_deps());
         out.extend(self.rule_loopctl_no_dch());
         out.extend(self.rule_exact_dch_dep_sets());
         out.extend(self.rule_no_foreign_path_deps(local_bridge));
+        out
+    }
+
+    /// Rule 1a: `dch-telemetry` depends on `loopctl` and on no `dch-*`
+    /// crate.
+    ///
+    /// The flight recorder scrubs and persists what the other crates emit
+    /// as `tracing` events, so it must not reach back into configuration,
+    /// the loop, or the UI: an `dch-*` edge there would let a sink read
+    /// the run it is meant only to observe, and the boundary section in
+    /// `README.md` would no longer describe the graph. The framework edge
+    /// is the other half of the rule and is checked like any other: a
+    /// recorder without `loopctl` would have nothing to scrub with.
+    fn rule_dch_telemetry_loopctl_only(&self) -> Vec<Violation> {
+        let Some(pkg) = find(self.pkgs, "dch-telemetry") else {
+            return vec![Violation {
+                crate_name: "dch-telemetry".into(),
+                detail: "package not present in cargo metadata".into(),
+            }];
+        };
+        let mut out = Vec::new();
+        if !pkg.deps.iter().any(|dep| dep == "loopctl") {
+            out.push(Violation {
+                crate_name: "dch-telemetry".into(),
+                detail: "must depend on loopctl, but does not declare it".to_string(),
+            });
+        }
+        let dch_deps = dch_deps_of(pkg);
+        if !dch_deps.is_empty() {
+            out.push(Violation {
+                crate_name: "dch-telemetry".into(),
+                detail: format!(
+                    "must depend on loopctl and no dch-* crate, but declares dch-* dep(s): {}",
+                    dch_deps.join(", ")
+                ),
+            });
+        }
         out
     }
 
@@ -252,7 +290,9 @@ impl<'a> Checker<'a> {
     /// The tool layer is the crate meant to be reusable beyond this
     /// product, so it may not reach back into configuration or the loop
     /// wiring — any `dch-*` edge there turns a library-shaped crate into a
-    /// component of one binary.
+    /// component of one binary. The framework edge is checked too, as the
+    /// TUI's exact set is: losing it is as wrong as gaining an unlisted
+    /// crate.
     fn rule_dch_tools_loopctl_only(&self) -> Vec<Violation> {
         let Some(pkg) = find(self.pkgs, "dch-tools") else {
             return vec![Violation {
@@ -260,17 +300,24 @@ impl<'a> Checker<'a> {
                 detail: "package not present in cargo metadata".into(),
             }];
         };
-        let dch_deps = dch_deps_of(pkg);
-        if dch_deps.is_empty() {
-            return vec![];
+        let mut out = Vec::new();
+        if !pkg.deps.iter().any(|dep| dep == "loopctl") {
+            out.push(Violation {
+                crate_name: "dch-tools".into(),
+                detail: "must depend on loopctl, but does not declare it".to_string(),
+            });
         }
-        vec![Violation {
-            crate_name: "dch-tools".into(),
-            detail: format!(
-                "must depend only on loopctl, but declares dch-* dep(s): {}",
-                dch_deps.join(", ")
-            ),
-        }]
+        let dch_deps = dch_deps_of(pkg);
+        if !dch_deps.is_empty() {
+            out.push(Violation {
+                crate_name: "dch-tools".into(),
+                detail: format!(
+                    "must depend on loopctl and no dch-* crate, but declares dch-* dep(s): {}",
+                    dch_deps.join(", ")
+                ),
+            });
+        }
+        out
     }
 
     /// Rule 2: `dch-tui`'s `dch-*` dependencies are exactly
@@ -560,7 +607,7 @@ struct MetadataDep {
 /// build-dependencies.
 ///
 /// The view is the whole rule surface: names, runtime edges, source,
-/// and membership — everything the six manifest rules read — while
+/// and membership — everything the manifest rules read — while
 /// the dev- and build-only edges a document also carries never ship
 /// in a built binary and are dropped here so no rule can count them
 /// as a coupling.
@@ -652,7 +699,7 @@ pub fn run_check() -> ExitCode {
         }
     }
     if violations.is_empty() {
-        println!("xtask: boundary check passed (7 rules, 0 violations)");
+        println!("xtask: boundary check passed (8 rules, 0 violations)");
         ExitCode::SUCCESS
     } else {
         eprintln!(
@@ -785,6 +832,18 @@ mod tests {
                 ],
             ),
             pkg("dch-config", &["dch-permissions", "loopctl", "serde"]),
+            pkg(
+                "dch-telemetry",
+                &[
+                    "loopctl",
+                    "regex",
+                    "serde",
+                    "serde_json",
+                    "thiserror",
+                    "tracing",
+                    "uuid",
+                ],
+            ),
             pkg(
                 "dch-loop",
                 &[
@@ -956,6 +1015,35 @@ mod tests {
         let ws = with_pkg(&good_workspace(), "dch-tools", &bad);
         let v = Checker::new(&ws).check();
         assert!(has_violation(&v, "dch-tools", "dch-config"));
+    }
+
+    #[test]
+    fn rule1a_catches_dch_telemetry_losing_loopctl() {
+        // The framework edge is half the rule: a recorder that dropped it
+        // would have nothing to scrub with, and the check should say so.
+        let bad = pkg("dch-telemetry", &["serde", "serde_json"]);
+        let ws = with_pkg(&good_workspace(), "dch-telemetry", &bad);
+        let v = Checker::new(&ws).check();
+        assert!(has_violation(&v, "dch-telemetry", "loopctl"));
+    }
+
+    #[test]
+    fn rule1_catches_dch_tools_losing_loopctl() {
+        let bad = pkg("dch-tools", &[]);
+        let ws = with_pkg(&good_workspace(), "dch-tools", &bad);
+        let v = Checker::new(&ws).check();
+        assert!(has_violation(&v, "dch-tools", "loopctl"));
+    }
+
+    #[test]
+    fn rule1a_catches_dch_telemetry_gaining_dch_dep() {
+        // The recorder observes; it never reaches back into the run it
+        // records — a configuration edge would let a sink read the
+        // config it is meant only to carry records about.
+        let bad = pkg("dch-telemetry", &["loopctl", "serde_json", "dch-config"]);
+        let ws = with_pkg(&good_workspace(), "dch-telemetry", &bad);
+        let v = Checker::new(&ws).check();
+        assert!(has_violation(&v, "dch-telemetry", "dch-config"));
     }
 
     #[test]
