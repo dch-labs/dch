@@ -105,12 +105,16 @@ mod tests {
                     & 0o777
             };
             assert_eq!(mode(&nested), 0o700, "every created directory is private");
-            assert_eq!(mode(&dir.path().join("telemetry")), 0o700);
+            assert_eq!(mode(&dir.path().join("telemetry")), 0o700, "the root too");
             let loose = dir.path().join("loose.jsonl");
             std::fs::write(&loose, b"earlier\n").expect("a pre-existing file");
             std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644))
                 .expect("loosened");
-            assert_eq!(mode(&loose), 0o644);
+            assert_eq!(
+                mode(&loose),
+                0o644,
+                "a looser file is left alone until opened"
+            );
             let mut file = open_append_private(&loose).expect("reopened");
             file.write_all(b"later\n").expect("appended");
             assert_eq!(mode(&loose), 0o600, "tightened by the open");

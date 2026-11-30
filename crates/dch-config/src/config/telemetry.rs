@@ -18,6 +18,24 @@ use crate::DchConfigError;
 /// queue, and the drop report becomes the run's loudest record.
 const QUEUE_FLOOR: usize = 64;
 
+/// Every spelling the `level` key takes: `off`, then the five names the
+/// log filter understands, each a level the log would be written at.
+///
+/// Lower case, as the filter spells them and as the settings screen shows
+/// them; the loader's validation and the screen's setter compare a value
+/// against this list whole, through [`is_log_level`].
+pub const LOG_LEVEL_NAMES: [&str; 6] = ["off", "trace", "debug", "info", "warn", "error"];
+
+/// Whether `value` is a spelling of the `level` key the loader accepts.
+///
+/// The one vocabulary for the key: the loader refuses any other spelling,
+/// and the settings screen refuses the same set, since a value the next
+/// load would reject may never be written.
+#[must_use]
+pub fn is_log_level(value: &str) -> bool {
+    LOG_LEVEL_NAMES.contains(&value)
+}
+
 /// The smallest field cap the recorder accepts, in bytes.
 ///
 /// A cap under it truncates the envelope's own fields — a call id, a span
@@ -37,12 +55,15 @@ const MAX_FIELD_BYTES_FLOOR: usize = 256;
 pub struct TelemetryConfig {
     /// The log level when `RUST_LOG` names none.
     ///
-    /// A level name the log filter understands — `trace`, `debug`, `info`,
-    /// `warn`, `error` — or `off`, the default, which asks for no log and
-    /// keeps the quiet contract: with the variable unset and the level at
-    /// `off`, nothing is installed and nothing prints. `RUST_LOG`, when it
-    /// is set, names the filter for the run's length and this setting only
-    /// changes the log's shape. The settings screen shows and edits it.
+    /// One of `trace`, `debug`, `info`, `warn`, `error`, or `off`, the
+    /// default, which asks for no log and keeps the quiet contract: with
+    /// the variable unset and the level at `off`, nothing is installed and
+    /// nothing prints. Any other spelling is refused at load, so a misspelling
+    /// is named where the file is read rather than read as `off` at the
+    /// install.
+    /// `RUST_LOG`, when it is set, names the filter for the run's length and
+    /// this setting only changes the log's shape. The settings screen shows
+    /// and edits it.
     pub level: String,
 
     /// Emit structured JSON logs instead of human-readable text.
@@ -193,10 +214,12 @@ pub enum CaptureConfig {
     /// shape: the most sensitive class on the wire, and on by default.
     Prompts,
 
-    /// The model's text and thinking.
+    /// The model's text and thinking, whole or streamed.
     ///
-    /// What came back: on by default, for a record of a run is a record
-    /// of its answers.
+    /// What came back — the turn's response and the two coalesced delta
+    /// records — on by default, for a record of a run is a record of its
+    /// answers. A delta record carries up to 4 `KiB` of the model's output,
+    /// so it is withheld with this class exactly as the response is.
     Responses,
 
     /// What a tool was asked and what it answered.
@@ -206,11 +229,12 @@ pub enum CaptureConfig {
     /// grow without bound.
     ToolIo,
 
-    /// The raw stream deltas, reserved.
+    /// The raw stream deltas, one record per delta as the provider sends
+    /// them.
     ///
-    /// No record is gated on this class: the coalesced text is captured
-    /// under `responses`, and a sink that lists this class changes no
-    /// record. Off by default.
+    /// No record is of this class: the two delta records are the coalesced
+    /// ones, of the `responses` class, so a sink that lists this class
+    /// captures nothing on its own. Off by default.
     Deltas,
 
     /// Which keys were pressed.
@@ -221,18 +245,18 @@ pub enum CaptureConfig {
 
     /// Hostname, argv, cwd, terminal, the full configuration.
     ///
-    /// On by default for the file sink, whose disk is the operator's own,
-    /// and off for every export sink, which carries records off the
-    /// machine.
+    /// On by default for the file sink, whose disk is the operator's own;
+    /// an export sink's policy keeps none of the content classes.
     Env,
 }
 
 /// One `[[telemetry.sinks]]` entry: a destination, tagged by `type`.
 ///
-/// A `file` sink writes under the operator's own disk; the three export
-/// sinks carry records off the machine and default to metadata only —
-/// content leaves only for the classes the sink's own `capture` lists.
-/// A key a sink table does not know is refused at load, as in the section.
+/// A `file` sink writes under the operator's own disk. The three export
+/// sinks are not built in this build: a table of one of their types is
+/// skipped at startup with a notice, and its keys are validated at load
+/// and nothing more. A key a sink table does not know is refused at load,
+/// as in the section.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum SinkConfig {
@@ -245,6 +269,11 @@ pub enum SinkConfig {
         ///
         /// A relative one is refused, and `~` is not expanded, so a home
         /// directory must be spelled out. Unset means `<config dir>/telemetry`.
+        ///
+        /// The directory is the recorder's own: the retention prunes the
+        /// session directories under it, so it must be one no other tool
+        /// fills — a directory of another tool's that happens to be named
+        /// like a session is left alone, but the root is no place to share.
         #[serde(default)]
         dir: Option<PathBuf>,
 
@@ -274,56 +303,54 @@ pub enum SinkConfig {
 
     /// Records batched and posted to a URL.
     ///
-    /// Metadata only until the sink's own `capture` lists a class: content
-    /// leaves the machine only on request.
+    /// Not built in this build: a table of this type is skipped at startup
+    /// with a notice. Its keys are validated at load — the scheme, the
+    /// figures' ranges, the header mapping — and nothing reads them.
     Http {
         /// The endpoint, with an `http://` or `https://` scheme.
         ///
-        /// Checked at load, so a collector address that cannot be requested
-        /// fails the configuration before a run starts.
+        /// The scheme is checked at load. Whether the collector answers is
+        /// not: nothing in this build requests the address.
         url: String,
 
         /// A header name to the environment variable that holds its value.
         ///
-        /// The value itself never enters the configuration or any file: the
-        /// recorder reads it from the environment when it sends, so a token is
-        /// never written down.
+        /// Checked at load for an empty side. The value itself never enters
+        /// the configuration or any file, so a token is never written down.
         #[serde(default)]
         headers_env: BTreeMap<String, String>,
 
         /// Records per batch.
         ///
-        /// 500 by default; the recorder posts sooner when a batch fills, so
-        /// this bounds a batch's size rather than its age.
+        /// 500 by default; checked at load to be between 1 and 10000.
         #[serde(default = "default_batch_records")]
         batch_records: usize,
 
         /// Seconds between batches.
         ///
-        /// 5 by default: the longest a record waits before it leaves the
-        /// machine, when the batch has not filled.
+        /// 5 by default; checked at load to be between 1 and 300.
         #[serde(default = "default_batch_secs")]
         batch_secs: u64,
 
         /// Seconds a request may take.
         ///
-        /// 10 by default, so a collector that does not answer costs the run
-        /// a wait and no more.
+        /// 10 by default; checked at load to be between 1 and 120.
         #[serde(default = "default_timeout_secs")]
         timeout_secs: u64,
 
-        /// The content classes this sink carries.
+        /// The content classes the table lists for the sink.
         ///
-        /// Empty is metadata only: content leaves the machine for none but the
-        /// classes listed here.
+        /// Validated at load as every key is; nothing reads it in this
+        /// build, since the sink is skipped at startup.
         #[serde(default)]
         capture: Vec<CaptureConfig>,
     },
 
     /// The run as a trace and as metrics over OTLP.
     ///
-    /// Loopctl's own span tree; metadata only until the sink's `capture`
-    /// lists a class, as the HTTP sink reads it.
+    /// Not built in this build: a table of this type is skipped at startup
+    /// with a notice. Its keys are validated at load — the endpoint's
+    /// scheme, the header mapping — and nothing reads them.
     Otlp {
         /// The collector's base URL.
         ///
@@ -334,47 +361,44 @@ pub enum SinkConfig {
 
         /// The transport to the collector.
         ///
-        /// `http` by default; `grpc` needs the build's gRPC feature, which is
-        /// not this section's question — the loader accepts the spelling, and
-        /// the build decides whether it can be honoured.
+        /// `http` by default, `grpc` accepted at load. Neither is read in
+        /// this build, which has no OTLP sink.
         #[serde(default = "default_protocol")]
         protocol: ProtocolConfig,
 
         /// How run and subsystem metrics reach the collector.
         ///
-        /// One of [`MetricsModeConfig`]'s three settings; the default
-        /// exports them on their own pipeline and stamps the rollup onto
-        /// the spans as well.
+        /// One of [`MetricsModeConfig`]'s three settings, `pipeline` by
+        /// default.
         #[serde(default = "default_metrics_mode")]
         metrics: MetricsModeConfig,
 
         /// The service name the resource carries.
         ///
         /// The identity a collector groups the run's traces under, so a
-        /// dashboard can be saved against it.
+        /// dashboard can be saved against it; `dch` by default.
         #[serde(default = "default_service_name")]
         service_name: String,
 
         /// A header name to the environment variable that holds its value.
         ///
-        /// Read as the HTTP sink reads it: looked up in the environment when
-        /// the exporter sends, never written down.
+        /// Checked at load as the HTTP sink's is, for an empty side.
         #[serde(default)]
         headers_env: BTreeMap<String, String>,
 
-        /// The content classes this sink carries.
+        /// The content classes the table lists for the sink.
         ///
-        /// Empty is metadata only: content leaves the machine for none but the
-        /// classes listed here.
+        /// Validated at load as every key is; nothing reads it in this
+        /// build, since the sink is skipped at startup.
         #[serde(default)]
         capture: Vec<CaptureConfig>,
     },
 
     /// LLM-native traces through Langfuse's batch-ingest API.
     ///
-    /// The keys come from the environment. Metadata only, with no `capture` of its own: content reaches
-    /// Langfuse through the `otlp` sink pointed at its OTLP route, which
-    /// is the route to prefer.
+    /// Not built in this build: a table of this type is skipped at startup
+    /// with a notice. Its one key's scheme is checked at load, and nothing
+    /// reads it.
     Langfuse {
         /// The Langfuse host, with an `http://` or `https://` scheme.
         ///
@@ -387,48 +411,44 @@ pub enum SinkConfig {
 
 /// The OTLP sink's transport.
 ///
-/// HTTP is the default and needs nothing beyond the exporter; gRPC needs
-/// the build's gRPC feature, which the install checks rather than this
-/// section.
+/// HTTP is the default and gRPC is accepted at load; neither is read in
+/// this build, which has no OTLP sink.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProtocolConfig {
     /// OTLP over HTTP, the default.
     ///
-    /// The transport every build carries.
+    /// The spelling a table gets when it names no protocol.
     #[default]
     Http,
 
-    /// OTLP over gRPC; the build must carry the gRPC feature.
+    /// OTLP over gRPC.
     ///
-    /// Accepted at load whatever the build carries: whether the feature
-    /// is present is checked where the recorder is built, not here, and
-    /// that check names the feature.
+    /// Accepted at load like `http`; nothing in this build reads either.
     Grpc,
 }
 
 /// How run and subsystem metrics reach the collector.
 ///
-/// Three settings with one default; each trades a little export traffic
-/// for a little detail.
+/// Three settings with one default; each names a little less export
+/// traffic for a little less detail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MetricsModeConfig {
     /// No metrics export.
     ///
-    /// The trace is exported alone; the counters stay in the process.
+    /// The trace alone, the counters staying in the process.
     Off,
 
-    /// Stamped onto spans instead of a metric pipeline.
+    /// The metrics stamped onto spans instead of a metric pipeline.
     ///
-    /// One exporter and no second thread: the numbers ride the spans the
-    /// trace already carries.
+    /// The numbers ride the spans the trace already carries.
     SpanAttributes,
 
     /// A metric pipeline beside the stamping, the default.
     ///
-    /// Counters, gauges and histograms reach the collector on their own
-    /// schedule, and the spans still carry the rollup.
+    /// Counters, gauges and histograms on their own schedule, and the
+    /// rollup on the spans too.
     #[default]
     Pipeline,
 }
@@ -507,6 +527,13 @@ fn default_langfuse_host() -> String {
 }
 
 impl Default for TelemetryConfig {
+    /// The section as a file that omits it gets it: logging off and
+    /// human-readable when on, the recorder off, and every recorder figure
+    /// at its named default.
+    ///
+    /// Each field's default comes from the same function serde reads it
+    /// from, so a section that names some keys and omits others agrees with
+    /// one that names none.
     fn default() -> Self {
         Self {
             level: "off".to_string(),
@@ -530,20 +557,41 @@ impl TelemetryConfig {
     /// Runs from the configuration's own validation after the runner's
     /// checks, so every route a file takes to reach the recorder passes
     /// through it. Each message names the key and the
-    /// offending value, then the reason in one clause. A `grpc` protocol
-    /// is accepted: whether the build carries the feature is a question
-    /// for the install, where the error names the feature.
+    /// offending value, then the reason in one clause.
     ///
     /// # Errors
     ///
-    /// [`DchConfigError::Invalid`] for a buffer below its floor or a
-    /// timer outside its range, for two file sinks, a file sink whose
-    /// directory is not absolute or whose sizes are at zero, for an
-    /// export sink whose address has no URL scheme, and for an empty
-    /// name or value in any `headers_env`.
+    /// [`DchConfigError::Invalid`] for a `level` that is neither `off` nor
+    /// a log level, for a buffer below its floor or a timer outside its
+    /// range, for two file sinks, a file sink whose directory is not
+    /// absolute or whose sizes are at zero, for an export sink whose
+    /// address has no URL scheme, and for an empty name or value in any
+    /// `headers_env`.
     pub fn validate(&self) -> Result<(), DchConfigError> {
+        self.validate_level()?;
         self.validate_buffers()?;
         self.validate_sinks()
+    }
+
+    /// The log level, by name.
+    ///
+    /// `off` or one of the five level names, by [`is_log_level`]. The one
+    /// key a misspelling of which would not fail a run but change it — the
+    /// install reads a level it does not know as `off` — so it is refused
+    /// here, by name, where the file is read.
+    ///
+    /// # Errors
+    ///
+    /// [`DchConfigError::Invalid`] naming the level and the spellings taken.
+    fn validate_level(&self) -> Result<(), DchConfigError> {
+        if is_log_level(&self.level) {
+            return Ok(());
+        }
+        Err(DchConfigError::Invalid(format!(
+            "level = {:?} is not a log level: one of trace, debug, info, warn, error, or off \
+             — any other spelling would be read as a default level nobody asked for",
+            self.level
+        )))
     }
 
     /// The recorder's own sizes and timers.
@@ -825,10 +873,15 @@ host = "https://us.cloud.langfuse.com"
     fn a_telemetry_section_with_each_sink_type_parses() {
         let config = load(FOUR_SINKS).expect("every sink type parses");
         let telemetry = &config.telemetry;
-        assert_eq!(telemetry.detail, DetailConfig::Full);
+        assert_eq!(
+            telemetry.detail,
+            DetailConfig::Full,
+            "the detail is carried"
+        );
         assert_eq!(
             telemetry.capture,
-            vec![CaptureConfig::Prompts, CaptureConfig::ToolIo]
+            vec![CaptureConfig::Prompts, CaptureConfig::ToolIo],
+            "the classes as listed"
         );
         let SinkConfig::File {
             dir,
@@ -841,9 +894,14 @@ host = "https://us.cloud.langfuse.com"
         };
         assert_eq!(
             dir.as_deref(),
-            Some(std::path::Path::new("/home/you/.dch/telemetry"))
+            Some(std::path::Path::new("/home/you/.dch/telemetry")),
+            "the directory as given"
         );
-        assert_eq!((*rotate_mb, *keep_sessions, *max_session_mb), (64, 50, 256));
+        assert_eq!(
+            (*rotate_mb, *keep_sessions, *max_session_mb),
+            (64, 50, 256),
+            "the file sink's defaults"
+        );
         let SinkConfig::Http {
             url,
             headers_env,
@@ -855,12 +913,20 @@ host = "https://us.cloud.langfuse.com"
         else {
             panic!("the second sink is the http sink");
         };
-        assert_eq!(url, "https://logs.example.internal/dch/v1/events");
+        assert_eq!(
+            url, "https://logs.example.internal/dch/v1/events",
+            "the endpoint as given"
+        );
         assert_eq!(
             headers_env.get("Authorization").map(String::as_str),
-            Some("DCH_TELEMETRY_TOKEN")
+            Some("DCH_TELEMETRY_TOKEN"),
+            "the header mapped to the environment variable's name"
         );
-        assert_eq!((*batch_records, *batch_secs, *timeout_secs), (500, 5, 10));
+        assert_eq!(
+            (*batch_records, *batch_secs, *timeout_secs),
+            (500, 5, 10),
+            "the HTTP sink's defaults"
+        );
         assert_eq!(capture.len(), 0, "metadata only by default");
         let SinkConfig::Otlp {
             endpoint,
@@ -872,21 +938,36 @@ host = "https://us.cloud.langfuse.com"
         else {
             panic!("the third sink is the otlp sink");
         };
-        assert_eq!(endpoint, "http://localhost:4318");
-        assert_eq!(*protocol, ProtocolConfig::Grpc);
-        assert_eq!(*metrics, MetricsModeConfig::SpanAttributes);
-        assert_eq!(service_name, "my-agent");
+        assert_eq!(
+            endpoint, "http://localhost:4318",
+            "the OTLP endpoint's default"
+        );
+        assert_eq!(*protocol, ProtocolConfig::Grpc, "the protocol as given");
+        assert_eq!(
+            *metrics,
+            MetricsModeConfig::SpanAttributes,
+            "the metrics mode as given"
+        );
+        assert_eq!(service_name, "my-agent", "the service name as given");
         let SinkConfig::Langfuse { host } = &telemetry.sinks[3] else {
             panic!("the fourth sink is the langfuse sink");
         };
-        assert_eq!(host, "https://us.cloud.langfuse.com");
+        assert_eq!(host, "https://us.cloud.langfuse.com", "the host as given");
     }
 
     #[test]
     fn the_default_section_is_off_with_no_sinks() {
         let config = load("[telemetry]\n").expect("an empty section parses");
-        assert_eq!(config.telemetry, TelemetryConfig::default());
-        assert_eq!(config.telemetry.detail, DetailConfig::Off);
+        assert_eq!(
+            config.telemetry,
+            TelemetryConfig::default(),
+            "an omitted section is the default one"
+        );
+        assert_eq!(
+            config.telemetry.detail,
+            DetailConfig::Off,
+            "and so asks for no recorder"
+        );
         assert_eq!(
             config.telemetry.capture,
             vec![
@@ -894,15 +975,42 @@ host = "https://us.cloud.langfuse.com"
                 CaptureConfig::Responses,
                 CaptureConfig::ToolIo,
                 CaptureConfig::Env
-            ]
+            ],
+            "the four default classes"
         );
         assert_eq!(config.telemetry.sinks.len(), 0, "no sink by default");
-        assert_eq!(config.telemetry.max_field_bytes, 65_536);
-        assert_eq!(config.telemetry.queue, 65_536);
-        assert_eq!(config.telemetry.flush_ms, 200);
-        assert_eq!(config.telemetry.snapshot_secs, 30);
+        assert_eq!(
+            config.telemetry.max_field_bytes, 65_536,
+            "the field cap's default"
+        );
+        assert_eq!(config.telemetry.queue, 65_536, "the queue's default");
+        assert_eq!(
+            config.telemetry.flush_ms, 200,
+            "the flush interval's default"
+        );
+        assert_eq!(
+            config.telemetry.snapshot_secs, 30,
+            "the snapshot interval's default"
+        );
         assert_eq!(config.telemetry.level, "off", "the default asks for no log");
-        assert!(!config.telemetry.json_logs);
+        assert!(!config.telemetry.json_logs, "and for plain logs");
+    }
+
+    #[test]
+    fn a_level_that_is_not_a_log_level_is_refused_by_name() {
+        // `infoo` would otherwise reach the install, which reads a level
+        // it does not know as `off`: a typo must not quietly turn logging
+        // off, and must be named at load. The six names the key documents
+        // all load.
+        assert_eq!(
+            refusal("[telemetry]\nlevel = \"infoo\"\n"),
+            "level = \"infoo\" is not a log level: one of trace, debug, info, warn, error, \
+             or off — any other spelling would be read as a default level nobody asked for",
+            "and the refusal names the spellings taken"
+        );
+        for level in ["off", "trace", "debug", "info", "warn", "error"] {
+            load(&format!("[telemetry]\nlevel = \"{level}\"\n")).expect("a level by name loads");
+        }
     }
 
     #[test]
@@ -1130,13 +1238,13 @@ host = "https://us.cloud.langfuse.com"
     }
 
     #[test]
-    fn a_grpc_protocol_parses_and_is_left_to_the_install() {
+    fn a_grpc_protocol_parses() {
         let config = load("[[telemetry.sinks]]\ntype = \"otlp\"\nprotocol = \"grpc\"\n")
             .expect("grpc parses and validates here");
         let SinkConfig::Otlp { protocol, .. } = &config.telemetry.sinks[0] else {
             panic!("the sink is the otlp sink");
         };
-        assert_eq!(*protocol, ProtocolConfig::Grpc);
+        assert_eq!(*protocol, ProtocolConfig::Grpc, "the protocol as given");
     }
 
     #[test]
@@ -1147,10 +1255,21 @@ host = "https://us.cloud.langfuse.com"
             ("full", DetailConfig::Full),
             ("trace", DetailConfig::Trace),
         ] {
-            assert_eq!(level.to_string(), word);
-            assert_eq!(word.parse::<DetailConfig>(), Ok(level));
+            assert_eq!(
+                level.to_string(),
+                word,
+                "each level spells as the file does"
+            );
+            assert_eq!(
+                word.parse::<DetailConfig>(),
+                Ok(level),
+                "and reads back from that spelling"
+            );
         }
-        assert!("everything".parse::<DetailConfig>().is_err());
+        assert!(
+            "everything".parse::<DetailConfig>().is_err(),
+            "an unknown spelling is refused"
+        );
         assert_eq!(
             serde_json::to_value(DetailConfig::Full).expect("serializes"),
             serde_json::json!("full"),

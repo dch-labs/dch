@@ -2,7 +2,7 @@
 //! that decides which records are kept.
 //!
 //! Plain structs with no serde: the binary that runs the recorder fills
-//! them from its configuration, so this crate never depends on `dch-config`.
+//! them from its configuration.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -46,7 +46,7 @@ pub enum Detail {
     /// The per-draw records are the terminal's own hot path, too many to keep
     /// for a whole session; take this detail for one reproduction and no
     /// longer. The raw stream deltas are not a record at any level: the
-    /// coalesced ones are recorded at `full`.
+    /// coalesced ones are recorded at `full` when `responses` is captured.
     Trace,
 }
 
@@ -67,10 +67,12 @@ pub enum Capture {
     /// words to the model, and the most sensitive field on the wire.
     Prompts,
 
-    /// `model.response`: the model's text and thinking.
+    /// `model.response` and the two coalesced delta kinds: the model's text
+    /// and thinking, whole or streamed.
     ///
-    /// The whole record is of this class, so it is skipped unless the class is
-    /// captured.
+    /// The whole record is of this class, so it is skipped unless the class
+    /// is captured — a `model.text_delta` record carries up to 4 `KiB` of the
+    /// model's output, exactly the content the class exists to withhold.
     Responses,
 
     /// `tool.call.input`, `tool.result.result`, the values of a
@@ -82,12 +84,13 @@ pub enum Capture {
     /// this class too, so they are captured or withheld with it.
     ToolIo,
 
-    /// The raw stream deltas, reserved.
+    /// The raw stream deltas, one record per delta as the provider sends
+    /// them.
     ///
-    /// No kind in the catalog is gated on this class: the coalesced
-    /// `model.text_delta` and `model.thinking_delta` are recorded at `full`
-    /// whatever it says, so a configuration that lists `deltas` changes no
-    /// record today. Off by default.
+    /// No kind in the catalog is of this class: the catalog's two delta
+    /// records are the coalesced ones, of class [`Capture::Responses`], so a
+    /// configuration that lists `deltas` alone captures nothing. Off by
+    /// default.
     Deltas,
 
     /// Which keys were pressed (`tui.input`).
@@ -316,9 +319,9 @@ impl Default for TelemetryOptions {
 /// tables the binary reads.
 ///
 /// One variant per `type` the `[[telemetry.sinks]]` table accepts. The
-/// binary resolves a table into one of these and then builds the sink
-/// itself; the export variants are empty until their tasks give them
-/// fields, and they narrow the policy as export sinks from the start.
+/// binary resolves a table into one of these; only the file variant has a
+/// sink behind it, and the three export variants narrow the policy as
+/// export sinks from the start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SinkOptions {
     /// The local JSONL file, one directory per session.
@@ -328,24 +331,23 @@ pub enum SinkOptions {
 
     /// The HTTP export: records batched and posted to a URL.
     ///
-    /// Carries no fields yet; a table of type `http` resolves to this, and
-    /// a binary that meets one reports the sink as unsupported rather than
-    /// pretending to export.
+    /// A table of type `http` resolves to this, and the binary reports
+    /// the sink as unsupported and skips it: nothing exports over HTTP
+    /// from this crate.
     Http(HttpSinkOptions),
 
     /// The OTLP export: the run as a trace over OTLP.
     ///
-    /// Carries no fields yet; a table of type `otlp` resolves to this, and
-    /// a binary that meets one reports the sink as unsupported rather than
-    /// pretending to export.
+    /// A table of type `otlp` resolves to this, and the binary reports
+    /// the sink as unsupported and skips it: nothing exports over OTLP
+    /// from this crate.
     Otlp(OtlpSinkOptions),
 
     /// The Langfuse export: LLM-native traces through Langfuse's
     /// batch-ingest API.
     ///
-    /// Carries no fields yet; a table of type `langfuse` resolves to this,
-    /// and a binary that meets one reports the sink as unsupported. The
-    /// OTLP route is the one to prefer in any case.
+    /// A table of type `langfuse` resolves to this, and the binary
+    /// reports the sink as unsupported and skips it.
     Langfuse(LangfuseSinkOptions),
 }
 
@@ -354,8 +356,9 @@ impl SinkOptions {
     ///
     /// The file sink keeps the global policy as is — it is the operator's
     /// own disk. An export sink keeps the global detail and **none** of the
-    /// content classes until its own `capture` lists them, which none does
-    /// yet: content leaves the machine only on request.
+    /// content classes until its own `capture` lists them, which none of
+    /// them can, having no capture list: content leaves the machine only
+    /// on request.
     #[must_use]
     pub fn policy(&self, global: &ContentPolicy) -> ContentPolicy {
         match self {
@@ -433,25 +436,22 @@ impl FileSinkOptions {
 
 /// The HTTP export's configuration.
 ///
-/// Carries no fields yet: the endpoint, the headers, the timeout and the
-/// capture list are what it will hold, and a table of type `http`
-/// resolving to it is reported as unsupported rather than exported.
+/// Empty: the binary reports a sink of this type as unsupported and skips
+/// it, so there is nothing for it to carry.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HttpSinkOptions {}
 
 /// The OTLP export's configuration.
 ///
-/// Carries no fields yet: the endpoint, the protocol, the metrics mode and
-/// the capture list are what it will hold, and a table of type `otlp`
-/// resolving to it is reported as unsupported rather than exported.
+/// Empty: the binary reports a sink of this type as unsupported and skips
+/// it, so there is nothing for it to carry.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct OtlpSinkOptions {}
 
 /// The Langfuse export's configuration.
 ///
-/// Carries no fields yet: the endpoint and the keys are what it will
-/// hold, and a table of type `langfuse` resolving to it is reported as
-/// unsupported; the OTLP route to Langfuse is the one to prefer anyway.
+/// Empty: the binary reports a sink of this type as unsupported and skips
+/// it, so there is nothing for it to carry.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LangfuseSinkOptions {}
 
@@ -495,8 +495,11 @@ mod tests {
             ],
             "exactly these four, in the set's order"
         );
-        assert!(!policy.captures(Capture::Deltas));
-        assert!(!policy.captures(Capture::Input));
+        assert!(
+            !policy.captures(Capture::Deltas),
+            "the raw deltas are not captured by default"
+        );
+        assert!(!policy.captures(Capture::Input), "nor the keystrokes");
     }
 
     #[test]
@@ -518,7 +521,8 @@ mod tests {
         let global = ContentPolicy::with_default_capture(Detail::Full);
         assert_eq!(
             SinkOptions::File(FileSinkOptions::new("x".to_string())).policy(&global),
-            global
+            global,
+            "the file sink keeps the global policy as is"
         );
         for sink in [
             SinkOptions::Http(HttpSinkOptions {}),
@@ -539,16 +543,45 @@ mod tests {
 
     #[test]
     fn coalesced_deltas_are_recorded_at_full_by_default() {
+        // A delta record is model output, so it is a `responses` record of
+        // `full` detail: captured with the class, which the default set has,
+        // and refused without it — and content the session cap can refuse.
         let policy = ContentPolicy::with_default_capture(Detail::Full);
         assert!(
             policy.records(Kind::ModelTextDelta),
-            "the coalesced form is a `full` record"
+            "the coalesced form is a `full` record, and `responses` is captured by default"
         );
-        assert!(policy.records(Kind::ModelThinkingDelta));
+        assert!(
+            policy.records(Kind::ModelThinkingDelta),
+            "the thinking deltas likewise"
+        );
         assert_eq!(
             Kind::ModelTextDelta.content_class(),
-            None,
-            "of no content class"
+            Some(Capture::Responses),
+            "of the responses class"
+        );
+        assert_eq!(
+            Kind::ModelThinkingDelta.content_class(),
+            Some(Capture::Responses),
+            "the thinking deltas are of the responses class"
+        );
+        assert!(
+            Kind::ModelTextDelta.is_content_bearing(),
+            "so the session cap can refuse it"
+        );
+        let without = ContentPolicy {
+            detail: Detail::Full,
+            capture: [Capture::Prompts, Capture::ToolIo, Capture::Env]
+                .into_iter()
+                .collect(),
+        };
+        assert!(
+            !without.records(Kind::ModelTextDelta),
+            "none without `responses`"
+        );
+        assert!(
+            without.records(Kind::ModelStream),
+            "the stream's metadata beside it still flows"
         );
         let lifecycle = ContentPolicy::with_default_capture(Detail::Lifecycle);
         assert!(
@@ -567,7 +600,10 @@ mod tests {
         };
         assert!(!policy.records(Kind::TurnHistory), "prompts not captured");
         policy.capture.insert(Capture::Prompts);
-        assert!(policy.records(Kind::TurnHistory));
+        assert!(
+            policy.records(Kind::TurnHistory),
+            "and recorded once prompts are"
+        );
         assert!(
             policy.records(Kind::TurnEnd),
             "an ungated record needs no class"

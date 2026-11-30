@@ -227,7 +227,7 @@ impl<'a> Checker<'a> {
     ///
     /// The flight recorder scrubs and persists what the other crates emit
     /// as `tracing` events, so it must not reach back into configuration,
-    /// the loop, or the UI: an `dch-*` edge there would let a sink read
+    /// the loop, or the UI: a `dch-*` edge there would let a sink read
     /// the run it is meant only to observe, and the boundary section in
     /// `README.md` would no longer describe the graph. The framework edge
     /// is the other half of the rule and is checked like any other: a

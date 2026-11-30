@@ -1,7 +1,6 @@
 //! The `tracing` layer that lifts events and spans into records.
 //!
-//! The crates that emit path events may not depend on this one, so they
-//! speak `tracing`, and [`RelayLayer`] is the ear: a layer the binary
+//! Emitters speak `tracing`, and [`RelayLayer`] is the ear: a layer the binary
 //! installs beside the log layer, admitted by target and level, turning
 //! each admitted event into one record and each admitted span into an
 //! open-and-close pair with the fields recorded inside it.
@@ -19,6 +18,7 @@ use tracing_subscriber::registry::LookupSpan;
 use crate::config::{Capture, ContentPolicy, Detail};
 use crate::handle::TelemetryHandle;
 use crate::record::{Kind, Parts};
+use crate::redact::fnv1a64;
 
 /// The target prefixes the relay admits.
 ///
@@ -124,7 +124,10 @@ impl RelayLayer {
     /// `trace.event` every other event takes, carrying its level, target
     /// and message. A forensics event becomes `model.wire`. The span path
     /// travels in the envelope for every shape, and in `data` for
-    /// `trace.event` alone, whose shape names it.
+    /// `trace.event` alone, whose shape names it. A kind's gated field meets
+    /// its class here too — a tool call's `input` without `tool_io` leaves
+    /// its bytes and hash in place — since the kind is known only once the
+    /// fields have been read.
     fn lift<S: Subscriber + for<'lookup> LookupSpan<'lookup>>(
         &self,
         event: &Event<'_>,
@@ -140,8 +143,14 @@ impl RelayLayer {
             .get("kind")
             .and_then(|kind| kind.as_str())
             .and_then(Kind::from_name);
-        if named.is_some() {
+        if let Some(kind) = named {
             fields.remove("kind");
+            if let Some((field, class)) = gated_field(kind)
+                && !self.policy.captures(class)
+                && let Some(value) = fields.remove(field)
+            {
+                stand_in(&mut fields, field, &value);
+            }
         }
         let span = span_path(ctx, event);
         match named {
@@ -181,6 +190,13 @@ impl RelayLayer {
 }
 
 impl<S: Subscriber + for<'lookup> LookupSpan<'lookup>> Layer<S> for RelayLayer {
+    /// Answer whether a callsite may ever be recorded: `sometimes` for an
+    /// admitted target and level, `never` for the rest.
+    ///
+    /// `never` is the one answer that spares the emitter the formatting
+    /// work, and it is safe only because the layer's policy is fixed for its
+    /// life; `sometimes` keeps a layer swapped into a running registry from
+    /// being cached away.
     fn register_callsite(&self, metadata: &'static Metadata<'static>) -> Interest {
         if self.admits(metadata) {
             Interest::sometimes()
@@ -189,10 +205,21 @@ impl<S: Subscriber + for<'lookup> LookupSpan<'lookup>> Layer<S> for RelayLayer {
         }
     }
 
+    /// Whether this event is admitted: the same two rules as at the
+    /// callsite, read again at the event.
+    ///
+    /// A callsite may be reached under a level the registry never asked
+    /// about, so the target and the ceiling are checked once more here.
     fn enabled(&self, metadata: &Metadata<'_>, _ctx: Context<'_, S>) -> bool {
         self.admits(metadata)
     }
 
+    /// Record a span's opening: its `trace.span` open record, and the state
+    /// its close will measure from, kept in the span's own extensions.
+    ///
+    /// A span the relay does not admit is left alone, and has no state for
+    /// a later record or close to find; the fields go through the same
+    /// prompt gate as an event's.
     fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
         if !self.admits(attrs.metadata()) {
             return;
@@ -214,6 +241,10 @@ impl<S: Subscriber + for<'lookup> LookupSpan<'lookup>> Layer<S> for RelayLayer {
         }
     }
 
+    /// Fold the fields a span records after its opening into the state its
+    /// close will write, behind the same gates.
+    ///
+    /// A span the relay never opened has no state here and records nothing.
     fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
         if let Some(span) = ctx.span(id)
             && let Some(state) = span.extensions_mut().get_mut::<SpanState>()
@@ -225,6 +256,11 @@ impl<S: Subscriber + for<'lookup> LookupSpan<'lookup>> Layer<S> for RelayLayer {
         }
     }
 
+    /// Lift one admitted event into its record.
+    ///
+    /// The kind its `kind` field names, or the shape its target gives it,
+    /// offered through the handle with the span path in the envelope; an
+    /// unadmitted event is not read at all.
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
         if !self.admits(event.metadata()) {
             return;
@@ -233,6 +269,11 @@ impl<S: Subscriber + for<'lookup> LookupSpan<'lookup>> Layer<S> for RelayLayer {
         self.offer(kind, data, (!span.is_empty()).then_some(span.as_str()));
     }
 
+    /// Record a span's close: the duration since its opening, the fields as
+    /// last recorded, and the chain of spans around it.
+    ///
+    /// The chain is read the way the opening read it, so a span's two
+    /// records name the same parents.
     fn on_close(&self, id: Id, ctx: Context<'_, S>) {
         if let Some(span) = ctx.span(&id)
             && let Some(state) = span.extensions_mut().get_mut::<SpanState>()
@@ -358,6 +399,41 @@ fn is_prompt_field(name: &str) -> bool {
     PROMPT_FIELDS.contains(&name)
 }
 
+/// The field a kind's catalog gate holds, with the class that gates it.
+///
+/// Both from the catalog: the gate's class and the field's name are one
+/// table there, so every gated kind a `tracing` emitter can name meets its
+/// gate here — six of them, not the tool pair alone — and the observer,
+/// which gates the records it writes itself, withholds the same field by
+/// the same name.
+fn gated_field(kind: Kind) -> Option<(&'static str, Capture)> {
+    kind.gated_field().zip(kind.field_gate())
+}
+
+/// Replace a gated field with its stand-ins: the bytes and the hash of
+/// its spelling.
+///
+/// The two figures the observer writes for a tool call it records itself,
+/// by the same names and over the same bytes, so a reader sees one shape
+/// for a withheld field whichever path the record took: a string field is
+/// taken as its own text, since a `tracing` emitter passes a tool's input
+/// as the JSON text it serialized itself, and re-encoding that text would
+/// add quotes to what the observer hashed without them.
+///
+/// A tool result's stand-in is the `fnv1a64` of its text; the observer's
+/// own record of a result carries the engine's digest under the `engine:`
+/// label instead, and the two never match.
+fn stand_in(fields: &mut Map<String, Value>, field: &str, value: &Value) {
+    let spelled = value
+        .as_str()
+        .map_or_else(|| value.to_string(), str::to_owned);
+    fields.insert(format!("{field}_bytes"), json!(spelled.len()));
+    fields.insert(
+        format!("{field}_hash"),
+        json!(format!("fnv1a64:{:016x}", fnv1a64(spelled.as_bytes()))),
+    );
+}
+
 /// The visitor that turns an event's or a span's fields into a JSON object.
 ///
 /// Strings, bools and the four number widths land as themselves; anything
@@ -371,9 +447,10 @@ struct Fields<'a> {
 impl Fields<'_> {
     /// Put one field, behind the prompt gate.
     ///
-    /// The one place a field is dropped: a prompt field the policy does
-    /// not capture never enters the object, so the scrubber on the
-    /// recorder thread never sees it either.
+    /// The one place a field is dropped by its name alone: a prompt field
+    /// the policy does not capture never enters the object, so the scrubber
+    /// on the recorder thread never sees it either. A kind's own gated
+    /// field is dropped in [`RelayLayer::lift`], where the kind is known.
     fn put(&mut self, field: &Field, value: Value) {
         if is_prompt_field(field.name()) && !self.policy.captures(Capture::Prompts) {
             return;
@@ -426,6 +503,11 @@ impl Visit for Fields<'_> {
 
 /// A 128-bit figure as a JSON number when it fits in 64 bits, else as its
 /// decimal spelling.
+///
+/// A `tracing` field's 128-bit integer arrives as its `Debug` text beside
+/// the value the relay could parse; that value is a JSON number only where
+/// a reader's 64-bit integers hold it, and a string otherwise, so no figure
+/// is ever rounded to fit.
 fn wide(value: impl Debug, fits: Option<Value>) -> Value {
     fits.unwrap_or_else(|| Value::String(format!("{value:?}")))
 }
@@ -457,7 +539,7 @@ mod tests {
         };
         let sink = Arc::new(RecordingSink::new("relay"));
         let (handle, _join) =
-            Recorder::spawn(options, vec![Box::new(SharedSink(Arc::clone(&sink)))]);
+            Recorder::spawn(options, vec![Box::new(SharedSink(Arc::clone(&sink)))], None);
         (handle, sink)
     }
 
@@ -497,7 +579,11 @@ mod tests {
         });
         let lifted = of_kind(&records, Kind::GuardRedaction);
         assert_eq!(lifted.len(), 1, "one record: {records:?}");
-        assert_eq!(lifted[0].data["bytes"], json!(3));
+        assert_eq!(
+            lifted[0].data["bytes"],
+            json!(3),
+            "the field rides the record as it was"
+        );
         assert_eq!(
             lifted[0].span.as_deref(),
             Some("agent.run"),
@@ -507,7 +593,11 @@ mod tests {
             lifted[0].data.get("span").is_none(),
             "and not repeated in the data: {lifted:?}"
         );
-        assert_eq!(lifted[0].data["message"], json!("a value was redacted"));
+        assert_eq!(
+            lifted[0].data["message"],
+            json!("a value was redacted"),
+            "and the message is lifted beside the fields"
+        );
     }
 
     #[test]
@@ -524,12 +614,36 @@ mod tests {
         });
         let lifted = of_kind(&records, Kind::TraceEvent);
         assert_eq!(lifted.len(), 1, "one record: {records:?}");
-        assert_eq!(lifted[0].span.as_deref(), Some("agent.run"));
-        assert_eq!(lifted[0].data["level"], json!("WARN"));
-        assert_eq!(lifted[0].data["target"], json!("dch::guard"));
-        assert_eq!(lifted[0].data["message"], json!("a gate held"));
-        assert_eq!(lifted[0].data["fields"]["count"], json!(2));
-        assert_eq!(lifted[0].data["span"], json!("agent.run"));
+        assert_eq!(
+            lifted[0].span.as_deref(),
+            Some("agent.run"),
+            "the span path is the envelope's"
+        );
+        assert_eq!(
+            lifted[0].data["level"],
+            json!("WARN"),
+            "the level as tracing spells it"
+        );
+        assert_eq!(
+            lifted[0].data["target"],
+            json!("dch::guard"),
+            "and the target"
+        );
+        assert_eq!(
+            lifted[0].data["message"],
+            json!("a gate held"),
+            "the message lifted out of the fields"
+        );
+        assert_eq!(
+            lifted[0].data["fields"]["count"],
+            json!(2),
+            "the other fields kept"
+        );
+        assert_eq!(
+            lifted[0].data["span"],
+            json!("agent.run"),
+            "and the span path repeated where the shape names it"
+        );
     }
 
     #[test]
@@ -574,9 +688,14 @@ mod tests {
         assert_eq!(lifted.len(), 1, "one record: {records:?}");
         assert_eq!(
             lifted[0].data["wide"],
-            json!("170141183460469231731687303715884105727")
+            json!("170141183460469231731687303715884105727"),
+            "a figure past 64 bits lands as its decimal spelling"
         );
-        assert_eq!(lifted[0].data["ratio"], json!("NaN"));
+        assert_eq!(
+            lifted[0].data["ratio"],
+            json!("NaN"),
+            "a non-finite float lands as its name"
+        );
     }
 
     #[test]
@@ -621,7 +740,8 @@ mod tests {
         let opened = of_kind(&captured, Kind::TraceSpan);
         assert_eq!(
             opened[0].data["fields"]["query"],
-            json!("the operator's words")
+            json!("the operator's words"),
+            "the span's query is gated like an event's"
         );
         assert_eq!(
             opened[1].data["fields"]["system_prompt"],
@@ -711,7 +831,11 @@ mod tests {
         });
         let lifted = of_kind(&records, Kind::ModelWire);
         assert_eq!(lifted.len(), 1, "one record: {records:?}");
-        assert_eq!(lifted[0].data["request_id"], json!("req-7"));
+        assert_eq!(
+            lifted[0].data["request_id"],
+            json!("req-7"),
+            "the forensics event's request id rides the record"
+        );
         for field in [
             "rate_limit_remaining",
             "rate_limit_limit",
@@ -736,10 +860,22 @@ mod tests {
         });
         let spans = of_kind(&records, Kind::TraceSpan);
         assert_eq!(spans.len(), 2, "an open and a close: {records:?}");
-        assert_eq!(spans[0].data["phase"], json!("open"));
-        assert_eq!(spans[1].data["phase"], json!("close"));
-        assert_eq!(spans[1].data["name"], json!("agent.run"));
-        assert_eq!(spans[1].data["fields"]["outcome"], json!("ok"));
+        assert_eq!(
+            spans[0].data["phase"],
+            json!("open"),
+            "the open phase first"
+        );
+        assert_eq!(spans[1].data["phase"], json!("close"), "then the close");
+        assert_eq!(
+            spans[1].data["name"],
+            json!("agent.run"),
+            "of the span that closed"
+        );
+        assert_eq!(
+            spans[1].data["fields"]["outcome"],
+            json!("ok"),
+            "with the outcome loopctl recorded on it"
+        );
         let duration = spans[1].data["duration_ms"].as_u64().expect("a number");
         assert!(
             duration >= 20,
@@ -767,13 +903,167 @@ mod tests {
             kept[0].data.get("system_prompt").is_none(),
             "no system prompt"
         );
-        assert_eq!(kept[0].data["model"], json!("m"));
+        assert_eq!(
+            kept[0].data["model"],
+            json!("m"),
+            "an ungated field is kept"
+        );
 
         let (handle, sink) = recorder_at(Detail::Full, &[Capture::Prompts]);
         let captured = relayed(&handle, &sink, event);
         let kept = of_kind(&captured, Kind::GuardRedaction);
-        assert_eq!(kept[0].data["query"], json!("the operator's words"));
-        assert_eq!(kept[0].data["system_prompt"], json!("the system prompt"));
+        assert_eq!(
+            kept[0].data["query"],
+            json!("the operator's words"),
+            "the query kept when prompts are captured"
+        );
+        assert_eq!(
+            kept[0].data["system_prompt"],
+            json!("the system prompt"),
+            "and the system prompt"
+        );
+    }
+
+    #[test]
+    fn a_tool_field_is_dropped_unless_tool_io_is_captured() {
+        // The observer gates the tool records it writes itself; a `tracing`
+        // emitter naming the same kinds must meet the same gate in the relay,
+        // with the same stand-ins, or the content would leave by the second
+        // path ungated.
+        let (handle, sink) =
+            recorder_at(Detail::Lifecycle, &[Capture::Prompts, Capture::Responses]);
+        let records = relayed(&handle, &sink, || {
+            tracing::info!(
+                target: "dch::tools",
+                kind = "tool.call",
+                tool = "Bash",
+                call_id = "call_1",
+                input = json!({ "command": "echo hi" }).to_string(),
+                "a tool call"
+            );
+            tracing::info!(
+                target: "dch::tools",
+                kind = "tool.result",
+                tool = "Bash",
+                call_id = "call_1",
+                result = "hi".to_string(),
+                "a tool result"
+            );
+        });
+        let call = of_kind(&records, Kind::ToolCall);
+        let result = of_kind(&records, Kind::ToolResult);
+        assert_eq!(call.len(), 1, "{records:?}");
+        assert_eq!(result.len(), 1, "and one result record");
+        assert!(call[0].data.get("input").is_none(), "no input: {call:?}");
+        assert!(
+            call[0].data["input_bytes"].as_u64().is_some_and(|n| n > 0),
+            "its bytes instead: {call:?}"
+        );
+        // The emitter passed the input as its own JSON text, 21 bytes; the
+        // observer hashes the same text for the same call, so the figures
+        // must agree — not the 27 bytes a re-encoded string would take.
+        assert_eq!(call[0].data["input_bytes"], json!(21), "{call:?}");
+        let expected = format!("fnv1a64:{:016x}", fnv1a64(br#"{"command":"echo hi"}"#));
+        assert_eq!(
+            call[0].data["input_hash"],
+            json!(expected),
+            "and its hash: {call:?}"
+        );
+        assert!(
+            result[0].data.get("result").is_none(),
+            "no result: {result:?}"
+        );
+
+        let (handle, sink) = recorder_at(Detail::Lifecycle, &[Capture::Prompts, Capture::ToolIo]);
+        let records = relayed(&handle, &sink, || {
+            tracing::info!(
+                target: "dch::tools",
+                kind = "tool.call",
+                tool = "Bash",
+                call_id = "call_1",
+                input = json!({ "command": "echo hi" }).to_string(),
+                "a tool call"
+            );
+        });
+        let call = of_kind(&records, Kind::ToolCall);
+        assert_eq!(call.len(), 1, "{records:?}");
+        assert!(
+            call[0].data["input"].is_string(),
+            "with tool_io captured the field is kept: {call:?}"
+        );
+        assert!(
+            call[0].data.get("input_bytes").is_none(),
+            "no stand-in once the field is kept"
+        );
+    }
+
+    #[test]
+    fn every_gated_kind_a_tracing_emitter_names_meets_its_gate() {
+        // The gate is the catalog's, not a tool pair: a `permission.ask`
+        // event's `values` and a `session.open` event's `env` pass only when
+        // their classes are captured and leave the stand-ins otherwise,
+        // while a field no gate names — `tool` — passes as it is. Both
+        // kinds are recorded at `full`, with no class captured.
+        let (handle, sink) = recorder_at(Detail::Full, &[]);
+        let records = relayed(&handle, &sink, || {
+            tracing::info!(
+                target: "dch::permission",
+                kind = "permission.ask",
+                tool = "Bash",
+                values = json!({ "command": "rm -rf /" }).to_string(),
+                "an ask"
+            );
+            tracing::info!(
+                target: "dch::session",
+                kind = "session.open",
+                env = json!({ "HOME": "/home/you" }).to_string(),
+                "a session opens"
+            );
+        });
+        let ask = of_kind(&records, Kind::PermissionAsk);
+        assert_eq!(ask.len(), 1, "{records:?}");
+        assert_eq!(
+            ask[0].data["tool"],
+            json!("Bash"),
+            "an ungated field passes"
+        );
+        assert!(
+            ask[0].data.get("values").is_none(),
+            "no values without tool_io: {ask:?}"
+        );
+        assert!(
+            ask[0].data["values_hash"]
+                .as_str()
+                .is_some_and(|h| h.starts_with("fnv1a64:")),
+            "the stand-in instead: {ask:?}"
+        );
+        let open = of_kind(&records, Kind::SessionOpen);
+        assert_eq!(open.len(), 1, "{records:?}");
+        assert!(
+            open[0].data.get("env").is_none(),
+            "no env uncaptured: {open:?}"
+        );
+        assert!(open[0].data["env_bytes"].is_u64(), "its stand-in: {open:?}");
+
+        let (handle, sink) = recorder_at(
+            Detail::Full,
+            &[Capture::Prompts, Capture::ToolIo, Capture::Env],
+        );
+        let records = relayed(&handle, &sink, || {
+            tracing::info!(
+                target: "dch::permission",
+                kind = "permission.ask",
+                tool = "Bash",
+                values = json!({ "command": "ls" }).to_string(),
+                "an ask"
+            );
+        });
+        let ask = of_kind(&records, Kind::PermissionAsk);
+        assert_eq!(
+            ask[0].data["values"],
+            json!(json!({ "command": "ls" }).to_string()),
+            "with tool_io captured the field is kept: {ask:?}"
+        );
     }
 
     #[test]
@@ -781,10 +1071,22 @@ mod tests {
         let (handle, sink) = recorder_at(Detail::Full, &[]);
         let layer = RelayLayer::new(handle.clone());
         tracing::subscriber::with_default(registry().with(layer), || {
-            assert!(!tracing::enabled!(target: "some::other", Level::DEBUG));
-            assert!(tracing::enabled!(target: "dch::guard", Level::DEBUG));
-            assert!(tracing::enabled!(target: "dch_loop::todo_nudge", Level::DEBUG));
-            assert!(!tracing::enabled!(target: "loopctl::metrics", Level::DEBUG));
+            assert!(
+                !tracing::enabled!(target: "some::other", Level::DEBUG),
+                "an unrelated target is never enabled"
+            );
+            assert!(
+                tracing::enabled!(target: "dch::guard", Level::DEBUG),
+                "a dch target is"
+            );
+            assert!(
+                tracing::enabled!(target: "dch_loop::todo_nudge", Level::DEBUG),
+                "a workspace crate's target is"
+            );
+            assert!(
+                !tracing::enabled!(target: "loopctl::metrics", Level::DEBUG),
+                "the metrics target is the metrics layer's alone"
+            );
         });
         let _report = handle.shutdown(Duration::from_secs(2));
         assert!(sink.records().is_empty(), "nothing was offered");
@@ -799,24 +1101,46 @@ mod tests {
         });
         let opened = of_kind(&records, Kind::SessionOpen);
         assert_eq!(opened.len(), 1, "the WARN alone: {records:?}");
-        assert_eq!(opened[0].data["message"], json!("loud"));
+        assert_eq!(
+            opened[0].data["message"],
+            json!("loud"),
+            "the WARN alone is relayed at lifecycle"
+        );
     }
 
     #[test]
     fn a_disabled_handle_makes_the_relay_inert() {
         let layer = RelayLayer::new(TelemetryHandle::default());
         tracing::subscriber::with_default(registry().with(layer), || {
-            assert!(!tracing::enabled!(target: "dch::guard", Level::WARN));
-            assert!(!tracing::enabled!(target: "dch_loop::todo_nudge", Level::DEBUG));
-            assert!(!tracing::enabled!(target: "loopctl::engine", Level::INFO));
-            assert!(!tracing::enabled!(target: "loopctl::provider::forensics", Level::DEBUG));
+            assert!(
+                !tracing::enabled!(target: "dch::guard", Level::WARN),
+                "a disabled handle enables no target, not even a WARN"
+            );
+            assert!(
+                !tracing::enabled!(target: "dch_loop::todo_nudge", Level::DEBUG),
+                "nor a workspace crate's target"
+            );
+            assert!(
+                !tracing::enabled!(target: "loopctl::engine", Level::INFO),
+                "nor the engine's spans"
+            );
+            assert!(
+                !tracing::enabled!(target: "loopctl::provider::forensics", Level::DEBUG),
+                "nor its forensics"
+            );
         });
 
         let (handle, sink) = recorder_at(Detail::Full, &[]);
         let live = RelayLayer::new(handle.clone());
         tracing::subscriber::with_default(registry().with(live), || {
-            assert!(tracing::enabled!(target: "dch::guard", Level::DEBUG));
-            assert!(!tracing::enabled!(target: "some::other", Level::DEBUG));
+            assert!(
+                tracing::enabled!(target: "dch::guard", Level::DEBUG),
+                "DEBUG at full"
+            );
+            assert!(
+                !tracing::enabled!(target: "some::other", Level::DEBUG),
+                "still no unrelated target"
+            );
         });
         let _report = handle.shutdown(Duration::from_secs(2));
         assert!(sink.records().is_empty(), "nothing was offered");
@@ -825,9 +1149,17 @@ mod tests {
     #[test]
     fn kind_from_name_is_the_inverse_of_name() {
         for kind in Kind::ALL {
-            assert_eq!(Kind::from_name(kind.name()), Some(*kind));
+            assert_eq!(
+                Kind::from_name(kind.name()),
+                Some(*kind),
+                "every wire name round-trips"
+            );
         }
-        assert_eq!(Kind::from_name("no.such.kind"), None);
-        assert_eq!(Kind::from_name(""), None);
+        assert_eq!(
+            Kind::from_name("no.such.kind"),
+            None,
+            "an unknown name is no kind"
+        );
+        assert_eq!(Kind::from_name(""), None, "nor an empty one");
     }
 }

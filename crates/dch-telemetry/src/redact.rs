@@ -16,13 +16,13 @@ use crate::config::Redaction;
 /// prime below it is what the test vectors pin, so the number in a
 /// fingerprint or a truncated field's hash can be reproduced with any
 /// FNV-1a implementation.
-const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+pub(crate) const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 
 /// The FNV-1a 64-bit prime.
 ///
 /// Folded in, wrapping, after every byte. The two constants are the
 /// published 64-bit ones, not chosen here.
-const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+pub(crate) const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// A bare provider key by prefix: `sk-` and sixteen or more word
 /// characters, the shape OpenAI, Anthropic and the services that imitate
@@ -38,7 +38,11 @@ const BARE_KEY_PATTERN: &str = r"\bsk-[A-Za-z0-9_-]{16,}\b";
 /// The placeholder kind the bare-key pattern redacts under.
 ///
 /// Spelled in the `[REDACTED:<kind>]` placeholder, so a reader can tell a
-/// key hidden by its prefix from one hidden by its name.
+/// key hidden by its prefix from one hidden by its name. Two keys that
+/// scrub to one placeholder, or two over-long keys cut to one prefix, are
+/// one key to a reader: the first value stays under it and the later ones
+/// join it in an array, so a merge costs a reader a shape to expect and
+/// never a value.
 const BARE_KEY_KIND: &str = "api_key";
 
 /// A mask for the low 32 bits of a hash, as eight hex digits.
@@ -224,11 +228,31 @@ impl Redactor {
                         self.walk(&mut item, stats);
                     }
                     self.key(&mut key, stats);
-                    scrubbed.insert(key, item);
+                    Self::keep_both(&mut scrubbed, key, item);
                 }
                 *map = scrubbed;
             }
             _ => {}
+        }
+    }
+
+    /// Put `value` under `key`, keeping what the key already holds.
+    ///
+    /// The first value under a key stays as it is; a second under the same
+    /// key joins it in an array, and a third joins the array. An array
+    /// already under the key takes the value as its next element, so a
+    /// merge is never distinguishable from a list a producer sent — the
+    /// alternative, a value silently gone, is worse.
+    fn keep_both(map: &mut serde_json::Map<String, Value>, key: String, value: Value) {
+        match map.get_mut(&key) {
+            None => {
+                map.insert(key, value);
+            }
+            Some(Value::Array(items)) => items.push(value),
+            Some(existing) => {
+                let first = std::mem::replace(existing, Value::Null);
+                *existing = Value::Array(vec![first, value]);
+            }
         }
     }
 
@@ -418,7 +442,8 @@ mod tests {
         );
         assert_eq!(
             data["api_key"],
-            Value::String(fingerprint("sk-live-0123456789abcdef"))
+            Value::String(fingerprint("sk-live-0123456789abcdef")),
+            "a secret by position becomes its fingerprint"
         );
         assert_eq!(
             data["nested"][0]["env"],
@@ -439,7 +464,11 @@ mod tests {
             Value::String("unrelated".to_owned()),
             "a count is not a credential"
         );
-        assert_eq!(counts["tokenizer"], Value::String("cl100k_base".to_owned()));
+        assert_eq!(
+            counts["tokenizer"],
+            Value::String("cl100k_base".to_owned()),
+            "an ordinary value is untouched"
+        );
     }
 
     #[test]
@@ -506,7 +535,8 @@ mod tests {
         );
         assert_eq!(
             data["credentials"]["openai"]["api_key"],
-            Value::String(fingerprint("hunter2"))
+            Value::String(fingerprint("hunter2")),
+            "even nested"
         );
         assert_eq!(
             data["tokens"][0],
@@ -517,6 +547,58 @@ mod tests {
         assert_eq!(
             stats.capped_fields, 2,
             "both oversized strings, under the container and the array: {stats:?}"
+        );
+    }
+
+    #[test]
+    fn two_keys_scrubbed_alike_keep_both_values() {
+        // Two distinct keys hidden by the same placeholder are one key to
+        // a reader; the first value stays under it and the second joins it
+        // in an array, a third after it — never replaces the one before.
+        let mut data = serde_json::json!({
+            "sk-live-AAAAAAAAAAAAAAAA": "account-one",
+            "sk-live-BBBBBBBBBBBBBBBB": "account-two",
+            "plain": "kept"
+        });
+        let stats = Redactor::new(Redaction::Common, 65_536).scrub_and_cap(&mut data);
+        assert_eq!(stats.scrubbed_fields, 2, "both keys were scrubbed");
+        assert_eq!(
+            data,
+            serde_json::json!({
+                "[REDACTED:api_key]": ["account-one", "account-two"],
+                "plain": "kept"
+            }),
+            "both values survive under the one placeholder"
+        );
+        let mut third = serde_json::json!({
+            "sk-live-AAAAAAAAAAAAAAAA": "one",
+            "sk-live-BBBBBBBBBBBBBBBB": "two",
+            "sk-live-CCCCCCCCCCCCCCCC": "three"
+        });
+        let _stats = Redactor::new(Redaction::Common, 65_536).scrub_and_cap(&mut third);
+        assert_eq!(
+            third,
+            serde_json::json!({ "[REDACTED:api_key]": ["one", "two", "three"] }),
+            "and a third joins them"
+        );
+    }
+
+    #[test]
+    fn two_keys_cut_to_the_same_prefix_keep_both_values() {
+        // Two over-long keys sharing their leading bytes are cut to one
+        // prefix: the same collision, by the cap rather than a pattern,
+        // and the same answer.
+        let mut data = serde_json::json!({
+            "tool-output-part-one-of-a-long-key": "first",
+            "tool-output-part-one-of-another": "second"
+        });
+        let _stats = Redactor::new(Redaction::Common, 16).scrub_and_cap(&mut data);
+        let keys: Vec<&String> = data.as_object().expect("an object").keys().collect();
+        assert_eq!(keys.len(), 1, "cut to one prefix: {data}");
+        assert_eq!(
+            data,
+            serde_json::json!({ "tool-output-part": ["first", "second"] }),
+            "and both values survive under it"
         );
     }
 
@@ -533,7 +615,10 @@ mod tests {
             data["api_key"].is_object(),
             "the marker replaced the oversized value"
         );
-        assert_eq!(stats.scrubbed_fields, 0);
+        assert_eq!(
+            stats.scrubbed_fields, 0,
+            "redaction off: nothing scrubbed by pattern"
+        );
     }
 
     #[test]
@@ -542,13 +627,21 @@ mod tests {
         let long = "a".repeat(100_000);
         let mut data = serde_json::json!({ "result": long, "small": "keep" });
         let stats = redactor.scrub_and_cap(&mut data);
-        assert_eq!(stats.capped_fields, 1);
+        assert_eq!(stats.capped_fields, 1, "but the cap still applies");
         let marker = data
             .get("result")
             .and_then(Value::as_object)
             .expect("the marker is an object");
-        assert_eq!(marker.get("truncated"), Some(&Value::Bool(true)));
-        assert_eq!(marker.get("bytes"), Some(&Value::from(100_000_u64)));
+        assert_eq!(
+            marker.get("truncated"),
+            Some(&Value::Bool(true)),
+            "the marker says so"
+        );
+        assert_eq!(
+            marker.get("bytes"),
+            Some(&Value::from(100_000_u64)),
+            "with the original length"
+        );
         assert_eq!(
             marker.get("hash"),
             Some(&Value::String(format!(
@@ -561,7 +654,7 @@ mod tests {
             .get("text")
             .and_then(Value::as_str)
             .expect("text is a string");
-        assert_eq!(kept.len(), 4_096);
+        assert_eq!(kept.len(), 4_096, "the kept text is exactly one cap");
         assert_eq!(
             data.get("small"),
             Some(&Value::String("keep".to_owned())),
@@ -598,7 +691,8 @@ mod tests {
         assert!(short.chars().all(|c| c.is_ascii_hexdigit()), "{short}");
         assert_ne!(
             fingerprint("sk-live-0123456789"),
-            fingerprint("sk-live-0123456788")
+            fingerprint("sk-live-0123456788"),
+            "two keys differing in the last character fingerprint differently"
         );
     }
 
@@ -607,7 +701,8 @@ mod tests {
         let redactor = Redactor::new(Redaction::Common, 4_096);
         assert_eq!(
             redactor.scrub_text("sk-live-0123456789abcdef"),
-            "[REDACTED:api_key]"
+            "[REDACTED:api_key]",
+            "a bare key is scrubbed by its prefix"
         );
         let long = "y".repeat(100_000);
         let capped = redactor.scrub_text(&long);
@@ -640,8 +735,16 @@ mod tests {
 
     #[test]
     fn fnv1a64_matches_the_reference_vectors() {
-        assert_eq!(fnv1a64(b""), FNV_OFFSET_BASIS);
-        assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
-        assert_eq!(fnv1a64(b"foobar"), 0x8594_4171_f739_67e8);
+        assert_eq!(fnv1a64(b""), FNV_OFFSET_BASIS, "the FNV-1a offset basis");
+        assert_eq!(
+            fnv1a64(b"a"),
+            0xaf63_dc4c_8601_ec8c,
+            "the reference vector for `a`"
+        );
+        assert_eq!(
+            fnv1a64(b"foobar"),
+            0x8594_4171_f739_67e8,
+            "and for `foobar`"
+        );
     }
 }

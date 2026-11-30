@@ -85,7 +85,9 @@ pub(crate) struct Shared {
     written: AtomicU64,
     /// The sink errors the recorder counted.
     ///
-    /// One per failed call to a sink, flushes and finishes included.
+    /// One per failed call to a sink — writes, flushes, finishes and
+    /// rekeys; a notice delivery retried after a refusal is not counted
+    /// again.
     sink_errors: AtomicU64,
 }
 
@@ -411,7 +413,9 @@ impl TelemetryHandle {
     /// and is retried while the recorder drains, until the bound is spent.
     /// A recorder that does not answer in time — a sink stuck in
     /// `finish` — yields the counters as last seen with `flushed: false`;
-    /// the thread is left to finish on its own.
+    /// the thread is left to finish on its own. So does a recorder whose
+    /// thread is long gone and whose queue closed behind it: there is
+    /// nobody to confirm the figures, and the report says so the same way.
     #[must_use]
     pub fn shutdown(&self, bound: Duration) -> ShutdownReport {
         let Some(inner) = &self.inner else {
@@ -485,15 +489,26 @@ mod tests {
         assert_send_sync::<Inner>();
         let handle = TelemetryHandle::disabled();
         let clone = handle.clone();
-        assert_eq!(format!("{clone:?}"), "TelemetryHandle { on: false }");
+        assert_eq!(
+            format!("{clone:?}"),
+            "TelemetryHandle { on: false }",
+            "the Debug shows whether a recorder stands behind the handle and nothing else"
+        );
         assert!(
             !TelemetryHandle::default().is_on(),
             "disabled is the default"
         );
         assert_eq!(clone.is_on(), handle.is_on(), "a clone is the same handle");
-        assert!(!clone.records(Kind::TurnEnd));
-        assert_eq!(clone.session(), None);
-        assert_eq!(clone.policy(), ContentPolicy::off());
+        assert!(
+            !clone.records(Kind::TurnEnd),
+            "a clone of a disabled handle records nothing"
+        );
+        assert_eq!(clone.session(), None, "and knows no session");
+        assert_eq!(
+            clone.policy(),
+            ContentPolicy::off(),
+            "and reports the off policy"
+        );
         assert_eq!(
             clone.record(Parts {
                 kind: Kind::TurnEnd,
@@ -502,11 +517,13 @@ mod tests {
                 span: None,
                 data: serde_json::json!({}),
             }),
-            Recorded::Skipped
+            Recorded::Skipped,
+            "a clone records through the same queue"
         );
         assert_eq!(
             clone.shutdown(Duration::from_secs(0)),
-            ShutdownReport::default()
+            ShutdownReport::default(),
+            "and a shutdown of nothing is the empty report"
         );
     }
 }

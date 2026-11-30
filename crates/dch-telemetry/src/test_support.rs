@@ -147,6 +147,13 @@ pub enum Behaviour {
     /// how a test checks that `shutdown` returns within its bound while the
     /// recorder is still finishing.
     SlowFinish(Duration),
+
+    /// Take the first `usize` writes, then fail every one with `Io` and
+    /// this text.
+    ///
+    /// For the notice pins: a sink that takes a run's records and then
+    /// refuses the recorder's own record about them.
+    FailFrom(usize, &'static str),
 }
 
 /// A sink that keeps every record it is handed and can be told to
@@ -185,6 +192,25 @@ pub struct RecordingSink {
     /// Counted on every `flush`, so a test can tell the flush interval from
     /// the one flush before `finish`.
     flushes: Mutex<u64>,
+    /// The errors the next rekeys answer with, oldest first.
+    ///
+    /// Set by `failing_rekey`; every rekey pops one until none is left,
+    /// and the ones after succeed — a sink that cannot key to its session
+    /// until it can.
+    rekey_failures: Mutex<Vec<&'static str>>,
+
+    /// How many rekeys were asked for, and how many took.
+    ///
+    /// Both for the retry pins: the difference is what a failing sink cost.
+    rekeys: Mutex<(u32, u32)>,
+
+    /// The sessions the rekeys named, in the order they were asked.
+    ///
+    /// Every rekey appends the session it was asked for, spelled; the
+    /// retry pins read it to prove a sink is never asked for a session the
+    /// recorder has left.
+    rekey_sessions: Mutex<Vec<String>>,
+
     /// How many batches the sink was handed, taken or refused.
     ///
     /// Counted before the behaviour is applied, so a failed batch counts
@@ -207,7 +233,25 @@ impl RecordingSink {
             behaviour: Mutex::new(Behaviour::Keep),
             flushes: Mutex::new(0),
             batches: Mutex::new(0),
+            rekey_failures: Mutex::new(Vec::new()),
+            rekeys: Mutex::new((0, 0)),
+            rekey_sessions: Mutex::new(Vec::new()),
         }
+    }
+
+    /// A healthy sink called `name` whose first rekeys answer `Io` with
+    /// these texts, in order, until none is left.
+    ///
+    /// For the recorder's retry: a sink that cannot file its records under
+    /// the session until it can, each failed rekey costing one attempt.
+    #[must_use]
+    pub fn failing_rekey(name: &'static str, failures: &[&'static str]) -> Self {
+        let sink = Self::new(name);
+        *sink
+            .rekey_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = failures.to_vec();
+        sink
     }
 
     /// A healthy sink called `name` that takes records of `kind` only.
@@ -284,6 +328,42 @@ impl RecordingSink {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+
+    /// How many rekeys the sink was asked for.
+    ///
+    /// Refused or taken alike; beside [`Self::rekeys`] it is what the
+    /// failing ones cost.
+    #[must_use]
+    pub fn rekey_calls(&self) -> u32 {
+        self.rekeys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0
+    }
+
+    /// How many rekeys took.
+    ///
+    /// What a test waits for when a sink's first rekeys are made to fail.
+    #[must_use]
+    pub fn rekeys(&self) -> u32 {
+        self.rekeys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .1
+    }
+
+    /// The sessions the rekeys were asked for, in order.
+    ///
+    /// Each spelled as the recorder named it, `None` as the empty string;
+    /// the retry pins read the list to prove a sink is never asked for a
+    /// session the recorder has left.
+    #[must_use]
+    pub fn rekey_sessions(&self) -> Vec<String> {
+        self.rekey_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
 }
 
 impl RecordingSink {
@@ -305,7 +385,10 @@ impl RecordingSink {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         match behaviour {
-            Behaviour::Keep | Behaviour::SlowFinish(_) => {}
+            Behaviour::FailFrom(after, text) if seen > u64::try_from(after).unwrap_or(u64::MAX) => {
+                return Err(SinkError::Io(text.to_string()));
+            }
+            Behaviour::Keep | Behaviour::SlowFinish(_) | Behaviour::FailFrom(..) => {}
             Behaviour::Block(gate) => gate.wait(Duration::from_secs(10)),
             Behaviour::Fail(text) => return Err(SinkError::Io(text.to_string())),
             Behaviour::Disable(text) => return Err(SinkError::Disabled(text.to_string())),
@@ -344,6 +427,38 @@ impl RecordingSink {
             std::thread::sleep(delay);
         }
     }
+
+    /// Answer one rekey for `session`: the oldest queued failure, or
+    /// success.
+    ///
+    /// Every call counts as asked and notes the session; one that finds a
+    /// failure queued counts as refused and answers the first text in the
+    /// queue, taking it away, and one that finds none counts as taken.
+    fn rekey_once(&self, session: Option<Uuid>) -> Result<(), SinkError> {
+        self.rekey_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(session.map_or_else(String::new, |id| id.to_string()));
+        let mut rekeys = self
+            .rekeys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        rekeys.0 = rekeys.0.saturating_add(1);
+        let mut failures = self
+            .rekey_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let failure = if failures.is_empty() {
+            None
+        } else {
+            Some(failures.remove(0))
+        };
+        if let Some(text) = failure {
+            return Err(SinkError::Io(text.to_string()));
+        }
+        rekeys.1 = rekeys.1.saturating_add(1);
+        Ok(())
+    }
 }
 
 impl Sink for RecordingSink {
@@ -379,12 +494,13 @@ impl Sink for RecordingSink {
         Ok(())
     }
 
-    /// Accept any session and do nothing.
+    /// Accept any session; the queued failures answer first, and the
+    /// healthy answer once they are spent.
     ///
-    /// This sink has no file to move; a test that needs the rekey path
-    /// exercised uses the file sink.
-    fn rekey(&mut self, _session: Option<Uuid>) -> Result<(), SinkError> {
-        Ok(())
+    /// Delegates to `rekey_once`; the session itself is nothing to this
+    /// sink, which has no file to move.
+    fn rekey(&mut self, session: Option<Uuid>) -> Result<(), SinkError> {
+        self.rekey_once(session)
     }
 
     /// Run the last call under the current behaviour and answer `Ok`.
@@ -442,12 +558,15 @@ impl Sink for SharedSink {
         Ok(())
     }
 
-    /// Accept any session and do nothing, as the recording sink does.
+    /// Accept any session, answering from the recording sink's queue of
+    /// failures.
     ///
-    /// The recorder calls it on every `run.start`; the recording sink has
-    /// no file to move, and the file sink's pins cover the path that does.
-    fn rekey(&mut self, _session: Option<Uuid>) -> Result<(), SinkError> {
-        Ok(())
+    /// The recorder calls it when the session changes, and again while a
+    /// rekey is owed; the recording sink's counters and queue see every
+    /// ask through this wrapper as they would through the sink itself, and
+    /// the file sink's pins cover the path that moves a file.
+    fn rekey(&mut self, session: Option<Uuid>) -> Result<(), SinkError> {
+        self.0.rekey_once(session)
     }
 
     /// Run the last call on the shared recording sink, under its behaviour.
@@ -496,6 +615,12 @@ struct ManualState {
     /// Zero until advanced, which makes the first timer check fall due
     /// exactly when a test advances past the interval.
     mono: u64,
+
+    /// How many times the clock was asked for a reading.
+    ///
+    /// The off-handle pin reads it: an observer that returns before it
+    /// reads the clock leaves it at zero.
+    reads: u64,
 }
 
 impl ManualClock {
@@ -537,6 +662,31 @@ impl ManualClock {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.mono = state.mono.saturating_add(nanos);
     }
+
+    /// How many readings the clock has given, `now` and `monotonic_nanos`
+    /// alike.
+    ///
+    /// The off-handle pins read it: an observer that answers from its
+    /// policy alone never asks the clock, so the count after a callback
+    /// over an off handle is the count before it — zero, where nothing else
+    /// has run. The count is never reset, so a test that moves the clock
+    /// first compares against a reading of its own.
+    #[must_use]
+    pub fn reads(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reads
+    }
+
+    /// Count one reading, under the same lock as the reading itself.
+    ///
+    /// Both [`Clock`] methods call it while they hold the state's lock, so
+    /// a reading is never given uncounted and the count never rises without
+    /// one; the sum saturates rather than wrapping.
+    fn count_read(state: &mut ManualState) {
+        state.reads = state.reads.saturating_add(1);
+    }
 }
 
 impl Clock for ManualClock {
@@ -546,11 +696,12 @@ impl Clock for ManualClock {
     /// timestamp on every record, which is what makes a stamped line
     /// comparable byte for byte.
     fn now(&self) -> DateTime<Utc> {
-        self.state
+        let mut state = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .now
-            .unwrap_or_else(Utc::now)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::count_read(&mut state);
+        state.now.unwrap_or_else(Utc::now)
     }
 
     /// The monotonic reading, as the test advanced it; zero until then.
@@ -558,10 +709,12 @@ impl Clock for ManualClock {
     /// The recorder checks its timers against this value, so the moment a
     /// test advances it past an interval is the moment that timer is due.
     fn monotonic_nanos(&self) -> u64 {
-        self.state
+        let mut state = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .mono
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::count_read(&mut state);
+        state.mono
     }
 }
 

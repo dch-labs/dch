@@ -3,8 +3,9 @@
 //! These drive the binary against a canned provider and read what it left
 //! behind: the `RUST_LOG` output, byte for byte against a golden taken
 //! before the subscriber changed; the quiet contract, with no file under
-//! the home; the relayed spans a `--telemetry` run lands in the session's
-//! file; and the JSON shape `json_logs` asks for.
+//! the home; the relayed spans a `--telemetry` run lands in the telemetry
+//! tree, staged under `pending/` until a run names the session; and the
+//! JSON shape `json_logs` asks for.
 
 // The test canon for an integration crate: fixtures built by the
 // harness, asserts on states the fixture itself produced, and
@@ -120,11 +121,15 @@ fn belt_run_with_log() -> String {
     masked(&out.stderr)
 }
 
-/// Every line of the first `events*.jsonl` under `root`, parsed.
+/// Every line of the run's events file, where the binary writes it today,
+/// parsed.
 ///
-/// The file sink stages a run under `pending/<instance>/` until a session
-/// is named; the first such file is the run's, whichever directory it
-/// landed in.
+/// One events file under the root, and the staged one under `pending/`: the
+/// file sink stages a run there until a `run.start` names the session, and
+/// the binary emits no `run.start`, so a run's records stage for the whole
+/// process. A second file, or one anywhere else, fails the pins — they
+/// read the run's records where they are, never the first file a walk
+/// finds.
 fn events_under(root: &std::path::Path) -> Vec<serde_json::Value> {
     let file = events_file(root);
     let text = std::fs::read_to_string(&file).expect("the events file reads");
@@ -133,8 +138,16 @@ fn events_under(root: &std::path::Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// The first `events*.jsonl` under `root`, by a walk of the tree.
+/// The run's events file: the one `events*.jsonl` under `root`, and the
+/// staged one under `pending/`.
+///
+/// Exactly one, since one run writes one file; under `pending/`, since no
+/// `run.start` has named a session for the sink to adopt it under. Both
+/// are asserted, so a run that left a second file behind, or one in a
+/// session directory, is a change these pins have to account for rather
+/// than one they absorb.
 fn events_file(root: &std::path::Path) -> std::path::PathBuf {
+    let mut found = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
         for entry in std::fs::read_dir(&dir).expect("a readable directory") {
@@ -147,11 +160,23 @@ fn events_file(root: &std::path::Path) -> std::path::PathBuf {
                 .is_some_and(|name| name.starts_with("events"))
                 && path.extension().is_some_and(|ext| ext == "jsonl")
             {
-                return path;
+                found.push(path);
             }
         }
     }
-    panic!("no events file under {}", root.display());
+    let [file] = found.as_slice() else {
+        panic!(
+            "exactly one events file under {}, found {found:?}",
+            root.display()
+        );
+    };
+    assert!(
+        file.strip_prefix(root)
+            .is_ok_and(|rest| rest.starts_with("pending")),
+        "the run's records are staged under pending/, not adopted: {}",
+        file.display()
+    );
+    file.clone()
 }
 
 #[test]
@@ -307,7 +332,11 @@ fn a_skipped_export_sink_is_recorded_in_the_file_and_reported() {
         .filter(|record| record["kind"] == "telemetry.sink")
         .collect();
     assert_eq!(skips.len(), 1, "exactly one skip record: {records:#?}");
-    assert_eq!(skips[0]["data"]["sink"], json!("http"));
+    assert_eq!(
+        skips[0]["data"]["sink"],
+        json!("http"),
+        "the skipped sink is named in its record"
+    );
     assert!(
         skips[0]["data"]["reason"]
             .as_str()
@@ -320,7 +349,7 @@ fn a_skipped_export_sink_is_recorded_in_the_file_and_reported() {
 fn a_tui_session_records_its_run_into_the_file() {
     // The interactive path end to end: `--telemetry` on a TUI session, a
     // prompt answered, a quit — the run's spans and the model's wire
-    // records land in the session's file as the headless run's do. The
+    // records land in the staged file as the headless run's do. The
     // flush interval is at its ceiling so nothing lands on a timer: what
     // the file holds, the turn's end and the session's exit wrote.
     let sandbox = Sandbox::with_server(CannedServer::sse_with_rate_limits(belt_bodies()));

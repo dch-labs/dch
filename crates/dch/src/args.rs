@@ -379,7 +379,8 @@ pub struct ConfigArgs {
     ///
     /// Overrides a `true` (or absent) config value: tool output and tool
     /// input summaries keep any credentials the redacting pass would mask,
-    /// on screen and in the saved session file. The flag cannot turn
+    /// on screen, in the saved session file, and in the telemetry records,
+    /// whose scrubbing follows the same setting. The flag cannot turn
     /// redaction back on when the config disables it — re-enable there.
     #[arg(long, help_heading = "Config")]
     pub no_redact: bool,

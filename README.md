@@ -70,7 +70,7 @@ depend on no workspace crate (`dch-tools` and `dch-telemetry` on `loopctl`
 alone), `dch-config` on `dch-permissions`, `dch-tui` on `dch-config` and
 `dch-permissions`, `dch-loop` on `dch-config`, `dch-permissions` and
 `dch-tools`, and the `dch` binary on `dch-config`, `dch-loop`,
-`dch-permissions`, `dch-tools` and `dch-tui`.
+`dch-permissions`, `dch-telemetry`, `dch-tools` and `dch-tui`.
 
 ## Installation
 
@@ -642,15 +642,14 @@ attachment, roles, fallback models, permission gating (mode ×
 category enforcement with the TUI approval overlay and
 `--permission-mode`), signal handling, and the flight recorder:
 `--telemetry` or `[telemetry] detail` records, into a private JSONL
-file under `~/.dch/telemetry/`, the engine's own spans (`agent.run`,
-`agent.turn`, `agent.tool`), the provider's rate-limit forensics, and —
-at `full` or `trace` — every admitted `tracing` event on the `dch::*`
-and loopctl targets; the detail level is editable from the settings
-screen, and `[telemetry] level` installs a log when `RUST_LOG` names
-none (the HTTP, OTLP and Langfuse export sinks are accepted and not
-built; the typed run records — session, run and turn boundaries, tool
-calls, permission decisions — and the path events arrive with the tool
-capture middleware and the session envelope, the next pieces).
+file under `~/.dch/telemetry/`; and — at `full` or `trace` — the engine's
+own spans (`agent.run`, `agent.turn`, `agent.tool`), the provider's
+rate-limit forensics, and every admitted `tracing` event on the `dch::*`,
+`dch_loop::*`, `dch_tools::*` and `dch_tui::*` targets and on loopctl's
+`engine`, `provider::forensics` and `compact` targets; the detail level
+is editable from the settings screen, and `[telemetry] level` installs a
+log when `RUST_LOG` names none (the HTTP, OTLP and Langfuse export sinks
+are accepted and not built).
 
 ## License
 

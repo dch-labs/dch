@@ -36,9 +36,9 @@ pub enum Area {
     /// Model interactions: request shapes, streams, failures, responses,
     /// deltas, wire forensics, and the repetition guard.
     ///
-    /// What crossed the wire to a provider and what came back, minus the
-    /// exact bodies a later wire tap adds; the repetition guard lives here
-    /// because it reads the model's output.
+    /// What crossed the wire to a provider and what came back, short of the
+    /// exact request and response bodies, which no record carries; the
+    /// repetition guard lives here because it reads the model's output.
     Model,
 
     /// Tool calls, results, and the calls that never ran.
@@ -82,9 +82,12 @@ macro_rules! class {
 }
 
 /// One table for the whole catalog: a kind's variant, wire name, area,
-/// minimum detail, record-level content class (`-` for none), field gate
-/// (`-` for none), and what the record carries. Every accessor and every
-/// variant's doc is generated from the same row, so the four cannot drift.
+/// minimum detail, record-level content class, field gate, and what the
+/// record carries.
+///
+/// One row per kind, `-` standing for no class and for no gate; every
+/// accessor and every variant's doc is generated from the same row, so
+/// none of them can drift from the table. A new kind is one row here.
 macro_rules! catalog {
     (
         $( $variant:ident => $wire:literal, $area:ident, $detail:ident, $class:tt, $gate:tt, $carries:literal ; )*
@@ -210,6 +213,40 @@ macro_rules! catalog {
     };
 }
 
+/// The one field each gated kind keeps behind its class: the name an
+/// emitter gives the field, whichever path the record takes.
+///
+/// The catalog names the class a kind's gate holds; this names the field
+/// it holds it on, so the relay's gate for a `tracing` emitter and the
+/// observer's own gate withhold the same field by the same name. One row
+/// per gated kind — the pin holds the two tables to each other.
+macro_rules! gated_fields {
+    ($($kind:ident => $field:literal;)*) => {
+        impl Kind {
+            /// The field this kind's gate holds, when it has one.
+            ///
+            /// The name the emitter must give the field for the relay to
+            /// withhold it; `None` for a kind with no field gate.
+            #[must_use]
+            pub const fn gated_field(self) -> Option<&'static str> {
+                match self {
+                    $( Kind::$kind => Some($field), )*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+gated_fields! {
+    SessionOpen => "env";
+    TurnStart => "query";
+    ModelRequestShape => "system_prompt";
+    ToolCall => "input";
+    ToolResult => "result";
+    PermissionAsk => "values";
+}
+
 macro_rules! class_doc {
     (-) => {
         ""
@@ -246,8 +283,8 @@ macro_rules! is_content {
 }
 
 catalog! {
-    SessionOpen => "session.open", Session, Lifecycle, -, Env,
-        "process and session facts at start — pid, ppid, mode, argv, version, resume origin; the host environment only when `env` is captured";
+        SessionOpen => "session.open", Session, Lifecycle, -, Env,
+        "process and session facts at start — pid, ppid, mode, argv, version, resume origin; the `env` object only when `env` is captured";
     SessionConfig => "session.config", Session, Full, Env, -,
         "the effective configuration with secrets replaced by fingerprints";
     SessionResume => "session.resume", Session, Lifecycle, -, -,
@@ -263,7 +300,7 @@ catalog! {
     RunEnd => "run.end", Run, Lifecycle, -, -,
         "success or error, turns, duration, token totals, context figure and unfinished input";
     TurnStart => "turn.start", Run, Lifecycle, -, Prompts,
-        "the turn number and the query, or only its length when `prompts` is not captured";
+        "the turn number and the `query`, or only its length when `prompts` is not captured";
     TurnEnd => "turn.end", Run, Lifecycle, -, -,
         "turn, success, duration, usage by kind, stop reason, context tokens, window and cost";
     TurnHistory => "turn.history", Run, Full, Prompts, -,
@@ -291,7 +328,7 @@ catalog! {
     ToolSurface => "tool.surface", Run, Full, -, -,
         "the tools added, removed or changed";
     ModelRequestShape => "model.request_shape", Model, Full, -, Prompts,
-        "model, provider family, base-url host, request knobs and the tools advertised; the system prompt only when `prompts` is captured";
+        "model, provider family, base-url host, request knobs and the tools advertised; the `system_prompt` only when `prompts` is captured";
     ModelStream => "model.stream", Model, Lifecycle, -, -,
         "turn, model, usage, time to first delta and the delta count";
     ModelFailure => "model.failure", Model, Lifecycle, -, -,
@@ -300,9 +337,9 @@ catalog! {
         "turn and attempt of a reset";
     ModelResponse => "model.response", Model, Full, Responses, -,
         "the turn's text and usage";
-    ModelTextDelta => "model.text_delta", Model, Full, -, -,
+    ModelTextDelta => "model.text_delta", Model, Full, Responses, -,
         "text deltas coalesced into at most one record per 250 ms or 4 KiB";
-    ModelThinkingDelta => "model.thinking_delta", Model, Full, -, -,
+    ModelThinkingDelta => "model.thinking_delta", Model, Full, Responses, -,
         "thinking deltas coalesced into at most one record per 250 ms or 4 KiB";
     ModelWire => "model.wire", Model, Lifecycle, -, -,
         "provider request id and rate-limit figures";
@@ -311,9 +348,9 @@ catalog! {
     GuardRepetition => "guard.repetition", Model, Lifecycle, -, -,
         "turn, period bytes, repeats and partial text bytes";
     ToolCall => "tool.call", Tool, Lifecycle, -, ToolIo,
-        "turn, tool, call id and the input, or its bytes and hash when `tool_io` is not captured";
+        "turn, tool, call id and the `input`, or its bytes and hash when `tool_io` is not captured";
     ToolResult => "tool.result", Tool, Lifecycle, -, ToolIo,
-        "call id, tool, is_error, duration, result hash and bytes, and the result when `tool_io` is captured";
+        "call id, tool, is_error, duration, and the result's `engine:<hex>` digest when the engine took one — its own, which no `fnv1a64:` hash matches";
     ToolDenied => "tool.denied", Tool, Lifecycle, -, -,
         "the call id and verdict of a call that never ran";
     PermissionDecision => "permission.decision", Permission, Lifecycle, -, -,
@@ -321,7 +358,7 @@ catalog! {
     PermissionMode => "permission.mode", Permission, Lifecycle, -, -,
         "from, to and who asked for a mode change";
     PermissionAsk => "permission.ask", Permission, Full, -, ToolIo,
-        "tool, category, mode and the prompt's field names; the values only when `tool_io` is captured";
+        "tool, category, mode and the prompt's field names; the prompt's `values` only when `tool_io` is captured";
     PermissionAnswer => "permission.answer", Permission, Full, -, -,
         "resolution, how long the user took and the rule remembered";
     GuardRedaction => "guard.redaction", Guard, Full, -, -,
@@ -362,16 +399,21 @@ catalog! {
         "the open or close of a loopctl span with duration and outcome";
     TelemetryDropped => "telemetry.dropped", Telemetry, Lifecycle, -, -,
         "records dropped since the last report, by reason";
-    TelemetrySink => "telemetry.sink", Telemetry, Lifecycle, -, -,
-        "a sink opened, rotated, truncated or failed, with the error text";
+        TelemetrySink => "telemetry.sink", Telemetry, Lifecycle, -, -,
+        "a sink that failed, reached its byte cap, was taken out of the run, or was skipped at startup: its name, and the error text or the reason";
 }
 
-/// The envelope: one JSON object per line, in `seq` order.
+/// The envelope: one JSON object per line, the producers' records in
+/// `seq` order.
 ///
 /// The fields are declared in wire order, which is the order every line
 /// shows them in. `ts` is written as RFC 3339 with exactly six fractional
 /// digits whatever the nanosecond remainder, so a reader never has to
-/// parse two shapes of the same field.
+/// parse two shapes of the same field. A reader may still meet one of the
+/// recorder's own notices — a sink's failure, a drop report — after a
+/// record with a larger `seq`, since a notice is written after the batch
+/// that produced it; ordering by `seq` restores the arrival order for
+/// them.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Record {
     /// Process-wide, gap-free per recorder; a gap means dropped records.
@@ -407,9 +449,13 @@ pub struct Record {
     /// `ts_us` is not reliably one.
     pub mono_ns: u64,
 
-    /// The loop's session id, absent until the first `run.start` names it.
+    /// The loop's session id; absent until the first `run.start` names it.
     ///
-    /// The recorder fills it in for records stamped before it learned the id.
+    /// Stamped by the producer with the session the handles knew, and
+    /// filled in by the recorder for a record it dispatches after it
+    /// learned the id. A record written before the first `run.start` was
+    /// dispatched keeps `null`, and is adopted into the session's directory
+    /// that way.
     pub session: Option<uuid::Uuid>,
 
     /// The turn the record belongs to, where one applies.
@@ -576,6 +622,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_gated_kind_names_its_field_and_no_other_does() {
+        // The catalog's gate column and the field-name table are two
+        // tables: a kind gated on the one and unnamed on the other would
+        // pass its content through the relay ungated.
+        for kind in Kind::ALL.iter().copied() {
+            assert_eq!(
+                kind.field_gate().is_some(),
+                kind.gated_field().is_some(),
+                "{kind:?}: a gate needs a field name, and a field name needs a gate"
+            );
+        }
+        assert_eq!(
+            Kind::SessionOpen.gated_field(),
+            Some("env"),
+            "session.open's gate holds its env"
+        );
+        assert_eq!(
+            Kind::TurnStart.gated_field(),
+            Some("query"),
+            "turn.start's its query"
+        );
+        assert_eq!(
+            Kind::ModelRequestShape.gated_field(),
+            Some("system_prompt"),
+            "model.request_shape's its system prompt"
+        );
+        assert_eq!(
+            Kind::ToolCall.gated_field(),
+            Some("input"),
+            "tool.call's its input"
+        );
+        assert_eq!(
+            Kind::ToolResult.gated_field(),
+            Some("result"),
+            "tool.result's its result"
+        );
+        assert_eq!(
+            Kind::PermissionAsk.gated_field(),
+            Some("values"),
+            "permission.ask's its values"
+        );
+    }
+
+    #[test]
     fn every_kind_has_a_unique_wire_name_and_round_trips() {
         assert_eq!(Kind::ALL.len(), 59, "the catalog");
         let names: BTreeSet<&str> = Kind::ALL.iter().map(|kind| kind.name()).collect();
@@ -588,7 +678,7 @@ mod tests {
                 "serde writes the wire name"
             );
             let back: Kind = serde_json::from_str(&json).expect("a kind reads back");
-            assert_eq!(back, *kind);
+            assert_eq!(back, *kind, "every kind reads back from its wire name");
         }
     }
 
@@ -756,7 +846,7 @@ mod tests {
             "microseconds since the epoch of the same instant"
         );
         let back: Record = serde_json::from_value(value).expect("the envelope reads back");
-        assert_eq!(back, record);
+        assert_eq!(back, record, "the envelope reads back as it was written");
         let remainder = chrono::DateTime::parse_from_rfc3339("2026-11-28T09:30:12.345678999+00:00")
             .expect("a valid stamp")
             .with_timezone(&chrono::Utc);

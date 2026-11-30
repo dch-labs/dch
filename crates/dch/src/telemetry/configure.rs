@@ -10,6 +10,7 @@
 //! the relay over the recorder's handle.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use dch_config::{CaptureConfig, DchConfig, DetailConfig, SinkConfig};
@@ -17,8 +18,8 @@ use dch_telemetry::config::{
     FileSinkOptions, HttpSinkOptions, LangfuseSinkOptions, OtlpSinkOptions,
 };
 use dch_telemetry::{
-    Capture, Detail, FileSink, Recorder, Redaction, RelayLayer, Sink, SinkOptions, TelemetryHandle,
-    TelemetryOptions,
+    Capture, Detail, FileSink, Recorder, Redaction, RelayLayer, Sink, SinkOptions, SinkReporter,
+    TelemetryHandle, TelemetryOptions,
 };
 
 use super::install::{ExportLayers, TracingInstall};
@@ -46,8 +47,7 @@ pub(crate) struct Instance {
     /// The directory `.dch` resolves to for this run.
     ///
     /// Where the file sink puts its `telemetry` tree when the
-    /// configuration names no directory; handed in because the crate
-    /// cannot read the configuration itself.
+    /// configuration names no directory: the default root's parent.
     pub config_dir: PathBuf,
 }
 
@@ -80,10 +80,10 @@ impl Instance {
 ///
 /// The one place `[telemetry]` becomes [`TelemetryOptions`]: the detail
 /// and the capture classes map one to one, `--telemetry` overrides the
-/// detail and guarantees a file sink, a detail above `off` with no sink
-/// listed means the default file sink, the redaction follows
-/// `redact_secrets`, and every buffer and timer is carried over as the
-/// configuration validated it.
+/// detail and guarantees a file sink when the configuration lists none, a
+/// detail above `off` with no sink listed means the default file sink, the
+/// redaction follows `redact_secrets`, and every buffer and timer is
+/// carried over as the configuration validated it.
 pub(crate) fn options_from(
     config: &DchConfig,
     args: &Args,
@@ -124,9 +124,9 @@ fn effective_detail(config: &DchConfig, args: &Args) -> Detail {
 
 /// The crate's detail, from the configuration's spelling.
 ///
-/// The two crates cannot share the type — the recorder may not depend
-/// on the configuration — so the four levels are mapped by hand here,
-/// once, where a new level on either side fails to compile.
+/// The configuration's spelling and the recorder's are two types, so the
+/// four levels are mapped by hand here, once, where a new level on either
+/// side fails to compile.
 fn detail_of(detail: DetailConfig) -> Detail {
     match detail {
         DetailConfig::Off => Detail::Off,
@@ -138,9 +138,8 @@ fn detail_of(detail: DetailConfig) -> Detail {
 
 /// The crate's capture class, from the configuration's spelling.
 ///
-/// One arm per class, for the same reason as [`detail_of`]: the boundary
-/// forbids the shared type, and an exhaustive match keeps the two lists
-/// the same length.
+/// One arm per class, as [`detail_of`] maps the levels: an exhaustive
+/// match keeps the two lists the same length.
 fn capture_of(class: CaptureConfig) -> Capture {
     match class {
         CaptureConfig::Prompts => Capture::Prompts,
@@ -176,8 +175,8 @@ fn sinks_from(config: &DchConfig, detail: Detail, instance: &Instance) -> Vec<Si
 /// One configured sink, in the crate's vocabulary.
 ///
 /// A file sink carries its four knobs across as they are; the three
-/// export sinks carry nothing yet, since their exporters are not built
-/// and their options have no fields to fill.
+/// export sinks carry nothing: the binary skips them as unsupported, and
+/// their options have no fields to fill.
 fn sink_of(sink: &SinkConfig, instance: &Instance) -> SinkOptions {
     match sink {
         SinkConfig::File {
@@ -205,10 +204,13 @@ fn sink_of(sink: &SinkConfig, instance: &Instance) -> SinkOptions {
 /// them, and the slot is replaced with the log layer as `json_logs` asks
 /// for it and, when the recorder is live, the relay over its handle. A
 /// run at `off` builds no sink at all — no directory, no file — and gets
-/// the disabled handle back. A sink this build cannot open is skipped
-/// with one warning naming it, said once the relay stands so the run's
-/// own file records it, and reported to the operator too, since a sink
-/// that could not open is telemetry silently off for the run.
+/// the disabled handle back; so does a run every sink of which was left
+/// out, since a recorder over no sink would queue every admitted record
+/// for nothing and give the skips' own warning no file to land in. A sink
+/// this build cannot open is skipped with one warning naming it — said
+/// once the layers stand, so a standing relay takes it into the run's own
+/// file — and reported to the operator too, since a sink that could not
+/// open is telemetry silently off for the run.
 pub(crate) fn configure(
     install: &TracingInstall,
     config: &DchConfig,
@@ -222,7 +224,12 @@ pub(crate) fn configure(
     } else {
         build_sinks(&options, &instance.config_dir, &mut said)
     };
-    let (handle, _join) = Recorder::spawn(options, sinks);
+    let reporter: SinkReporter = Arc::new(crate::signals::report);
+    let (handle, _join) = if sinks.is_empty() {
+        (TelemetryHandle::disabled(), None)
+    } else {
+        Recorder::spawn(options, sinks, Some(reporter))
+    };
     install.rebuild_log_layer(config.telemetry.json_logs, &config.telemetry.level);
     if handle.is_on() {
         let relay: ExportLayers = vec![Box::new(RelayLayer::new(handle.clone()))];
@@ -241,9 +248,8 @@ pub(crate) fn configure(
 ///
 /// A file sink that cannot open its file is skipped — a telemetry tree
 /// that cannot be made must not fail the run — and the three export sinks
-/// are skipped until their exporters are built; each leaves its name and
-/// its reason with the caller, to be said once the recorder and its relay
-/// stand.
+/// are skipped as unsupported in this build; each leaves its name and
+/// its reason with the caller, to be said once the layers stand.
 fn build_sinks(
     options: &TelemetryOptions,
     config_dir: &Path,
@@ -276,8 +282,8 @@ fn build_sinks(
     sinks
 }
 
-/// Say one skipped sink: a warning the relay lifts into the run's file,
-/// and a line to the operator.
+/// Say one skipped sink: a warning a standing relay lifts into the run's
+/// file, and a line to the operator.
 ///
 /// On the `dch::telemetry` target with `kind = "telemetry.sink"`, so a
 /// relay that stands takes it as a record of the run that asked for the
@@ -301,7 +307,7 @@ mod tests {
     use super::*;
     use clap::Parser as _;
 
-    use crate::telemetry::test_support::Buffer;
+    use crate::telemetry::test_support::{Buffer, CAPTURE_LOCK, ensure_benign_global};
 
     /// A configuration with the given `[telemetry]` tables appended.
     fn config_with(section: &str) -> DchConfig {
@@ -338,12 +344,19 @@ mod tests {
         let instance = instance_under(dir.path());
         let config = config_with("[telemetry]\ndetail = \"off\"\n");
         let options = options_from(&config, &flags(&["--telemetry"]), &instance);
-        assert_eq!(options.policy.detail, Detail::Full);
+        assert_eq!(options.policy.detail, Detail::Full, "the flag's level");
         let file = only_file(&options);
-        assert_eq!(file, FileSinkOptions::new(instance.staging_name()));
-        assert_eq!(options.queue, 65_536);
-        assert_eq!(options.flush_ms, 200);
-        assert_eq!(options.snapshot_secs, 30);
+        assert_eq!(
+            file,
+            FileSinkOptions::new(instance.staging_name()),
+            "the one file sink over the instance's staging name"
+        );
+        assert_eq!(options.queue, 65_536, "the queue as configured");
+        assert_eq!(options.flush_ms, 200, "the flush interval as configured");
+        assert_eq!(
+            options.snapshot_secs, 30,
+            "the snapshot interval as configured"
+        );
     }
 
     #[test]
@@ -352,7 +365,11 @@ mod tests {
         let instance = instance_under(dir.path());
         let config = config_with("[telemetry]\ndetail = \"full\"\n");
         let options = options_from(&config, &flags(&["--telemetry=lifecycle"]), &instance);
-        assert_eq!(options.policy.detail, Detail::Lifecycle);
+        assert_eq!(
+            options.policy.detail,
+            Detail::Lifecycle,
+            "the flag wins over the configuration"
+        );
     }
 
     #[test]
@@ -366,7 +383,7 @@ mod tests {
         let handle = configure(&install, &config, &flags(&[]), &instance);
         assert!(!handle.is_on(), "the disabled handle");
         assert_eq!(install.swaps(), 0, "no layer is set");
-        assert_eq!(install.layer_count(), 0);
+        assert_eq!(install.layer_count(), 0, "and no layer in the slot");
     }
 
     #[test]
@@ -377,16 +394,20 @@ mod tests {
         let options = options_from(&config, &flags(&[]), &instance);
         let file = only_file(&options);
         assert_eq!(file.dir, None, "the default directory");
-        assert_eq!(file.rotate_mb, 64);
-        assert_eq!(file.keep_sessions, 50);
-        assert_eq!(file.max_session_mb, 256);
+        assert_eq!(file.rotate_mb, 64, "the rotation size's default");
+        assert_eq!(file.keep_sessions, 50, "the retention count's default");
+        assert_eq!(file.max_session_mb, 256, "the cap's default");
 
         let config = config_with(
             "[telemetry]\ndetail = \"lifecycle\"\n[[telemetry.sinks]]\ntype = \"file\"\ndir = \"/tmp/dch-telemetry\"\nrotate_mb = 8\n",
         );
         let options = options_from(&config, &flags(&[]), &instance);
         let file = only_file(&options);
-        assert_eq!(file.dir.as_deref(), Some(Path::new("/tmp/dch-telemetry")));
+        assert_eq!(
+            file.dir.as_deref(),
+            Some(Path::new("/tmp/dch-telemetry")),
+            "the configured directory is carried"
+        );
         assert_eq!(file.rotate_mb, 8, "the configured size is carried");
     }
 
@@ -404,12 +425,13 @@ mod tests {
             config_with("[telemetry]\ndetail = \"full\"\n[security]\nredact_secrets = false\n");
         assert_eq!(
             options_from(&config, &flags(&[]), &instance).redaction,
-            Redaction::Off
+            Redaction::Off,
+            "`[security] redact_secrets = false` turns the recorder's scrubbing off too"
         );
     }
 
     #[test]
-    fn an_export_sink_this_build_lacks_is_skipped_with_one_warning() {
+    fn an_export_sink_this_build_lacks_is_skipped_with_one_warning_and_nothing_runs() {
         let dir = tempfile::tempdir().expect("a config dir");
         let instance = instance_under(dir.path());
         let config = config_with(
@@ -420,6 +442,10 @@ mod tests {
             matches!(options.sinks.as_slice(), [SinkOptions::Http(_)]),
             "the conversion carries it; the build decides"
         );
+        let _capture = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure_benign_global();
 
         let buffer = Buffer::default();
         let capture = tracing_subscriber::fmt()
@@ -438,15 +464,14 @@ mod tests {
             .collect();
         assert_eq!(warnings.len(), 1, "exactly one warning: {text}");
         assert!(warnings[0].contains("sink=\"http\""), "{text}");
-        assert!(handle.is_on(), "the recorder runs for the other records");
-        assert_eq!(install.layer_count(), 1, "the relay alone");
+        assert!(
+            !handle.is_on(),
+            "no recorder over no sink: nothing is stamped and queued for nothing"
+        );
+        assert_eq!(install.layer_count(), 0, "and no relay without a recorder");
         assert!(
             !dir.path().join("telemetry").exists(),
             "no file sink was built for an http-only configuration"
-        );
-        assert!(
-            handle.shutdown(std::time::Duration::from_secs(2)).flushed,
-            "and the recorder the pin started is stopped"
         );
     }
 
@@ -493,10 +518,10 @@ mod tests {
     }
 
     #[test]
-    fn a_file_sink_that_cannot_open_is_reported_and_the_recorder_runs_on() {
+    fn a_file_sink_that_cannot_open_is_reported_and_nothing_runs() {
         // A file sink whose directory cannot be made is skipped with one
-        // warning and one line to the operator; the recorder still runs
-        // for the records the other sinks, if any, would take.
+        // warning and one line to the operator; with no sink left, nothing
+        // runs: the disabled handle, and no relay.
         let dir = tempfile::tempdir().expect("a config dir");
         let instance = instance_under(dir.path());
         let blocked = dir.path().join("blocked");
@@ -505,6 +530,10 @@ mod tests {
             "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"file\"\ndir = \"{}\"\n",
             blocked.join("telemetry").display()
         ));
+        let _capture = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure_benign_global();
         let buffer = Buffer::default();
         let capture = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::WARN)
@@ -520,7 +549,7 @@ mod tests {
             text.contains("kind=\"telemetry.sink\"") && text.contains("sink=\"file\""),
             "one warning names the file sink: {text}"
         );
-        assert!(handle.is_on(), "the recorder runs on");
-        assert!(handle.shutdown(std::time::Duration::from_secs(2)).flushed);
+        assert!(!handle.is_on(), "nothing runs");
+        assert_eq!(install.layer_count(), 0, "no relay without a recorder");
     }
 }

@@ -681,11 +681,13 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "loopctl",
+ "proptest",
  "regex",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "tracing-subscriber",
  "uuid",

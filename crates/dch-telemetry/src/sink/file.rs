@@ -8,7 +8,7 @@
 //! session appends to the file it already has.
 
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -31,7 +31,9 @@ const EVENTS_FILE: &str = "events.jsonl";
 
 /// The directory a session is staged under before its id is known.
 ///
-/// The retention never touches it.
+/// The retention removes nothing under it but a staging directory nothing
+/// has written to for a day — one left by a process that died before its
+/// first rekey — and never the one a live sink is writing.
 const PENDING_DIR: &str = "pending";
 
 /// The file being appended to, and where it lives.
@@ -145,13 +147,13 @@ impl FileSink {
     /// start the staging file.
     ///
     /// The root is `options.dir` when the configuration names one, else
-    /// `<config dir>/telemetry`, which the binary hands in because the
-    /// crate cannot read the configuration itself. Both are made private
-    /// to the operator as they are created. The staging file is opened at
-    /// once, so the first record — even one that arrives before any
-    /// session is known — has a file waiting. The retention does not run
-    /// here: it waits for the first session to be named, so a resumed
-    /// session older than the window is spared as the live one.
+    /// `telemetry` under `config_dir`, the directory the default root is
+    /// placed under. Both are made private to the operator as they are
+    /// created. The staging file is opened at once, so the first record —
+    /// even one that arrives before any session is known — has a file
+    /// waiting. The retention does not run here: it waits for the first
+    /// session to be named, so a resumed session older than the window is
+    /// spared as the live one.
     ///
     /// # Errors
     ///
@@ -258,11 +260,15 @@ impl FileSink {
     /// Move the live file into `session`'s directory, the first time a
     /// session is named.
     ///
-    /// Two cases. A session the disk has never seen gets the staging
-    /// directory renamed into place: the file and its bytes move together,
-    /// and the open handle follows the inode. A resumed session, whose
-    /// `events.jsonl` already exists from an earlier process or run, gets
-    /// the staged bytes appended to that file in order. That append is
+    /// Two cases. A session directory the disk has never seen gets the
+    /// staging directory renamed into place: the file and its bytes move
+    /// together, and the open handle follows the inode. A session directory
+    /// that exists already — with the session's live file from an earlier
+    /// process or run, or with only its rotated parts, the state a crash
+    /// inside a rotation leaves and one a rename could not replace — gets
+    /// the staged bytes appended to that live file, created or continued,
+    /// in order; the staging file is one whole file, since staging never
+    /// rotates. That append is
     /// made safe to repeat: the target's prior length is taken first, and a
     /// failure after bytes have landed truncates the file back to it, so a
     /// retry appends once and not twice. In the resumed case the staging
@@ -286,7 +292,7 @@ impl FileSink {
             return Ok(());
         };
         let staged = self.staged_bytes()?;
-        let (prior, resumed) = if target.exists() {
+        let (prior, resumed) = if target_dir.exists() {
             let (prior, writer) = resume_into(&target, &staged)?;
             (prior, Some(writer))
         } else {
@@ -348,16 +354,16 @@ impl FileSink {
     /// Runs on the first rekey only — the open cannot know which session a
     /// resume will name, and deleting it there would lose the history the
     /// resume came for. A second rekey in the same process finds nothing
-    /// to do. The sink's own directory, when it still stages, is spared
-    /// from the pending reclamation.
+    /// to do. Nothing under `pending/` is the sink's own by then: its
+    /// staging directory has been renamed into the session's or removed,
+    /// so the reclamation needs nothing spared.
     fn run_retention(&mut self) {
         if self.retention_done {
             return;
         }
         self.retention_done = true;
         if let Some(live) = self.session {
-            let own = self.writer.as_ref().map(|current| current.dir.as_path());
-            retain_newest(&self.root, self.keep_sessions, live, own, SystemTime::now());
+            retain_newest(&self.root, self.keep_sessions, live, SystemTime::now());
         }
     }
 
@@ -402,7 +408,8 @@ impl FileSink {
     /// Rename the live file to the next part and start a fresh one.
     ///
     /// Called from `write_one` just before a line would carry the file
-    /// past `rotate_mb`; a size of zero never rotates. The part is
+    /// past `rotate_mb`; a size of zero never rotates, and neither does a
+    /// staging file. The part is
     /// `events.NNNN.jsonl`, one past the highest number already in the
     /// directory, so a resumed session continues its own sequence rather
     /// than starting over; the reader concatenates the parts in that order
@@ -439,10 +446,13 @@ impl FileSink {
     /// — unless that size is zero, which never rotates, or the live file is
     /// still empty, where a first line larger than the size lands rather
     /// than an empty file being rotated away — and a record that exactly
-    /// fills the file is kept whole. The length then feeds three
-    /// totals — the live file's, for the next rotation decision; the
-    /// session cap's; and the sink's lifetime figure for the metrics
-    /// snapshot.
+    /// fills the file is kept whole. Staging never rotates: the staging
+    /// file holds everything written before the session is named, so
+    /// adoption moves or appends one whole file, and the first write after
+    /// adoption rotates if the adopted bytes already pass the size. The
+    /// length then feeds three totals — the live file's, for the next
+    /// rotation decision; the session cap's; and the sink's lifetime figure
+    /// for the metrics snapshot.
     ///
     /// # Errors
     ///
@@ -457,12 +467,14 @@ impl FileSink {
         let Some(current) = self.writer.as_mut() else {
             return Ok(());
         };
-        if self.rotate_at > 0
+        if self.session.is_some()
+            && self.rotate_at > 0
             && current.bytes > 0
             && current.bytes.saturating_add(length) > self.rotate_at
         {
             self.rotate()?;
         }
+
         let Some(current) = self.writer.as_mut() else {
             return Ok(());
         };
@@ -612,30 +624,105 @@ impl From<std::io::Error> for SinkError {
     }
 }
 
-/// Append the staged bytes to a resumed session's file, rolling the
-/// file back to its prior length if the append fails partway.
+/// Append the staged bytes to a resumed session's file, on a fresh line,
+/// rolling the file back to its prior length if the append fails partway.
+///
+/// The target's last byte is read first: a hard crash mid-flush can leave
+/// a partial trailing line, and a newline is put down before the staged
+/// bytes unless the file already ends on one, so every staged line still
+/// parses — the partial line above it stays, unparsable, for a reader to
+/// skip. The prior length is the file's before that newline, so a rollback
+/// removes both. A file the directory does not hold yet starts at zero; a
+/// stat that fails for any other reason is the error, since a wrong prior
+/// length would turn a later rollback into a truncation of the session.
 ///
 /// # Errors
 ///
-/// [`SinkError::Io`] when the file cannot be opened, written or
-/// synced; after a failed write the file is its prior length again.
+/// [`SinkError::Io`] when the file cannot be opened, written or synced;
+/// after a failed write or sync the file is set back to its prior length
+/// when the truncation succeeds. A truncation that itself fails is logged
+/// and leaves the partial bytes, which the next adoption's line check
+/// keeps from gluing to a staged record.
 fn resume_into(target: &Path, staged: &[u8]) -> Result<(u64, BufWriter<File>), SinkError> {
-    let prior = fs::metadata(target).map_or(0, |meta| meta.len());
+    resume_into_with(target, staged, append_and_sync)
+}
+
+/// [`resume_into`] over an `append` the caller names.
+///
+/// The production `append` writes and syncs; a test's fails partway, so the
+/// rollback after a partial write is reached by a pin.
+///
+/// # Errors
+///
+/// [`SinkError::Io`] as for [`resume_into`]: the target's stat, the open,
+/// the leading newline or the `append`; after a failed `append` the file
+/// is set back to its prior length when the truncation succeeds.
+fn resume_into_with(
+    target: &Path,
+    staged: &[u8],
+    append: impl FnOnce(&mut File, &[u8]) -> std::io::Result<()>,
+) -> Result<(u64, BufWriter<File>), SinkError> {
+    let prior = match fs::metadata(target) {
+        Ok(meta) => meta.len(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(error) => return Err(error.into()),
+    };
     let mut resumed = open_append_private(target)?;
-    if let Err(error) = resumed.write_all(staged) {
-        drop(resumed.set_len(prior));
+    if prior > 0 && !ends_on_newline(target)? {
+        resumed.write_all(b"\n")?;
+    }
+    if let Err(error) = append(&mut resumed, staged) {
+        if let Err(truncate) = resumed.set_len(prior) {
+            tracing::warn!(
+                target: "dch::telemetry",
+                %truncate,
+                path = %target.display(),
+                "a failed append could not be rolled back; the file keeps its partial bytes"
+            );
+        }
         return Err(error.into());
     }
-    resumed.sync_all()?;
     Ok((prior, BufWriter::new(resumed)))
+}
+
+/// Write `staged` and make it durable, as one step that either holds or
+/// is rolled back.
+///
+/// # Errors
+///
+/// The write's or the sync's own I/O error, with nothing rolled back
+/// here — `resume_into` does that.
+fn append_and_sync(file: &mut File, staged: &[u8]) -> std::io::Result<()> {
+    file.write_all(staged)?;
+    file.sync_all()
+}
+
+/// Whether the file's last byte is a newline, read from its end.
+///
+/// A handle of its own, opened read-only: the appender is write-only, and
+/// a reader seeking from the end leaves the append's cursor no concern.
+///
+/// # Errors
+///
+/// The OS error behind a file that cannot be opened, sought or read.
+fn ends_on_newline(path: &Path) -> std::io::Result<bool> {
+    let mut reader = File::open(path)?;
+    let mut last = [0_u8; 1];
+    reader.seek(SeekFrom::End(-1))?;
+    reader.read_exact(&mut last)?;
+    Ok(last.first().is_some_and(|byte| *byte == b'\n'))
 }
 
 /// Whether `name` can be one directory under `pending/`.
 ///
-/// A non-empty single path component: no separator, and neither of the two
-/// names that would not stay under the root.
+/// A non-empty single path component: neither path separator, and neither
+/// of the two names that would not stay under the root.
+///
+/// Both separators are refused on every platform, so a name is one
+/// directory wherever the sink runs; the name is the binary's own,
+/// spelled from the pid and the start time.
 fn is_directory_name(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains('/')
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\'])
 }
 
 /// The next rotation part's name in `dir`: one past the highest
@@ -689,13 +776,16 @@ const RECENT_SESSION: Duration = Duration::from_hours(24);
 /// spared whatever its age, so resuming a session older than the window
 /// keeps its history. Under `pending/`, a staging directory nothing has
 /// written to for as long again is removed — a process that died before
-/// its first rekey leaves one behind — save for `own`, the calling sink's.
-/// Only directories named like a session id are session candidates, so
-/// stray files and anything else in the root are never touched. An entry
-/// the sink cannot stat or remove is skipped and noted in the debug log
-/// rather than failing the sink: a telemetry directory it cannot tidy is
-/// still one it can write to.
-fn retain_newest(root: &Path, keep: usize, live: Uuid, own: Option<&Path>, now: SystemTime) {
+/// its first rekey leaves one behind.
+///
+/// A directory counts as a session, or as a staging directory, only by its
+/// signature: it holds an events file. The root is the operator's to point
+/// at any directory, and another tool may fill it with directories named
+/// like ids; one without an events file is never a candidate and is never
+/// touched, however old. An entry the sink cannot stat or remove is
+/// skipped and noted in the debug log rather than failing the sink: a
+/// telemetry directory it cannot tidy is still one it can write to.
+fn retain_newest(root: &Path, keep: usize, live: Uuid, now: SystemTime) {
     let mut sessions: Vec<(SystemTime, PathBuf)> = Vec::new();
     let Ok(entries) = fs::read_dir(root) else {
         return;
@@ -715,8 +805,9 @@ fn retain_newest(root: &Path, keep: usize, live: Uuid, own: Option<&Path>, now: 
             continue;
         }
         match last_write(&path) {
-            Ok(written) if is_recent(written, now) => {}
-            Ok(written) => sessions.push((written, path)),
+            Ok(Some(written)) if is_recent(written, now) => {}
+            Ok(Some(written)) => sessions.push((written, path)),
+            Ok(None) => {}
             Err(error) => {
                 tracing::debug!(target: "dch::telemetry", %error, path = %path.display(), "retention skipped a session directory it cannot read");
             }
@@ -728,17 +819,20 @@ fn retain_newest(root: &Path, keep: usize, live: Uuid, own: Option<&Path>, now: 
             tracing::debug!(target: "dch::telemetry", %error, path = %path.display(), "retention could not remove a session directory");
         }
     }
-    reclaim_stale_pending(&root.join(PENDING_DIR), own, now);
+    reclaim_stale_pending(&root.join(PENDING_DIR), now);
 }
 
 /// The last write into `dir`: the newest of its events files' times, or
-/// the directory's own when it holds none.
+/// `None` when it holds none and is no session of this sink's.
+///
+/// The directory's own time is deliberately not consulted: it moves on any
+/// structural change, and a directory another tool fills would have one.
 ///
 /// # Errors
 ///
 /// The OS error behind a directory that cannot be listed or a time that
 /// cannot be read.
-fn last_write(dir: &Path) -> std::io::Result<SystemTime> {
+fn last_write(dir: &Path) -> std::io::Result<Option<SystemTime>> {
     let mut newest: Option<SystemTime> = None;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -746,16 +840,25 @@ fn last_write(dir: &Path) -> std::io::Result<SystemTime> {
         let Some(name) = name.to_str() else {
             continue;
         };
-        let path = entry.path();
-        if name.starts_with("events") && path.extension().is_some_and(|ext| ext == "jsonl") {
+        if is_events_file(name) {
             let written = entry.metadata()?.modified()?;
             newest = Some(newest.map_or(written, |seen| seen.max(written)));
         }
     }
-    match newest {
-        Some(written) => Ok(written),
-        None => fs::metadata(dir)?.modified(),
-    }
+    Ok(newest)
+}
+
+/// Whether `name` is an events file: the live `events.jsonl`, or a rotated
+/// `events.NNNN.jsonl` part.
+///
+/// The one signature a directory is a session's, or a staging directory's,
+/// by; anything else in it is no business of the sink's.
+fn is_events_file(name: &str) -> bool {
+    name == EVENTS_FILE
+        || name
+            .strip_prefix("events.")
+            .and_then(|rest| rest.strip_suffix(".jsonl"))
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Whether `written` falls inside the recent window ending at `now`.
@@ -770,23 +873,28 @@ fn is_recent(written: SystemTime, now: SystemTime) -> bool {
 }
 
 /// Remove every staging directory under `pending` that nothing has
-/// written to for the recent window, save for `own`.
-fn reclaim_stale_pending(pending: &Path, own: Option<&Path>, now: SystemTime) {
+/// written to for the recent window.
+///
+/// A process that died before its first rekey leaves one behind; one still
+/// being written is another process's live staging, and stays.
+fn reclaim_stale_pending(pending: &Path, now: SystemTime) {
     let Ok(entries) = fs::read_dir(pending) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_dir() || Some(path.as_path()) == own {
+        if !path.is_dir() {
             continue;
         }
+
         match last_write(&path) {
-            Ok(written) if is_recent(written, now) => {}
-            Ok(_) => {
+            Ok(Some(written)) if is_recent(written, now) => {}
+            Ok(Some(_)) => {
                 if let Err(error) = fs::remove_dir_all(&path) {
                     tracing::debug!(target: "dch::telemetry", %error, path = %path.display(), "retention could not remove a stale staging directory");
                 }
             }
+            Ok(None) => {}
             Err(error) => {
                 tracing::debug!(target: "dch::telemetry", %error, path = %path.display(), "retention skipped a staging directory it cannot read");
             }
@@ -883,7 +991,8 @@ mod tests {
         assert!(root.join(PENDING_DIR).is_dir(), "pending/ itself stays");
         assert_eq!(
             sink.session_dir(SESSION_X),
-            root.join(SESSION_X.to_string())
+            root.join(SESSION_X.to_string()),
+            "the session's directory is named by its id"
         );
     }
 
@@ -926,8 +1035,16 @@ mod tests {
         sink.write_batch(&[record(2, Kind::TurnEnd)])
             .expect("written to Y");
         sink.finish().expect("finished");
-        assert_eq!(seqs(&sink.session_dir(SESSION_X).join(EVENTS_FILE)), [1]);
-        assert_eq!(seqs(&sink.session_dir(SESSION_Y).join(EVENTS_FILE)), [2]);
+        assert_eq!(
+            seqs(&sink.session_dir(SESSION_X).join(EVENTS_FILE)),
+            [1],
+            "X's file holds X's record"
+        );
+        assert_eq!(
+            seqs(&sink.session_dir(SESSION_Y).join(EVENTS_FILE)),
+            [2],
+            "and Y's holds Y's"
+        );
         assert!(
             !staging(&root).exists(),
             "no staging directory is left behind"
@@ -959,7 +1076,8 @@ mod tests {
         );
         assert_eq!(
             sink.bytes_written(),
-            std::fs::metadata(&first).unwrap().len() + std::fs::metadata(&live).unwrap().len()
+            std::fs::metadata(&first).unwrap().len() + std::fs::metadata(&live).unwrap().len(),
+            "the lifetime figure is the sum of the files' sizes"
         );
     }
 
@@ -1047,7 +1165,10 @@ mod tests {
             (1..=300).chain([302]).collect::<Vec<u64>>(),
             "the field-gated tool.result is refused, turn.end is written"
         );
-        assert_eq!(before, 300);
+        assert_eq!(
+            before, 300,
+            "three hundred records were written before the cap"
+        );
         assert_eq!(sink.refused(), 1, "the refusal is counted");
     }
 
@@ -1114,7 +1235,7 @@ mod tests {
             ),
             "X is over its cap"
         );
-        assert_eq!(sink.refused(), 1);
+        assert_eq!(sink.refused(), 1, "the refusal is counted once");
         sink.rekey(Some(SESSION_Y)).expect("rekeyed to Y");
         assert!(
             sink.write_batch(&[bulky(1, Kind::ToolResult)]).is_ok(),
@@ -1177,7 +1298,7 @@ mod tests {
             "the append cannot open the file"
         );
         assert_eq!(seqs(&existing), [7], "nothing landed on the failure");
-        assert_eq!(sink.session(), None);
+        assert_eq!(sink.session(), None, "the sink is left with no session");
         std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o600))
             .expect("writable again");
         sink.rekey(Some(SESSION_X)).expect("the retry succeeds");
@@ -1186,10 +1307,85 @@ mod tests {
             [7, 8, 9],
             "each staged record once, not twice"
         );
-        assert_eq!(sink.session(), Some(SESSION_X));
+        assert_eq!(sink.session(), Some(SESSION_X), "the retry adopts");
     }
 
     #[cfg(unix)]
+    #[test]
+    fn a_uuid_directory_without_an_events_file_is_never_a_retention_candidate() {
+        // The root is whatever directory the operator named, and another
+        // tool may fill it with directories named like ids. Only a directory
+        // holding an events file is a session's. The unrelated directory
+        // and the staging one are aged by their own time as well, so a
+        // retention that fell back to it would take both; the oldest real
+        // session goes, and the newest stays.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let now = SystemTime::now();
+        let older = aged_session(&root, Uuid::from_u128(0x4001), 200, 72, now);
+        let newer = aged_session(&root, Uuid::from_u128(0x4002), 100, 48, now);
+        let unrelated = root.join(Uuid::from_u128(0x4003).to_string());
+        create_private_dir_all(&unrelated).expect("an unrelated directory");
+        std::fs::write(unrelated.join("precious.txt"), b"not telemetry").expect("its file");
+        File::open(unrelated.join("precious.txt"))
+            .expect("the file opens")
+            .set_modified(now - Duration::from_hours(96))
+            .expect("older than either session");
+        File::open(&unrelated)
+            .expect("the directory opens")
+            .set_modified(now - Duration::from_hours(96))
+            .expect("as old");
+        let staging = root.join(PENDING_DIR).join("some-other-instance");
+        create_private_dir_all(&staging).expect("a staging directory");
+        File::open(&staging)
+            .expect("the directory opens")
+            .set_modified(now - Duration::from_hours(96))
+            .expect("as old");
+        retain_newest(&root, 1, Uuid::from_u128(0x9999), now);
+        assert!(!older.exists(), "the older real session goes");
+        assert!(newer.exists(), "the newest stays");
+        assert!(
+            unrelated.exists(),
+            "and a directory without an events file is never a candidate"
+        );
+        assert!(staging.exists(), "nor is a staging directory without one");
+    }
+
+    #[test]
+    fn a_partial_append_is_rolled_back_and_the_retry_appends_once() {
+        // The write lands half the staged bytes and fails — a disk that
+        // fills mid-write. The file is set back to its prior length, so the
+        // retry appends every staged record once and not twice: the
+        // rollback branch the open-failure pin never reaches.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let session_dir = root.join(SESSION_X.to_string());
+        create_private_dir_all(&session_dir).expect("the session directory");
+        let target = session_dir.join(EVENTS_FILE);
+        let earlier = serde_json::to_string(&record(7, Kind::SessionOpen)).expect("serializes");
+        std::fs::write(&target, format!("{earlier}\n")).expect("the earlier line");
+        let mut sink = FileSink::new(&options(&root), dir.path()).expect("the sink opens");
+        sink.write_batch(&[record(8, Kind::RunStart), record(9, Kind::TurnEnd)])
+            .expect("staged");
+        let staged = sink.staged_bytes().expect("the staged bytes read");
+        let half = |file: &mut File, bytes: &[u8]| -> std::io::Result<()> {
+            let cut = bytes.len() / 2;
+            file.write_all(&bytes[..cut])?;
+            Err(std::io::Error::other("the disk filled mid-write"))
+        };
+        assert!(
+            resume_into_with(&target, &staged, half).is_err(),
+            "the append fails partway"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("the file reads"),
+            format!("{earlier}\n"),
+            "rolled back to the prior length: nothing of the staged bytes stays"
+        );
+        sink.rekey(Some(SESSION_X)).expect("the retry succeeds");
+        assert_eq!(seqs(&target), [7, 8, 9], "each staged record once");
+    }
+
     #[test]
     fn a_read_only_staging_directory_still_adopts_once() {
         let dir = tempfile::tempdir().expect("a tempdir");
@@ -1217,7 +1413,11 @@ mod tests {
         sink.rekey(Some(SESSION_X))
             .expect("the append succeeds; the cleanup is best effort");
         assert_eq!(seqs(&existing), [7, 8, 9], "each staged record once");
-        assert_eq!(sink.session(), Some(SESSION_X));
+        assert_eq!(
+            sink.session(),
+            Some(SESSION_X),
+            "the session is the resumed one"
+        );
         assert!(
             staged_dir.exists(),
             "the cleanup was best effort and left the directory"
@@ -1229,7 +1429,7 @@ mod tests {
     #[test]
     fn an_instance_name_that_leaves_the_root_is_refused() {
         let dir = tempfile::tempdir().expect("a tempdir");
-        for name in ["../../escaped", "a/b", ".", "..", ""] {
+        for name in ["../../escaped", "a/b", "a\\b", ".", "..", ""] {
             let opts = FileSinkOptions {
                 dir: Some(dir.path().join("telemetry")),
                 ..FileSinkOptions::new(name.to_string())
@@ -1266,7 +1466,11 @@ mod tests {
             !session_dir.join("events.0001.jsonl").exists(),
             "no part with a zero size"
         );
-        assert_eq!(seqs(&session_dir.join(EVENTS_FILE)).len(), 300);
+        assert_eq!(
+            seqs(&session_dir.join(EVENTS_FILE)).len(),
+            300,
+            "every line is in the session's file"
+        );
     }
 
     /// A session directory with its events file stamped `write_age` old
@@ -1311,7 +1515,7 @@ mod tests {
         let written_early = Uuid::from_u128(0x3002);
         aged_session(&root, written_late, 100, 30, now);
         aged_session(&root, written_early, 10, 40, now);
-        retain_newest(&root, 1, SESSION_X, None, now);
+        retain_newest(&root, 1, SESSION_X, now);
         assert!(
             root.join(written_late.to_string()).exists(),
             "the session written last is the one kept"
@@ -1334,7 +1538,7 @@ mod tests {
         let idle = Uuid::from_u128(0x3102);
         aged_session(&root, active, 0, 1, now);
         aged_session(&root, idle, 0, 48, now);
-        retain_newest(&root, 0, SESSION_X, None, now);
+        retain_newest(&root, 0, SESSION_X, now);
         assert!(
             root.join(active.to_string()).exists(),
             "a session written to within the window is spared"
@@ -1346,16 +1550,18 @@ mod tests {
     }
 
     #[test]
-    fn retention_reclaims_stale_staging_directories_but_not_recent_or_own_ones() {
+    fn retention_reclaims_stale_staging_directories_but_not_recent_ones() {
         // A process that died before its first rekey leaves a staging
         // directory behind; one nothing has written to for as long as
-        // the recent window is removed, a fresh one is left for the
-        // process still writing it, and the calling sink's own is spared.
+        // the recent window is removed, and a fresh one is left for the
+        // process still writing it. The calling sink's own is never among
+        // them: by the time the retention runs, its staging directory has
+        // become the session's.
         let dir = tempfile::tempdir().expect("a tempdir");
         let root = dir.path().join("telemetry");
         let now = SystemTime::now();
         let mut stale = None;
-        for (name, age) in [("stale-inst", 48_u64), ("fresh-inst", 1), ("own-inst", 48)] {
+        for (name, age) in [("stale-inst", 48_u64), ("fresh-inst", 1)] {
             let path = root.join(PENDING_DIR).join(name);
             create_private_dir_all(&path).expect("a staging directory");
             std::fs::write(path.join(EVENTS_FILE), b"{}\n").expect("a staged file");
@@ -1367,14 +1573,12 @@ mod tests {
                 stale = Some(path);
             }
         }
-        let own = root.join(PENDING_DIR).join("own-inst");
-        retain_newest(&root, 50, SESSION_X, Some(&own), now);
+        retain_newest(&root, 50, SESSION_X, now);
         assert!(!stale.expect("set").exists(), "the stale one is reclaimed");
         assert!(
             root.join(PENDING_DIR).join("fresh-inst").exists(),
             "a recently written one is left alone"
         );
-        assert!(own.exists(), "the calling sink's own is spared");
     }
 
     #[cfg(unix)]
@@ -1411,19 +1615,19 @@ mod tests {
         std::fs::set_permissions(&pending, std::fs::Permissions::from_mode(0o700))
             .expect("pending writable again");
         sink.rekey(Some(SESSION_Y)).expect("the retry switches");
-        assert_eq!(sink.session(), Some(SESSION_Y));
+        assert_eq!(
+            sink.session(),
+            Some(SESSION_Y),
+            "the retry switches to the new session"
+        );
         assert_eq!(
             seqs(&root.join(SESSION_X.to_string()).join(EVENTS_FILE)),
             [1, 2],
             "the old session's file is untouched by the switch"
         );
         assert!(
-            !root
-                .join(SESSION_X.to_string())
-                .join("events.jsonl")
-                .exists()
-                || root.join(SESSION_Y.to_string()).exists(),
-            "the new session has a directory of its own"
+            root.join(SESSION_Y.to_string()).join(EVENTS_FILE).is_file(),
+            "the new session has a live file of its own"
         );
     }
 
@@ -1454,5 +1658,173 @@ mod tests {
             !session_dir.join("events.0001.jsonl").exists(),
             "no part is numbered below the earlier ones"
         );
+    }
+
+    #[test]
+    fn staging_never_rotates_and_the_first_write_after_adoption_does() {
+        // More than the rotation size is staged before the session is
+        // named: the staging file takes all of it as one file — no part is
+        // left behind for an adoption to lose — and the first write after
+        // adoption, finding the adopted bytes past the size, rotates.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let tiny = FileSinkOptions {
+            rotate_mb: 1,
+            ..options(&root)
+        };
+        let mut sink = FileSink::new(&tiny, dir.path()).expect("the sink opens");
+        let batch: Vec<Record> = (1..=300_u64).map(|seq| bulky(seq, Kind::TurnEnd)).collect();
+        sink.write_batch(&batch).expect("staged");
+        sink.flush().expect("flushed");
+        let staged = staging(&root);
+        let names: Vec<std::ffi::OsString> = std::fs::read_dir(&staged)
+            .expect("listed")
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert_eq!(
+            names,
+            [std::ffi::OsString::from(EVENTS_FILE)],
+            "one staging file, however large"
+        );
+        assert!(
+            std::fs::metadata(staged.join(EVENTS_FILE))
+                .expect("stat")
+                .len()
+                > MIB,
+            "and it is past the rotation size"
+        );
+        sink.rekey(Some(SESSION_X)).expect("adopted");
+        let live = sink.session_dir(SESSION_X).join(EVENTS_FILE);
+        assert_eq!(
+            seqs(&live).len(),
+            300,
+            "the whole staging file is the session's"
+        );
+        assert!(
+            !sink
+                .session_dir(SESSION_X)
+                .join("events.0001.jsonl")
+                .exists(),
+            "nothing rotated in staging"
+        );
+        sink.write_batch(&[record(301, Kind::TurnEnd)])
+            .expect("written");
+        sink.flush().expect("flushed");
+        assert!(
+            sink.session_dir(SESSION_X)
+                .join("events.0001.jsonl")
+                .exists(),
+            "the first write after adoption rotates"
+        );
+        assert_eq!(
+            seqs(&live),
+            [301],
+            "the write after adoption rotated, and only the new record is live"
+        );
+    }
+
+    #[test]
+    fn a_resumed_adoption_appends_the_whole_staged_file_however_large() {
+        // The resumed case with more than the rotation size staged: every
+        // staged record lands after the file's own, in order, and the next
+        // write rotates — nothing is discarded with the staging directory.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let session_dir = root.join(SESSION_X.to_string());
+        create_private_dir_all(&session_dir).expect("the session directory");
+        let existing = session_dir.join(EVENTS_FILE);
+        std::fs::write(
+            &existing,
+            format!(
+                "{}\n",
+                serde_json::to_string(&record(7, Kind::SessionOpen)).expect("serializes")
+            ),
+        )
+        .expect("the earlier live file");
+        let tiny = FileSinkOptions {
+            rotate_mb: 1,
+            ..options(&root)
+        };
+        let mut sink = FileSink::new(&tiny, dir.path()).expect("the sink opens");
+        let batch: Vec<Record> = (1..=300_u64).map(|seq| bulky(seq, Kind::TurnEnd)).collect();
+        sink.write_batch(&batch).expect("staged");
+        sink.rekey(Some(SESSION_X)).expect("resumed");
+        let all = seqs(&existing);
+        assert_eq!(all.len(), 301, "the earlier line and every staged record");
+        assert_eq!(all.first(), Some(&7), "the file's own line first");
+        assert_eq!(all.last(), Some(&300), "and the staged ones in order");
+        sink.write_batch(&[record(301, Kind::TurnEnd)])
+            .expect("written");
+        sink.flush().expect("flushed");
+        assert!(
+            session_dir.join("events.0001.jsonl").exists(),
+            "the next write rotates"
+        );
+        assert!(!staging(&root).exists(), "the staging directory is gone");
+    }
+
+    #[test]
+    fn a_session_directory_without_a_live_file_is_adopted_by_appending() {
+        // The state a crash inside a rotation leaves — a session directory
+        // with its parts but no live file — cannot be renamed over; the
+        // staged records are appended to a live file created beside the
+        // parts instead, and the parts stay.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let session_dir = root.join(SESSION_X.to_string());
+        create_private_dir_all(&session_dir).expect("the session directory");
+        std::fs::write(session_dir.join("events.0002.jsonl"), b"{}\n").expect("an earlier part");
+        let mut sink = FileSink::new(&options(&root), dir.path()).expect("the sink opens");
+        sink.write_batch(&[record(8, Kind::RunStart), record(9, Kind::TurnEnd)])
+            .expect("staged");
+        sink.rekey(Some(SESSION_X)).expect("adopted by appending");
+        sink.finish().expect("finished");
+        assert_eq!(
+            sink.session(),
+            Some(SESSION_X),
+            "the session is the resumed one"
+        );
+        assert_eq!(
+            seqs(&session_dir.join(EVENTS_FILE)),
+            [8, 9],
+            "a live file beside the parts holds the staged records"
+        );
+        assert!(
+            session_dir.join("events.0002.jsonl").exists(),
+            "the part stays"
+        );
+        assert!(!staging(&root).exists(), "the staging directory is removed");
+    }
+
+    #[test]
+    fn a_partial_trailing_line_does_not_glue_to_the_staged_records() {
+        // A hard crash mid-flush leaves half a line at the end of the
+        // session's file; the staged records start on a fresh line after
+        // it, so each still parses, and the half line stays for a reader
+        // to skip.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let session_dir = root.join(SESSION_X.to_string());
+        create_private_dir_all(&session_dir).expect("the session directory");
+        let existing = session_dir.join(EVENTS_FILE);
+        std::fs::write(&existing, b"{}\n{\"seq\":8,\"kind\":\"tur").expect("a half line");
+        let mut sink = FileSink::new(&options(&root), dir.path()).expect("the sink opens");
+        sink.write_batch(&[record(9, Kind::TurnEnd)])
+            .expect("staged");
+        sink.rekey(Some(SESSION_X)).expect("resumed");
+        sink.finish().expect("finished");
+        let all = lines(&existing);
+        assert_eq!(
+            all.len(),
+            3,
+            "the whole line, the half one, the staged one: {all:?}"
+        );
+        assert!(
+            serde_json::from_str::<Record>(&all[1]).is_err(),
+            "the half line stays, unparsable"
+        );
+        let staged = serde_json::from_str::<Record>(&all[2]).expect("the staged record parses");
+        assert_eq!(staged.seq, 9, "the staged record parses back whole");
     }
 }

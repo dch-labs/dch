@@ -56,8 +56,8 @@ type FilteredLog = tracing_subscriber::filter::Filtered<LogSlot, Directive, Regi
 /// the subscriber it is added to, and the telemetry slot is added second.
 type RegistryWithLog = Layered<FilteredLog, Registry>;
 
-/// The layers the telemetry slot holds at once: the relay, and later the
-/// exporters behind it.
+/// The layers the telemetry slot holds: the relay over the recorder's
+/// handle.
 ///
 /// Typed on the registry as it stands behind the log slot, since a layer
 /// is written for the subscriber it is added to, and these are added
@@ -68,8 +68,8 @@ pub(crate) type ExportLayers =
 /// The telemetry slot: the relay and the exporters, or nothing.
 ///
 /// Empty until `configure` starts the recorder, since the relay needs the
-/// handle the recorder gives; the exporters of later phases join the
-/// relay here, behind it in order.
+/// handle the recorder gives, and left empty by a `configure` that has no
+/// recorder to relay for.
 type TelemetrySlot = reload::Layer<Option<ExportLayers>, RegistryWithLog>;
 
 /// Where a run's traces are written.
@@ -109,6 +109,15 @@ const LOG_FILE_NAME: &str = "dch.log";
 /// by level, little enough not to flood a redirected stderr.
 const LOG_FALLBACK: &str = "info";
 
+/// The levels the configuration's `level` may name, as the filter spells
+/// them.
+///
+/// The same five the loader validates; kept here too because the settings
+/// screen and a hand-edited file reach the rebuild without the loader,
+/// and a word the filter would otherwise take for a target name must not
+/// open a log.
+const LOG_LEVELS: [&str; 5] = ["trace", "debug", "info", "warn", "error"];
+
 /// The configuration's level that asks for no log.
 ///
 /// The default, and the quiet contract's own spelling: with `RUST_LOG`
@@ -139,11 +148,11 @@ pub(crate) struct TracingInstall {
     /// the registry, which reads it for every event.
     directive: Arc<RwLock<EnvFilter>>,
 
-    /// The telemetry slot's handle: the relay, and later the exporters.
+    /// The telemetry slot's handle: the relay over the recorder's handle.
     ///
     /// Empty until the recorder starts; `configure` fills it with the
-    /// relay over the recorder's handle, and the exporters of the later
-    /// phases join behind it in order.
+    /// relay over the recorder's handle, or leaves it empty when no
+    /// recorder runs.
     layers: reload::Handle<Option<ExportLayers>, RegistryWithLog>,
 
     /// Whether this invocation hosts the TUI.
@@ -225,8 +234,11 @@ impl TracingInstall {
     /// rebuild only changes the shape, to JSON when `json_logs` says so;
     /// when the variable named nothing, the configuration's `level` may
     /// ask instead — any level but `off` installs a log at that level, the
-    /// default keeping the quiet contract — and `off` installs nothing and
-    /// swaps nothing. A rebuilt layer whose file cannot be opened replaces
+    /// default keeping the quiet contract — `off` installs nothing and
+    /// swaps nothing, and so does a level that is not one, with a line to
+    /// the operator: the loader refuses such a spelling, so one that
+    /// reaches here came round it, and a typo must not open a log.
+    /// A rebuilt layer whose file cannot be opened replaces
     /// the old one with nothing, so the notice it reports — logging is off
     /// for this run — is as true at configure as at install. Built by the
     /// rules [`install`] built the first one with: the same sink and
@@ -234,9 +246,14 @@ impl TracingInstall {
     pub(crate) fn rebuild_log_layer(&self, json: bool, level: &str) {
         let filter = if log_requested(self.rust_log.as_deref()) {
             log_filter(self.rust_log.as_deref())
-        } else if level != LOG_OFF {
-            EnvFilter::try_new(level).unwrap_or_else(|_| EnvFilter::new(LOG_FALLBACK))
+        } else if LOG_LEVELS.contains(&level) {
+            EnvFilter::new(level)
         } else {
+            if level != LOG_OFF {
+                crate::signals::report(&format!(
+                    "dch: telemetry.level = {level:?} is not a log level; logging is off for this run"
+                ));
+            }
             return;
         };
         let (sink, ansi) = log_sink_for(
@@ -248,9 +265,11 @@ impl TracingInstall {
     }
 
     /// [`Self::rebuild_log_layer`] over a sink and a filter the caller
-    /// resolved: the body apart from the two decisions the process makes
-    /// from the environment, so the tests can drive the branches a cargo
-    /// test cannot reach — a terminal, an unopenable file.
+    /// resolved.
+    ///
+    /// The body apart from the two decisions the process makes from the
+    /// environment, so the tests can drive the branches a cargo test cannot
+    /// reach — a terminal, an unopenable file.
     fn rebuild_log_layer_into(&self, sink: LogSink, ansi: bool, json: bool, filter: EnvFilter) {
         self.set_log_layer(log_layer_into(sink, ansi, json), filter);
     }
@@ -318,6 +337,10 @@ impl TracingInstall {
 
     /// The two slot layers — the log one behind the directive — and the
     /// handle over them.
+    ///
+    /// Built together because the handle's weak references must have their
+    /// layers to refer to: in the process the registry keeps the layers for
+    /// the run, and a test that attaches none keeps its own.
     fn build(tui_mode: bool, rust_log: Option<OsString>) -> (FilteredLog, TelemetrySlot, Self) {
         let config_dir = dch_config::config_dir();
         let asked = log_requested(rust_log.as_deref());
@@ -558,7 +581,7 @@ fn log_open_failure_notice(path: &std::path::Path, err: &std::io::Error) -> Stri
 mod tests {
     use super::*;
 
-    use crate::telemetry::test_support::Buffer;
+    use crate::telemetry::test_support::{Buffer, CAPTURE_LOCK, ensure_benign_global};
 
     #[test]
     fn the_tui_writes_its_log_beside_the_sessions() {
@@ -580,7 +603,8 @@ mod tests {
             );
             assert_eq!(
                 path.file_name().and_then(std::ffi::OsStr::to_str),
-                Some("dch.log")
+                Some("dch.log"),
+                "the TUI's log file is `dch.log`"
             );
         }
     }
@@ -590,7 +614,11 @@ mod tests {
         // No screen stands between the traces and the operator: the
         // single-run mode keeps the ordinary channel.
         let config = std::path::Path::new("/home/operator/.dch");
-        assert_eq!(log_sink(false, true, config), LogSink::Stderr);
+        assert_eq!(
+            log_sink(false, true, config),
+            LogSink::Stderr,
+            "a headless run on a terminal logs to stderr"
+        );
     }
 
     #[test]
@@ -599,7 +627,11 @@ mod tests {
         // descriptor, so the file only hides the log the operator
         // pointed elsewhere.
         let config = std::path::Path::new("/home/operator/.dch");
-        assert_eq!(log_sink(true, false, config), LogSink::Stderr);
+        assert_eq!(
+            log_sink(true, false, config),
+            LogSink::Stderr,
+            "a TUI on a redirected stderr logs to stderr too"
+        );
     }
 
     #[test]
@@ -726,7 +758,11 @@ mod tests {
         // layer in either slot, and nothing a rebuild can wake while the
         // configuration's level stays at `off`.
         let install = TracingInstall::detached(false, None);
-        assert_eq!(install.layer_count(), 0);
+        assert_eq!(
+            install.layer_count(),
+            0,
+            "no layer for a run that asked for none"
+        );
         install.rebuild_log_layer(true, LOG_OFF);
         assert_eq!(install.layer_count(), 0, "json_logs alone wakes nothing");
         assert_eq!(install.swaps(), 0, "and nothing was swapped for nothing");
@@ -751,7 +787,7 @@ mod tests {
         let install = TracingInstall::detached(false, None);
         install.rebuild_log_layer(false, "debug");
         assert_eq!(install.layer_count(), 1, "a log at the configured level");
-        assert_eq!(install.swaps(), 1);
+        assert_eq!(install.swaps(), 1, "one swap, for the configured level");
 
         let install = TracingInstall::detached(false, Some(OsStr::new("warn")));
         install.rebuild_log_layer(false, "debug");
@@ -759,6 +795,26 @@ mod tests {
             install.swaps(),
             1,
             "the variable's filter stands; the shape is rebuilt"
+        );
+    }
+
+    #[test]
+    fn a_level_that_is_not_one_installs_no_log() {
+        // The loader refuses a misspelt level; one that reaches the rebuild
+        // all the same — the settings screen's, a hand-edited file's —
+        // must not be taken for a target name and open a log: nothing is
+        // installed, and the operator is told on stderr.
+        let install = TracingInstall::detached(false, None);
+        install.rebuild_log_layer(false, "infoo");
+        assert_eq!(
+            install.swaps(),
+            0,
+            "nothing installed for a level that is not one"
+        );
+        assert_eq!(
+            install.layer_count(),
+            0,
+            "nothing installed for a level that is not one"
         );
     }
 
@@ -792,6 +848,10 @@ mod tests {
         // The shape `json_logs` asks for: every line one JSON object with
         // the timestamp, the level and the message, and no target field —
         // the text shape's suppression carried over.
+        let _capture = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure_benign_global();
         let buffer = Buffer::default();
         let layer = shaped(buffer.clone(), false, true);
         tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
@@ -810,13 +870,21 @@ mod tests {
             assert!(line["fields"]["message"].is_string(), "{line:?}");
             assert!(line.get("target").is_none(), "no target field: {line:?}");
         }
-        assert_eq!(lines[1]["fields"]["count"], serde_json::json!(2));
+        assert_eq!(
+            lines[1]["fields"]["count"],
+            serde_json::json!(2),
+            "the second event's field"
+        );
     }
 
     #[test]
     fn the_log_layer_in_the_text_shape_prints_plain_lines_without_a_target() {
         // The text shape: no JSON braces, no target prefix, the message
         // as written — what the golden over `RUST_LOG` output holds.
+        let _capture = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure_benign_global();
         let buffer = Buffer::default();
         let layer = shaped(buffer.clone(), false, false);
         tracing::subscriber::with_default(
@@ -856,14 +924,21 @@ mod tests {
             matches!(sink, LogSink::Stderr),
             "a headless run never picks the file"
         );
-        assert!(log_layer_into(sink, ansi, false).is_some());
+        assert!(
+            log_layer_into(sink, ansi, false).is_some(),
+            "every sink but an unopenable file yields a layer"
+        );
     }
 
     #[test]
     fn the_slots_are_replaced_wholesale() {
         let install = TracingInstall::detached(false, None);
         install.set_layers(vec![fmt::Layer::default().with_target(false).boxed()]);
-        assert_eq!(install.layer_count(), 1);
+        assert_eq!(
+            install.layer_count(),
+            1,
+            "the layer `set_layers` just put is in place"
+        );
         install.set_layers(vec![
             fmt::Layer::default().boxed(),
             fmt::Layer::default().boxed(),
@@ -874,7 +949,7 @@ mod tests {
         install.set_log_layer(Some(fmt::Layer::default().boxed()), EnvFilter::new("info"));
         assert_eq!(install.layer_count(), 1, "the log slot counts too");
         install.set_log_layer(None, EnvFilter::new(LOG_OFF));
-        assert_eq!(install.layer_count(), 0);
-        assert_eq!(install.swaps(), 5);
+        assert_eq!(install.layer_count(), 0, "an empty set empties the slot");
+        assert_eq!(install.swaps(), 5, "five swaps in all");
     }
 }

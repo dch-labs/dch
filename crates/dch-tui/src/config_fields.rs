@@ -157,6 +157,7 @@ pub fn value_candidates(key: &str) -> Option<&'static [&'static str]> {
             "self_hosted",
         ],
         "verbosity" => &["quiet", "normal", "verbose"],
+        "log_level" => &dch_config::LOG_LEVEL_NAMES,
         "telemetry_detail" => &["off", "lifecycle", "full", "trace"],
         "strip_position" => &["composer", "top"],
         "strip_style" => &[
@@ -369,7 +370,15 @@ pub fn set(config: &mut DchConfig, key: &str, value: &str) -> Result<(), String>
             }
             config.runner.max_tool_output_chars = cap;
         }
-        "log_level" => config.telemetry.level = value.to_string(),
+        "log_level" => {
+            if !dch_config::is_log_level(value) {
+                return Err(format!(
+                    "log_level must be one of {}, not {value:?}",
+                    dch_config::LOG_LEVEL_NAMES.join(", ")
+                ));
+            }
+            config.telemetry.level = value.to_string();
+        }
         "telemetry_detail" => config.telemetry.detail = parse::<DetailConfig>(key, value)?,
         "json_logs" => config.telemetry.json_logs = parse::<bool>(key, value)?,
         "redact_secrets" => config.security.redact_secrets = parse::<bool>(key, value)?,
@@ -787,6 +796,35 @@ mod tests {
     fn threshold_over_one_hundred_is_refused() {
         let mut config = DchConfig::default();
         assert!(set(&mut config, "compact_threshold", "150").is_err());
+    }
+
+    #[test]
+    fn a_log_level_the_loader_refuses_is_refused_here_too() {
+        // `level` became a loader-refused bound: `/set log_level infoo`
+        // used to persist, announce "saved", and the next start then failed
+        // validation over it. The gate shares the loader's own vocabulary.
+        let mut config = DchConfig::default();
+        let refused = set(&mut config, "log_level", "infoo")
+            .expect_err("the loader refuses this spelling; /set must refuse it here");
+        assert!(
+            refused.contains("log_level")
+                && refused.contains("off, trace, debug, info, warn, error"),
+            "the refusal names the field and the spellings: {refused}"
+        );
+        assert_eq!(
+            get(&config, "log_level").as_deref(),
+            Some("off"),
+            "untouched"
+        );
+        for level in dch_config::LOG_LEVEL_NAMES {
+            set(&mut config, "log_level", level)
+                .expect("every spelling the loader takes, /set takes");
+        }
+        assert_eq!(
+            value_candidates("log_level"),
+            Some(dch_config::LOG_LEVEL_NAMES.as_slice()),
+            "and the screen offers the same vocabulary"
+        );
     }
 
     #[test]

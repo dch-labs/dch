@@ -59,9 +59,10 @@ pub trait Sink: Send {
     /// the current one.
     ///
     /// Called when a `run.start` names a session different from the one
-    /// the recorder last passed, and only then; `None` means the recorder
-    /// has no session to name and the sink keeps its current one. The
-    /// records that follow belong to the new session.
+    /// the recorder last passed, and again — at most once a tick — while a
+    /// sink cannot make the switch, until it does; `None` means the
+    /// recorder has no session to name and the sink keeps its current one.
+    /// The records that follow belong to the new session once it is made.
     ///
     /// # Errors
     ///
@@ -212,5 +213,31 @@ impl SessionCap {
     #[must_use]
     pub fn is_full(&self) -> bool {
         self.written >= self.limit
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reached_cap_refuses_a_delta_record_and_admits_the_stream_beside_it() {
+        // A delta record carries up to 4 KiB of the model's output, so it is
+        // content the cap refuses; the `model.stream` metadata reported
+        // beside it keeps flowing, as the session's shape must.
+        let cap = SessionCap::new(0);
+        assert!(
+            !cap.admits(Kind::ModelTextDelta),
+            "a reached cap refuses a text delta"
+        );
+        assert!(
+            !cap.admits(Kind::ModelThinkingDelta),
+            "and a thinking delta"
+        );
+        assert!(
+            cap.admits(Kind::ModelStream),
+            "but admits the stream's metadata"
+        );
+        assert!(cap.admits(Kind::TurnEnd), "and the turn's end");
     }
 }

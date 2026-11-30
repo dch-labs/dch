@@ -45,7 +45,8 @@ pub use self::config::runner::{
 };
 pub use self::config::security::SecurityConfig;
 pub use self::config::telemetry::{
-    CaptureConfig, DetailConfig, MetricsModeConfig, ProtocolConfig, SinkConfig, TelemetryConfig,
+    CaptureConfig, DetailConfig, LOG_LEVEL_NAMES, MetricsModeConfig, ProtocolConfig, SinkConfig,
+    TelemetryConfig, is_log_level,
 };
 pub use self::config::{DchConfig, DchConfigError, config_dir};
 
