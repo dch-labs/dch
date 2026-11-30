@@ -136,9 +136,9 @@ const LOG_OFF: &str = "off";
 pub(crate) struct TracingInstall {
     /// The log slot's handle: the fmt layer, behind the directive.
     ///
-    /// Swapped at most once per run, by `configure`, when `json_logs` asks
-    /// for the JSON shape or the configuration's `level` asks for a log
-    /// the variable did not.
+    /// Swapped at most once per run, by `configure`: whenever a log is asked
+    /// for — the variable's or the configuration's — in the shape
+    /// `json_logs` names.
     log: reload::Handle<Option<BoxedLayer>, Registry>,
 
     /// The directive the log slot filters by.
@@ -516,14 +516,17 @@ fn log_sink(tui_mode: bool, stderr_is_terminal: bool, config_dir: &std::path::Pa
 
 /// Open the log file for appending, making its directory when needed.
 ///
-/// Both are private to the operator on Unix — the directory at
-/// `0o700`, the file at `0o600` — because the lines the file gathers
-/// can carry a session's own words, and the default creation mask
-/// would leave a world-readable log beside the sessions it describes.
-/// A file that already exists with broader bits is tightened by the
-/// open, so an earlier, looser creation does not outlive the run that
-/// notices it. The rules are the telemetry crate's, shared with the
-/// recorder's own files.
+/// Both are private to the operator on Unix — the directory at `0o700`
+/// where the call makes it, the file at `0o600` — because the lines the
+/// file gathers can carry a session's own words, and the default creation
+/// mask would leave a world-readable log beside the sessions it describes.
+/// A file that already exists with broader bits is tightened by the open,
+/// so an earlier, looser creation does not outlive the run that notices
+/// it. A directory that already exists keeps its mode: the one the log
+/// sits in holds the configuration and the sessions too and is the
+/// operator's to share, and a chmod there could fail where the directory
+/// is not the user's own. The file's rule is the telemetry crate's, shared
+/// with the recorder's own files; the directory's is the binary's own.
 ///
 /// # Errors
 ///
@@ -534,9 +537,25 @@ fn log_sink(tui_mode: bool, stderr_is_terminal: bool, config_dir: &std::path::Pa
 /// file was chosen because stderr is the screen.
 fn open_log_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     if let Some(parent) = path.parent() {
-        dch_telemetry::private_file::create_private_dir_all(parent)?;
+        make_log_directory(parent)?;
     }
     dch_telemetry::private_file::open_append_private(path)
+}
+
+/// Make the log's directory when it is missing, owner-only on Unix, and
+/// leave a directory that exists as it is.
+///
+/// # Errors
+///
+/// The OS error behind a directory that cannot be made.
+fn make_log_directory(path: &std::path::Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(path)
 }
 
 /// Whether `RUST_LOG` asks for a log at all.
@@ -631,6 +650,42 @@ mod tests {
             log_sink(true, false, config),
             LogSink::Stderr,
             "a TUI on a redirected stderr logs to stderr too"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_log_leaves_a_config_directory_it_did_not_make_as_it_found_it() {
+        // The config directory holds the configuration and the sessions
+        // too, and may be a shared one: opening the log in it makes the
+        // directory only when it is missing, and never chmods one that
+        // exists — where the directory is not the user's own, that chmod
+        // would fail and cost the run its log.
+        use std::os::unix::fs::PermissionsExt as _;
+        let home = tempfile::TempDir::new().expect("a temporary config home");
+        let config_dir = home.path().join(".dch");
+        std::fs::create_dir(&config_dir).expect("the config directory exists");
+        std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("shared with the group");
+        let path = config_dir.join("dch.log");
+        drop(open_log_file(&path).expect("the log opens in the directory as it is"));
+        assert_eq!(
+            std::fs::metadata(&config_dir)
+                .expect("the directory")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755,
+            "an existing directory keeps its mode"
+        );
+        assert_eq!(
+            std::fs::metadata(&path)
+                .expect("the log")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "the file is the log's own, and owner-only"
         );
     }
 

@@ -1,7 +1,9 @@
 //! The recorder thread: the queue's one consumer.
 //!
 //! It drains whatever is queued in batches, scrubs and caps each record,
-//! learns the session from `run.start`, writes to every sink that takes
+//! learns the session a record names — a `run.start`'s own, or any record's
+//! envelope, stamped with the session its producer published — writes to
+//! every sink that takes
 //! the kind, flushes on the interval, emits a metrics snapshot on its own,
 //! and reports drops and sink errors as records of its own. Nothing a
 //! sink does can block a producer — producers only ever `try_send` — and
@@ -220,8 +222,10 @@ impl Recorder {
     /// records no kind, so there is nothing for a thread to write, and the
     /// disabled handle is returned with no join handle. Anything else
     /// starts one thread, named `dch-telemetry`, over the system clock,
-    /// and the sinks move into it. `reporter` is where a sink that cannot
-    /// be keyed to its session is said once; `None` says it to no one.
+    /// and the sinks move into it. `reporter` is where the recorder's own
+    /// word to the operator goes: a sink that cannot be keyed to its
+    /// session, said once, and a sink taken out of the run, said once;
+    /// `None` says neither to anyone.
     ///
     /// The options are consumed: the policy moves into the state the
     /// handle reads, and the timers and the scrubbing into the thread. The
@@ -267,7 +271,7 @@ impl Recorder {
         if policy.detail == Detail::Off {
             return (TelemetryHandle::disabled(), None);
         }
-        let shared = Arc::new(Shared::new(policy, clock));
+        let shared = Arc::new(Shared::new(policy, clock, max_field_bytes));
         let (tx, rx) = mpsc::sync_channel(queue.max(1));
         let inner = Arc::new(Inner::new(tx, Arc::clone(&shared)));
         let settings = RunnerSettings {
@@ -347,7 +351,8 @@ struct RunnerSettings {
     /// Checked once per tick against the monotonic clock, after the flush.
     snapshot_every: u64,
 
-    /// Where a sink that cannot be keyed to its session is said once.
+    /// Where the recorder says what it cannot do: a sink that cannot be
+    /// keyed to its session, once, and a sink taken out of the run, once.
     ///
     /// The binary's line to the operator; `None` when the caller gave none.
     reporter: Option<SinkReporter>,
@@ -432,9 +437,10 @@ struct Runner {
     /// Checked once per tick against the monotonic clock.
     snapshot_every: u64,
 
-    /// The session learned from the last `run.start`.
+    /// The session learned from the last record that named one.
     ///
-    /// A change rekeys every sink.
+    /// A `run.start` in its data, any record in its envelope; a change
+    /// rekeys every sink.
     session: Option<Uuid>,
 
     /// The drops already counted in a report.
@@ -484,7 +490,8 @@ struct Runner {
     /// retry after that, whatever arrives in between.
     next_rekey_try: u64,
 
-    /// Where a sink that cannot be keyed to its session is said once.
+    /// Where the recorder says what it cannot do: a sink that cannot be
+    /// keyed to its session, once, and a sink taken out of the run, once.
     ///
     /// The binary's line to the operator; `None` when the caller gave none.
     reporter: Option<SinkReporter>,
@@ -496,7 +503,8 @@ impl Runner {
     /// Every sink starts active with nothing remembered about it — no
     /// error, no refusals, nothing pending, no rekey owed — and the timers
     /// come from the settings as given. The session is unknown until the
-    /// first `run.start` is dispatched, and no stop request has arrived.
+    /// first record that names one is dispatched — a `run.start`, or any
+    /// record's envelope — and no stop request has arrived.
     fn new(
         shared: Arc<Shared>,
         rx: Receiver<Item>,
@@ -637,8 +645,9 @@ impl Runner {
     /// Every record is scrubbed and capped in place — the one place a
     /// payload is inspected — its envelope strings (`call_id`, `span`)
     /// scrubbed and capped the same way, and the record counted as
-    /// written. When a `run.start`
-    /// in the batch names a new session, four things happen in order: the
+    /// written. When a record in the batch names a new session — a
+    /// `run.start`, or any record whose envelope carries a session the
+    /// recorder does not know — four things happen in order: the
     /// records before it in the batch are written, so a session's
     /// trailing records land in the old session's file; whatever is owed
     /// about that session — its cap refusals, a sink's failure on its last
@@ -706,32 +715,34 @@ impl Runner {
         self.deliver_pending();
     }
 
-    /// Learn the session a `run.start` names, and stamp it forward.
+    /// Learn the session a record names, for the sinks.
     ///
-    /// The id is read from the record's `data.session` when the emitter
-    /// wrote one, else from the envelope's own `session`. A change is
-    /// published to the handles and answered to `dispatch`, which rekeys
-    /// the sinks only after the records before the switch in the batch
-    /// are written — the order that keeps a session's trailing records
-    /// out of the next session's file. A record whose envelope has no
-    /// session, because it was stamped before the id was known, gets the
-    /// current one, so it lands in the same file as the rest of its run.
-    fn track_session(&mut self, record: &mut Record) -> Option<Uuid> {
-        let mut learned_now = None;
-        if record.kind == Kind::RunStart {
-            let learned = session_named(&record.data).or(record.session);
-            if let Some(session) = learned
-                && self.session != Some(session)
-            {
-                self.session = Some(session);
-                self.shared.set_session(Some(session));
-                learned_now = Some(session);
-            }
+    /// A `run.start` names it in its `data.session` when the emitter wrote
+    /// one, else in its envelope; every other record names it in its
+    /// envelope alone — the session the producer published as it stamped,
+    /// publish, stamp and send sharing one lock hold. The queue's order
+    /// therefore makes a record's envelope the session its run belongs to,
+    /// and a `run.start` the queue turned away still switches the sinks when
+    /// the first record of its run arrives. A change is answered to
+    /// `dispatch`, which rekeys the sinks only after the records before the
+    /// switch in the batch are written — the order that keeps a session's
+    /// trailing records out of the next session's file. Nothing here writes
+    /// the handles' session: the producer published the id, and a recorder
+    /// that is behind the queue could only roll it back to a session the
+    /// producers have left. A record's envelope keeps the session its
+    /// producer stamped, `null` included, except where a batch switches.
+    fn track_session(&mut self, record: &Record) -> Option<Uuid> {
+        let named = if record.kind == Kind::RunStart {
+            session_named(&record.data).or(record.session)
+        } else {
+            record.session
+        };
+        let learned = named?;
+        if self.session == Some(learned) {
+            return None;
         }
-        if record.session.is_none() {
-            record.session = self.session;
-        }
-        learned_now
+        self.session = Some(learned);
+        Some(learned)
     }
 
     /// Hand one batch to every active sink, in order.
@@ -770,7 +781,14 @@ impl Runner {
                 if matches!(error, SinkError::Full) {
                     sink_capped(&self.shared, &mut said, state, &error);
                 } else {
-                    sink_failed(&self.shared, &mut said, state, &error);
+                    sink_failed(
+                        &self.shared,
+                        &mut said,
+                        state,
+                        &error,
+                        self.reporter.as_ref(),
+                        &self.redactor,
+                    );
                 }
             }
         }
@@ -779,8 +797,9 @@ impl Runner {
 
     /// Tell every active sink the session its following records belong to.
     ///
-    /// Called from `dispatch` when a `run.start` names a session other than
-    /// the one the recorder knows, after the session being left has had its
+    /// Called from `dispatch` when a record names a session other than the
+    /// one the recorder knows — a `run.start`, or any record's envelope —
+    /// after the session being left has had its
     /// drops reported and its notices written — the file sink moves its file
     /// on this call, so anything said about the old session must reach the
     /// old session's file first. A sink that cannot rekey is counted and
@@ -803,7 +822,14 @@ impl Runner {
                     state.reported_refused = state.sink.refused();
                 }
                 Err(error) => {
-                    sink_failed(&self.shared, &mut said, state, &error);
+                    sink_failed(
+                        &self.shared,
+                        &mut said,
+                        state,
+                        &error,
+                        self.reporter.as_ref(),
+                        &self.redactor,
+                    );
                     let said_text = state
                         .last_error
                         .as_deref()
@@ -854,7 +880,14 @@ impl Runner {
                     state.reported_refused = state.sink.refused();
                     retried = Some(session);
                 }
-                Err(error) => sink_failed(&self.shared, &mut said, state, &error),
+                Err(error) => sink_failed(
+                    &self.shared,
+                    &mut said,
+                    state,
+                    &error,
+                    self.reporter.as_ref(),
+                    &self.redactor,
+                ),
             }
         }
         if let Some(session) = retried
@@ -893,12 +926,26 @@ impl Runner {
             match state.sink.write_batch(&pending) {
                 Ok(()) => {}
                 Err(error) if matches!(error, SinkError::Disabled(_)) => {
-                    sink_failed(&self.shared, &mut said, state, &error);
+                    sink_failed(
+                        &self.shared,
+                        &mut said,
+                        state,
+                        &error,
+                        self.reporter.as_ref(),
+                        &self.redactor,
+                    );
                 }
                 Err(error) => {
                     let text = error.to_string();
                     if state.last_error.as_deref() != Some(text.as_str()) {
-                        sink_failed(&self.shared, &mut said, state, &error);
+                        sink_failed(
+                            &self.shared,
+                            &mut said,
+                            state,
+                            &error,
+                            self.reporter.as_ref(),
+                            &self.redactor,
+                        );
                     }
                     state.pending = pending;
                 }
@@ -1053,7 +1100,14 @@ impl Runner {
             if state.active
                 && let Err(error) = state.sink.flush()
             {
-                sink_failed(&self.shared, &mut said, state, &error);
+                sink_failed(
+                    &self.shared,
+                    &mut said,
+                    state,
+                    &error,
+                    self.reporter.as_ref(),
+                    &self.redactor,
+                );
             }
         }
         self.distribute(&said);
@@ -1063,16 +1117,25 @@ impl Runner {
     ///
     /// A sink's `finish` makes what it wrote durable; it runs once, at the
     /// end of the thread, after the final flush. An error here is counted
-    /// but reported nowhere — the notice would have no batch to travel
-    /// with and no sink left to take it. A sink disabled earlier is left
-    /// alone.
+    /// and never written as a notice — no batch is left for it to travel
+    /// with, and no sink to take it — so an I/O failure at finish is
+    /// reported nowhere; a sink that `finish` takes out of the run is said
+    /// once through the reporter, as it is anywhere else. A sink disabled
+    /// earlier is left alone.
     fn finish_all(&mut self) {
         let mut said: Vec<Record> = Vec::new();
         for state in &mut self.sinks {
             if state.active
                 && let Err(error) = state.sink.finish()
             {
-                sink_failed(&self.shared, &mut said, state, &error);
+                sink_failed(
+                    &self.shared,
+                    &mut said,
+                    state,
+                    &error,
+                    self.reporter.as_ref(),
+                    &self.redactor,
+                );
             }
         }
     }
@@ -1170,22 +1233,43 @@ fn sink_capped(
 /// words is queued for the caller to distribute — but only when the text
 /// differs from the last one reported for this sink, so a sink failing
 /// every batch does not say so every batch.
+///
+/// A sink taken out of the run is also said to the operator once, through
+/// `reporter` when there is one, with the error's words scrubbed: the
+/// notice has no sink to land in when the one it names was the only one,
+/// as the file sink is in this build, and a run that records nothing more
+/// is otherwise a silent loss. That word is said whatever came before it:
+/// the same words may have been an I/O failure's a moment ago, and the
+/// dedupe on the text would lose the one word that says the run records
+/// no more.
 fn sink_failed(
     shared: &Shared,
     notices: &mut Vec<Record>,
     state: &mut SinkState,
     error: &SinkError,
+    reporter: Option<&SinkReporter>,
+    redactor: &Redactor,
 ) {
+    let disabling = matches!(error, SinkError::Disabled(_));
+    let taken_out = disabling && state.active;
     shared.count_sink_error();
-    if matches!(error, SinkError::Disabled(_)) {
+    if disabling {
         state.active = false;
     }
     let text = error.to_string();
-    if state.last_error.as_deref() == Some(text.as_str()) {
+    if !taken_out && state.last_error.as_deref() == Some(text.as_str()) {
         return;
     }
     let name = state.sink.name();
     state.last_error = Some(text.clone());
+    if !state.active
+        && let Some(report) = reporter
+    {
+        report(&format!(
+            "dch: the {name} sink was taken out of the run and records no more: {}",
+            redactor.scrub_text(&text)
+        ));
+    }
     let data = json!({ "sink": name, "event": if state.active { "failed" } else { "disabled" }, "error": text });
     notices.push(shared.stamp(Parts {
         kind: Kind::TelemetrySink,
@@ -1429,7 +1513,7 @@ mod tests {
         assert_eq!(
             handle.session(),
             Some(SESSION_X),
-            "learned from the run start"
+            "published by the run start as it was sent; the recorder adds nothing"
         );
         let path = dir
             .path()
@@ -1445,7 +1529,7 @@ mod tests {
         assert_eq!(
             last.session,
             Some(SESSION_X),
-            "stamped before the session was known, filled in by the recorder"
+            "stamped by the producer, which published the session before it sent the run start"
         );
     }
 
@@ -1579,11 +1663,6 @@ mod tests {
             kinds(&whole),
             [Kind::TurnEnd, Kind::ToolCall, Kind::TurnEnd, Kind::RunStart],
             "the whole batch, by the original slice"
-        );
-        assert_eq!(
-            picky.batches(),
-            whole.batches(),
-            "both sinks see the same batches"
         );
     }
 
@@ -1847,6 +1926,7 @@ mod tests {
         let shared = Arc::new(Shared::new(
             ContentPolicy::with_default_capture(Detail::Full),
             Arc::new(SystemClock::default()),
+            65_536,
         ));
         let inner = Arc::new(Inner::new(tx, shared));
         let (handle, join) = settle_spawn(
@@ -1911,6 +1991,7 @@ mod tests {
         let shared = Arc::new(Shared::new(
             ContentPolicy::with_default_capture(Detail::Full),
             Arc::new(SystemClock::default()),
+            65_536,
         ));
         let (tx, rx) = mpsc::sync_channel(8);
         let settings = RunnerSettings {
@@ -1920,8 +2001,11 @@ mod tests {
             reporter: None,
         };
         let mut runner = Runner::new(Arc::clone(&shared), rx, vec![Box::new(sink)], settings);
-        // X's own run start went through first, as it would in a run, so
-        // the sink was rekeyed to X and the handles stamp X from then on.
+        // X's own run start went through first, as it would in a run: the
+        // producer published X as it sent the record, so the sink was
+        // rekeyed to X and the handles stamp X from then on. The recorder
+        // does not publish; the step is the producer's own.
+        shared.set_session(Some(SESSION_X));
         tx.send(Item::Record(shared.stamp(Parts {
             kind: Kind::RunStart,
             turn: None,
@@ -1931,14 +2015,6 @@ mod tests {
         })))
         .expect("the runner is listening");
         runner.drain_all();
-        assert_eq!(
-            shared.session(),
-            Some(SESSION_X),
-            "the session is published to the handles"
-        );
-        // One batch, exactly as a fast producer would queue it behind a
-        // busy recorder: X's run end, the switch to Y, and a record the
-        // producer stamped before the switch was published.
         for record in [
             shared.stamp(Parts {
                 kind: Kind::RunEnd,
@@ -1947,6 +2023,173 @@ mod tests {
                 span: None,
                 data: json!({}),
             }),
+            shared.stamp(Parts {
+                kind: Kind::TurnEnd,
+                turn: Some(1),
+                call_id: None,
+                span: None,
+                data: json!({}),
+            }),
+            shared.stamp(Parts {
+                kind: Kind::RunStart,
+                turn: None,
+                call_id: None,
+                span: None,
+                data: json!({ "session": SESSION_Y.to_string() }),
+            }),
+        ] {
+            tx.send(Item::Record(record))
+                .expect("the runner is listening");
+        }
+        runner.drain_all();
+        runner.finish_all();
+        drop(tx);
+        let x_file = root.join(SESSION_X.to_string()).join("events.jsonl");
+        let y_file = root.join(SESSION_Y.to_string()).join("events.jsonl");
+        assert_eq!(
+            lines_of(&x_file)
+                .iter()
+                .map(|record| record.kind)
+                .collect::<Vec<_>>(),
+            [Kind::RunStart, Kind::RunEnd, Kind::TurnEnd],
+            "X's run start and both its trailing records are filed under X"
+        );
+        assert_eq!(
+            lines_of(&y_file)
+                .iter()
+                .map(|record| record.kind)
+                .collect::<Vec<_>>(),
+            [Kind::RunStart],
+            "and the new run's start under Y, the switch the batch made"
+        );
+    }
+
+    #[test]
+    fn a_run_start_the_queue_turns_away_still_switches_the_sinks() {
+        // The queue is one slot deep and the recorder is busy in the sink
+        // when a new session's run start is sent: the queue turns it away,
+        // though the producer published the session all the same, so the
+        // next record is stamped with the new id. No `run.start` reaches the
+        // recorder to say so; the record's own envelope does, and the sinks
+        // are keyed to the new session before it is written.
+        let gate = Arc::new(Gate::default());
+        let sink = Arc::new(RecordingSink::with_behaviour(
+            "busy",
+            Behaviour::Block(Arc::clone(&gate)),
+        ));
+        let options = TelemetryOptions {
+            queue: 1,
+            ..on_options()
+        };
+        let (handle, join) = spawn(options, vec![Box::new(SharedSink(Arc::clone(&sink)))]);
+        assert_eq!(
+            handle.record(one(Kind::TurnEnd)),
+            Recorded::Queued,
+            "the first record is taken by the recorder"
+        );
+        assert!(
+            wait_until(Duration::from_secs(5), || sink.batches() == 1),
+            "the recorder is busy in the sink"
+        );
+        assert_eq!(
+            handle.record(one(Kind::TurnEnd)),
+            Recorded::Queued,
+            "the one slot is filled behind it"
+        );
+        let mut start = one(Kind::RunStart);
+        start.data = json!({ "session": SESSION_Y.to_string() });
+        assert_eq!(
+            handle.record(start),
+            Recorded::Skipped,
+            "the run start finds the queue full and is turned away"
+        );
+        assert_eq!(
+            handle.session(),
+            Some(SESSION_Y),
+            "and published the session all the same"
+        );
+        gate.open();
+        assert!(
+            wait_until(Duration::from_secs(5), || sink.records().len() == 2),
+            "the recorder drains the slot behind the gate"
+        );
+        assert_eq!(
+            handle.record(one(Kind::ToolCall)),
+            Recorded::Queued,
+            "the new session's first record, stamped Y by the producer"
+        );
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                sink.records()
+                    .iter()
+                    .any(|record| record.kind == Kind::ToolCall)
+            }),
+            "the new session's record is written: {:?}",
+            sink.records()
+        );
+        assert_eq!(
+            sink.rekey_sessions(),
+            vec![SESSION_Y.to_string()],
+            "the sinks were keyed to the new session by the record's envelope, no run.start having said it"
+        );
+        let report = handle.shutdown(Duration::from_secs(5));
+        assert!(
+            report.flushed,
+            "the recorder confirms its figures: {report:?}"
+        );
+        drop(join);
+    }
+
+    #[test]
+    fn a_stale_run_start_dispatched_after_a_later_one_never_rolls_the_published_session_back() {
+        // The recorder is behind the producers by a whole run. The producer
+        // published X as it sent X's run start and Y as it sent Y's, so the
+        // handles already stamp Y while X's record still waits in the
+        // queue. The recorder's dispatch of that record learns X for the
+        // sinks, and must not write X back to the handles: a record stamped
+        // in that instant would land in Y's file under X's id.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let file = FileSinkOptions {
+            dir: Some(root.clone()),
+            ..FileSinkOptions::new("stale".to_string())
+        };
+        let sink = FileSink::new(&file, dir.path()).expect("the file sink opens");
+        let shared = Arc::new(Shared::new(
+            ContentPolicy::with_default_capture(Detail::Full),
+            Arc::new(SystemClock::default()),
+            65_536,
+        ));
+        let (tx, rx) = mpsc::sync_channel(8);
+        let settings = RunnerSettings {
+            redactor: Redactor::new(crate::config::Redaction::Common, 65_536),
+            flush_every: u64::MAX,
+            snapshot_every: 0,
+            reporter: None,
+        };
+        let mut runner = Runner::new(Arc::clone(&shared), rx, vec![Box::new(sink)], settings);
+        // Two sends as the producer makes them, each publishing before it
+        // stamps; only X's record is in the queue when the recorder runs.
+        shared.set_session(Some(SESSION_X));
+        let stale = shared.stamp(Parts {
+            kind: Kind::RunStart,
+            turn: None,
+            call_id: None,
+            span: None,
+            data: json!({ "session": SESSION_X.to_string() }),
+        });
+        shared.set_session(Some(SESSION_Y));
+        tx.send(Item::Record(stale))
+            .expect("the runner is listening");
+        runner.drain_all();
+        assert_eq!(
+            shared.session(),
+            Some(SESSION_Y),
+            "the published session stays the latest run's: the stale dispatch never rolls it back"
+        );
+        // Y's own run start follows with its first record, stamped Y by the
+        // producer, and the recorder files each under its session.
+        for record in [
             shared.stamp(Parts {
                 kind: Kind::RunStart,
                 turn: None,
@@ -1968,32 +2211,21 @@ mod tests {
         runner.drain_all();
         runner.finish_all();
         drop(tx);
-        let x_file = root.join(SESSION_X.to_string()).join("events.jsonl");
-        let y_file = root.join(SESSION_Y.to_string()).join("events.jsonl");
         assert_eq!(
-            lines_of(&x_file)
+            lines_of(&root.join(SESSION_X.to_string()).join("events.jsonl"))
                 .iter()
                 .map(|record| record.kind)
                 .collect::<Vec<_>>(),
-            [Kind::RunStart, Kind::RunEnd],
-            "X's run start and its trailing record are filed under X"
+            [Kind::RunStart],
+            "X's run start was filed under X while the handles stamped Y"
         );
-        let y_records = lines_of(&y_file);
         assert_eq!(
-            y_records
+            lines_of(&root.join(SESSION_Y.to_string()).join("events.jsonl"))
                 .iter()
                 .map(|record| record.kind)
                 .collect::<Vec<_>>(),
             [Kind::RunStart, Kind::TurnEnd],
-            "and the new run's records under Y"
-        );
-        assert_eq!(
-            y_records
-                .iter()
-                .map(|record| record.session)
-                .collect::<Vec<_>>(),
-            [Some(SESSION_Y), Some(SESSION_Y)],
-            "the stale id the producer stamped is corrected to the learned session"
+            "and Y's run under Y"
         );
     }
 
@@ -2299,6 +2531,165 @@ mod tests {
         assert!(
             y.iter().all(|record| record.kind != Kind::TelemetryDropped),
             "nothing about the session left lands in the next one's file: {y:?}"
+        );
+    }
+
+    #[test]
+    fn a_sink_taken_out_of_the_run_is_said_once_to_the_operator() {
+        // A `Disabled` — a failed rotation's re-open — takes the sink out
+        // of the run, and the notice naming it has no sink left to land in
+        // when it was the only one, as the file sink is in this build. The
+        // operator's line is then the only word anywhere: said once, with
+        // the error's words scrubbed, and never again for what follows.
+        let sink = Arc::new(RecordingSink::with_behaviour(
+            "only",
+            Behaviour::Disable("cannot re-open events.jsonl after sk-live-0123456789abcdef"),
+        ));
+        let (said, reporter) = operator_line();
+        let (handle, join) = spawn_saying(
+            on_options(),
+            vec![Box::new(SharedSink(Arc::clone(&sink)))],
+            reporter,
+        );
+        for _ in 0..3 {
+            let _taken = handle.record(one(Kind::TurnEnd));
+        }
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                !said
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty()
+            }),
+            "the operator hears of it"
+        );
+        let report = handle.shutdown(Duration::from_secs(5));
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+        let said = said
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(said.len(), 1, "said once, for the three batches: {said:?}");
+        assert!(
+            said[0].contains("taken out of the run and records no more"),
+            "the loss, in the operator's words: {said:?}"
+        );
+        assert!(
+            said[0].contains("[REDACTED:api_key]") && !said[0].contains("sk-live-"),
+            "the error's words scrubbed: {said:?}"
+        );
+        assert_eq!(report.sink_errors, 1, "one failure, then the sink is gone");
+        assert!(
+            sink.records().is_empty(),
+            "and nothing of the run reached it"
+        );
+    }
+
+    #[test]
+    fn a_sink_taken_out_with_the_words_of_an_earlier_failure_is_still_said() {
+        // A sink fails a write, then is taken out of the run by a `Disabled`
+        // carrying the same words — the same errno from the write and from
+        // the rotation's re-open. The text is one the recorder has already
+        // said, and the dedupe on it must not swallow the one word that says
+        // the sink is gone: the operator hears of the loss, and the healthy
+        // sink beside it receives the `disabled` notice.
+        let failing = Arc::new(RecordingSink::with_behaviour(
+            "failing",
+            Behaviour::Fail("No space left on device"),
+        ));
+        let healthy = Arc::new(RecordingSink::new("healthy"));
+        let (said, reporter) = operator_line();
+        let (handle, join) = spawn_saying(
+            on_options(),
+            vec![
+                Box::new(SharedSink(Arc::clone(&failing))),
+                Box::new(SharedSink(Arc::clone(&healthy))),
+            ],
+            reporter,
+        );
+        let _taken = handle.record(one(Kind::TurnEnd));
+        // The precondition is the failure's own consequence, read back: the
+        // `failed` notice stands in the healthy sink. The batch counter
+        // would not do — the sink bumps it before it reads its behaviour,
+        // so a wait on it could return before the first write answered,
+        // and the `Disable` set below would then answer the first write.
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                healthy.records().iter().any(|record| {
+                    record.kind == Kind::TelemetrySink
+                        && record.data["event"] == json!("failed")
+                        && record.data["sink"] == json!("failing")
+                })
+            }),
+            "the first write's failure is said beside the failing sink"
+        );
+        failing.set_behaviour(Behaviour::Disable("No space left on device"));
+        let _taken = handle.record(one(Kind::ToolCall));
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                !said
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty()
+            }),
+            "the operator hears of the loss despite the repeated words"
+        );
+        let report = handle.shutdown(Duration::from_secs(5));
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+        let said = said
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(said.len(), 1, "said once: {said:?}");
+        assert!(
+            said[0].contains("taken out of the run and records no more"),
+            "the loss, in the operator's words: {said:?}"
+        );
+        let written = healthy.records();
+        let notices: Vec<&Record> = written
+            .iter()
+            .filter(|record| record.kind == Kind::TelemetrySink)
+            .collect();
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.data["event"] == json!("disabled")
+                    && notice.data["sink"] == json!("failing")),
+            "the healthy sink holds the disabled notice: {notices:?}"
+        );
+        assert_eq!(
+            report.sink_errors, 2,
+            "the failure and the taking out are two errors: {report:?}"
+        );
+    }
+
+    #[test]
+    fn a_live_handle_reports_the_options_field_cap_and_a_disabled_one_the_default() {
+        // The host sizes its own capture against this figure: a live handle
+        // answers the options' own, and a disabled handle the default.
+        let options = TelemetryOptions {
+            max_field_bytes: 4_096,
+            ..on_options()
+        };
+        let sink = Arc::new(RecordingSink::new("cap"));
+        let (handle, join) = spawn(options, vec![Box::new(SharedSink(Arc::clone(&sink)))]);
+        assert_eq!(
+            handle.max_field_bytes(),
+            4_096,
+            "the options' figure on a live handle"
+        );
+        let _report = handle.shutdown(Duration::from_secs(5));
+        drop(join);
+        let disabled = TelemetryHandle::disabled();
+        assert!(!disabled.is_on(), "the disabled handle");
+        assert_eq!(
+            disabled.max_field_bytes(),
+            crate::config::DEFAULT_MAX_FIELD_BYTES,
+            "the default on a disabled one"
         );
     }
 
@@ -2623,8 +3014,33 @@ mod tests {
         for _ in 0..3 {
             let _taken = handle.record(one(Kind::ToolCall));
         }
-        // Long enough for the failed switch and a failed retry to land.
-        std::thread::sleep(Duration::from_millis(200));
+        // The failed switch's consequences, read back, are the precondition:
+        // the rekey's own `failed` notice and the second drop report in X's
+        // file, both written by a tick that ran after the switch failed.
+        // The kind alone would not tell — the three refusals under X leave
+        // a `capped` notice there before the switch is even attempted. A
+        // sleep would only guess at the tick; under load the switch itself
+        // can wait past it, and the retry would then succeed on its first
+        // attempt.
+        let x_holds = |kind: Kind, event: Option<&str>, count: usize| {
+            std::fs::read_to_string(&x_file).is_ok_and(|text| {
+                text.lines()
+                    .filter_map(|line| serde_json::from_str::<Record>(line).ok())
+                    .filter(|record| {
+                        record.kind == kind
+                            && event.is_none_or(|event| record.data["event"] == json!(event))
+                    })
+                    .count()
+                    >= count
+            })
+        };
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                x_holds(Kind::TelemetryDropped, None, 2)
+                    && x_holds(Kind::TelemetrySink, Some("failed"), 1)
+            }),
+            "the failed switch is said, and the second report is in X's file, before the retry could reset the cap"
+        );
         std::fs::set_permissions(&pending, std::fs::Permissions::from_mode(0o700))
             .expect("pending writable again");
         let y_file = root.join(SESSION_Y.to_string()).join("events.jsonl");

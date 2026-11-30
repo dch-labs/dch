@@ -27,6 +27,7 @@ enum Sent {
     ///
     /// It will be handed to the sinks unless the process ends first.
     Queued,
+
     /// A full or closed queue turned it away.
     ///
     /// Counted, and reported in the next `telemetry.dropped`.
@@ -46,21 +47,32 @@ pub(crate) struct Shared {
     /// Fetched under the sending lock, so the numbers' order is the
     /// queue's order.
     seq: AtomicU64,
+
     /// The policy every `record` is checked against.
     ///
     /// A copy of the options' policy, read on every call without a lock.
     pub(crate) policy: ContentPolicy,
-    /// The session the following records belong to, set when a `run.start`
-    /// is sent and corrected by the recorder.
+
+    /// The longest string a field may carry, for the host that sizes its
+    /// own capture against it.
+    ///
+    /// The options' figure, kept as it was given so a handle can answer
+    /// without reaching into the recorder thread.
+    pub(crate) max_field_bytes: usize,
+
+    /// The session the following records belong to, published by the
+    /// producer that sends a `run.start` naming one.
     ///
     /// Read under a short mutex on every `record`; `None` until the first
     /// run, which the envelope carries as `null`.
     session: Mutex<Option<Uuid>>,
+
     /// The clock the stamping reads.
     ///
     /// Both stamps on a record come from it: the wall clock for `ts`, the
     /// monotonic one for `mono_ns`.
     pub(crate) clock: SharedClock,
+
     /// Held across stamping and sending, so the queue's order is the
     /// sequence's order.
     ///
@@ -70,19 +82,23 @@ pub(crate) struct Shared {
     /// recorder, so producers wait on each other only as long as a stamp
     /// takes.
     sending: Mutex<()>,
+
     /// The records the queue took.
     ///
     /// The first figure of the shutdown report.
     queued: AtomicU64,
+
     /// The records a full or closed queue turned away.
     ///
     /// Read by the recorder for its drop reports and again at shutdown.
     dropped: AtomicU64,
+
     /// The records the sinks were handed, kept by the recorder.
     ///
     /// Counted as records leave the queue; the recorder's own notices are
     /// not among them.
     written: AtomicU64,
+
     /// The sink errors the recorder counted.
     ///
     /// One per failed call to a sink — writes, flushes, finishes and
@@ -97,10 +113,11 @@ impl Shared {
     /// The sequence starts at one, so the first record is 1 and the counters
     /// a reader sees after a run count records, not increments; the session
     /// is unknown until a `run.start` names one.
-    pub(crate) fn new(policy: ContentPolicy, clock: SharedClock) -> Self {
+    pub(crate) fn new(policy: ContentPolicy, clock: SharedClock, max_field_bytes: usize) -> Self {
         Self {
             seq: AtomicU64::new(1),
             policy,
+            max_field_bytes,
             session: Mutex::new(None),
             clock,
             sending: Mutex::new(()),
@@ -152,9 +169,9 @@ impl Shared {
     /// Note the session learned.
     ///
     /// Written by the producer that sends a `run.start` carrying a session
-    /// id, under the sending lock so the record itself is stamped with it,
-    /// and by the recorder when it dispatches that record. The next record
-    /// any producer stamps carries the new id.
+    /// id, under the sending lock so the record itself is stamped with it.
+    /// The next record any producer stamps carries the new id; the recorder
+    /// never writes it, since it reads the record after every later send.
     pub(crate) fn set_session(&self, session: Option<Uuid>) {
         *self
             .session
@@ -244,6 +261,7 @@ pub(crate) struct Inner {
     /// does with it. When the last handle drops, this drops with it and the
     /// queue closes, which is what ends the recorder's loop.
     tx: SyncSender<Item>,
+
     /// The state both sides share.
     ///
     /// The counters, the policy, the session and the clocks, without the
@@ -433,6 +451,20 @@ impl TelemetryHandle {
         }
     }
 
+    /// The longest string a field may carry, for the host that sizes its
+    /// own capture against the recorder's cap.
+    ///
+    /// The options' figure; the default one for a disabled handle, which
+    /// records nothing to cap.
+    #[must_use]
+    pub fn max_field_bytes(&self) -> usize {
+        self.inner
+            .as_ref()
+            .map_or(crate::config::DEFAULT_MAX_FIELD_BYTES, |inner| {
+                inner.shared.max_field_bytes
+            })
+    }
+
     /// The policy in force, for the emitters that gate fields on it.
     ///
     /// A clone, so an emitter reads it without holding anything.
@@ -504,6 +536,11 @@ mod tests {
             "a clone of a disabled handle records nothing"
         );
         assert_eq!(clone.session(), None, "and knows no session");
+        assert_eq!(
+            clone.max_field_bytes(),
+            crate::config::DEFAULT_MAX_FIELD_BYTES,
+            "and answers the default field cap, having nothing to cap"
+        );
         assert_eq!(
             clone.policy(),
             ContentPolicy::off(),

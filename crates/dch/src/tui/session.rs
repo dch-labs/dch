@@ -487,17 +487,20 @@ pub(crate) async fn run_tui_session(
 ) -> Result<(), String> {
     report_startup_warn(&control);
     let (config, config_base, config_file) = resolve_session_config_pair(args, &control)?;
-    let _telemetry = crate::telemetry::Recorder(crate::telemetry::configure(
+    let notices = crate::telemetry::OperatorNotices::default();
+    let telemetry = crate::telemetry::Recorder(crate::telemetry::configure(
         install,
         &config,
         args,
         &crate::telemetry::Instance::now(),
+        notices.reporter(),
     ));
     let flag_mode = config.runner.permission_mode;
     let workdir = std::env::current_dir().map_err(|err| format!("cannot determine cwd: {err}"))?;
     let state = new_display_state(config.security.redact_secrets);
     seed_resumed_tokens(&state, &control);
-    let (lanes, permission_rx, prompt_rx, permission_memory) = InteractiveLanes::bridges(&config);
+    let (lanes, permission_rx, prompt_rx, permission_memory) =
+        InteractiveLanes::bridges(&config, &telemetry.0);
     let shutting_down = Arc::new(AtomicBool::new(false));
     let runner = build_launch_runner(&config, &workdir, &state, &lanes, &shutting_down, &control)
         .await
@@ -520,6 +523,8 @@ pub(crate) async fn run_tui_session(
         &lanes,
         &workdir,
     );
+    let notice_lane = session_tx.clone();
+    notices.open(move |text| post_session_notice(&notice_lane, text.to_owned()));
     let (saver, _session_id, resumed_machine) =
         launch_identity(&mut app, control, &runner, args, flag_mode, model, &workdir);
     let (initial_transcript, transcript_worker, exit_saver) = stage_transcript_worker(
@@ -665,7 +670,10 @@ fn restore_and_print_exit(
 /// still in flight. A quit that races between the predicate's
 /// acceptance and its own cancel may still pay for a reminder turn
 /// the teardown then stops — the accepted residual of checking a
-/// flag beside any engine turn.
+/// flag beside any engine turn. Last, when the telemetry handle is
+/// live, [`crate::telemetry::attach`] joins the telemetry observer and
+/// the tool capture — a no-op over a disabled handle, and the one place
+/// a TUI runner gets them.
 pub(crate) fn assemble_runner_builder<'a>(
     config: &'a dch_config::DchConfig,
     workdir: &std::path::Path,
@@ -676,29 +684,32 @@ pub(crate) fn assemble_runner_builder<'a>(
 ) -> dch_loop::RunnerBuilder<'a> {
     let nudge_gate = Arc::clone(shutting_down);
     let retirements = retirement_publisher(state);
-    dch_loop::Runner::builder(config, workdir)
-        .with_observer(Arc::new(observer) as Arc<dyn loopctl::observer::LoopObserver>)
-        .with_middleware(Arc::new(
-            dch_tui::CapturingMiddleware::new_with_input_redaction(
-                Arc::clone(&state.tool_captures),
-                config.security.redact_secrets,
+    crate::telemetry::attach(
+        dch_loop::Runner::builder(config, workdir)
+            .with_observer(Arc::new(observer) as Arc<dyn loopctl::observer::LoopObserver>)
+            .with_middleware(Arc::new(
+                dch_tui::CapturingMiddleware::new_with_input_redaction(
+                    Arc::clone(&state.tool_captures),
+                    config.security.redact_secrets,
+                ),
+            ))
+            .with_permission_resolver(Arc::clone(&lanes.permission))
+            .with_permission_mode_cell(Arc::clone(&lanes.mode_cell))
+            .with_permission_config_rules(lanes.config_rules_view())
+            .with_permission_memory(lanes.memory_snapshot())
+            .with_retirement_sink(retirements)
+            .with_todo_nudge(
+                move |_reminder| {
+                    // No row: the reminder must not surface as the user's
+                    // words anywhere a user reads — not the transcript, not
+                    // the saved files, not the listing. The turn itself is
+                    // the engine's to run; its answer lands in the
+                    // transcript on its own.
+                },
+                move || !nudge_gate.load(Ordering::SeqCst),
             ),
-        ))
-        .with_permission_resolver(Arc::clone(&lanes.permission))
-        .with_permission_mode_cell(Arc::clone(&lanes.mode_cell))
-        .with_permission_config_rules(lanes.config_rules_view())
-        .with_permission_memory(lanes.memory_snapshot())
-        .with_retirement_sink(retirements)
-        .with_todo_nudge(
-            move |_reminder| {
-                // No row: the reminder must not surface as the user's
-                // words anywhere a user reads — not the transcript, not
-                // the saved files, not the listing. The turn itself is
-                // the engine's to run; its answer lands in the
-                // transcript on its own.
-            },
-            move || !nudge_gate.load(Ordering::SeqCst),
-        )
+        &lanes.telemetry,
+    )
 }
 
 /// The machine history a resumed launch seeds the engine with.

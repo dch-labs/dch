@@ -1,7 +1,8 @@
 //! The flight recorder for dch: the record vocabulary, the recorder thread
 //! that scrubs and batches records off the engine's and the UI's threads,
 //! the handle producers write through, the observer that turns the
-//! engine's callbacks into records, the tracing relay that lifts the
+//! engine's callbacks into records, the tool capture that hands the
+//! observer each result's text, the tracing relay that lifts the
 //! engine's spans and events into records, and the sinks that persist
 //! them.
 //!
@@ -26,6 +27,7 @@
     )
 )]
 
+pub mod capture;
 pub mod config;
 mod handle;
 pub mod observer;
@@ -38,6 +40,7 @@ pub mod sink;
 #[cfg(test)]
 mod test_support;
 
+pub use capture::{CaptureMiddleware, CaptureStore, Captured};
 pub use config::{Capture, ContentPolicy, Detail, Redaction, SinkOptions, TelemetryOptions};
 pub use handle::TelemetryHandle;
 pub use observer::TelemetryObserver;

@@ -232,6 +232,24 @@ impl RunnerBuilder<'_> {
         self
     }
 
+    /// How many observers are registered so far.
+    ///
+    /// For the host that adds its own and wants to know what it added;
+    /// the count a builder starts at is zero.
+    #[must_use]
+    pub fn observer_count(&self) -> usize {
+        self.observers.len()
+    }
+
+    /// The registered middleware's names, in registration order.
+    ///
+    /// Each as its [`ToolMiddleware::name`] spells it, so a host can tell
+    /// its own from the runner's and see where in the order it landed.
+    #[must_use]
+    pub fn middleware_names(&self) -> Vec<&str> {
+        self.middleware.iter().map(|step| step.name()).collect()
+    }
+
     /// Register an already-connected MCP tool provider.
     ///
     /// The provider's tools join the registry beside the builtin tools (and

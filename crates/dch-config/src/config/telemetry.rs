@@ -44,12 +44,12 @@ const MAX_FIELD_BYTES_FLOOR: usize = 256;
 
 /// Telemetry / logging settings, in the `[telemetry]` section.
 ///
-/// The two logging fields keep their names; the recorder's fields each
-/// default through a named function so a field's doc states its default
-/// once, `validate` refuses the values whose silently-substituted
-/// behaviour would contradict the contract, and a key the section does
-/// not know is refused at load, so a misspelt knob never quietly takes
-/// its default.
+/// `level` and `json_logs` configure logging; every other field configures
+/// the recorder, each defaulting through a named function so a field's doc
+/// states its default once, `validate` refuses the values whose
+/// silently-substituted behaviour would contradict the contract, and a key
+/// the section does not know is refused at load, so a misspelt knob never
+/// quietly takes its default.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TelemetryConfig {
@@ -76,6 +76,7 @@ pub struct TelemetryConfig {
     ///
     /// `off` records nothing and starts no thread; each level above it
     /// records everything the one before it does. Defaults to `off`.
+    #[serde(default = "default_detail")]
     pub detail: DetailConfig,
 
     /// The content classes a record or a field may carry.
@@ -148,26 +149,30 @@ pub enum DetailConfig {
 
     /// The run's shape without its words.
     ///
-    /// Session and run boundaries, tool calls and results without content,
-    /// permission decisions, compactions, fallbacks, budget warnings, one
-    /// `tui.frame` per second, and the metrics snapshots. Every kind at
-    /// `Full` or `Trace` is absent here.
+    /// Run and turn boundaries, tool calls and results without their
+    /// content, permission decisions, compactions, fallbacks, budget
+    /// warnings, the model's stream and usage figures, and the recorder's
+    /// own snapshots. The capture set is not consulted here: the turn's
+    /// query, a tool call's input and a tool result's text are withheld at
+    /// this level whatever `capture` lists, and their lengths and hashes
+    /// stand in; the relay's `trace.event` is recorded from the `info` level
+    /// up. Every kind at `Full` or `Trace` is absent here.
     Lifecycle,
 
-    /// Lifecycle plus the run's content and the engine's own spans.
+    /// Lifecycle plus the run's content, the engine's spans and dch's
+    /// relayed events.
     ///
-    /// Every path event, the model's and the tools' content as the captured
-    /// classes allow it, coalesced thinking, the relayed `DEBUG` events, and
-    /// loopctl's span open and close: the level `full` names.
+    /// The turns' histories, the model's responses and coalesced deltas, the
+    /// tools' input and results as the captured classes allow it, loopctl's
+    /// span open and close, and the events the relay admits from `debug` up:
+    /// the level `full` names.
     Full,
 
-    /// Full plus per-draw UI records.
+    /// Full; in this build no record is written at `trace` alone.
     ///
-    /// The level for reproducing one draw at a time; the per-draw records
-    /// are too many to keep for a whole session, so this is a level to
-    /// turn on for a reproduction and turn off after. The raw stream
-    /// deltas are not a record at any level: the coalesced ones are
-    /// recorded at `full`.
+    /// The level is kept for per-draw records, none of which this build
+    /// writes. The raw stream deltas are not a record at any level: the
+    /// coalesced ones are recorded at `full`.
     Trace,
 }
 
@@ -287,7 +292,8 @@ pub enum SinkConfig {
         /// How many session directories the retention keeps.
         ///
         /// 50 by default, the newest by modification time; the live session is
-        /// spared whatever its age, and `pending/` is never touched.
+        /// spared whatever its age, and a staging directory under `pending/`
+        /// that nothing has written to for a day is removed.
         #[serde(default = "default_keep_sessions")]
         keep_sessions: usize,
 
@@ -453,6 +459,10 @@ pub enum MetricsModeConfig {
     Pipeline,
 }
 
+fn default_detail() -> DetailConfig {
+    DetailConfig::Off
+}
+
 fn default_capture() -> Vec<CaptureConfig> {
     vec![
         CaptureConfig::Prompts,
@@ -538,7 +548,7 @@ impl Default for TelemetryConfig {
         Self {
             level: "off".to_string(),
             json_logs: false,
-            detail: DetailConfig::Off,
+            detail: default_detail(),
             capture: default_capture(),
             max_field_bytes: default_max_field_bytes(),
             queue: default_queue(),
@@ -953,6 +963,20 @@ host = "https://us.cloud.langfuse.com"
             panic!("the fourth sink is the langfuse sink");
         };
         assert_eq!(host, "https://us.cloud.langfuse.com", "the host as given");
+    }
+
+    #[test]
+    fn a_section_without_a_detail_loads_off_by_its_own_default() {
+        // Every recorder figure defaults through a named function its doc
+        // can point at, the detail among them: a table that names other
+        // keys and not it loads `off` the same way an omitted section does.
+        let config =
+            load("[telemetry]\nlevel = \"info\"\n").expect("a table without a detail loads");
+        assert_eq!(
+            config.telemetry.detail,
+            DetailConfig::Off,
+            "the detail's own default, as the section's doc says"
+        );
     }
 
     #[test]

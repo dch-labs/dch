@@ -82,15 +82,16 @@ macro_rules! class {
 }
 
 /// One table for the whole catalog: a kind's variant, wire name, area,
-/// minimum detail, record-level content class, field gate, and what the
-/// record carries.
+/// minimum detail, record-level content class, field gate, what the
+/// record carries, and whether anything in this build writes it.
 ///
-/// One row per kind, `-` standing for no class and for no gate; every
-/// accessor and every variant's doc is generated from the same row, so
-/// none of them can drift from the table. A new kind is one row here.
+/// One row per kind, `-` standing for no class, for no gate and for no
+/// writer; every accessor and every variant's doc is generated from the
+/// same row, so none of them can drift from the table. A new kind is one
+/// row here.
 macro_rules! catalog {
     (
-        $( $variant:ident => $wire:literal, $area:ident, $detail:ident, $class:tt, $gate:tt, $carries:literal ; )*
+        $( $variant:ident => $wire:literal, $area:ident, $detail:ident, $class:tt, $gate:tt, $carries:literal, $written:tt ; )*
     ) => {
         /// The closed vocabulary of record kinds, one variant per wire name.
         ///
@@ -109,7 +110,8 @@ macro_rules! catalog {
                     stringify!($detail), "`] detail",
                     gate_doc!($gate),
                     class_doc!($class),
-                    "."
+                    ".",
+                    written_doc!($written)
                 )]
                 #[serde(rename = $wire)]
                 $variant,
@@ -185,11 +187,14 @@ macro_rules! catalog {
             /// The content class gating one field of the record.
             ///
             /// The emitter writes the content only when the class is
-            /// captured, and a non-content stand-in otherwise — the
-            /// length, a hash, a count — so a metadata-only policy still
-            /// records that the field existed. The record itself is
-            /// never skipped for its gate; only [`Kind::content_class`]
-            /// does that.
+            /// captured. The observer, which records `tool.call`,
+            /// `tool.result` and `turn.start` itself, writes a non-content
+            /// stand-in otherwise — the input's bytes and hash, the result's
+            /// digest, the query's length — so a metadata-only policy still
+            /// records that the field existed. The relay keeps that shape for
+            /// the tool pair and drops the prompt-gated fields by name before
+            /// it could stand in for them. The record itself is never skipped
+            /// for its gate; only [`Kind::content_class`] does that.
             #[must_use]
             pub const fn field_gate(self) -> Option<Capture> {
                 match self {
@@ -209,7 +214,45 @@ macro_rules! catalog {
                     $( Kind::$variant => is_content!($class, $gate), )*
                 }
             }
+
+            /// Whether anything in this build writes the kind.
+            ///
+            /// `false` for a kind the catalog holds as vocabulary alone: its
+            /// row names the shape, no record of it is written, and its doc
+            /// says so. The catalog pin holds the set of them.
+            #[must_use]
+            pub const fn is_written_in_this_build(self) -> bool {
+                match self {
+                    $( Kind::$variant => written!($written), )*
+                }
+            }
         }
+    };
+}
+
+/// The sentence a kind's doc carries when nothing writes it.
+///
+/// Nothing for a kind something writes, and one sentence for the rest, so a
+/// reader of a variant's doc sees at once that no record of it is written.
+macro_rules! written_doc {
+    (yes) => {
+        ""
+    };
+    (-) => {
+        " Nothing in this build writes this kind; the catalog holds it as vocabulary."
+    };
+}
+
+/// The row's written column, as a value.
+///
+/// The column [`written_doc`] reads, answered as a `bool` by
+/// [`Kind::is_written_in_this_build`].
+macro_rules! written {
+    (yes) => {
+        true
+    };
+    (-) => {
+        false
     };
 }
 
@@ -283,124 +326,124 @@ macro_rules! is_content {
 }
 
 catalog! {
-        SessionOpen => "session.open", Session, Lifecycle, -, Env,
-        "process and session facts at start — pid, ppid, mode, argv, version, resume origin; the `env` object only when `env` is captured";
+    SessionOpen => "session.open", Session, Lifecycle, -, Env,
+        "process and session facts at start — pid, ppid, mode, argv, version, resume origin; the `env` object only when `env` is captured", -;
     SessionConfig => "session.config", Session, Full, Env, -,
-        "the effective configuration with secrets replaced by fingerprints";
+        "the effective configuration with secrets replaced by fingerprints", -;
     SessionResume => "session.resume", Session, Lifecycle, -, -,
-        "the session id loaded, the messages restored and the remembered permissions";
+        "the session id loaded, the messages restored and the remembered permissions", -;
     SessionSwitch => "session.switch", Session, Lifecycle, -, -,
-        "the previous and the next session ids when a new session starts in one process";
+        "the previous and the next session ids when a new session starts in one process", -;
     SessionClose => "session.close", Session, Lifecycle, -, -,
-        "the session's totals: runs, turns, tokens, cost, wall time, records by kind, drops, bytes per sink";
+        "the session's totals: runs, turns, tokens, cost, wall time, records by kind, drops, bytes per sink", -;
     ProcessSignal => "process.signal", Session, Lifecycle, -, -,
-        "the signal, the phase it arrived in and whether it forced the exit";
+        "the signal, the phase it arrived in and whether it forced the exit", -;
     RunStart => "run.start", Run, Lifecycle, -, -,
-        "the session id the run belongs to, which the recorder keys the sinks on";
+        "the session id the run belongs to, which the recorder keys the sinks on", yes;
     RunEnd => "run.end", Run, Lifecycle, -, -,
-        "success or error, turns, duration, token totals, context figure and unfinished input";
+        "success or error, turns, duration, token totals, context figure and unfinished input", yes;
     TurnStart => "turn.start", Run, Lifecycle, -, Prompts,
-        "the turn number and the `query`, or only its length when `prompts` is not captured";
+        "the turn number and the `query`, or only its length when `prompts` is not captured", yes;
     TurnEnd => "turn.end", Run, Lifecycle, -, -,
-        "turn, success, duration, usage by kind, stop reason, context tokens, window and cost";
+        "turn, success, duration, usage by kind, stop reason, context tokens, window and cost", yes;
     TurnHistory => "turn.history", Run, Full, Prompts, -,
-        "the messages added since the previous turn end, role and parts";
+        "the messages added since the previous turn end, role and parts", yes;
     CompactionPre => "compaction.pre", Run, Lifecycle, -, -,
-        "the reason and the token counts before a compaction";
+        "the reason and the token counts before a compaction", yes;
     CompactionDone => "compaction.done", Run, Lifecycle, -, -,
-        "tokens before and after, evicted, and the stage that finished";
+        "tokens before and after, evicted, and the stage that finished", yes;
     CompactionFailed => "compaction.failed", Run, Lifecycle, -, -,
-        "the stage and the error of a compaction that did not complete";
+        "the stage and the error of a compaction that did not complete", yes;
     CompactionManual => "compaction.manual", Run, Lifecycle, -, -,
-        "a compaction the user asked for and its outcome";
+        "a compaction the user asked for and its outcome", -;
     Fallback => "fallback", Run, Lifecycle, -, -,
-        "from, to, turn and the stop reason of a model fallback";
+        "from, to, turn and the stop reason of a model fallback", yes;
     ModelSwitch => "model.switch", Run, Lifecycle, -, -,
-        "from and to of a model switch";
+        "from and to of a model switch", yes;
     TransportFallback => "transport.fallback", Run, Lifecycle, -, -,
-        "the transport left and the one taken instead";
+        "the transport left and the one taken instead", yes;
     BudgetWarn => "budget.warn", Run, Lifecycle, -, -,
-        "the dimension, the amount spent and the limit";
+        "the dimension, the amount spent and the limit", yes;
     LoopDetected => "loop.detected", Run, Full, -, -,
-        "the pattern and the action taken";
+        "the pattern and the action taken", yes;
     ConvergenceDetected => "convergence.detected", Run, Full, -, -,
-        "the pattern and the action taken";
+        "the pattern and the action taken", yes;
     ToolSurface => "tool.surface", Run, Full, -, -,
-        "the tools added, removed or changed";
+        "the tools added, removed or changed", yes;
     ModelRequestShape => "model.request_shape", Model, Full, -, Prompts,
-        "model, provider family, base-url host, request knobs and the tools advertised; the `system_prompt` only when `prompts` is captured";
+        "model, provider family, base-url host, request knobs and the tools advertised; the `system_prompt` only when `prompts` is captured", -;
     ModelStream => "model.stream", Model, Lifecycle, -, -,
-        "turn, model, usage, time to first delta and the delta count";
+        "turn, model, usage, time to first delta and the delta count", yes;
     ModelFailure => "model.failure", Model, Lifecycle, -, -,
-        "turn, model and the error text";
+        "turn, model and the error text", yes;
     ModelAttemptReset => "model.attempt_reset", Model, Lifecycle, -, -,
-        "turn and attempt of a reset";
+        "turn and attempt of a reset", yes;
     ModelResponse => "model.response", Model, Full, Responses, -,
-        "the turn's text and usage";
+        "the turn's text and usage", yes;
     ModelTextDelta => "model.text_delta", Model, Full, Responses, -,
-        "text deltas coalesced into at most one record per 250 ms or 4 KiB";
+        "text deltas coalesced into at most one record per 250 ms or 4 KiB", yes;
     ModelThinkingDelta => "model.thinking_delta", Model, Full, Responses, -,
-        "thinking deltas coalesced into at most one record per 250 ms or 4 KiB";
+        "thinking deltas coalesced into at most one record per 250 ms or 4 KiB", yes;
     ModelWire => "model.wire", Model, Lifecycle, -, -,
-        "provider request id and rate-limit figures";
+        "provider request id and rate-limit figures", yes;
     ModelAux => "model.aux", Model, Full, -, -,
-        "an out-of-loop request — purpose, model, duration, outcome";
+        "an out-of-loop request — purpose, model, duration, outcome", -;
     GuardRepetition => "guard.repetition", Model, Lifecycle, -, -,
-        "turn, period bytes, repeats and partial text bytes";
+        "turn, period bytes, repeats and partial text bytes", yes;
     ToolCall => "tool.call", Tool, Lifecycle, -, ToolIo,
-        "turn, tool, call id and the `input`, or its bytes and hash when `tool_io` is not captured";
+        "turn, tool, call id and the `input`, or its bytes and hash when `tool_io` is not captured", yes;
     ToolResult => "tool.result", Tool, Lifecycle, -, ToolIo,
-        "call id, tool, is_error, duration, and the result's `engine:<hex>` digest when the engine took one — its own, which no `fnv1a64:` hash matches";
+        "call id, tool, is_error, duration, the result's `engine:<hex>` digest when the engine took one — its own, which no `fnv1a64:` hash matches — the `result` text only when `tool_io` is captured, and its `result_bytes` whenever a capture held the call", yes;
     ToolDenied => "tool.denied", Tool, Lifecycle, -, -,
-        "the call id and verdict of a call that never ran";
+        "the call id and verdict of a call that never ran", yes;
     PermissionDecision => "permission.decision", Permission, Lifecycle, -, -,
-        "turn, call id, tool, args digest, verdict, rule, source, pattern and reason";
+        "turn, call id, tool, args digest, verdict, rule, source, pattern and reason", yes;
     PermissionMode => "permission.mode", Permission, Lifecycle, -, -,
-        "from, to and who asked for a mode change";
+        "from, to and who asked for a mode change", -;
     PermissionAsk => "permission.ask", Permission, Full, -, ToolIo,
-        "tool, category, mode and the prompt's field names; the prompt's `values` only when `tool_io` is captured";
+        "tool, category, mode and the prompt's field names; the prompt's `values` only when `tool_io` is captured", -;
     PermissionAnswer => "permission.answer", Permission, Full, -, -,
-        "resolution, how long the user took and the rule remembered";
+        "resolution, how long the user took and the rule remembered", -;
     GuardRedaction => "guard.redaction", Guard, Full, -, -,
-        "the action and the bytes removed, never the secret";
+        "the action and the bytes removed, never the secret", -;
     GuardWriteTarget => "guard.write_target", Guard, Full, -, -,
-        "the redirected targets and their count";
+        "the redirected targets and their count", -;
     QueueEnqueue => "queue.enqueue", Guard, Full, -, -,
-        "the kind of queued input and its length";
+        "the kind of queued input and its length", -;
     QueueDrain => "queue.drain", Guard, Full, -, -,
-        "how many queued inputs drained";
+        "how many queued inputs drained", -;
     QueueEdit => "queue.edit", Guard, Full, -, -,
-        "the edit made to the queue";
+        "the edit made to the queue", -;
     QueueRefused => "queue.refused", Guard, Full, -, -,
-        "the queued input refused and why";
+        "the queued input refused and why", -;
     QuestionAsked => "question.asked", Guard, Full, -, -,
-        "how many questions were asked";
+        "how many questions were asked", -;
     QuestionAnswered => "question.answered", Guard, Full, -, -,
-        "the shape of the answer";
+        "the shape of the answer", -;
     TodoNudge => "todo.nudge", Guard, Full, -, -,
-        "the reminder's turn and count, relayed as emitted";
+        "the reminder's turn and count, relayed as emitted", -;
     ProviderChanged => "provider.changed", Guard, Lifecycle, -, -,
-        "from and to of a provider change";
+        "from and to of a provider change", -;
     TuiFrame => "tui.frame", Tui, Lifecycle, -, -,
-        "per second: draws, animation wakes, worst draw, cycle and input-to-paint percentiles, transcript rows";
+        "per second: draws, animation wakes, worst draw, cycle and input-to-paint percentiles, transcript rows", -;
     TuiDraw => "tui.draw", Tui, Trace, -, -,
-        "one draw's duration and cause";
+        "one draw's duration and cause", -;
     TuiBake => "tui.bake", Tui, Full, -, -,
-        "a transcript bake's duration, rows and cause";
+        "a transcript bake's duration, rows and cause", -;
     TuiResize => "tui.resize", Tui, Full, -, -,
-        "columns and rows";
+        "columns and rows", -;
     TuiInput => "tui.input", Tui, Trace, Input, -,
-        "the key code and modifiers, never the composed text";
+        "the key code and modifiers, never the composed text", -;
     MetricsSnapshot => "metrics.snapshot", Telemetry, Lifecycle, -, -,
-        "the recorder's own figures: records written, drops, and the bytes each sink has written";
-    TraceEvent => "trace.event", Telemetry, Full, -, -,
-        "level, target, message, fields and span path of a relayed event";
+        "the recorder's own figures: records written, drops, and the bytes each sink has written", yes;
+    TraceEvent => "trace.event", Telemetry, Lifecycle, -, -,
+        "level, target, message, fields and span path of a relayed event", yes;
     TraceSpan => "trace.span", Telemetry, Full, -, -,
-        "the open or close of a loopctl span with duration and outcome";
+        "the open or close of a loopctl span with duration and outcome", yes;
     TelemetryDropped => "telemetry.dropped", Telemetry, Lifecycle, -, -,
-        "records dropped since the last report, by reason";
-        TelemetrySink => "telemetry.sink", Telemetry, Lifecycle, -, -,
-        "a sink that failed, reached its byte cap, was taken out of the run, or was skipped at startup: its name, and the error text or the reason";
+        "records dropped since the last report, by reason", yes;
+    TelemetrySink => "telemetry.sink", Telemetry, Lifecycle, -, -,
+        "a sink that failed, reached its byte cap, was taken out of the run, or was skipped at startup: its name, and the error text or the reason", yes;
 }
 
 /// The envelope: one JSON object per line, the producers' records in
@@ -451,11 +494,13 @@ pub struct Record {
 
     /// The loop's session id; absent until the first `run.start` names it.
     ///
-    /// Stamped by the producer with the session the handles knew, and
-    /// filled in by the recorder for a record it dispatches after it
-    /// learned the id. A record written before the first `run.start` was
-    /// dispatched keeps `null`, and is adopted into the session's directory
-    /// that way.
+    /// Stamped by the producer with the session the handles knew at that
+    /// moment, and rewritten by the recorder only where a batch switches
+    /// sessions: every record from the switch on carries the session the
+    /// switch named, whatever the producer stamped, since the queue's
+    /// order says those records are the new run's. A record stamped before
+    /// the first `run.start` was published keeps `null`, and is adopted into
+    /// the session's directory that way.
     pub session: Option<uuid::Uuid>,
 
     /// The turn the record belongs to, where one applies.
@@ -683,6 +728,68 @@ mod tests {
     }
 
     #[test]
+    fn the_kinds_nothing_writes_are_exactly_the_vocabulary_rows() {
+        // The catalog's written column, by name: the rows no emitter fills
+        // in this build. An emitter that lands for one of them flips its row
+        // and leaves this list; the observer's census holds its own kinds to
+        // the same column.
+        let unwritten: Vec<&str> = Kind::ALL
+            .iter()
+            .filter(|kind| !kind.is_written_in_this_build())
+            .map(|kind| kind.name())
+            .collect();
+        assert_eq!(
+            unwritten,
+            [
+                "session.open",
+                "session.config",
+                "session.resume",
+                "session.switch",
+                "session.close",
+                "process.signal",
+                "compaction.manual",
+                "model.request_shape",
+                "model.aux",
+                "permission.mode",
+                "permission.ask",
+                "permission.answer",
+                "guard.redaction",
+                "guard.write_target",
+                "queue.enqueue",
+                "queue.drain",
+                "queue.edit",
+                "queue.refused",
+                "question.asked",
+                "question.answered",
+                "todo.nudge",
+                "provider.changed",
+                "tui.frame",
+                "tui.draw",
+                "tui.bake",
+                "tui.resize",
+                "tui.input",
+            ],
+            "the vocabulary rows, in catalog order"
+        );
+        for kind in [
+            Kind::RunStart,
+            Kind::TurnEnd,
+            Kind::ToolResult,
+            Kind::MetricsSnapshot,
+            Kind::TelemetrySink,
+            Kind::TelemetryDropped,
+            Kind::ModelWire,
+            Kind::TraceSpan,
+            Kind::TraceEvent,
+        ] {
+            assert!(
+                kind.is_written_in_this_build(),
+                "{kind:?}: the observer's, the recorder's or the relay's"
+            );
+        }
+    }
+
+    #[test]
     fn every_kind_sits_in_its_area_by_the_catalog() {
         let groups: [(Area, &[&str]); 8] = [
             (
@@ -795,6 +902,35 @@ mod tests {
             counted,
             Kind::ALL.len(),
             "every kind is in exactly one listed group"
+        );
+    }
+
+    #[test]
+    fn a_wall_clock_before_1970_reads_zero_microseconds_and_a_true_ts() {
+        // The `ts_us` field is unsigned; a stamp before the epoch, which a
+        // wrong clock can produce, reads 0 there while `ts` keeps the truth
+        // a reader can still use.
+        let ts = chrono::DateTime::parse_from_rfc3339("1969-12-31T23:59:59.999999+00:00")
+            .expect("a valid pre-epoch stamp")
+            .with_timezone(&chrono::Utc);
+        let parts = Parts {
+            kind: Kind::RunStart,
+            turn: None,
+            call_id: None,
+            span: None,
+            data: serde_json::json!({}),
+        };
+        let record = Record::stamped(parts, 1, ts, 0, None);
+        assert_eq!(
+            record.ts_us, 0,
+            "a negative count of microseconds reads zero"
+        );
+        assert_eq!(record.ts, ts, "and ts tells the truth");
+        let line = serde_json::to_string(&record).expect("the envelope serializes");
+        assert!(line.contains("\"ts_us\":0"), "on the wire too: {line}");
+        assert!(
+            line.contains("1969-12-31T23:59:59.999999"),
+            "with the true stamp beside it: {line}"
         );
     }
 

@@ -215,6 +215,7 @@ impl<'a> Checker<'a> {
         out.extend(self.rule_dch_tools_loopctl_only());
         out.extend(self.rule_dch_telemetry_loopctl_only());
         out.extend(self.rule_dch_permissions_no_dch());
+        out.extend(self.rule_dch_config_permissions_only());
         out.extend(self.rule_dch_tui_exact_deps());
         out.extend(self.rule_loopctl_no_dch());
         out.extend(self.rule_exact_dch_dep_sets());
@@ -319,6 +320,34 @@ impl<'a> Checker<'a> {
             });
         }
         out
+    }
+
+    /// Rule 1c: `dch-config`'s `dch-*` dependencies are exactly
+    /// `dch-permissions`.
+    ///
+    /// The configuration re-exports the permission mode and rules schema
+    /// and reaches nothing else in the workspace: an edge to the tools or
+    /// the loop would let the configuration reach the run it configures,
+    /// and rules 1 to 4 select none of `dch-config`'s edges to catch it.
+    fn rule_dch_config_permissions_only(&self) -> Vec<Violation> {
+        let Some(pkg) = find(self.pkgs, "dch-config") else {
+            return vec![Violation {
+                crate_name: "dch-config".into(),
+                detail: "package not present in cargo metadata".into(),
+            }];
+        };
+        let actual = dch_deps_of(pkg);
+        let expected = vec!["dch-permissions".to_string()];
+        if actual == expected {
+            return vec![];
+        }
+        vec![Violation {
+            crate_name: "dch-config".into(),
+            detail: format!(
+                "dch-* deps must be exactly {{dch-permissions}}, but are {{{}}}",
+                actual.join(", ")
+            ),
+        }]
     }
 
     /// Rule 2: `dch-tui`'s `dch-*` dependencies are exactly
@@ -701,7 +730,7 @@ pub fn run_check() -> ExitCode {
         }
     }
     if violations.is_empty() {
-        println!("xtask: boundary check passed (8 rules, 0 violations)");
+        println!("xtask: boundary check passed (9 rules, 0 violations)");
         ExitCode::SUCCESS
     } else {
         eprintln!(
@@ -1017,7 +1046,10 @@ mod tests {
         let bad = pkg("dch-tools", &["loopctl", "serde_json", "syn", "dch-config"]);
         let ws = with_pkg(&good_workspace(), "dch-tools", &bad);
         let v = Checker::new(&ws).check();
-        assert!(has_violation(&v, "dch-tools", "dch-config"));
+        assert!(
+            has_violation(&v, "dch-tools", "dch-config"),
+            "the checker names the dch-tools → dch-config edge"
+        );
     }
 
     #[test]
@@ -1027,7 +1059,10 @@ mod tests {
         let bad = pkg("dch-telemetry", &["serde", "serde_json"]);
         let ws = with_pkg(&good_workspace(), "dch-telemetry", &bad);
         let v = Checker::new(&ws).check();
-        assert!(has_violation(&v, "dch-telemetry", "loopctl"));
+        assert!(
+            has_violation(&v, "dch-telemetry", "loopctl"),
+            "the checker names the dch-telemetry → loopctl edge"
+        );
     }
 
     #[test]
@@ -1035,7 +1070,10 @@ mod tests {
         let bad = pkg("dch-tools", &[]);
         let ws = with_pkg(&good_workspace(), "dch-tools", &bad);
         let v = Checker::new(&ws).check();
-        assert!(has_violation(&v, "dch-tools", "loopctl"));
+        assert!(
+            has_violation(&v, "dch-tools", "loopctl"),
+            "the checker names the dch-tools → loopctl edge"
+        );
     }
 
     #[test]
@@ -1046,7 +1084,10 @@ mod tests {
         let bad = pkg("dch-telemetry", &["loopctl", "serde_json", "dch-config"]);
         let ws = with_pkg(&good_workspace(), "dch-telemetry", &bad);
         let v = Checker::new(&ws).check();
-        assert!(has_violation(&v, "dch-telemetry", "dch-config"));
+        assert!(
+            has_violation(&v, "dch-telemetry", "dch-config"),
+            "the checker names the dch-telemetry → dch-config edge"
+        );
     }
 
     #[test]
@@ -1056,7 +1097,35 @@ mod tests {
         let bad = pkg("dch-permissions", &["serde", "globset", "dch-config"]);
         let ws = with_pkg(&good_workspace(), "dch-permissions", &bad);
         let v = Checker::new(&ws).check();
-        assert!(has_violation(&v, "dch-permissions", "dch-config"));
+        assert!(
+            has_violation(&v, "dch-permissions", "dch-config"),
+            "the checker names the dch-permissions → dch-config edge"
+        );
+    }
+
+    #[test]
+    fn rule1c_catches_dch_config_gaining_dch_dep() {
+        // The configuration re-exports the permissions schema and reaches
+        // nothing else of the workspace; before this rule an edge from it
+        // to the tools passed every check, since no rule selected it.
+        let bad = pkg("dch-config", &["dch-permissions", "dch-tools", "serde"]);
+        let ws = with_pkg(&good_workspace(), "dch-config", &bad);
+        let v = Checker::new(&ws).check();
+        assert!(
+            has_violation(&v, "dch-config", "dch-tools"),
+            "the checker names the dch-config → dch-tools edge"
+        );
+    }
+
+    #[test]
+    fn rule1c_catches_dch_config_losing_dch_permissions() {
+        let bad = pkg("dch-config", &["serde"]);
+        let ws = with_pkg(&good_workspace(), "dch-config", &bad);
+        let v = Checker::new(&ws).check();
+        assert!(
+            has_violation(&v, "dch-config", "dch-permissions"),
+            "the checker names the dch-config → dch-permissions edge as missing"
+        );
     }
 
     #[test]
@@ -1067,7 +1136,10 @@ mod tests {
         let bad = pkg("dch-tui", &["dch-config", "loopctl", "ratatui"]);
         let ws = with_pkg(&good_workspace(), "dch-tui", &bad);
         let v = Checker::new(&ws).check();
-        assert!(has_violation(&v, "dch-tui", "dch-permissions"));
+        assert!(
+            has_violation(&v, "dch-tui", "dch-permissions"),
+            "the checker names the dch-tui → dch-permissions edge"
+        );
     }
 
     #[test]
@@ -1078,7 +1150,10 @@ mod tests {
         );
         let ws = with_pkg(&good_workspace(), "dch-tui", &bad);
         let v = Checker::new(&ws).check();
-        assert!(has_violation(&v, "dch-tui", "dch-tools"));
+        assert!(
+            has_violation(&v, "dch-tui", "dch-tools"),
+            "the checker names the dch-tui → dch-tools edge"
+        );
     }
 
     #[test]
@@ -1086,7 +1161,10 @@ mod tests {
         let bad = pkg("dch-tui", &["loopctl", "ratatui"]);
         let ws = with_pkg(&good_workspace(), "dch-tui", &bad);
         let v = Checker::new(&ws).check();
-        assert!(has_violation(&v, "dch-tui", "dch-config"));
+        assert!(
+            has_violation(&v, "dch-tui", "dch-config"),
+            "the checker names the dch-tui → dch-config edge"
+        );
     }
 
     #[test]
@@ -1094,7 +1172,10 @@ mod tests {
         let bad = pkg("loopctl", &["serde", "tokio", "dch-tools"]);
         let ws = with_pkg(&good_workspace(), "loopctl", &bad);
         let v = Checker::new(&ws).check();
-        assert!(has_violation(&v, "loopctl", "one-way"));
+        assert!(
+            has_violation(&v, "loopctl", "one-way"),
+            "the checker names the loopctl → one-way edge"
+        );
     }
 
     #[test]
@@ -1105,7 +1186,10 @@ mod tests {
         );
         let ws = with_pkg(&good_workspace(), "dch-loop", &bad);
         let v = Checker::new(&ws).check();
-        assert!(has_violation(&v, "dch-loop", "dch-tui"));
+        assert!(
+            has_violation(&v, "dch-loop", "dch-tui"),
+            "the checker names the dch-loop → dch-tui edge"
+        );
     }
 
     #[test]
@@ -1124,7 +1208,10 @@ mod tests {
         );
         let ws = with_pkg(&good_workspace(), "dch", &bad);
         let v = Checker::new(&ws).check();
-        assert!(has_violation(&v, "dch", "dch-mcp"));
+        assert!(
+            has_violation(&v, "dch", "dch-mcp"),
+            "the checker names the dch → dch-mcp edge"
+        );
     }
 
     #[test]
@@ -1155,7 +1242,8 @@ mod tests {
                 deps: vec!["dch-config".to_string()],
                 source: None,
                 workspace_member: false,
-            }]
+            }],
+            "the normal dependencies alone: dev- and build-dependencies are filtered out"
         );
         Ok(())
     }

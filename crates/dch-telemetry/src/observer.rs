@@ -30,6 +30,7 @@ use loopctl::tool::permission::GateVerdict;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::capture::CaptureStore;
 use crate::config::{Capture, ContentPolicy};
 use crate::handle::TelemetryHandle;
 use crate::record::{Kind, Parts, Recorded};
@@ -75,10 +76,13 @@ pub struct TelemetryObserver {
     /// below consult this copy rather than asking the handle per field.
     policy: ContentPolicy,
 
-    /// The clock the recorder stamps with, so the observer's timings are
-    /// the recorder's own and a test moves both by hand.
+    /// A clock of the recorder's kind, for the observer's own timings.
     ///
-    /// Read for the monotonic reading alone, twice: at
+    /// `new` builds a system clock of its own, whose monotonic zero is
+    /// nobody else's; only differences are published, so nothing on the wire
+    /// depends on it, and the test constructor `with_clock` is the one that
+    /// shares the recorder's clock so a test moves both by hand. Read for
+    /// the monotonic reading alone, twice: at
     /// [`TelemetryObserver::on_turn_start`], for the moment the first delta
     /// is measured from, and once per delta, for the window. The observer
     /// stamps no record itself; the wall time on the envelope is the
@@ -94,6 +98,12 @@ pub struct TelemetryObserver {
     /// does waits on this lock; a poisoned lock is recovered rather than
     /// propagated, since a panic in one callback must not fail the next.
     state: Mutex<TurnState>,
+
+    /// The tool calls' captured text, taken at each tool result.
+    ///
+    /// Set by [`TelemetryObserver::with_captures`]; `None` leaves every
+    /// `tool.result` with the hash the engine gives it and no text.
+    captures: Option<Arc<CaptureStore>>,
 }
 
 /// What one turn accumulates between its start and its end.
@@ -203,10 +213,11 @@ struct HistoryBaseline {
 }
 
 impl TelemetryObserver {
-    /// The observer over `handle`, on the system clock.
+    /// The observer over `handle`, on a system clock of its own.
     ///
-    /// The constructor the host uses; the clock is the recorder's own kind,
-    /// so the timings share one time base with the envelope's stamps.
+    /// The constructor the host uses. The clock is of the recorder's kind
+    /// but not the recorder's: its monotonic zero is its own, and only
+    /// differences are published, so nothing on the wire depends on it.
     #[must_use]
     pub fn new(handle: TelemetryHandle) -> Self {
         let policy = handle.policy();
@@ -215,7 +226,19 @@ impl TelemetryObserver {
             policy,
             clock: Arc::new(crate::recorder::SystemClock::default()),
             state: Mutex::new(TurnState::default()),
+            captures: None,
         }
+    }
+
+    /// The observer that takes each tool result's text from `captures`.
+    ///
+    /// The store the capture middleware fills around each tool call, as
+    /// the binary registers them together on a runner; without it the
+    /// observer still records the call and the result's hash, and no text.
+    #[must_use]
+    pub fn with_captures(mut self, captures: Arc<CaptureStore>) -> Self {
+        self.captures = Some(captures);
+        self
     }
 
     /// The observer over `handle` on a clock the caller supplies, for the
@@ -234,6 +257,7 @@ impl TelemetryObserver {
             policy,
             clock,
             state: Mutex::new(TurnState::default()),
+            captures: None,
         }
     }
 
@@ -583,32 +607,15 @@ impl LoopObserver for TelemetryObserver {
         if !self.handle.records(Kind::ToolResult) {
             return;
         }
-        let mut data = json!({
-            "turn": ctx.turn,
-            "tool": ctx.tool,
-            "is_error": ctx.is_error,
-            "duration_ms": u64::try_from(ctx.duration.as_millis()).unwrap_or(u64::MAX),
+        self.tool_result(ToolResultEnd {
+            turn: ctx.turn,
+            tool: &ctx.tool,
+            call_id: &ctx.tool_call_id,
+            is_error: ctx.is_error,
+            duration_ms: u64::try_from(ctx.duration.as_millis()).unwrap_or(u64::MAX),
+            result_hash: ctx.result_hash,
+            display_hint: ctx.display_hint.as_ref().map(spelled),
         });
-        if let Some(hash) = ctx.result_hash {
-            // The engine's own digest, under a label of its own: it is not
-            // an FNV-1a of the result, so it never matches the relay's
-            // `fnv1a64:` stand-in for the same field, and a reader must
-            // not take it for one.
-            put(
-                &mut data,
-                "result_hash",
-                json!(format!("engine:{hash:016x}")),
-            );
-        }
-        if let Some(hint) = &ctx.display_hint {
-            put(&mut data, "display_hint", spelled(hint));
-        }
-        self.offer(
-            Kind::ToolResult,
-            Some(ctx.turn),
-            Some(&ctx.tool_call_id),
-            data,
-        );
     }
 
     fn on_pre_compaction(&self, ctx: &PreCompactionContext) {
@@ -794,6 +801,52 @@ impl TelemetryObserver {
         }
     }
 
+    /// Write one tool result: the engine's figures, and the result's text
+    /// when the capture holds the call and the policy captures `tool_io`.
+    ///
+    /// The body of `on_tool_post` once the engine's context is unpacked.
+    /// The capture is taken by the call id — once, so a result is written
+    /// once — and never under the turn state's lock: the store has its own.
+    /// With a capture, `result_bytes` is always written and `result` only
+    /// under `tool_io`; without one — a call denied above the capture, or
+    /// evicted from it — the record carries the engine's hash and nothing
+    /// of the text.
+    fn tool_result(&self, end: ToolResultEnd<'_>) {
+        let captured = self
+            .captures
+            .as_ref()
+            .and_then(|store| store.take(end.call_id));
+        let mut data = json!({
+            "turn": end.turn,
+            "tool": end.tool,
+            "is_error": end.is_error,
+            "duration_ms": end.duration_ms,
+        });
+        if let Some(hash) = end.result_hash {
+            // The engine's own digest, under a label of its own: it is not
+            // an FNV-1a of the result, so it never matches the relay's
+            // `fnv1a64:` stand-in for the same field, and a reader must
+            // not take it for one.
+            put(
+                &mut data,
+                "result_hash",
+                json!(format!("engine:{hash:016x}")),
+            );
+        }
+        if let Some(hint) = end.display_hint {
+            put(&mut data, "display_hint", hint);
+        }
+        if let Some(captured) = &captured {
+            put(&mut data, "result_bytes", json!(captured.result_bytes));
+            if self.policy.captures(Capture::ToolIo)
+                && let Some(text) = captured.result.as_deref()
+            {
+                put(&mut data, "result", json!(text));
+            }
+        }
+        self.offer(Kind::ToolResult, Some(end.turn), Some(end.call_id), data);
+    }
+
     /// Gather one delta, flushing by the window or the size.
     ///
     /// Every delta of a live recorder counts and stamps the first one, so
@@ -935,6 +988,55 @@ fn denies(verdict: GateVerdict) -> bool {
             | GateVerdict::AskUnresolved
             | GateVerdict::AskExpired
     )
+}
+
+/// What a tool result tells the observer, once the engine's context is
+/// unpacked.
+///
+/// The fields [`TelemetryObserver::tool_result`] reads off the engine's
+/// `ToolPostContext`, which is `#[non_exhaustive]` and built by the engine
+/// alone; a test drives the production path with one of these by hand.
+struct ToolResultEnd<'a> {
+    /// The turn the call ran in.
+    ///
+    /// The engine's own number, as the context carried it.
+    turn: usize,
+
+    /// The tool's name as the engine spells it.
+    ///
+    /// The registry's own name, carried into the record beside the call id.
+    tool: &'a str,
+
+    /// The call id the engine gave the call, the capture's key.
+    ///
+    /// The id the model named, so the call and its result are matched and
+    /// the capture's entry is found.
+    call_id: &'a str,
+
+    /// Whether the tool reported the call as failed.
+    ///
+    /// The dispatch result's own flag, written as it came.
+    is_error: bool,
+
+    /// How long the call took, in milliseconds.
+    ///
+    /// The engine's measurement around the tool, saturating rather than
+    /// overflowing a duration past the type.
+    duration_ms: u64,
+
+    /// The engine's own digest of the result text, when it took one.
+    ///
+    /// Not an FNV-1a: the engine hashes a result its own way, and the number
+    /// is the engine's, as it handed it over. The observer writes it under
+    /// the `engine:` label, never as a `fnv1a64:` figure, since no hash of
+    /// that family produces it.
+    result_hash: Option<u64>,
+
+    /// The display hint's serde spelling, when the engine gave one.
+    ///
+    /// How the result should be shown, as the tool declared it; spelled by
+    /// serde, the vocabulary a configuration shares.
+    display_hint: Option<Value>,
 }
 
 /// What a turn end tells the observer, once the engine's context is
@@ -1082,7 +1184,7 @@ mod tests {
     use loopctl::managers::LoopManagers;
     use loopctl::observer::LoopObserver;
     use loopctl::stream::Usage;
-    use loopctl::testing::{MockApiClient, MockResponse, MockTool};
+    use loopctl::testing::{MockApiClient, MockTool};
     use loopctl::tool::ToolRegistry;
     use loopctl::tool::permission::{GateDecision, GateRuleSource, GateVerdict};
 
@@ -1093,7 +1195,8 @@ mod tests {
     use crate::record::Record;
     use crate::recorder::Recorder;
     use crate::test_support::{
-        Behaviour, Gate, ManualClock, RecordingSink, SESSION_X, SharedSink, wait_until,
+        Behaviour, Gate, ManualClock, RecordingSink, SESSION_X, SharedSink, text_turn, tool_turn,
+        wait_until,
     };
 
     /// The default capture set, for the pins that want content recorded.
@@ -1180,29 +1283,6 @@ mod tests {
             None,
         );
         (handle, clock, join, sink)
-    }
-
-    /// A mock turn that calls the `echo` tool once, as `call_1`.
-    fn tool_turn() -> MockResponse {
-        MockResponse {
-            tool_call: Some(loopctl::testing::MockToolCall {
-                id: "call_1".to_string(),
-                name: "echo".to_string(),
-                input: json!({ "text": "hi" }),
-            }),
-            stop_reason: "tool_use".to_string(),
-            ..MockResponse::default()
-        }
-    }
-
-    /// A mock turn that answers with text and ends the run. A mock whose
-    /// only response is a tool call would be repeated forever.
-    fn text_turn() -> MockResponse {
-        MockResponse {
-            text: "done".to_string(),
-            tool_call: None,
-            stop_reason: "end_turn".to_string(),
-        }
     }
 
     /// Run the mock engine once with `observer` attached as the host
@@ -1455,9 +1535,11 @@ mod tests {
 
     /// The callbacks a host cannot call by hand at this loopctl: their
     /// contexts are `#[non_exhaustive]` with no public constructor, so the
-    /// engine alone builds them. Two are driven through a real run in
-    /// [`a_real_run_records_its_turns_and_its_tool_results`]; the other
-    /// four are not proven here, and the round says so.
+    /// engine alone builds them. The two flagged `true` are seen through a
+    /// real run in [`a_real_run_records_its_turns_and_its_tool_results`],
+    /// and a third's body — the compaction's — is driven by hand through
+    /// `compaction_done`; `on_pre_compaction`, `on_compaction_failed` and
+    /// `on_transport_fallback` are not pinned.
     const ENGINE_BUILT: &[(&str, Kind, bool)] = &[
         ("on_turn_end", Kind::TurnEnd, true),
         ("on_tool_post", Kind::ToolResult, true),
@@ -1513,6 +1595,18 @@ mod tests {
             let mut sorted = expected;
             sorted.sort();
             assert_eq!(kinds, sorted, "{name}: {records:?}");
+            for kind in &kinds {
+                assert!(
+                    kind.is_written_in_this_build(),
+                    "{name}: the observer writes {kind:?}, so its row says so"
+                );
+            }
+        }
+        for (name, kind, _) in ENGINE_BUILT {
+            assert!(
+                kind.is_written_in_this_build(),
+                "{name}: the engine's callback writes {kind:?}, so its row says so"
+            );
         }
         let (observer, handle, sink, _clock) = observer_at(Detail::Full, &ALL);
         for (name, call) in silent_callbacks() {
@@ -1605,6 +1699,11 @@ mod tests {
             .expect("the mock tool's result carries the engine's digest");
         let digest = loopctl::detection::loop_detector::hash_result("hi")
             .expect("the mock tool's result is not empty");
+        assert_ne!(
+            fnv1a64(b"hi"),
+            digest,
+            "the engine's digest of a result is not this crate's FNV-1a of the same text"
+        );
         assert_eq!(
             hash,
             &json!(format!("engine:{digest:016x}")),
@@ -2246,6 +2345,148 @@ mod tests {
                 .is_some_and(|h| h.starts_with("fnv1a64:")),
             "the withheld input's hash"
         );
+    }
+
+    /// Drive a tool result by hand: the engine-only callback, through the
+    /// production function its context is unpacked into.
+    fn tool_post(observer: &TelemetryObserver, call_id: &str, result_hash: Option<u64>) {
+        observer.tool_result(ToolResultEnd {
+            turn: 1,
+            tool: "Bash",
+            call_id,
+            is_error: false,
+            duration_ms: 12,
+            result_hash,
+            display_hint: None,
+        });
+    }
+
+    #[test]
+    fn tool_result_carries_the_captured_text_when_tool_io_is_captured() {
+        // The capture holds the call's text; at `full` with `tool_io` the
+        // record carries it beside the engine's hash and the stored length,
+        // and the capture is spent. Without `tool_io` the text stays out and
+        // the length still says how much there was.
+        let store = Arc::new(CaptureStore::new());
+        store.record_input("call_1", 1, "Bash", &json!({ "command": "echo hi" }));
+        store.record_result("call_1", "hi from the tool", false);
+        let (observer, handle, sink, _clock) = observer_at(Detail::Full, &ALL);
+        let observer = observer.with_captures(Arc::clone(&store));
+        tool_post(&observer, "call_1", Some(7));
+        let records = recorded(&handle, &sink);
+        let results = of_kind(&records, Kind::ToolResult);
+        assert_eq!(results.len(), 1, "{records:?}");
+        assert_eq!(
+            results[0].data["result"],
+            json!("hi from the tool"),
+            "the captured text reaches the record under `tool_io`"
+        );
+        assert_eq!(
+            results[0].data["result_bytes"],
+            json!(16),
+            "the stored text's length"
+        );
+        assert_eq!(
+            results[0].data["result_hash"],
+            json!("engine:0000000000000007"),
+            "the engine's digest under its own label"
+        );
+        assert_eq!(
+            results[0].call_id.as_deref(),
+            Some("call_1"),
+            "the result names its call"
+        );
+        assert!(store.is_empty(), "the capture is taken once");
+
+        let store = Arc::new(CaptureStore::new());
+        store.record_input("call_2", 1, "Bash", &json!({}));
+        store.record_result("call_2", "hidden", true);
+        let (observer, handle, sink, _clock) = observer_at(Detail::Full, &[Capture::Prompts]);
+        let observer = observer.with_captures(Arc::clone(&store));
+        tool_post(&observer, "call_2", None);
+        let records = recorded(&handle, &sink);
+        let results = of_kind(&records, Kind::ToolResult);
+        assert_eq!(results.len(), 1, "{records:?}");
+        assert!(
+            results[0].data.get("result").is_none(),
+            "no text without tool_io: {results:?}"
+        );
+        assert_eq!(
+            results[0].data["result_bytes"],
+            json!(6),
+            "the stored length is written without the text"
+        );
+        assert!(
+            results[0].data.get("result_hash").is_none(),
+            "no hash came with the result, so none is written"
+        );
+    }
+
+    #[test]
+    fn lifecycle_withholds_the_query_the_input_and_the_result_whatever_is_captured() {
+        // The level is the run's shape without its words: every class
+        // captured, and still the three fields that carry words are
+        // withheld at `lifecycle`, each replaced by the stand-in `full`
+        // writes when its class is not captured.
+        let store = Arc::new(CaptureStore::new());
+        store.record_input("call_7", 1, "Bash", &json!({ "command": "echo hi" }));
+        store.record_result("call_7", "hi from the tool", false);
+        let (observer, handle, sink, _clock) = observer_at(Detail::Lifecycle, &ALL);
+        let observer = observer.with_captures(Arc::clone(&store));
+        observer.on_turn_start(&turn_start());
+        observer.on_tool_call_received(&tool_call_received());
+        tool_post(&observer, "call_7", Some(7));
+        let records = recorded(&handle, &sink);
+        let starts = of_kind(&records, Kind::TurnStart);
+        assert_eq!(starts.len(), 1, "{records:?}");
+        assert!(
+            starts[0].data.get("query").is_none(),
+            "no query at lifecycle, prompts captured: {starts:?}"
+        );
+        assert!(
+            starts[0].data["query_chars"].is_u64(),
+            "its length instead: {starts:?}"
+        );
+        let calls = of_kind(&records, Kind::ToolCall);
+        assert_eq!(calls.len(), 1, "{records:?}");
+        assert!(
+            calls[0].data.get("input").is_none(),
+            "no input at lifecycle, tool_io captured: {calls:?}"
+        );
+        assert!(
+            calls[0].data["input_bytes"].is_u64() && calls[0].data["input_hash"].is_string(),
+            "its bytes and hash instead: {calls:?}"
+        );
+        let results = of_kind(&records, Kind::ToolResult);
+        assert_eq!(results.len(), 1, "{records:?}");
+        assert!(
+            results[0].data.get("result").is_none(),
+            "no result text though the capture holds it: {results:?}"
+        );
+        assert_eq!(
+            results[0].data["result_bytes"],
+            json!(16),
+            "the stored length still says how much there was"
+        );
+    }
+
+    #[test]
+    fn a_result_without_a_capture_reports_the_context_hash_only() {
+        // A call the capture never held — denied above it, or evicted from
+        // it — records the engine's figures and hash, and neither the text
+        // nor a length: nothing is invented for a result nobody saw.
+        let (observer, handle, sink, _clock) = observer_at(Detail::Lifecycle, &ALL);
+        tool_post(&observer, "call_unknown", Some(7));
+        let records = recorded(&handle, &sink);
+        let results = of_kind(&records, Kind::ToolResult);
+        assert_eq!(results.len(), 1, "{records:?}");
+        assert_eq!(
+            results[0].data["result_hash"],
+            json!("engine:0000000000000007"),
+            "the engine's digest under its own label"
+        );
+        assert!(results[0].data.get("result").is_none(), "{results:?}");
+        assert!(results[0].data.get("result_bytes").is_none(), "{results:?}");
     }
 
     #[test]

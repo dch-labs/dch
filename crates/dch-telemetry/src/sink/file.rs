@@ -279,34 +279,53 @@ impl FileSink {
     /// existing bytes count toward the rotation and the cap, and the
     /// retention runs once with the live session spared.
     ///
+    /// The rename path never reads the staging file back: its length is the
+    /// stat's, and the bytes are read only where they are appended. While a
+    /// rekey is owed the recorder retries every tick, and a sink that stays
+    /// in staging would otherwise re-read a session's content each time.
+    ///
     /// # Errors
     ///
-    /// [`SinkError::Io`] when the staged bytes cannot be read back, the
-    /// session file cannot be opened, or the append fails — the file is
-    /// then restored to its prior length, and the sink is left staging
-    /// with no session.
+    /// [`SinkError::Io`] when the staging file cannot be measured or read
+    /// back, the session file cannot be opened, or the append fails — the
+    /// file is then restored to its prior length, and the sink is left
+    /// staging with no session.
     fn adopt(&mut self, session: Uuid) -> Result<(), SinkError> {
         let target_dir = self.session_dir(session);
         let target = target_dir.join(EVENTS_FILE);
         let Some(staging_dir) = self.writer.as_ref().map(|current| current.dir.clone()) else {
             return Ok(());
         };
-        let staged = self.staged_bytes()?;
+        let staged_len = self.staged_len()?;
         let (prior, resumed) = if target_dir.exists() {
-            let (prior, writer) = resume_into(&target, &staged)?;
+            let (prior, writer) = resume_into(&target, &self.staged_bytes()?)?;
             (prior, Some(writer))
         } else {
             fs::rename(&staging_dir, &target_dir)?;
             (0, None)
         };
         let was_resumed = resumed.is_some();
-        self.move_to(target_dir, target, resumed, prior, staged.len());
+        self.move_to(target_dir, target, resumed, prior, staged_len);
         self.session = Some(session);
         if was_resumed {
             drop(fs::remove_dir_all(&staging_dir));
         }
         self.run_retention();
         Ok(())
+    }
+
+    /// The staged records' length in bytes, with the live writer flushed.
+    ///
+    /// # Errors
+    ///
+    /// [`SinkError::Io`] when the staging file cannot be flushed or measured.
+    fn staged_len(&mut self) -> Result<usize, SinkError> {
+        let Some(current) = self.writer.as_mut() else {
+            return Ok(0);
+        };
+        current.writer.flush()?;
+        let len = fs::metadata(&current.path)?.len();
+        Ok(usize::try_from(len).unwrap_or(usize::MAX))
     }
 
     /// The staged records as one buffer, with the live writer flushed.
@@ -634,7 +653,9 @@ impl From<std::io::Error> for SinkError {
 /// skip. The prior length is the file's before that newline, so a rollback
 /// removes both. A file the directory does not hold yet starts at zero; a
 /// stat that fails for any other reason is the error, since a wrong prior
-/// length would turn a later rollback into a truncation of the session.
+/// length would turn a later rollback into a truncation of the session. An
+/// adoption that appends nothing marks the file written now: the retention
+/// reads an old time as another process's session and may remove it.
 ///
 /// # Errors
 ///
@@ -668,7 +689,8 @@ fn resume_into_with(
         Err(error) => return Err(error.into()),
     };
     let mut resumed = open_append_private(target)?;
-    if prior > 0 && !ends_on_newline(target)? {
+    let newline_first = prior > 0 && !ends_on_newline(target)?;
+    if newline_first {
         resumed.write_all(b"\n")?;
     }
     if let Err(error) = append(&mut resumed, staged) {
@@ -681,6 +703,22 @@ fn resume_into_with(
             );
         }
         return Err(error.into());
+    }
+    // An adoption that wrote nothing leaves no trace in the file's time,
+    // which the retention reads as "another process may be writing this
+    // one": the session just resumed is one this process writes, so it is
+    // marked now. The append has held by here; a touch that fails is the
+    // retention's business, never a reason to append again.
+    if staged.is_empty()
+        && !newline_first
+        && let Err(error) = resumed.set_modified(SystemTime::now())
+    {
+        tracing::debug!(
+            target: "dch::telemetry",
+            %error,
+            path = %target.display(),
+            "a resumed adoption could not mark the session file recent"
+        );
     }
     Ok((prior, BufWriter::new(resumed)))
 }
@@ -762,6 +800,12 @@ fn next_part(dir: &Path) -> Result<String, SinkError> {
 /// session — two processes do share one telemetry root — so it is never a
 /// candidate, whatever the count; the bound the retention gives is then
 /// the `keep` newest plus at most a day's sessions.
+///
+/// The window is time, not liveness. A live session idle for longer than a
+/// day — a TUI left open after its last run — is a candidate like any
+/// other: once `keep` newer sessions exist, another process's retention
+/// removes its directory, and the process that holds it goes on writing
+/// into the unlinked file until its next rotation fails.
 const RECENT_SESSION: Duration = Duration::from_hours(24);
 
 /// Apply the retention to `root`: keep the `keep` newest session
@@ -1386,6 +1430,7 @@ mod tests {
         assert_eq!(seqs(&target), [7, 8, 9], "each staged record once");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_read_only_staging_directory_still_adopts_once() {
         let dir = tempfile::tempdir().expect("a tempdir");
@@ -1721,6 +1766,56 @@ mod tests {
             seqs(&live),
             [301],
             "the write after adoption rotated, and only the new record is live"
+        );
+    }
+
+    #[test]
+    fn a_resumed_adoption_that_appends_nothing_marks_the_session_recent() {
+        // A resumed session is adopted with an empty staging buffer when
+        // nothing preceded its first run start, and the append then writes
+        // nothing: the file's time would stay old until the first flush, a
+        // flush interval later, and a second process's retention inside that
+        // window would remove the directory under this process's feet. The
+        // adoption marks the file written now, and the retention spares it.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let now = SystemTime::now();
+        let resumed = aged_session(&root, SESSION_X, 40, 40, now);
+        let _newer = aged_session(&root, SESSION_Y, 0, 0, now);
+        // A stale session newer than the resumed one, so that keeping one
+        // session would take the resumed one on the count rule alone, were
+        // it not marked recent.
+        let newer_stale = aged_session(&root, Uuid::from_u128(0x5001), 0, 30, now);
+        let mut sink = FileSink::new(&options(&root), dir.path()).expect("the sink opens");
+        assert_eq!(
+            sink.staged_bytes().expect("the staged bytes read").len(),
+            0,
+            "nothing is staged before the first record"
+        );
+        sink.rekey(Some(SESSION_X)).expect("the resumed adoption");
+        let written = last_write(&resumed)
+            .expect("the time reads")
+            .expect("an events file");
+        assert!(
+            is_recent(written, now),
+            "the resumed file reads as written now: {written:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(resumed.join(EVENTS_FILE)).expect("the file reads"),
+            "{}\n",
+            "and its bytes are as they were"
+        );
+        // A second process, its first rekey inside the window, keeping one
+        // session beside its own live one: the newer stale session takes
+        // the keep slot, and the resumed one survives on its freshness.
+        retain_newest(&root, 1, Uuid::from_u128(0x9999), now);
+        assert!(
+            resumed.exists(),
+            "the just-resumed session is spared as a session being written"
+        );
+        assert!(
+            newer_stale.exists(),
+            "and the keep slot goes to the newer of the stale sessions"
         );
     }
 

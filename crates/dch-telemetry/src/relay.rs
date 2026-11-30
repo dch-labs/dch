@@ -365,8 +365,9 @@ fn ceiling(detail: Detail) -> Option<Level> {
 /// Whether a level is at or below the detail's ceiling.
 ///
 /// The second admission rule after the target: the engine's `DEBUG`
-/// forensics are kept at `full` and dropped at `lifecycle`, where a
-/// `WARN` still lands.
+/// forensics are kept at `full` and dropped at `lifecycle`, where an
+/// `INFO` or louder still lands, as a `trace.event` when the event names no
+/// catalog kind.
 fn level_admitted(detail: Detail, level: Level) -> bool {
     ceiling(detail).is_some_and(|ceiling| level <= ceiling)
 }
@@ -974,7 +975,7 @@ mod tests {
             "no result: {result:?}"
         );
 
-        let (handle, sink) = recorder_at(Detail::Lifecycle, &[Capture::Prompts, Capture::ToolIo]);
+        let (handle, sink) = recorder_at(Detail::Full, &[Capture::Prompts, Capture::ToolIo]);
         let records = relayed(&handle, &sink, || {
             tracing::info!(
                 target: "dch::tools",
@@ -989,11 +990,60 @@ mod tests {
         assert_eq!(call.len(), 1, "{records:?}");
         assert!(
             call[0].data["input"].is_string(),
-            "with tool_io captured the field is kept: {call:?}"
+            "with tool_io captured at full the field is kept: {call:?}"
         );
         assert!(
             call[0].data.get("input_bytes").is_none(),
             "no stand-in once the field is kept"
+        );
+    }
+
+    #[test]
+    fn a_relayed_tool_call_at_lifecycle_carries_the_stand_ins_whatever_is_captured() {
+        // The level is the run's shape without its words on the relay's
+        // path too: `tool_io` listed, and still the input is withheld at
+        // `lifecycle`, with the observer's stand-ins in its place.
+        let (handle, sink) = recorder_at(Detail::Lifecycle, &[Capture::ToolIo]);
+        let records = relayed(&handle, &sink, || {
+            tracing::info!(
+                target: "dch::tools",
+                kind = "tool.call",
+                tool = "Bash",
+                call_id = "call_1",
+                input = json!({ "command": "echo hi" }).to_string(),
+                "a tool call"
+            );
+        });
+        let call = of_kind(&records, Kind::ToolCall);
+        assert_eq!(call.len(), 1, "{records:?}");
+        assert!(
+            call[0].data.get("input").is_none(),
+            "tool_io listed, and still withheld at lifecycle: {call:?}"
+        );
+        assert_eq!(
+            call[0].data["input_bytes"],
+            json!(21),
+            "its bytes instead: {call:?}"
+        );
+    }
+
+    #[test]
+    fn a_kindless_warning_is_recorded_at_lifecycle_and_a_debug_event_is_not() {
+        // The relay admits an `INFO` or louder on an admitted target at
+        // `lifecycle`, and an event that names no catalog kind becomes a
+        // `trace.event` there; the engine's `DEBUG` forensics wait for
+        // `full`.
+        let (handle, sink) = recorder_at(Detail::Lifecycle, &[]);
+        let records = relayed(&handle, &sink, || {
+            tracing::warn!(target: "dch::guard", "a kind-less warning");
+            tracing::debug!(target: "dch::guard", "a kind-less debug line");
+        });
+        let events = of_kind(&records, Kind::TraceEvent);
+        assert_eq!(events.len(), 1, "the warning alone: {records:?}");
+        assert_eq!(
+            events[0].data["message"],
+            json!("a kind-less warning"),
+            "as a trace.event at lifecycle: {events:?}"
         );
     }
 

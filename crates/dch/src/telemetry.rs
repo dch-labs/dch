@@ -8,14 +8,21 @@
 //! slot: `install` fills it with the log layer alone, and `configure`
 //! replaces that with the log layer as `json_logs` asks for it and the
 //! relay over the recorder — or with nothing, for a run that asked for
-//! nothing.
+//! nothing. `attach` joins the observer and the tool capture to every
+//! runner the two modes build.
 
+mod attach;
 mod configure;
 mod install;
 
+pub(crate) use attach::attach;
 pub(crate) use configure::{Instance, configure};
 pub(crate) use install::TracingInstall;
 pub(crate) use install::install as install_tracing;
+
+use std::sync::{Arc, Mutex, PoisonError};
+
+use dch_telemetry::SinkReporter;
 
 /// An install attached to no registry, for the in-process test entries.
 ///
@@ -45,6 +52,123 @@ pub(crate) struct Recorder(
 impl Drop for Recorder {
     fn drop(&mut self) {
         let _report = self.0.shutdown(std::time::Duration::from_secs(2));
+    }
+}
+
+/// The terminal's line, for a run whose terminal is the operator's own.
+///
+/// Headless never picks a log file and writes stderr as it finds it, so
+/// the recorder's word to the operator goes there as every other line does.
+pub(crate) fn terminal_line() -> SinkReporter {
+    Arc::new(crate::signals::report)
+}
+
+/// The display's notice, for the recorder's word to the operator in the TUI.
+///
+/// The recorder thread speaks mid-session — the first time a sink cannot
+/// file its records under the session — when the display is drawing, and a
+/// line written to the terminal then lands inside the drawing. The TUI hands
+/// the recorder [`Self::reporter`] at `configure`, before its own channel
+/// exists; every line said before [`Self::open`] is held and delivered then,
+/// and the recorder thread never touches the terminal.
+#[derive(Clone, Default)]
+pub(crate) struct OperatorNotices(
+    /// The one channel every clone shares.
+    ///
+    /// A single `Arc` behind the mutex, so the guard's clone and the
+    /// reporter's see the same lane and the same held lines.
+    Arc<Mutex<NoticeSlot>>,
+);
+
+/// The display's notice lane: one line in, posted to the screen.
+///
+/// The TUI's `post_session_notice` over its session channel, the one way
+/// to the operator while the terminal is the drawing.
+type Lane = Box<dyn Fn(&str) + Send + Sync>;
+
+/// The channel's state: where a line goes once the display's lane exists,
+/// where the held lines go if it never does, and the lines said before it
+/// did, oldest first.
+struct NoticeSlot {
+    /// Where a line goes once the display's lane exists.
+    ///
+    /// `None` until [`OperatorNotices::open`] installs the lane; a line that
+    /// arrives before then is held rather than said.
+    post: Option<Lane>,
+
+    /// Where the held lines go when the channel dies unopened.
+    ///
+    /// The terminal's line, which is safe exactly while no lane was opened:
+    /// the display opens its lane before it draws, so a channel that dies
+    /// without one died before there was a drawing to corrupt.
+    fallback: Lane,
+
+    /// The lines said before the lane existed, oldest first.
+    ///
+    /// Delivered in that order the moment the lane opens, so a word the
+    /// recorder said early reaches the operator after all.
+    held: Vec<String>,
+}
+
+impl Default for NoticeSlot {
+    /// A channel that falls back to the terminal's line.
+    fn default() -> Self {
+        Self {
+            post: None,
+            fallback: Box::new(crate::signals::report),
+            held: Vec::new(),
+        }
+    }
+}
+
+impl Drop for NoticeSlot {
+    /// Say the held lines the lane never came for.
+    ///
+    /// The setup between `configure` and the lane's opening has fallible
+    /// steps; a line the recorder said in that window would otherwise die
+    /// with the channel, and the operator would never hear of a sink that
+    /// failed before the display existed.
+    fn drop(&mut self) {
+        if self.post.is_none() {
+            for line in &self.held {
+                (self.fallback)(line);
+            }
+        }
+    }
+}
+
+impl OperatorNotices {
+    /// The recorder's reporter over this channel.
+    ///
+    /// The `SinkReporter` a mode hands `configure` in place of the
+    /// terminal's line: every word the recorder says arrives through
+    /// [`Self::deliver`], posted when the lane stands and held until it does.
+    pub(crate) fn reporter(&self) -> SinkReporter {
+        let slot = Arc::clone(&self.0);
+        Arc::new(move |message| {
+            let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            Self::deliver(&mut slot, message);
+        })
+    }
+
+    /// Route the notices to `post`, the display's notice lane, and deliver
+    /// every line held before it existed, oldest first.
+    pub(crate) fn open(&self, post: impl Fn(&str) + Send + Sync + 'static) {
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        slot.post = Some(Box::new(post));
+        let held = std::mem::take(&mut slot.held);
+        for message in &held {
+            Self::deliver(&mut slot, message);
+        }
+    }
+
+    /// One line to the display's lane when there is one, and held until
+    /// there is.
+    fn deliver(slot: &mut NoticeSlot, message: &str) {
+        match &slot.post {
+            Some(post) => post(message),
+            None => slot.held.push(message.to_owned()),
+        }
     }
 }
 
@@ -234,5 +358,139 @@ mod tests {
             }
         }
         out
+    }
+
+    /// A lane that keeps what it is given.
+    fn lane() -> (
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        impl Fn(&str) + Send + Sync + 'static,
+    ) {
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = std::sync::Arc::clone(&lines);
+        let post = move |text: &str| {
+            kept.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(text.to_owned());
+        };
+        (lines, post)
+    }
+
+    /// A channel whose fallback keeps what it is given, for the pins.
+    fn channel_with_fallback() -> (
+        super::OperatorNotices,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&kept);
+        let slot = std::sync::Mutex::new(super::NoticeSlot {
+            post: None,
+            fallback: Box::new(move |text: &str| {
+                sink.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(text.to_owned());
+            }),
+            held: Vec::new(),
+        });
+        (super::OperatorNotices(std::sync::Arc::new(slot)), kept)
+    }
+
+    #[test]
+    fn an_operator_notice_held_when_the_channel_dies_unopened_reaches_the_terminal() {
+        // The setup between `configure` and the lane's opening has
+        // fallible steps; a line said in that window is held, and when the
+        // channel dies without a lane it is said to the terminal — the one
+        // place it can go with no drawing to corrupt — oldest first.
+        let (notices, terminal) = channel_with_fallback();
+        notices.reporter()("dch: said during setup");
+        notices.reporter()("dch: said later in setup");
+        assert!(
+            terminal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "held, not said, while the channel lives"
+        );
+        drop(notices);
+        assert_eq!(
+            *terminal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            ["dch: said during setup", "dch: said later in setup"],
+            "said to the terminal when the channel dies unopened, oldest first"
+        );
+    }
+
+    #[test]
+    fn an_operator_notice_after_the_lane_opened_never_reaches_the_terminal() {
+        // Once the lane is open the terminal is the drawing: a channel that
+        // dies afterwards says nothing there, and nothing is held.
+        let (notices, terminal) = channel_with_fallback();
+        let (lines, post) = lane();
+        notices.open(post);
+        notices.reporter()("dch: said to the display");
+        drop(notices);
+        assert!(
+            terminal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "nothing to the terminal once the lane was opened"
+        );
+        assert_eq!(
+            *lines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            ["dch: said to the display"],
+            "the display's lane had it"
+        );
+    }
+
+    #[test]
+    fn an_operator_notice_before_the_display_exists_is_held_and_said_once_it_does() {
+        // The recorder speaks before the TUI has a channel, as it can at
+        // the first run start: the line is held, not written to the
+        // terminal, and delivered in order the moment the lane opens.
+        let notices = super::OperatorNotices::default();
+        let reporter = notices.reporter();
+        reporter("dch: the first word");
+        reporter("dch: the second word");
+        let (lines, post) = lane();
+        notices.open(post);
+        assert_eq!(
+            *lines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            ["dch: the first word", "dch: the second word"],
+            "held until the lane exists, then in order"
+        );
+        reporter("dch: the third word");
+        assert_eq!(
+            lines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            3,
+            "and straight through from then on"
+        );
+    }
+
+    #[test]
+    fn operator_notices_route_every_clone_to_the_one_lane() {
+        // The guard and the reporter each hold their own clone of the
+        // channel; the lane one opens is the lane every clone speaks to.
+        let notices = super::OperatorNotices::default();
+        let reporter = notices.reporter();
+        let other = std::clone::Clone::clone(&notices);
+        let (lines, post) = lane();
+        other.open(post);
+        reporter("dch: through the clone");
+        assert_eq!(
+            lines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_slice(),
+            ["dch: through the clone"],
+            "one lane for every clone"
+        );
     }
 }

@@ -10,7 +10,6 @@
 //! the relay over the recorder's handle.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use dch_config::{CaptureConfig, DchConfig, DetailConfig, SinkConfig};
@@ -210,12 +209,17 @@ fn sink_of(sink: &SinkConfig, instance: &Instance) -> SinkOptions {
 /// this build cannot open is skipped with one warning naming it — said
 /// once the layers stand, so a standing relay takes it into the run's own
 /// file — and reported to the operator too, since a sink that could not
-/// open is telemetry silently off for the run.
+/// open is telemetry silently off for the run. The recorder's own word to
+/// the operator mid-session — a sink that cannot file its records under the
+/// session — goes through `reporter`, the ear the mode chooses: the
+/// terminal's line in headless, the display's notice in the TUI, whose
+/// terminal is the drawing.
 pub(crate) fn configure(
     install: &TracingInstall,
     config: &DchConfig,
     args: &Args,
     instance: &Instance,
+    reporter: SinkReporter,
 ) -> TelemetryHandle {
     let options = options_from(config, args, instance);
     let mut said: Vec<(&'static str, String)> = Vec::new();
@@ -224,7 +228,6 @@ pub(crate) fn configure(
     } else {
         build_sinks(&options, &instance.config_dir, &mut said)
     };
-    let reporter: SinkReporter = Arc::new(crate::signals::report);
     let (handle, _join) = if sinks.is_empty() {
         (TelemetryHandle::disabled(), None)
     } else {
@@ -289,8 +292,10 @@ fn build_sinks(
 /// relay that stands takes it as a record of the run that asked for the
 /// sink, and the log names it when `RUST_LOG` is set. The operator's line
 /// goes through [`crate::signals::report`], which reaches the terminal
-/// before the TUI opens whatever the log was asked for. One of each per
-/// sink, never one per record: the configuration is read once.
+/// before the TUI opens whatever the log was asked for — said here, at
+/// configure time, before any drawing exists; the recorder's own mid-session
+/// word goes through the reporter the mode hands [`configure`]. One of each
+/// per sink, never one per record: the configuration is read once.
 fn skipped(sink: &'static str, reason: &str) {
     tracing::warn!(
         target: "dch::telemetry",
@@ -380,7 +385,13 @@ mod tests {
         let options = options_from(&config, &flags(&[]), &instance);
         assert!(options.sinks.is_empty(), "no sink at off");
         let install = TracingInstall::detached(false, None);
-        let handle = configure(&install, &config, &flags(&[]), &instance);
+        let handle = configure(
+            &install,
+            &config,
+            &flags(&[]),
+            &instance,
+            crate::telemetry::terminal_line(),
+        );
         assert!(!handle.is_on(), "the disabled handle");
         assert_eq!(install.swaps(), 0, "no layer is set");
         assert_eq!(install.layer_count(), 0, "and no layer in the slot");
@@ -455,7 +466,13 @@ mod tests {
             .finish();
         let install = TracingInstall::detached(false, None);
         let handle = tracing::subscriber::with_default(capture, || {
-            configure(&install, &config, &flags(&[]), &instance)
+            configure(
+                &install,
+                &config,
+                &flags(&[]),
+                &instance,
+                crate::telemetry::terminal_line(),
+            )
         });
         let text = buffer.text();
         let warnings: Vec<&str> = text
@@ -484,7 +501,13 @@ mod tests {
         let config =
             config_with("[telemetry]\ndetail = \"off\"\n[[telemetry.sinks]]\ntype = \"file\"\n");
         let install = TracingInstall::detached(false, None);
-        let handle = configure(&install, &config, &flags(&[]), &instance);
+        let handle = configure(
+            &install,
+            &config,
+            &flags(&[]),
+            &instance,
+            crate::telemetry::terminal_line(),
+        );
         assert!(!handle.is_on(), "the disabled handle");
         assert_eq!(install.swaps(), 0, "no layer is set");
         assert!(
@@ -502,18 +525,100 @@ mod tests {
         let instance = instance_under(dir.path());
         let install = TracingInstall::detached(false, Some(std::ffi::OsStr::new("dch=info")));
         let config = config_with("[telemetry]\ndetail = \"off\"\njson_logs = true\n");
-        let handle = configure(&install, &config, &flags(&[]), &instance);
+        let handle = configure(
+            &install,
+            &config,
+            &flags(&[]),
+            &instance,
+            crate::telemetry::terminal_line(),
+        );
         assert!(!handle.is_on(), "off is off");
         assert_eq!(install.swaps(), 1, "the log layer alone was swapped");
         assert_eq!(install.layer_count(), 1, "and the log slot holds one layer");
 
         let plain = config_with("[telemetry]\ndetail = \"off\"\n");
         let install = TracingInstall::detached(false, Some(std::ffi::OsStr::new("dch=info")));
-        let _ = configure(&install, &plain, &flags(&[]), &instance);
+        let _ = configure(
+            &install,
+            &plain,
+            &flags(&[]),
+            &instance,
+            crate::telemetry::terminal_line(),
+        );
         assert_eq!(
             install.swaps(),
             1,
             "rebuilt in the text shape just the same"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_recorder_says_a_failed_rekey_through_the_ear_the_mode_chose() {
+        // The recorder's one mid-session word — a sink that cannot file its
+        // records under the session — goes through the reporter the mode
+        // handed in, and never to the terminal: in the TUI the terminal is
+        // the drawing. Here the ear is the test's own, and `pending/` is
+        // read-only so the first rekey fails.
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let root = dir.path().join("telemetry");
+        let config = config_with(&format!(
+            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"file\"\ndir = \"{}\"\n",
+            root.display()
+        ));
+        let said = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ear = std::sync::Arc::clone(&said);
+        let reporter: SinkReporter = std::sync::Arc::new(move |message: &str| {
+            ear.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(message.to_owned());
+        });
+        let install = TracingInstall::detached(false, None);
+        let handle = configure(&install, &config, &flags(&[]), &instance, reporter);
+        assert!(handle.is_on(), "the recorder runs over the file sink");
+        let pending = root.join("pending");
+        std::fs::set_permissions(&pending, std::fs::Permissions::from_mode(0o500))
+            .expect("pending left read-only");
+        let session = uuid::Uuid::new_v4();
+        assert_eq!(
+            handle.record(dch_telemetry::Parts {
+                kind: dch_telemetry::Kind::RunStart,
+                turn: None,
+                call_id: None,
+                span: None,
+                data: serde_json::json!({ "session": session.to_string() }),
+            }),
+            dch_telemetry::record::Recorded::Queued,
+            "the run start is queued"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while said
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::fs::set_permissions(&pending, std::fs::Permissions::from_mode(0o700))
+            .expect("pending writable again, so the retry adopts");
+        let report = handle.shutdown(Duration::from_secs(2));
+        assert!(
+            report.flushed,
+            "the recorder answers its shutdown: {report:?}"
+        );
+        let said = said
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(said.len(), 1, "said once: {said:?}");
+        assert!(
+            said[0].contains("could not file its records under the session"),
+            "the failed rekey's word, through the mode's ear: {said:?}"
         );
     }
 
@@ -542,7 +647,13 @@ mod tests {
             .finish();
         let install = TracingInstall::detached(false, None);
         let handle = tracing::subscriber::with_default(capture, || {
-            configure(&install, &config, &flags(&[]), &instance)
+            configure(
+                &install,
+                &config,
+                &flags(&[]),
+                &instance,
+                crate::telemetry::terminal_line(),
+            )
         });
         let text = buffer.text();
         assert!(

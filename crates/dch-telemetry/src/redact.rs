@@ -52,11 +52,12 @@ const BARE_KEY_KIND: &str = "api_key";
 /// length.
 const SHORT_HASH_BITS: u64 = 0xffff_ffff;
 
-/// What one pass over a record changed.
+/// What one pass over a record changed, in three counters.
 ///
-/// Three counters the recorder keeps for its own figures; the pins read
-/// them to prove the pass ran. A pass that changed nothing reports all
-/// zero, and a record scrubbed and capped reports in both counters.
+/// `scrub_and_cap` returns them and nothing in production keeps them; the
+/// pins read them to prove the pass ran and what it touched. A pass that
+/// changed nothing reports all zero, and a record scrubbed and capped
+/// reports in both kinds of counter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RedactionStats {
     /// The string values the scrubbing rewrote.
@@ -91,9 +92,10 @@ pub struct RedactionStats {
 pub struct Redactor {
     /// loopctl's secret patterns, or `None` when redaction is off.
     ///
-    /// The set the write guard installs, so the secrets kept out of the
-    /// model's view of tool results are the ones kept out of the files. The
-    /// patterns are compiled once, at construction, and never change.
+    /// The write guard's common set, plus the bare-key pattern the recorder
+    /// adds: everything kept out of the model's view of tool results is kept
+    /// out of the files, and a bare provider key besides. The patterns are
+    /// compiled once, at construction, and never change.
     patterns: Option<SecretPatternSet>,
 
     /// The longest string a field may carry, in bytes, before the truncation
@@ -147,11 +149,14 @@ impl Redactor {
     ///
     /// A JSON object rather than a string, so no reader mistakes a capped
     /// field for a whole one: `truncated` is `true`; `bytes` is the original
-    /// length; `hash` is the whole text's FNV-1a as `fnv1a64:<16 hex>`, a
-    /// digest for matching against the engine's and never for integrity; and
-    /// `text` is the leading `max_field_bytes`, cut back to a character
-    /// boundary so no character is split. The hash is of the text as passed
-    /// in — by the time this runs, the caller has already scrubbed it.
+    /// length; `hash` is the whole text's FNV-1a as `fnv1a64:<16 hex>` —
+    /// this crate's own [`fnv1a64`], reproducible with any FNV-1a
+    /// implementation and never for integrity — and `text` is the leading
+    /// `max_field_bytes`, cut back to a character boundary so no character
+    /// is split. The engine's digest of a tool result is a different hash,
+    /// which the observer writes under the `engine:` label; a `fnv1a64:`
+    /// figure never matches it. The hash is of the text as passed in — by
+    /// the time this runs, the caller has already scrubbed it.
     #[must_use]
     pub fn cap_text(&self, text: &str) -> Value {
         let mut cut = self.max_field_bytes.min(text.len());
@@ -384,11 +389,11 @@ fn is_secret_key(key: &str) -> bool {
 /// ellipsis, and eight hex digits of its FNV-1a hash.
 ///
 /// A secret shorter than eight characters shows no prefix at all, only
-/// the hash, since four of six characters would be most of it. The hash
-/// is loopctl's digest for tool results, not a cryptographic one: it lets
-/// a reader match two fingerprints of the same value, and nothing more.
-/// The shape is the `session.config` fingerprint, so a
-/// configuration secret and a record's secret read alike.
+/// the hash, since four of six characters would be most of it. The hash is
+/// this crate's FNV-1a, not a cryptographic one: it lets a reader match two
+/// fingerprints of the same value, and nothing more.
+/// Every fingerprint the scrubber writes has this shape, so one secret
+/// scrubbed in two places of a record reads alike in both.
 #[must_use]
 pub fn fingerprint(secret: &str) -> String {
     let short = fnv1a64(secret.as_bytes()) & SHORT_HASH_BITS;
@@ -403,10 +408,12 @@ pub fn fingerprint(secret: &str) -> String {
 /// The FNV-1a 64-bit hash of `bytes`.
 ///
 /// Wrapping on every step, as the algorithm defines; the reference
-/// vectors in the tests pin the constants and the fold. Loopctl's digest
-/// for tool results, reused so a fingerprint and a truncated field's hash
-/// can be matched against what the engine already records — for
-/// equality, never for integrity.
+/// vectors in the tests pin the constants and the fold. This crate's own
+/// hash — a fingerprint's, a truncated field's, the relay's stand-in for a
+/// withheld one — reproducible with any FNV-1a implementation, for equality
+/// and never for integrity. The engine's digest of a tool result is a
+/// different hash, which the observer writes under the `engine:` label; a
+/// `fnv1a64:` figure never matches it.
 #[must_use]
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
     bytes.iter().fold(FNV_OFFSET_BASIS, |hash, byte| {

@@ -214,10 +214,11 @@ pub struct Args {
 
     /// Record this run with the flight recorder at `DETAIL`, into a file.
     ///
-    /// Alone, `--telemetry` means `full`: the run's shape, every path
-    /// event, the model's and the tools' content under the captured
-    /// classes, and the engine's spans with their fields, written as
-    /// JSONL under the telemetry directory. `--telemetry=lifecycle`,
+    /// Alone, `--telemetry` means `full`: the run's story — its turns, the
+    /// model's responses, the tool calls with their input and results under
+    /// the captured classes — with the engine's spans and the admitted
+    /// `debug` events relayed into the same file, written as JSONL under the
+    /// telemetry directory. `--telemetry=lifecycle`,
     /// `=full` or `=trace` names a level; `off` is refused, as the flag
     /// exists to record. It overrides `[telemetry] detail` and, when
     /// the configuration lists no sink, guarantees a file sink.

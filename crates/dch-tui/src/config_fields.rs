@@ -545,10 +545,22 @@ mod tests {
     #[test]
     fn the_settings_screen_reads_and_writes_the_detail_setting() {
         let mut config = DchConfig::default();
-        assert_eq!(get(&config, "telemetry_detail").as_deref(), Some("off"));
+        assert_eq!(
+            get(&config, "telemetry_detail").as_deref(),
+            Some("off"),
+            "the default detail reads as off"
+        );
         set(&mut config, "telemetry_detail", "full").expect("full is a level");
-        assert_eq!(config.telemetry.detail, DetailConfig::Full);
-        assert_eq!(get(&config, "telemetry_detail").as_deref(), Some("full"));
+        assert_eq!(
+            config.telemetry.detail,
+            DetailConfig::Full,
+            "the setter writes the level the loader would have read"
+        );
+        assert_eq!(
+            get(&config, "telemetry_detail").as_deref(),
+            Some("full"),
+            "and the getter reads it back"
+        );
         let err = set(&mut config, "telemetry_detail", "everything")
             .expect_err("an unknown level is refused");
         assert!(

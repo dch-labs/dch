@@ -22,30 +22,35 @@ pub enum Detail {
     /// site and leaves nothing behind, not even an empty directory.
     Off,
 
-    /// Session and run boundaries, tool calls and results without content,
-    /// permission decisions, compactions, fallbacks, budget warnings, one
-    /// `tui.frame` per second, metrics snapshots.
+    /// Run and turn boundaries, tool calls and results without their
+    /// content.
     ///
-    /// The level for a run that wants its shape — what started, what
-    /// ended, what it cost — without its words; the content classes still
-    /// govern the fields this level names. Every kind at `Full` or `Trace`
-    /// is absent here.
+    /// Permission decisions, compactions, fallbacks, budget warnings, the
+    /// model's stream and usage figures, and the metrics snapshots: the
+    /// level for a run that wants its shape — what started, what ended,
+    /// what it cost — without its words. The capture set is not consulted
+    /// here: a gated field — the turn's query, a tool call's input, a tool
+    /// result's text — is withheld at this level whatever it lists, and its
+    /// length or hash stands in. The relay's `trace.event` is recorded here
+    /// from the `info` level up. Every kind at `Full` or `Trace` is absent
+    /// here.
     Lifecycle,
 
-    /// Lifecycle plus every path event, model and tool content, coalesced
-    /// thinking, relayed `DEBUG` events, and loopctl span open and close.
+    /// Lifecycle plus the turns' histories, model and tool content,
+    /// coalesced deltas, the engine's span open and close, and the relayed
+    /// `DEBUG` events.
     ///
-    /// The level `full` names: everything `Lifecycle` records
-    /// plus the path events and the content the captured classes allow. A
-    /// `full` policy with the default capture set is what the file sink
-    /// records.
+    /// The level `full` names: everything `Lifecycle` records plus the
+    /// history and the content the captured classes allow, with loopctl's
+    /// spans and the events the relay admits from `debug` up in the same
+    /// file. A `full` policy with the default capture set is what the file
+    /// sink records.
     Full,
 
-    /// Full plus per-draw UI records.
+    /// Full; in this build no record is written at `trace` alone.
     ///
-    /// The per-draw records are the terminal's own hot path, too many to keep
-    /// for a whole session; take this detail for one reproduction and no
-    /// longer. The raw stream deltas are not a record at any level: the
+    /// The level is kept for per-draw records, none of which this build
+    /// writes. The raw stream deltas are not a record at any level: the
     /// coalesced ones are recorded at `full` when `responses` is captured.
     Trace,
 }
@@ -56,15 +61,19 @@ pub enum Detail {
 ///
 /// A class gates either a whole record ([`Kind::content_class`]) or one
 /// field of it ([`Kind::field_gate`]); an emitter asks
-/// [`ContentPolicy::captures`] before it fills the content in.
+/// [`ContentPolicy::captures`] before it fills the content in, and from
+/// `full` up alone — at `lifecycle` every gated field is withheld whatever
+/// the set lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Capture {
     /// `turn.start.query`, `turn.history`, the system prompt of
     /// `model.request_shape`.
     ///
-    /// On by default at `full` for the file sink, and off for every export
-    /// sink until its own list says otherwise: the prompt is the operator's
-    /// words to the model, and the most sensitive field on the wire.
+    /// On by default at `full` for the file sink. The prompt is the
+    /// operator's words to the model, and the most sensitive field on the
+    /// wire; an export sink's policy keeps no class at all
+    /// ([`SinkOptions::policy`]), so no content leaves the machine through
+    /// one.
     Prompts,
 
     /// `model.response` and the two coalesced delta kinds: the model's text
@@ -191,10 +200,13 @@ impl ContentPolicy {
     /// The emitter's check, made before a payload is built: a field gated on
     /// this class is written when it answers true and replaced by its
     /// non-content stand-in otherwise, and a sink's policy may answer false
-    /// where the global one answers true.
+    /// where the global one answers true. The set is consulted from
+    /// [`Detail::Full`] up only: below it the answer is always `false`, since
+    /// `lifecycle` is the run's shape without its words and a class listed
+    /// beside it gates nothing there.
     #[must_use]
     pub fn captures(&self, class: Capture) -> bool {
-        self.capture.contains(&class)
+        self.detail >= Detail::Full && self.capture.contains(&class)
     }
 }
 
@@ -207,6 +219,13 @@ impl Default for ContentPolicy {
         Self::off()
     }
 }
+
+/// The longest string a field may carry unless the configuration says
+/// otherwise, in bytes.
+///
+/// The figure `TelemetryOptions::defaults` names and a disabled handle
+/// reports; the capture's own ceiling is a multiple of it.
+pub const DEFAULT_MAX_FIELD_BYTES: usize = 65_536;
 
 /// How string payloads are scrubbed of secrets before any sink sees them.
 ///
@@ -295,7 +314,7 @@ impl TelemetryOptions {
         Self {
             policy: ContentPolicy::off(),
             redaction: Redaction::Common,
-            max_field_bytes: 65_536,
+            max_field_bytes: DEFAULT_MAX_FIELD_BYTES,
             queue: 65_536,
             flush_ms: 200,
             snapshot_secs: 30,
@@ -356,9 +375,8 @@ impl SinkOptions {
     ///
     /// The file sink keeps the global policy as is — it is the operator's
     /// own disk. An export sink keeps the global detail and **none** of the
-    /// content classes until its own `capture` lists them, which none of
-    /// them can, having no capture list: content leaves the machine only
-    /// on request.
+    /// content classes: the crate's export options carry no capture list, so
+    /// no content leaves the machine through one.
     #[must_use]
     pub fn policy(&self, global: &ContentPolicy) -> ContentPolicy {
         match self {
@@ -381,9 +399,9 @@ pub struct FileSinkOptions {
     ///
     /// An absolute path from the configuration; `None` defers to the config
     /// directory, which the binary passes to the sink, and the sink joins
-    /// `telemetry` onto it when it opens. The
-    /// sink makes the directory private to the operator if it has to make it
-    /// at all.
+    /// `telemetry` onto it when it opens. The sink makes the directory
+    /// private to the operator: created at `0o700`, and tightened to it when
+    /// found with broader bits — the telemetry tree is dch's own.
     pub dir: Option<PathBuf>,
 
     /// The staging name a session is written under until its id is known:
@@ -402,8 +420,9 @@ pub struct FileSinkOptions {
 
     /// How many session directories the retention keeps.
     ///
-    /// 50 by default, the newest by modification time; `pending/` is never
-    /// touched.
+    /// 50 by default, the newest by modification time; the live session is
+    /// spared whatever its age, and a staging directory under `pending/`
+    /// that nothing has written to for a day is removed.
     pub keep_sessions: usize,
 
     /// The byte cap of one session, in mebibytes, after which content
@@ -471,10 +490,53 @@ mod tests {
                 let expected = detail >= kind.min_detail();
                 assert_eq!(
                     policy.records(kind),
-                    expected && policy.captures(kind.content_class().unwrap_or(Capture::Prompts)),
+                    expected
+                        && kind
+                            .content_class()
+                            .is_none_or(|class| policy.captures(class)),
                     "{kind:?} at {detail:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_class_is_captured_only_from_full_up() {
+        // The set is consulted from `full` up: at `lifecycle` every class
+        // answers false however it is listed, so a gated field is withheld
+        // there whatever the configuration says.
+        for class in [
+            Capture::Prompts,
+            Capture::Responses,
+            Capture::ToolIo,
+            Capture::Deltas,
+            Capture::Input,
+            Capture::Env,
+        ] {
+            let listed = ContentPolicy {
+                detail: Detail::Lifecycle,
+                capture: [class].into_iter().collect(),
+            };
+            assert!(
+                !listed.captures(class),
+                "{class:?}: listed, and still not captured at lifecycle"
+            );
+            let full = ContentPolicy {
+                detail: Detail::Full,
+                capture: [class].into_iter().collect(),
+            };
+            assert!(
+                full.captures(class),
+                "{class:?}: listed and captured at full"
+            );
+            let unlisted = ContentPolicy {
+                detail: Detail::Full,
+                capture: BTreeSet::new(),
+            };
+            assert!(
+                !unlisted.captures(class),
+                "{class:?}: not listed, not captured at full"
+            );
         }
     }
 

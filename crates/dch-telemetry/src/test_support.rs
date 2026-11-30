@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use loopctl::testing::MockResponse;
 use uuid::Uuid;
 
 use crate::record::{Kind, Parts, Record};
@@ -65,6 +66,7 @@ pub struct Gate {
     /// Read under the mutex the condvar waits on, so a `wait` cannot miss a
     /// concurrent `open` between checking the flag and sleeping.
     open: Mutex<bool>,
+
     /// What waiters sleep on until `open` wakes them.
     ///
     /// Paired with the mutex on the flag, as a condvar must be: the wait
@@ -170,28 +172,33 @@ pub struct RecordingSink {
     ///
     /// Chosen by the test; two sinks in one test are told apart by it.
     name: &'static str,
+
     /// The one kind this sink takes, when it is picky; `None` takes all.
     ///
     /// Set by `accepting` before the sink is shared, and read on the
     /// recorder thread from then on, which is why it is not behind a
     /// mutex.
     accepts_only: Option<Kind>,
+
     /// Every record the sink took, in the order it was handed them.
     ///
     /// A failed batch adds nothing; a batch refused by the session cap never
     /// reaches the sink at all. Cloned out by `records`, since the test
     /// reads it while the recorder may still be writing.
     records: Mutex<Vec<Record>>,
+
     /// What the sink does on its next call.
     ///
     /// Read at the start of every call and changeable between calls through
     /// a shared handle, which is why it is the one setting behind a lock.
     behaviour: Mutex<Behaviour>,
+
     /// How many times the sink was flushed.
     ///
     /// Counted on every `flush`, so a test can tell the flush interval from
     /// the one flush before `finish`.
     flushes: Mutex<u64>,
+
     /// The errors the next rekeys answer with, oldest first.
     ///
     /// Set by `failing_rekey`; every rekey pops one until none is left,
@@ -735,4 +742,33 @@ pub fn wait_until(limit: Duration, mut condition: impl FnMut() -> bool) -> bool 
         std::thread::sleep(Duration::from_millis(2));
     }
     true
+}
+
+/// A mock turn that calls the `echo` tool once, as `call_1`.
+///
+/// For the pins that run a real loop over the mock client: the response
+/// that makes the engine dispatch one tool call, with the id the capture
+/// and the observer both key on.
+pub fn tool_turn() -> MockResponse {
+    MockResponse {
+        tool_call: Some(loopctl::testing::MockToolCall {
+            id: "call_1".to_string(),
+            name: "echo".to_string(),
+            input: serde_json::json!({ "text": "hi" }),
+        }),
+        stop_reason: "tool_use".to_string(),
+        ..MockResponse::default()
+    }
+}
+
+/// A mock turn that answers with text and ends the run.
+///
+/// A mock whose only response is a tool call would be repeated forever;
+/// every run over the mock client ends with one of these.
+pub fn text_turn() -> MockResponse {
+    MockResponse {
+        text: "done".to_string(),
+        tool_call: None,
+        stop_reason: "end_turn".to_string(),
+    }
 }

@@ -4,8 +4,8 @@
 //! behind: the `RUST_LOG` output, byte for byte against a golden taken
 //! before the subscriber changed; the quiet contract, with no file under
 //! the home; the relayed spans a `--telemetry` run lands in the telemetry
-//! tree, staged under `pending/` until a run names the session; and the
-//! JSON shape `json_logs` asks for.
+//! tree, staged under `pending/` until a run names the session and then
+//! adopted under it; and the JSON shape `json_logs` asks for.
 
 // The test canon for an integration crate: fixtures built by the
 // harness, asserts on states the fixture itself produced, and
@@ -121,32 +121,29 @@ fn belt_run_with_log() -> String {
     masked(&out.stderr)
 }
 
-/// Every line of the run's events file, where the binary writes it today,
-/// parsed.
+/// Every line of the run's events file, in its session directory, parsed.
 ///
-/// One events file under the root, and the staged one under `pending/`: the
-/// file sink stages a run there until a `run.start` names the session, and
-/// the binary emits no `run.start`, so a run's records stage for the whole
-/// process. A second file, or one anywhere else, fails the pins — they
-/// read the run's records where they are, never the first file a walk
-/// finds.
+/// One events file under the root, in the session's own directory: the
+/// file sink stages a run under `pending/<instance>/` until the observer's
+/// `run.start` names the session, then adopts the file under
+/// `<root>/<session id>/`. A run left staged, or a second file anywhere
+/// under the root, fails the pins — they read the run's records where they
+/// are, never the first file a walk finds.
 fn events_under(root: &std::path::Path) -> Vec<serde_json::Value> {
-    let file = events_file(root);
+    let file = session_events(root);
     let text = std::fs::read_to_string(&file).expect("the events file reads");
     text.lines()
         .map(|line| serde_json::from_str(line).expect("a record per line"))
         .collect()
 }
 
-/// The run's events file: the one `events*.jsonl` under `root`, and the
-/// staged one under `pending/`.
+/// The run's events file: the one `events*.jsonl` under `root`, in a
+/// directory named like a session id.
 ///
-/// Exactly one, since one run writes one file; under `pending/`, since no
-/// `run.start` has named a session for the sink to adopt it under. Both
-/// are asserted, so a run that left a second file behind, or one in a
-/// session directory, is a change these pins have to account for rather
-/// than one they absorb.
-fn events_file(root: &std::path::Path) -> std::path::PathBuf {
+/// Exactly one, since one run writes one file; adopted into its session's
+/// directory, since `run.start` named the session. A file found only under
+/// `pending/` is a run that was never adopted, and the panic names it.
+fn session_events(root: &std::path::Path) -> std::path::PathBuf {
     let mut found = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
@@ -170,13 +167,87 @@ fn events_file(root: &std::path::Path) -> std::path::PathBuf {
             root.display()
         );
     };
+    let dir = file.parent().expect("a directory over the file");
+    let in_session = dir.parent() == Some(root)
+        && dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| uuid::Uuid::parse_str(name).is_ok());
     assert!(
-        file.strip_prefix(root)
-            .is_ok_and(|rest| rest.starts_with("pending")),
-        "the run's records are staged under pending/, not adopted: {}",
+        in_session,
+        "adopted into a session directory, not left staged: {}",
         file.display()
     );
     file.clone()
+}
+
+/// Every session directory's events file under `root`, in name order.
+fn all_session_events(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(root)
+        .expect("a readable directory")
+        .flatten()
+        .map(|entry| entry.path().join("events.jsonl"))
+        .filter(|path| path.is_file())
+        .collect();
+    files.sort();
+    files
+}
+
+/// The session's events file a headless run names on its way out.
+///
+/// A single run ends its stderr with `dch: session <uuid>`; the file is
+/// the one the sink adopted under that id, and a run that left it staged
+/// fails here rather than in a walk.
+fn telemetry_file(sandbox: &common::Sandbox, stderr: &[u8]) -> std::path::PathBuf {
+    let text = String::from_utf8_lossy(stderr);
+    let named = text
+        .lines()
+        .rev()
+        .find(|line| line.starts_with("dch: session "))
+        .expect("the run names its session");
+    let id = named.trim_start_matches("dch: session ").trim();
+    let file = sandbox.telemetry_dir().join(id).join("events.jsonl");
+    assert!(
+        file.is_file(),
+        "adopted into the session's directory: {}: {text}",
+        file.display()
+    );
+    file
+}
+
+/// The `kind` of every record in the file, in file order.
+fn kinds(path: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .expect("the events file reads")
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).expect("a record per line")["kind"]
+                .as_str()
+                .expect("every record names its kind")
+                .to_string()
+        })
+        .collect()
+}
+
+/// Whether `story` appears in `kinds` in order, other kinds between its
+/// entries allowed.
+fn in_order(kinds: &[String], story: &[&str]) -> bool {
+    let mut at = 0;
+    for kind in story {
+        match kinds[at..].iter().position(|found| found == kind) {
+            Some(found) => at = at.saturating_add(found.saturating_add(1)),
+            None => return false,
+        }
+    }
+    true
+}
+
+/// The records of one kind, in file order.
+fn of_kind<'a>(records: &'a [serde_json::Value], kind: &str) -> Vec<&'a serde_json::Value> {
+    records
+        .iter()
+        .filter(|record| record["kind"] == kind)
+        .collect()
 }
 
 #[test]
@@ -217,6 +288,398 @@ fn no_rust_log_and_no_flag_write_nothing_anywhere() {
     assert!(
         !sandbox.telemetry_dir().exists(),
         "no telemetry tree without a flag or a detail"
+    );
+}
+
+#[test]
+fn a_headless_run_writes_its_story_in_order() {
+    // `--telemetry` attaches the observer: a tool turn then a text turn
+    // over the scripted server lands as the run's story, the task's kinds
+    // in order — the run opens, the turn starts, the tool is called and
+    // answers, the turn ends and its history is written, the run ends —
+    // with the sequence contiguous and the last line complete.
+    let sandbox = Sandbox::sse(vec![
+        sse_tool_call_turn("Bash", &json!({"command": "echo working"})),
+        sse_text_turn("working on it"),
+    ]);
+    let out = sandbox.dch(&["--telemetry", "do the thing"]);
+    assert!(
+        out.status.success(),
+        "the run completes: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let file = telemetry_file(&sandbox, &out.stderr);
+    let records = events_under(&sandbox.telemetry_dir());
+    let kinds = kinds(&file);
+    assert!(
+        in_order(
+            &kinds,
+            &[
+                "run.start",
+                "turn.start",
+                "tool.call",
+                "tool.result",
+                "turn.end",
+                "turn.history",
+                "run.end",
+            ]
+        ),
+        "the story in order: {kinds:?}"
+    );
+    let mut seqs: Vec<u64> = records
+        .iter()
+        .map(|record| record["seq"].as_u64().expect("a seq"))
+        .collect();
+    seqs.sort_unstable();
+    assert!(
+        seqs.windows(2).all(|pair| pair[1] - pair[0] == 1),
+        "the sequence is contiguous, every number once: {seqs:?}"
+    );
+    eprintln!("the story, {} lines: {}", records.len(), kinds.join(" "));
+    let text = std::fs::read_to_string(&file).expect("the file reads");
+    assert!(text.ends_with('\n'), "the last line is complete");
+    serde_json::from_str::<serde_json::Value>(text.lines().next_back().expect("a last line"))
+        .expect("the last line parses");
+}
+
+#[test]
+fn tool_results_in_the_file_carry_the_full_text_without_the_secret() {
+    // The scripted tool reads a file holding the display capture's own
+    // marker; the record carries the text around it, and the recorder has
+    // scrubbed the marker before the sink saw the record.
+    let sandbox = Sandbox::sse(vec![
+        sse_tool_call_turn("ReadFiles", &json!({"files": ["notes.txt"]})),
+        sse_text_turn("noted"),
+    ]);
+    std::fs::write(
+        sandbox.workdir().join("notes.txt"),
+        "before the marker sk-super-secret-value after the marker\n",
+    )
+    .expect("the file is written");
+    let out = sandbox.dch(&["--telemetry", "read the notes"]);
+    assert!(
+        out.status.success(),
+        "the run completes: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let records = events_under(&sandbox.telemetry_dir());
+    let results = of_kind(&records, "tool.result");
+    assert_eq!(results.len(), 1, "{records:#?}");
+    let result = results[0]["data"]["result"].as_str().expect("the text");
+    assert!(
+        result.contains("before the marker") && result.contains("after the marker"),
+        "the surrounding text: {result}"
+    );
+    assert!(
+        !result.contains("sk-super-secret-value"),
+        "the marker never reaches the file: {result}"
+    );
+}
+
+#[test]
+fn a_lifecycle_run_records_the_shape_and_none_of_the_words() {
+    // `--telemetry=lifecycle` with the default capture list: the run's story
+    // is all there, and none of its words is. The turn's query, the tool
+    // call's input and the tool result's text are withheld whatever
+    // `capture` lists, their lengths and hashes standing in; the `full`
+    // records — the history, the response, the deltas, the spans — are
+    // absent; and nowhere in the file do the prompt's words, the model's or
+    // the file's appear.
+    let sandbox = Sandbox::sse(vec![
+        sse_tool_call_turn("ReadFiles", &json!({"files": ["notes.txt"]})),
+        sse_text_turn("the model's lifecycle-marker-answer"),
+    ]);
+    std::fs::write(
+        sandbox.workdir().join("notes.txt"),
+        "the file's lifecycle-marker-content\n",
+    )
+    .expect("the file is written");
+    let out = sandbox.dch(&[
+        "--telemetry=lifecycle",
+        "the prompt's lifecycle-marker-words",
+    ]);
+    assert!(
+        out.status.success(),
+        "the run completes: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let file = telemetry_file(&sandbox, &out.stderr);
+    let records = events_under(&sandbox.telemetry_dir());
+    let kinds = kinds(&file);
+    for kind in [
+        "run.start",
+        "turn.start",
+        "model.stream",
+        "tool.call",
+        "tool.result",
+        "permission.decision",
+        "turn.end",
+        "run.end",
+    ] {
+        assert!(
+            kinds.iter().any(|written| written == kind),
+            "{kind} is in the story: {kinds:?}"
+        );
+    }
+    for kind in [
+        "turn.history",
+        "model.response",
+        "model.text_delta",
+        "trace.span",
+    ] {
+        assert!(
+            !kinds.iter().any(|written| written == kind),
+            "{kind} is a full record, absent at lifecycle: {kinds:?}"
+        );
+    }
+    let starts = of_kind(&records, "turn.start");
+    assert_eq!(starts.len(), 2, "{records:#?}");
+    for start in &starts {
+        let data = &start["data"];
+        assert!(data.get("query").is_none(), "no query: {data}");
+        assert!(data["query_chars"].is_u64(), "its length: {data}");
+    }
+    let calls = of_kind(&records, "tool.call");
+    assert_eq!(calls.len(), 1, "{records:#?}");
+    assert!(
+        calls[0]["data"].get("input").is_none(),
+        "no input: {}",
+        calls[0]["data"]
+    );
+    assert!(
+        calls[0]["data"]["input_bytes"].is_u64() && calls[0]["data"]["input_hash"].is_string(),
+        "its bytes and hash: {}",
+        calls[0]["data"]
+    );
+    let results = of_kind(&records, "tool.result");
+    assert_eq!(results.len(), 1, "{records:#?}");
+    assert!(
+        results[0]["data"].get("result").is_none(),
+        "no result text: {}",
+        results[0]["data"]
+    );
+    assert!(
+        results[0]["data"]["result_hash"]
+            .as_str()
+            .is_some_and(|hash| hash.starts_with("engine:")),
+        "the engine's digest stands in: {}",
+        results[0]["data"]
+    );
+    let text = std::fs::read_to_string(&file).expect("the file reads");
+    for marker in [
+        "lifecycle-marker-words",
+        "lifecycle-marker-answer",
+        "lifecycle-marker-content",
+    ] {
+        assert!(
+            !text.contains(marker),
+            "no word of the run is in the file: {marker}"
+        );
+    }
+}
+
+#[test]
+fn a_tool_result_over_the_cap_is_truncated_with_its_hash() {
+    // A 200 KiB read, the read's own byte and line ceilings raised so the
+    // tool returns it whole: the capture keeps it under its four-cap
+    // ceiling, and the recorder caps the field — `result` is the
+    // truncation marker, with the original length, the whole text's hash,
+    // and the leading bytes.
+    let sandbox = Sandbox::sse(vec![
+        sse_tool_call_turn("ReadFiles", &json!({"files": ["big.txt"]})),
+        sse_text_turn("big"),
+    ]);
+    // The read's own byte and line ceilings raised, and the pipeline's
+    // character cap off — which also lifts the rule that the read's ceiling
+    // stay under it.
+    sandbox.extend_config(
+        "[runner]\nread_max_bytes = 400000\nread_max_lines = 2000\nmax_tool_output_chars = 0\n",
+    );
+    let line = format!("{}\n", "x".repeat(119));
+    std::fs::write(
+        sandbox.workdir().join("big.txt"),
+        (0..1_700).map(|_| line.as_str()).collect::<String>(),
+    )
+    .expect("the file is written");
+    let out = sandbox.dch(&["--telemetry", "read the big file"]);
+    assert!(
+        out.status.success(),
+        "the run completes: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let records = events_under(&sandbox.telemetry_dir());
+    let results = of_kind(&records, "tool.result");
+    assert_eq!(results.len(), 1, "{records:#?}");
+    let result = &results[0]["data"]["result"];
+    assert_eq!(result["truncated"], json!(true), "{result}");
+    assert!(
+        result["bytes"]
+            .as_u64()
+            .is_some_and(|bytes| bytes >= 2 * 65_536),
+        "the original length, twice a field cap: {:?}",
+        result["bytes"]
+    );
+    assert!(
+        result["hash"]
+            .as_str()
+            .is_some_and(|hash| hash.starts_with("fnv1a64:")),
+        "the whole text's hash: {:?}",
+        result["hash"]
+    );
+    let text = result["text"].as_str().expect("the leading bytes");
+    assert!(
+        !text.is_empty() && text.len() <= 65_536,
+        "at most a field cap: {}",
+        text.len()
+    );
+}
+
+#[test]
+fn a_denied_call_records_the_verdict_and_never_a_result() {
+    // A rule that denies the scripted tool: the gate short-circuits above
+    // the capture, so the run records the decision and the denied call,
+    // and the result the engine reports for it carries no text. The
+    // decision's `rule_id` is loopctl's, the gate's own name; the
+    // configured rule's id rides in its reason.
+    let sandbox = Sandbox::sse(vec![
+        sse_tool_call_turn("Bash", &json!({"command": "echo no"})),
+        sse_text_turn("fine"),
+    ]);
+    sandbox.extend_config(
+        "[[permissions.rules]]\nid = \"no-bash\"\noutcome = \"deny\"\ntool = \"Bash\"\n",
+    );
+    let out = sandbox.dch(&["--telemetry", "run it"]);
+    assert!(
+        out.status.success(),
+        "the run completes: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let records = events_under(&sandbox.telemetry_dir());
+    let denied = of_kind(&records, "tool.denied");
+    assert_eq!(denied.len(), 1, "{records:#?}");
+    let decisions = of_kind(&records, "permission.decision");
+    assert!(
+        decisions.iter().any(|decision| decision["data"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("no-bash"))),
+        "the rule's id on the decision: {decisions:?}"
+    );
+    // The engine still reports the denied call's result — as an error —
+    // but the capture never saw a dispatch, so the record is the
+    // capture-less shape: the error flag, the engine's hash, and neither
+    // the text nor a length.
+    let call_id = denied[0]["call_id"].clone();
+    let results: Vec<&serde_json::Value> = of_kind(&records, "tool.result")
+        .into_iter()
+        .filter(|result| result["call_id"] == call_id)
+        .collect();
+    assert_eq!(results.len(), 1, "{records:#?}");
+    let data = &results[0]["data"];
+    assert_eq!(data["is_error"], json!(true), "{data}");
+    assert!(
+        data["result_hash"]
+            .as_str()
+            .is_some_and(|hash| hash.starts_with("engine:") && hash.len() == "engine:".len() + 16),
+        "the engine's own digest under its label: {data}"
+    );
+    assert!(
+        data.get("result").is_none() && data.get("result_bytes").is_none(),
+        "no text and no length for a call the capture never saw: {data}"
+    );
+}
+
+#[test]
+fn the_tui_run_writes_the_same_kinds_as_the_headless_run() {
+    // The same script in both modes: every kind the headless run writes,
+    // the TUI run writes too — the attach is one function, so neither
+    // mode can record a story the other does not.
+    let bodies = vec![
+        sse_tool_call_turn("Bash", &json!({"command": "echo working"})),
+        sse_text_turn("working on it"),
+    ];
+    let headless = Sandbox::sse(bodies.clone());
+    let out = headless.dch(&["--telemetry", "do the thing"]);
+    let headless_kinds: std::collections::BTreeSet<String> =
+        kinds(&telemetry_file(&headless, &out.stderr))
+            .into_iter()
+            .collect();
+    assert!(headless_kinds.contains("tool.result"), "{headless_kinds:?}");
+
+    let sandbox = Sandbox::sse(bodies);
+    let mut session = sandbox.dch_pty(&["--telemetry"]);
+    session.expect("test-model", Duration::from_secs(20));
+    session.send(b"do the thing\r");
+    session.expect("working on it", Duration::from_secs(30));
+    let (status, _screen) = session.quit_and_read(Duration::from_secs(20));
+    assert!(status.success(), "the session exits cleanly");
+    let tui_kinds: std::collections::BTreeSet<String> =
+        kinds(&session_events(&sandbox.telemetry_dir()))
+            .into_iter()
+            .collect();
+    assert!(
+        tui_kinds.is_superset(&headless_kinds),
+        "the TUI's kinds {tui_kinds:?} cover the headless run's {headless_kinds:?}"
+    );
+}
+
+#[test]
+fn a_mode_move_keeps_telemetry_attached() {
+    // A mode move rebuilds the runner through the same builder as the
+    // first one, so telemetry stays attached: the second run's story is
+    // recorded whole, from its own `run.start` to its own `run.end`, under
+    // a second session directory — a rebuilt runner is a new engine
+    // session.
+    let sandbox = Sandbox::sse(vec![
+        sse_text_turn("first answer"),
+        sse_text_turn("second answer"),
+        sse_text_turn("third answer"),
+    ]);
+    let mut session = sandbox.dch_pty(&["--telemetry"]);
+    session.expect("test-model", Duration::from_secs(20));
+    session.send(b"first\r");
+    session.expect("first answer", Duration::from_secs(30));
+    session.send(b"/mode read_only\r");
+    session.expect("read_only", Duration::from_secs(10));
+    session.send(b"second\r");
+    session.expect("second answer", Duration::from_secs(30));
+    let (status, _screen) = session.quit_and_read(Duration::from_secs(20));
+    assert!(status.success(), "the session exits cleanly");
+    // A rebuilt runner is a new engine session, so its records are adopted
+    // under a second telemetry session directory: one file per run, each
+    // whole from its own `run.start` to its own `run.end`.
+    let files = all_session_events(&sandbox.telemetry_dir());
+    assert_eq!(files.len(), 2, "one file per engine session: {files:?}");
+    for file in &files {
+        let kinds = kinds(file);
+        assert!(
+            in_order(&kinds, &["run.start", "run.end"]),
+            "a whole run in {}: {kinds:?}",
+            file.display()
+        );
+    }
+}
+
+#[test]
+fn the_session_line_is_the_runs_last_word_on_stderr() {
+    // The run's last word on stderr is its closing line: the telemetry's
+    // own words come before it — the skips are said at configure, and the
+    // recorder is stopped before the line is built, so nothing it may
+    // still say can follow it.
+    let sandbox = Sandbox::sse(vec![sse_text_turn("done")]);
+    let out = sandbox.dch(&["--telemetry", "say done"]);
+    assert!(
+        out.status.success(),
+        "the run completes: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let last = stderr
+        .lines()
+        .rfind(|line| !line.trim().is_empty())
+        .expect("a closing line");
+    assert!(
+        last.starts_with("dch: session ") && last.len() == "dch: session ".len() + 36,
+        "the closing line is the run's last word: {last:?}"
     );
 }
 
@@ -349,7 +812,8 @@ fn a_skipped_export_sink_is_recorded_in_the_file_and_reported() {
 fn a_tui_session_records_its_run_into_the_file() {
     // The interactive path end to end: `--telemetry` on a TUI session, a
     // prompt answered, a quit — the run's spans and the model's wire
-    // records land in the staged file as the headless run's do. The
+    // records land in the session's adopted file as the headless run's
+    // do. The
     // flush interval is at its ceiling so nothing lands on a timer: what
     // the file holds, the turn's end and the session's exit wrote.
     let sandbox = Sandbox::with_server(CannedServer::sse_with_rate_limits(belt_bodies()));

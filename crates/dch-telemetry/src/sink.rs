@@ -58,8 +58,9 @@ pub trait Sink: Send {
     /// Learn the session the following records belong to; `None` keeps
     /// the current one.
     ///
-    /// Called when a `run.start` names a session different from the one
-    /// the recorder last passed, and again — at most once a tick — while a
+    /// Called when a record names a session different from the one the
+    /// recorder last passed — a `run.start`, or any record's envelope —
+    /// and again — at most once a tick — while a
     /// sink cannot make the switch, until it does; `None` means the
     /// recorder has no session to name and the sink keeps its current one.
     /// The records that follow belong to the new session once it is made.

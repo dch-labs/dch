@@ -10,7 +10,9 @@
 //! trouble — a session
 //! that could not be built, a resume that had to degrade, a run that
 //! ends with todos still open, a `--done-file` that refused to be
-//! written (each reported panic-proof, as every stderr word here is)
+//! written, and, when telemetry is asked for, what the telemetry cannot
+//! do — a sink skipped at configure, a sink the recorder could not keep
+//! filing (each reported panic-proof, as every stderr word here is)
 //! — beside one closing line, printed once the transcript has saved,
 //! naming the session id it saved under.
 //! `--verbose` hands the narration to the [`ConsoleObserver`]: one
@@ -361,8 +363,7 @@ async fn run_headless_inner(
         streams_answer,
         resumed_compactions,
         compaction_counter,
-        // Bound, not discarded: the recorder lives to the end of the run.
-        telemetry: _telemetry,
+        telemetry,
     } = built;
 
     let session_id = resolve_session_id(&control, &runner);
@@ -434,6 +435,7 @@ async fn run_headless_inner(
         result.as_ref().err(),
     ));
     save_transcript(&saver, &runner, &transcript, compactions);
+    drop(telemetry);
     if result.is_ok() {
         let undone = runner.todo_undone();
         if undone > 0 {
@@ -710,6 +712,7 @@ async fn construct_run(
         &config,
         args,
         &crate::telemetry::Instance::now(),
+        crate::telemetry::terminal_line(),
     ));
 
     let verbosity = resolve_verbosity(args);
@@ -764,9 +767,12 @@ async fn construct_run(
         let snapshot: dch_loop::MemorySnapshot = std::sync::Arc::new(move || memory.snapshot());
         builder = builder.with_permission_memory(snapshot);
     }
-    let runner = builder.build().await.map_err(|err| {
-        construction_failure(args, format!("agent construction: {err}"), inherited_mode)
-    })?;
+    let runner = crate::telemetry::attach(builder, &telemetry.0)
+        .build()
+        .await
+        .map_err(|err| {
+            construction_failure(args, format!("agent construction: {err}"), inherited_mode)
+        })?;
     if let crate::resume::ResumeControl::Resumed(outcome) = control {
         for path in crate::resume::resumed_read_paths_with_machine(
             &outcome.messages,
