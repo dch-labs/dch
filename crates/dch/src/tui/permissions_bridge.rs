@@ -34,8 +34,19 @@ impl dch_tui::Guidance for LoopGuidance {
         // A user-role message, so the guidance enters the conversation as
         // something the user said — which is what it is. `false` when no
         // run is in flight, or ended that instant; the app then submits
-        // the text as an ordinary prompt instead.
-        self.steering.push(loopctl::message::Message::user(text))
+        // the text as an ordinary prompt instead. A taken steer is one
+        // queued input of its own kind, with its length and never its text.
+        let chars = text.chars().count();
+        let taken = self.steering.push(loopctl::message::Message::user(text));
+        if taken {
+            tracing::debug!(
+                target: "dch::queue",
+                kind = "queue.enqueue",
+                input = "steer",
+                chars,
+            );
+        }
+        taken
     }
 
     fn take_returned(&self) -> Vec<String> {
@@ -284,6 +295,7 @@ impl loopctl::middleware::PermissionAskResolver for PanelBridge {
         let never = dch_permissions::deny_rules(&ask.tool_name, &ask.input, Path::new(&ask.cwd));
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         let sent = self.requests_tx.send(PermissionRequest {
+            asked_at: std::time::Instant::now(),
             tool_name: ask.tool_name.clone(),
             prompt: ask.prompt.clone(),
             input: ask.input.clone(),

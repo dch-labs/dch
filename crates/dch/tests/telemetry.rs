@@ -242,6 +242,14 @@ fn in_order(kinds: &[String], story: &[&str]) -> bool {
     true
 }
 
+/// The kinds of `records`, in file order.
+fn kinds_of(records: &[serde_json::Value]) -> Vec<String> {
+    records
+        .iter()
+        .map(|record| record["kind"].as_str().expect("a kind").to_string())
+        .collect()
+}
+
 /// The records of one kind, in file order.
 fn of_kind<'a>(records: &'a [serde_json::Value], kind: &str) -> Vec<&'a serde_json::Value> {
     records
@@ -407,6 +415,74 @@ fn a_headless_session_opens_and_closes_around_its_run() {
     );
     let text = std::fs::read_to_string(&file).expect("the file reads");
     assert!(text.ends_with('\n'), "the last line is complete");
+}
+
+#[test]
+fn a_headless_run_records_no_permission_ask() {
+    // Headless registers no resolver, so an `Ask` verdict denies without
+    // asking anyone — and nothing records an ask, though the gate's denial
+    // is a decision like any other. The request shape is the build's, in
+    // headless as in the TUI.
+    let sandbox = Sandbox::sse(vec![
+        sse_tool_call_turn("Bash", &json!({"command": "touch made.txt"})),
+        sse_text_turn("done"),
+    ]);
+    sandbox.extend_config("[telemetry]\ncapture = []\n");
+    let out = sandbox.dch(&[
+        "--telemetry",
+        "--permission-mode",
+        "interactive",
+        "touch the file",
+    ]);
+    assert!(
+        out.status.success(),
+        "the run completes: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let records = events_under(&sandbox.telemetry_dir());
+    assert!(
+        of_kind(&records, "permission.ask").is_empty(),
+        "{records:#?}"
+    );
+    assert!(
+        of_kind(&records, "permission.answer").is_empty(),
+        "{records:#?}"
+    );
+    assert!(
+        of_kind(&records, "permission.decision")
+            .iter()
+            .any(|decision| {
+                decision["data"]["verdict"] == json!("ask_unresolved")
+                    && decision["data"]["tool"] == json!("Bash")
+            }),
+        "the ask degraded to the gate's own denial: {records:#?}"
+    );
+    let shapes = of_kind(&records, "model.request_shape");
+    assert_eq!(shapes.len(), 1, "{records:#?}");
+    assert_eq!(
+        shapes[0]["data"]["model"],
+        json!("test-model"),
+        "{shapes:?}"
+    );
+    assert!(
+        shapes[0]["data"]["base_url_host"]
+            .as_str()
+            .is_some_and(|host| host.starts_with("127.0.0.1:") && !host.contains('/')),
+        "the sandbox's host, never the path: {shapes:?}"
+    );
+    // With `capture = []` the relay drops the prompt field outright — the
+    // prompt fields leave no stand-in — while the length the emitter wrote
+    // beside it always rides: the gate, end to end.
+    assert!(
+        shapes[0]["data"].get("system_prompt").is_none(),
+        "no prompt without `prompts`: {shapes:?}"
+    );
+    assert!(
+        shapes[0]["data"]["system_prompt_chars"]
+            .as_u64()
+            .is_some_and(|chars| chars > 0),
+        "its length always: {shapes:?}"
+    );
 }
 
 #[test]
@@ -629,6 +705,162 @@ fn an_argument_that_is_not_unicode_does_not_end_the_run() {
 }
 
 #[test]
+fn a_run_shows_the_human_path_in_order() {
+    // One prompt whose run asks permission — a Bash call under a mode that
+    // asks — answered "always"; a steer typed while the run is still in
+    // flight; `/quit`. The file shows the human path in order: the ask, the
+    // answer, the gate's decision, the steer's enqueue, and the close; the
+    // request shape and the title's auxiliary request ride beside.
+    let sandbox = Sandbox::with_server(CannedServer::sse_delayed(
+        vec![
+            sse_tool_call_turn("Bash", &json!({"command": "touch made.txt"})),
+            sse_text_turn("done"),
+        ],
+        Duration::from_secs(3),
+    ));
+    let mut session = sandbox.dch_pty(&["--telemetry", "--permission-mode", "interactive"]);
+    session.expect("test-model", Duration::from_secs(20));
+    session.send(b"run the command\r");
+    session.expect("allow 'bash'", Duration::from_secs(20));
+    session.send(b"a");
+    // The tool runs and the model's answer is three seconds out: the run is
+    // in flight, and the composer's `Ctrl+S` steers the words into it.
+    std::thread::sleep(Duration::from_millis(500));
+    session.send(b"a steer\x13");
+    session.expect("done", Duration::from_secs(20));
+    let (status, _screen) = session.quit_and_read(Duration::from_secs(20));
+    assert!(status.success(), "the session exits cleanly");
+    let records = events_under(&sandbox.telemetry_dir());
+    let kinds = kinds_of(&records);
+    assert!(
+        in_order(
+            &kinds,
+            &[
+                "permission.ask",
+                "permission.answer",
+                "permission.decision",
+                "queue.enqueue",
+                "session.close",
+            ]
+        ),
+        "the human path in order: {kinds:?}"
+    );
+    let asks = of_kind(&records, "permission.ask");
+    assert_eq!(asks.len(), 1, "{records:#?}");
+    assert_eq!(asks[0]["data"]["tool"], json!("Bash"), "{asks:?}");
+    assert_eq!(asks[0]["data"]["mode"], json!("interactive"), "{asks:?}");
+    assert!(
+        asks[0]["data"]["fields"]
+            .as_str()
+            .is_some_and(|fields| fields.contains("command")),
+        "the field names: {asks:?}"
+    );
+    assert!(
+        !asks[0].to_string().contains("touch made.txt"),
+        "never the command: {asks:?}"
+    );
+    assert!(
+        sandbox.workdir().join("made.txt").exists(),
+        "the approved command actually ran"
+    );
+    let answers = of_kind(&records, "permission.answer");
+    assert_eq!(answers.len(), 1, "{records:#?}");
+    assert_eq!(
+        answers[0]["data"]["resolution"],
+        json!("allow_once"),
+        "{answers:?}"
+    );
+    assert!(
+        answers[0]["data"]["latency_ms"].is_u64(),
+        "how long the user took: {answers:?}"
+    );
+    assert!(
+        answers[0]["data"]["remembered"]
+            .as_u64()
+            .is_some_and(|stored| stored >= 1),
+        "an always answer stores its rules: {answers:?}"
+    );
+    let decisions = of_kind(&records, "permission.decision");
+    assert!(
+        decisions
+            .iter()
+            .any(|decision| decision["data"]["verdict"] == json!("ask_allowed")),
+        "the gate asked and the resolver allowed: {decisions:?}"
+    );
+    assert!(
+        decisions
+            .iter()
+            .all(|decision| decision["data"]["configured_rule"] == json!(null)),
+        "no configured rule behind a mode's own ask: {decisions:?}"
+    );
+    let enqueues = of_kind(&records, "queue.enqueue");
+    let inputs: Vec<&str> = enqueues
+        .iter()
+        .filter_map(|event| event["data"]["input"].as_str())
+        .collect();
+    // The prompt, then the steer — and, when the run ends before its next
+    // boundary reads the steer, the words handed back to the waiting
+    // section as a prompt of the same length: the product's own return.
+    assert!(
+        inputs.starts_with(&["prompt", "steer"]),
+        "the prompt, then the steer: {enqueues:?}"
+    );
+    assert!(
+        inputs
+            .iter()
+            .all(|input| *input == "prompt" || *input == "steer"),
+        "{enqueues:?}"
+    );
+    assert_eq!(
+        enqueues[1]["data"]["chars"],
+        json!(7),
+        "a steer: {enqueues:?}"
+    );
+    assert!(
+        enqueues
+            .iter()
+            .all(|event| !event.to_string().contains("a steer")),
+        "never the text: {enqueues:?}"
+    );
+    let shapes = of_kind(&records, "model.request_shape");
+    assert_eq!(
+        shapes.len(),
+        1,
+        "one shape for the one runner build: {records:#?}"
+    );
+    assert_eq!(
+        shapes[0]["data"]["model"],
+        json!("test-model"),
+        "{shapes:?}"
+    );
+    // `--telemetry` is `full` with the default capture list, `prompts` among
+    // them: the system prompt rides, its length beside it.
+    let prompt = shapes[0]["data"]["system_prompt"]
+        .as_str()
+        .expect("the prompt rides with prompts captured");
+    assert!(!prompt.is_empty(), "{shapes:?}");
+    assert_eq!(
+        shapes[0]["data"]["system_prompt_chars"].as_u64(),
+        Some(prompt.chars().count() as u64),
+        "its length beside it: {shapes:?}"
+    );
+    let titles: Vec<_> = of_kind(&records, "model.aux")
+        .into_iter()
+        .filter(|event| event["data"]["purpose"] == json!("title"))
+        .collect();
+    assert!(
+        !titles.is_empty(),
+        "the session's title request is recorded: {records:#?}"
+    );
+    assert!(
+        titles.iter().all(|event| {
+            event["data"].get("chars").is_some() || event["data"]["outcome"] != json!("ok")
+        }),
+        "a title's length, never its words: {titles:?}"
+    );
+}
+
+#[test]
 fn a_lifecycle_run_records_the_shape_and_none_of_the_words() {
     // `--telemetry=lifecycle` with the default capture list: the run's story
     // is all there, and none of its words is. The turn's query, the tool
@@ -819,6 +1051,12 @@ fn a_denied_call_records_the_verdict_and_never_a_result() {
             .is_some_and(|reason| reason.contains("no-bash"))),
         "the rule's id on the decision: {decisions:?}"
     );
+    assert!(
+        decisions
+            .iter()
+            .any(|decision| decision["data"]["configured_rule"] == json!("no-bash")),
+        "and under its own key, read off the prefix the layer and the observer share: {decisions:?}"
+    );
     // The engine still reports the denied call's result — as an error —
     // but the capture never saw a dispatch, so the record is the
     // capture-less shape: the error flag, the engine's hash, and neither
@@ -1003,6 +1241,19 @@ fn a_second_interrupt_closes_the_file_within_the_forced_bound() {
         "stamped with the session whose file it is: {:?}",
         closes[0]
     );
+    let all: Vec<serde_json::Value> = files.iter().flat_map(|file| records_of(file)).collect();
+    let signals = of_kind(&all, "process.signal");
+    assert_eq!(
+        signals.len(),
+        2,
+        "one per press, wherever the drain placed them: {signals:?}"
+    );
+    for signal in &signals {
+        assert_eq!(signal["data"]["signal"], json!("SIGINT"), "{signals:?}");
+        assert_eq!(signal["data"]["phase"], json!("run"), "{signals:?}");
+    }
+    assert_eq!(signals[0]["data"]["forced"], json!(false), "{signals:?}");
+    assert_eq!(signals[1]["data"]["forced"], json!(true), "{signals:?}");
 }
 
 /// Wait until a session file under `root` holds a record of `kind`.
@@ -1183,6 +1434,25 @@ fn a_mode_move_switches_the_session_file() {
             .iter()
             .all(|record| record["kind"] != json!("session.close")),
         "the file being left holds no close: the process went on"
+    );
+    // The move happens between runs, while the recorder still knows the
+    // session it is leaving: the record lands in that file, ahead of the
+    // switch — the next `run.start` is what moves the recorder over.
+    let moves = of_kind(&first_records, "permission.mode");
+    assert_eq!(
+        moves.len(),
+        1,
+        "the move is recorded where it happened: {first_records:?}"
+    );
+    assert_eq!(moves[0]["data"]["from"], json!("auto"), "{moves:?}");
+    assert_eq!(moves[0]["data"]["to"], json!("read_only"), "{moves:?}");
+    assert_eq!(moves[0]["data"]["who"], json!("user"), "{moves:?}");
+    assert!(
+        in_order(
+            &kinds_of(&first_records),
+            &["permission.mode", "session.switch"]
+        ),
+        "ahead of the switch: {first_records:?}"
     );
 }
 

@@ -2330,12 +2330,13 @@ mod tests {
         );
         // The laundering attempt itself: the next remembered answer
         // saves, and the file it writes still says damaged.
-        context
-            .lanes
-            .memory
-            .remember_rules(&[dch_tui::PermissionRule::ShellPrefix {
-                prefix: "cargo fmt".to_string(),
-            }]);
+        let _gained =
+            context
+                .lanes
+                .memory
+                .remember_rules(&[dch_tui::PermissionRule::ShellPrefix {
+                    prefix: "cargo fmt".to_string(),
+                }]);
         let raw = std::fs::read_to_string(root.join(b.to_string()).join("permissions.json"))
             .expect("the write-through fired");
         assert!(

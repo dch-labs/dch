@@ -72,6 +72,15 @@ pub struct PermissionRequest {
     /// dropped unanswered closes the channel and the resolver reads
     /// a denial.
     pub reply: tokio::sync::oneshot::Sender<PermissionResolution>,
+
+    /// When the ask was put on screen, for the answer's latency.
+    ///
+    /// The resolver stamps its send, and the panel re-stamps the ask when
+    /// it becomes the one on screen — on landing when nothing waits before
+    /// it, and for the ask that steps into the front once that one is
+    /// answered — so the time from here to the answer is the user's,
+    /// whatever the answer was, and never the wait behind another ask.
+    pub asked_at: std::time::Instant,
 }
 
 impl PermissionRequest {

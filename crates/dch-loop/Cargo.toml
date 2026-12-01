@@ -9,6 +9,9 @@ readme.workspace = true
 authors.workspace = true
 description = "Composition layer for dch: loop, provider factory, system prompt, observers"
 
+[features]
+testing = []
+
 [dependencies]
 dch-permissions = { workspace = true }
 loopctl = { workspace = true, features = ["ollama", "openai", "anthropic", "gemini", "redaction", "bedrock", "mcp", "self_hosted"] }

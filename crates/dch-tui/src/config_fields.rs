@@ -577,7 +577,11 @@ mod tests {
             Some(&["off", "lifecycle", "full", "trace"][..]),
             "the screen offers every level the file accepts"
         );
-        assert_eq!(live("telemetry_detail"), Some(Live::Restart));
+        assert_eq!(
+            live("telemetry_detail"),
+            Some(Live::Restart),
+            "the detail takes effect on the next start"
+        );
     }
 
     #[test]

@@ -63,6 +63,12 @@ impl WriteTargetGate {
     /// actionable, since writing to a pipe is a legitimate act through the
     /// shell and an impossible one through a file-replacement tool.
     fn refusal(ctx: &ToolDispatchContext, target: &str, kind: &str) -> ToolDispatchResult {
+        tracing::debug!(
+            target: "dch::guard",
+            kind = "guard.write_target",
+            target,
+            target_kind = kind
+        );
         let mut refusal = ToolDispatchResult::err(
             &ctx.tool_name,
             format!(
@@ -163,5 +169,52 @@ fn target_kind(metadata: &std::fs::Metadata) -> &'static str {
         "a directory"
     } else {
         "not a regular file"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use loopctl::cancel::CancelSignal;
+    use loopctl::middleware::ToolDispatchContext;
+    use loopctl::tool::PermissionCheck;
+    use loopctl::tool::ToolContext;
+
+    use super::*;
+
+    #[test]
+    fn a_write_to_a_non_regular_target_is_reported_with_its_kind() {
+        // A write refused for its target's kind is one `guard.write_target`
+        // naming the target and the kind found — a directory here — with no
+        // count and no list: one refusal, one target.
+        let (recorder, _guard) = crate::event_capture::capture();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path();
+        let kind = non_regular_kind(target).expect("a directory is not a regular file");
+        let ctx = ToolDispatchContext {
+            tool_name: "Write".to_string(),
+            input: serde_json::json!({}),
+            call_id: "call_Write".to_string(),
+            turn_number: 0,
+            cancel: Arc::new(CancelSignal::new()),
+            permission: PermissionCheck::Allow,
+            tool_context: ToolContext::default(),
+        };
+        let _ = WriteTargetGate::refusal(&ctx, &target.display().to_string(), kind);
+        let events = recorder.of_kind("guard.write_target");
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].target(), "dch::guard", "{events:?}");
+        assert_eq!(
+            events[0].field("target"),
+            Some(target.display().to_string().as_str()),
+            "{events:?}"
+        );
+        assert_eq!(events[0].field("target_kind"), Some(kind), "{events:?}");
+        assert!(
+            events[0].field("count").is_none() && events[0].field("targets").is_none(),
+            "a refusal names one target: {:?}",
+            events[0]
+        );
     }
 }

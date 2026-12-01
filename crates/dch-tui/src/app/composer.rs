@@ -80,6 +80,11 @@ impl TuiApp {
                 return;
             }
             self.remove_queued(id);
+            tracing::debug!(
+                target: "dch::queue",
+                kind = "queue.refused",
+                reason = "the driver has gone",
+            );
             self.post_notice("the driver has gone — nothing more can be sent".to_string());
             self.composer.input.set_text(text);
         } else {
@@ -129,6 +134,12 @@ impl TuiApp {
             .is_ok()
         });
         if taken {
+            tracing::debug!(
+                target: "dch::queue",
+                kind = "queue.enqueue",
+                input = "correction",
+                chars = text.chars().count(),
+            );
             if self.state.live_claim.load(Ordering::SeqCst) == id {
                 self.state.correction_cancel.store(id, Ordering::SeqCst);
                 self.fire_cancel();
@@ -139,6 +150,11 @@ impl TuiApp {
                 }
             }
         } else {
+            tracing::debug!(
+                target: "dch::queue",
+                kind = "queue.refused",
+                reason = "the driver has gone",
+            );
             self.submit_literal(text);
         }
     }

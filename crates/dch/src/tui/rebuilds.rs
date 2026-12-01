@@ -61,15 +61,16 @@ pub(crate) fn carry_live_permission_mode(
 /// cell on every dispatch, so the move updates that cell and rebuilds
 /// the runner on the new mode — the conversation and its recorded
 /// reads carried whole, everything else as it stood — and the loop's
-/// own config names the mode the next dispatch enforces. The panel
-/// flips the cell before dispatching — that is the mid-run liveness —
-/// so the failure direction is this function's to write: a rebuild
-/// that cannot stand restores the cell to the mode still in the
-/// loop's config, leaving the loop exactly as it was, mode included,
-/// and the notice says so. Both cell writes — the confirmation and
-/// the rollback — go through only while the cell still holds this
-/// command's mode, so a newer `/mode` keyed during the rebuild is
-/// never dragged back by the older one.
+/// own config names the mode the next dispatch enforces.
+///
+/// The panel flips the cell before dispatching — that is the mid-run
+/// liveness — so the failure direction is this function's to write: a
+/// rebuild that cannot stand restores the cell to the mode still in the
+/// loop's config, leaving the loop exactly as it was, mode included, and
+/// the notice says so. Both cell writes — the confirmation and the
+/// rollback — go through only while the cell still holds this command's
+/// mode, so a newer `/mode` keyed during the rebuild is never dragged
+/// back by the older one.
 pub(crate) async fn move_mode(
     runner: &mut dch_loop::Runner,
     transcript: &TranscriptHandle,
@@ -77,6 +78,7 @@ pub(crate) async fn move_mode(
     context: &mut DriverContext,
     mode: dch_config::PermissionMode,
 ) {
+    let previous = context.config.runner.permission_mode;
     let mut config = context.config.clone();
     config.runner.permission_mode = mode;
     let history = runner.committed_history();
@@ -100,6 +102,7 @@ pub(crate) async fn move_mode(
             }
             context.lanes.attach(&built);
             settle_mode_cell_if_still(&context.lanes.mode_cell, mode, mode);
+            mode_moved(previous, mode, "user");
             transcript.set_permission_mode(Some(mode));
             *runner = built;
             context.state.adopt_runner_handles(
@@ -153,6 +156,7 @@ pub(crate) async fn apply_manual_compaction(
 ) {
     match runner.compact_now().await {
         Ok((true, figures)) => {
+            compaction_outcome("applied");
             let folded = filtered_machine_history(&Arc::new(runner.committed_history()));
             *context
                 .state
@@ -180,10 +184,12 @@ pub(crate) async fn apply_manual_compaction(
             post_session_notice(session_tx, figures);
         }
         Ok((false, figures)) => {
+            compaction_outcome("declined");
             yield_the_running_row(context);
             post_session_notice(session_tx, figures);
         }
         Err(err) => {
+            compaction_outcome("failed");
             yield_the_running_row(context);
             post_session_notice(session_tx, format!("compaction was declined ({err})"));
         }
@@ -227,6 +233,7 @@ pub(crate) async fn switch_provider(
         );
         return;
     };
+    let previous_family = family(context.config.api.api_type);
     let mut config = context.config_base.as_ref().clone();
     config.api.model = model;
     config.api.base_url = if base_url.is_empty() {
@@ -265,6 +272,12 @@ pub(crate) async fn switch_provider(
             }
             context.lanes.attach(&built);
             let window = built.context_window();
+            provider_changed(
+                &previous_family,
+                &family(protocol),
+                &config.api.model,
+                dch_loop::base_url_host(&config.api.base_url).as_deref(),
+            );
             context.state.context_window.store(window, Ordering::SeqCst);
             *runner = built;
             context.state.adopt_runner_handles(
@@ -301,6 +314,60 @@ pub(crate) async fn switch_provider(
     }
 }
 
+/// Say the permission mode moved, and who moved it.
+///
+/// A `tracing` event the telemetry relay lifts into `permission.mode`:
+/// the mode before and after in their wire spellings, and who asked — the
+/// user, through `/mode` or `/unset permission_mode`, today alone.
+fn mode_moved(from: dch_config::PermissionMode, to: dch_config::PermissionMode, who: &str) {
+    tracing::info!(
+        target: "dch::permission",
+        kind = "permission.mode",
+        from = from.as_str(),
+        to = to.as_str(),
+        who,
+    );
+}
+
+/// Say how a manual compaction ended.
+///
+/// A `tracing` event the relay lifts into `compaction.manual`: applied when
+/// the history folded, declined when there was nothing to fold, failed when
+/// the engine refused — the engine's own words stay off the record.
+fn compaction_outcome(outcome: &str) {
+    tracing::info!(
+        target: "dch::compaction",
+        kind = "compaction.manual",
+        outcome,
+    );
+}
+
+/// Say the provider changed.
+///
+/// A `tracing` event the relay lifts into `provider.changed`: the provider
+/// family before and after in their wire spellings, the model and the host
+/// the switch carried — never the endpoint's path or its key.
+fn provider_changed(from: &str, to: &str, model: &str, base_url_host: Option<&str>) {
+    tracing::info!(
+        target: "dch::provider",
+        kind = "provider.changed",
+        from,
+        to,
+        model,
+        base_url_host = base_url_host.unwrap_or(""),
+    );
+}
+
+/// A provider family as the configuration spells it on the wire.
+///
+/// The lowercase serde name — `openai`, `ollama` — which is what a reader
+/// of the configuration and of the record sees alike.
+fn family(api_type: dch_config::ApiType) -> String {
+    serde_json::to_value(api_type)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1817,5 +1884,147 @@ mod tests {
             "the refusal names the half-move it prevented: {text}"
         );
         let _ = driver.await;
+    }
+
+    /// Drive one session command over a runner with a tiny history and
+    /// hand back what the command told the relay on the calling thread.
+    async fn commanded_events(
+        command: SessionCommand,
+    ) -> Vec<crate::telemetry::event_capture::Captured> {
+        let (recorder, guard) = crate::telemetry::event_capture::capture();
+        let dir = tempfile::tempdir().expect("session tempdir");
+        let root = dir.keep();
+        let id = uuid::Uuid::new_v4();
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            id,
+            "m".to_string(),
+            root.clone(),
+        ));
+        let (transcript, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
+        let workdir = tempfile::tempdir().expect("temp workdir");
+        let server =
+            SseServer::start_with_delay(vec![sse_text_turn("grown")], std::time::Duration::ZERO)
+                .await;
+        let mut config = sse_config(server.port);
+        config.api.context_window = Some(1_000_000);
+        let mut runner = dch_loop::Runner::builder(&config, workdir.path())
+            .with_history(vec![loopctl::message::Message::user("hi")])
+            .build()
+            .await
+            .expect("runner over a tiny history");
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        let mut context = DriverContext {
+            config: config.clone(),
+            config_base: std::sync::Arc::new(config),
+            workdir: workdir.path().to_path_buf(),
+            sessions_root: root.clone(),
+            state: state.clone(),
+            shutting_down: shutdown_flag(false),
+            lanes: InteractiveLanes::detached(),
+            overrides: RunOverrides::default(),
+        };
+        apply_session_command(&mut runner, &transcript, &session_tx, command, &mut context).await;
+        worker.join();
+        let events = recorder.events();
+        drop(guard);
+        events
+    }
+
+    #[tokio::test]
+    async fn a_mode_move_announces_from_to_and_who() {
+        // The move the `/permissions` command makes is one `permission.mode`
+        // naming the mode before and after, in their wire spellings, and
+        // the one asker there is.
+        let events = commanded_events(SessionCommand::Mode {
+            mode: dch_config::PermissionMode::ReadOnly,
+        })
+        .await;
+        let moves: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind() == Some("permission.mode"))
+            .collect();
+        assert_eq!(moves.len(), 1, "{events:?}");
+        let the_move = moves[0];
+        assert_eq!(the_move.target(), "dch::permission", "{events:?}");
+        assert_eq!(the_move.field("from"), Some("auto"), "{events:?}");
+        assert_eq!(the_move.field("to"), Some("read_only"), "{events:?}");
+        assert_eq!(the_move.field("who"), Some("user"), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn a_manual_compaction_reports_its_outcome() {
+        // A `/compact` on a fitting context declines, and the record says
+        // so in one word — the engine's figures and verdict stay on the
+        // notice the user reads.
+        let events = commanded_events(SessionCommand::Compact { compactions: 0 }).await;
+        let compactions: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind() == Some("compaction.manual"))
+            .collect();
+        assert_eq!(compactions.len(), 1, "{events:?}");
+        assert_eq!(compactions[0].target(), "dch::compaction", "{events:?}");
+        assert_eq!(
+            compactions[0].field("outcome"),
+            Some("declined"),
+            "{events:?}"
+        );
+        assert!(
+            compactions[0].field("error").is_none(),
+            "the engine's words stay off the record: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_provider_switch_announces_from_and_to() {
+        // A switch the panel makes is one `provider.changed` naming the
+        // family before and after on the wire, the model and the host the
+        // switch carried — and never the endpoint's path or its key.
+        let (recorder, _guard) = crate::telemetry::event_capture::capture();
+        let mut runner = unreachable_runner().await;
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        let mut base = unreachable_config();
+        base.models = vec![dch_config::ModelProfile {
+            model: "elsewhere".to_string(),
+            ..dch_config::ModelProfile::default()
+        }];
+        let mut context = DriverContext {
+            config: unreachable_config(),
+            config_base: std::sync::Arc::new(base),
+            workdir: std::path::PathBuf::from("."),
+            sessions_root: crate::session::sessions_dir(),
+            state,
+            shutting_down: shutdown_flag(false),
+            lanes: InteractiveLanes::detached(),
+            overrides: RunOverrides::default(),
+        };
+        context.config.api.base_url = "http://127.0.0.1:9/v1".to_string();
+        let transcript = parked_transcript();
+        apply_session_command(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            SessionCommand::SwitchProvider {
+                model: "elsewhere".to_string(),
+                base_url: String::new(),
+                api_type: "openai".to_string(),
+            },
+            &mut context,
+        )
+        .await;
+        let events = recorder.of_kind("provider.changed");
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].target(), "dch::provider", "{events:?}");
+        assert_eq!(events[0].field("to"), Some("openai"), "{events:?}");
+        assert_eq!(events[0].field("model"), Some("elsewhere"), "{events:?}");
+        assert!(
+            events[0].field("from").is_some_and(|from| !from.is_empty()),
+            "the family before: {events:?}"
+        );
+        assert!(
+            events[0].values().all(|value| !value.contains("/v1")),
+            "never the endpoint's path: {events:?}"
+        );
     }
 }

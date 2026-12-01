@@ -675,14 +675,23 @@ impl PermissionState {
     /// expansion beside it; a send that finds no receiver (a resolver
     /// already cancelled away) is silently fine — the gate denied
     /// that call on its own.
-    fn resolve_pending_permission(&mut self, resolution: PermissionResolution) {
+    fn resolve_pending_permission(
+        &mut self,
+        resolution: PermissionResolution,
+        remembered: Option<usize>,
+    ) {
         self.permission_reason = None;
         self.permission_command_expanded = false;
         self.permission_spent.set(true);
-        if let Some(front) = self.pending_permissions.pop_front()
-            && front.reply.send(resolution).is_err()
-        {
+        let Some(front) = self.pending_permissions.pop_front() else {
+            return;
+        };
+        answer_event(front.asked_at, &resolution, remembered);
+        if front.reply.send(resolution).is_err() {
             tracing::trace!("permission reply channel already closed");
+        }
+        if let Some(next) = self.pending_permissions.front_mut() {
+            next.asked_at = std::time::Instant::now();
         }
     }
 
@@ -718,7 +727,7 @@ impl PermissionState {
         self.pending_permissions.front()?;
         let spent = self.permission_spent.get();
         if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
-            self.resolve_pending_permission(PermissionResolution::DenyOnce);
+            self.resolve_pending_permission(PermissionResolution::DenyOnce, None);
             return Some(true);
         }
         if self.permission_reason.is_some() {
@@ -734,10 +743,11 @@ impl PermissionState {
         }
         match key.code {
             KeyCode::Char('y' | 'Y') if bare || shift => {
-                self.resolve_pending_permission(PermissionResolution::AllowOnce);
+                self.resolve_pending_permission(PermissionResolution::AllowOnce, None);
                 Some(true)
             }
             KeyCode::Char('a' | 'A') if bare || shift => {
+                let mut stored = None;
                 if let Some(front) = self.pending_permissions.front() {
                     let always = front.always.clone();
                     let adoption = self.permission_adoption_guard.clone();
@@ -746,12 +756,13 @@ impl PermissionState {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                     });
-                    self.permission_memory.remember_rules(&always);
+                    stored = Some(self.permission_memory.remember_rules(&always));
                 }
-                self.resolve_pending_permission(PermissionResolution::AllowOnce);
+                self.resolve_pending_permission(PermissionResolution::AllowOnce, stored);
                 Some(true)
             }
             KeyCode::Char('d' | 'D') if bare || shift => {
+                let mut stored = None;
                 if let Some(front) = self.pending_permissions.front() {
                     let never = front.never.clone();
                     let adoption = self.permission_adoption_guard.clone();
@@ -760,13 +771,13 @@ impl PermissionState {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                     });
-                    self.permission_memory.remember_deny(&never);
+                    stored = Some(self.permission_memory.remember_deny(&never));
                 }
-                self.resolve_pending_permission(PermissionResolution::DenyOnce);
+                self.resolve_pending_permission(PermissionResolution::DenyOnce, stored);
                 Some(true)
             }
             KeyCode::Char('n' | 'N') if bare || shift => {
-                self.resolve_pending_permission(PermissionResolution::DenyOnce);
+                self.resolve_pending_permission(PermissionResolution::DenyOnce, None);
                 Some(true)
             }
             KeyCode::Char('r' | 'R') if bare || shift => {
@@ -778,7 +789,7 @@ impl PermissionState {
                 Some(true)
             }
             KeyCode::Esc if bare => {
-                self.resolve_pending_permission(PermissionResolution::DenyOnce);
+                self.resolve_pending_permission(PermissionResolution::DenyOnce, None);
                 Some(true)
             }
             _ => Some(false),
@@ -814,7 +825,7 @@ impl PermissionState {
                 } else {
                     PermissionResolution::DenyWithFeedback(reason)
                 };
-                self.resolve_pending_permission(resolution);
+                self.resolve_pending_permission(resolution, None);
                 true
             }
             KeyCode::Backspace if bare => {
@@ -895,13 +906,18 @@ impl PermissionState {
     /// queue and the receiver drains, so a burst of ready asks lands
     /// together and the first frame's overlay reports the true
     /// waiting count instead of admitting them one loop iteration at
-    /// a time.
+    /// a time. An ask that lands alone is the one on screen at once and
+    /// is stamped as asked now; one that lands behind another keeps the
+    /// resolver's stamp until it steps into the front, where it is stamped.
     pub(crate) fn land_permission_requests(
         &mut self,
-        first: PermissionRequest,
+        mut first: PermissionRequest,
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<PermissionRequest>,
     ) {
         self.spend_unrendered_front();
+        if self.pending_permissions.is_empty() {
+            first.asked_at = std::time::Instant::now();
+        }
         self.pending_permissions.push_back(first);
         while let Ok(request) = rx.try_recv() {
             self.spend_unrendered_front();
@@ -1094,6 +1110,44 @@ pub(crate) struct PermissionSheet {
     pub(crate) more: usize,
 }
 
+/// Say how an ask was answered: the resolution, how long the user took, and
+/// how many rules the memory kept.
+///
+/// A `tracing` event the telemetry relay lifts into `permission.answer`. The
+/// resolution is spelled as loopctl names it. `remembered` rides for an
+/// `always` or `deny always` answer — the count the memory gained, so a
+/// rule the other list contradicts or the list already held is not counted,
+/// and `Some(0)` says the press kept nothing — and not for `y` or `n`.
+fn answer_event(
+    asked_at: std::time::Instant,
+    resolution: &PermissionResolution,
+    remembered: Option<usize>,
+) {
+    let latency_ms = u64::try_from(asked_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let spelled = match resolution {
+        PermissionResolution::AllowOnce => "allow_once",
+        PermissionResolution::DenyOnce => "deny_once",
+        PermissionResolution::DenyWithFeedback(_) => "deny_with_feedback",
+        _ => "other",
+    };
+    if let Some(remembered) = remembered {
+        tracing::debug!(
+            target: "dch::permission",
+            kind = "permission.answer",
+            resolution = spelled,
+            latency_ms,
+            remembered,
+        );
+    } else {
+        tracing::debug!(
+            target: "dch::permission",
+            kind = "permission.answer",
+            resolution = spelled,
+            latency_ms,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::app::TuiApp;
@@ -1119,6 +1173,7 @@ mod tests {
             .permission
             .pending_permissions
             .push_back(crate::permission::PermissionRequest {
+                asked_at: std::time::Instant::now(),
                 tool_name: "Bash".to_string(),
                 prompt: "run it?".to_string(),
                 input: serde_json::json!({"command": "cargo test"}),
@@ -1161,6 +1216,7 @@ mod tests {
             app.permission
                 .pending_permissions
                 .push_back(crate::permission::PermissionRequest {
+                    asked_at: std::time::Instant::now(),
                     tool_name: "Bash".to_string(),
                     prompt: "Allow 'Bash' (ShellExecute) in Interactive mode?".to_string(),
                     input: serde_json::json!({ "command": command }),
@@ -1324,6 +1380,7 @@ mod tests {
         let mut app = TuiApp::new(dch_config::DchConfig::default());
         let (reply_tx, mut reply_rx) = tokio::sync::oneshot::channel();
         let request = crate::permission::PermissionRequest {
+            asked_at: std::time::Instant::now(),
             tool_name: "Bash".to_string(),
             prompt: "Allow 'Bash' (ShellExecute) in Interactive mode?".to_string(),
             input: serde_json::json!({ "command": "cargo test" }),
@@ -1373,6 +1430,7 @@ mod tests {
             .permission
             .pending_permissions
             .push_back(crate::permission::PermissionRequest {
+                asked_at: std::time::Instant::now(),
                 tool_name: "Write".to_string(),
                 prompt: "Allow 'Write' (FileWrite) in Interactive mode?".to_string(),
                 input: serde_json::json!({ "file_path": "crates/loop/src/lib.rs" }),
@@ -1396,6 +1454,7 @@ mod tests {
         bare.permission
             .pending_permissions
             .push_back(crate::permission::PermissionRequest {
+                asked_at: std::time::Instant::now(),
                 tool_name: "Bash".to_string(),
                 prompt: "Allow 'Bash' (ShellExecute) in Interactive mode?".to_string(),
                 input: serde_json::json!({ "command": "cargo build" }),
@@ -1429,6 +1488,7 @@ mod tests {
         app.permission
             .pending_permissions
             .push_back(crate::permission::PermissionRequest {
+                asked_at: std::time::Instant::now(),
                 tool_name: "Bash".to_string(),
                 prompt: "Allow 'Bash' (ShellExecute) in Interactive mode?".to_string(),
                 input: serde_json::json!({ "command": "make ci" }),
@@ -1461,6 +1521,7 @@ mod tests {
         app.permission
             .pending_permissions
             .push_back(crate::permission::PermissionRequest {
+                asked_at: std::time::Instant::now(),
                 tool_name: "Bash".to_string(),
                 prompt: "Allow 'Bash' (ShellExecute) in Interactive mode?".to_string(),
                 input: serde_json::json!({ "command": "make test" }),
@@ -1489,7 +1550,7 @@ mod tests {
         // actually write — not the raw derivation.
         let mut subject = app();
         let memory = crate::queue::PermissionMemory::default();
-        memory.remember_rules(&[PermissionRule::ShellPrefix {
+        let _gained = memory.remember_rules(&[PermissionRule::ShellPrefix {
             prefix: "tail".to_string(),
         }]);
         subject.set_permission_memory(memory);
@@ -1497,6 +1558,7 @@ mod tests {
             .permission
             .pending_permissions
             .push_back(crate::permission::PermissionRequest {
+                asked_at: std::time::Instant::now(),
                 tool_name: "Bash".to_string(),
                 prompt: "Allow 'Bash' (ShellExecute) in Interactive mode?".to_string(),
                 input: serde_json::json!({
@@ -1567,7 +1629,7 @@ mod tests {
                 Some((allow.to_vec(), deny.to_vec()));
         }));
         app.set_permission_memory(memory.clone());
-        memory.remember_rules(&[
+        let _gained = memory.remember_rules(&[
             crate::queue::PermissionRule::Tool {
                 tool: "WebFetch".to_string(),
             },
@@ -1644,7 +1706,7 @@ mod tests {
         // and never masquerade as a configured rule when none exist.
         let mut app = TuiApp::new(dch_config::DchConfig::default());
         let memory = crate::queue::PermissionMemory::default();
-        memory.remember_rules(&[crate::queue::PermissionRule::ShellPrefix {
+        let _gained = memory.remember_rules(&[crate::queue::PermissionRule::ShellPrefix {
             prefix: "cargo test".to_string(),
         }]);
         app.set_permission_memory(memory.clone());
@@ -1728,6 +1790,7 @@ mod tests {
             app.permission
                 .pending_permissions
                 .push_back(crate::permission::PermissionRequest {
+                    asked_at: std::time::Instant::now(),
                     tool_name: tool.to_string(),
                     prompt: prompt.to_string(),
                     input,
@@ -1788,6 +1851,179 @@ mod tests {
         assert!(
             !memory.covers_prefixes(&["cargo build".to_string()]),
             "a different verb is a different ask"
+        );
+    }
+
+    #[test]
+    fn an_ask_is_stamped_as_asked_when_it_reaches_the_front() {
+        // The resolver stamps its send; the record wants the time the user
+        // had the question. Two asks land together, both sent a minute ago:
+        // the first is the front and is stamped at landing; the second keeps
+        // the send stamp until the first is answered, then is stamped as it
+        // steps into the front — so its answer's latency counts from there,
+        // never the minute it waited out of sight.
+        let (recorder, _guard) = crate::event_capture::capture();
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_permission_memory(crate::queue::PermissionMemory::default());
+        let sent = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(60))
+            .expect("a minute ago");
+        let ask = |command: &str| {
+            let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
+            crate::permission::PermissionRequest {
+                tool_name: "Bash".to_string(),
+                prompt: "Allow 'Bash' (ShellExecute) in Interactive mode?".to_string(),
+                input: serde_json::json!({ "command": command }),
+                always: Vec::new(),
+                never: Vec::new(),
+                reply: reply_tx,
+                asked_at: sent,
+            }
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(ask("cargo build")).expect("the first is queued");
+        tx.send(ask("cargo test")).expect("the second is queued");
+        let first = rx.try_recv().expect("the first arrives");
+        app.permission.land_permission_requests(first, &mut rx);
+        let front = app
+            .permission
+            .pending_permissions
+            .front()
+            .expect("the first is the front");
+        assert!(
+            front.asked_at > sent + std::time::Duration::from_secs(30),
+            "the front is stamped at landing, not at its send: {:?} vs {:?}",
+            front.asked_at,
+            sent
+        );
+        assert_eq!(
+            app.permission.pending_permissions.len(),
+            2,
+            "both landed in one pass"
+        );
+        let before_answer = std::time::Instant::now();
+        let _ = app.permission.shown_permission();
+        let _ = app
+            .permission
+            .permission_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        let second = app
+            .permission
+            .pending_permissions
+            .front()
+            .expect("the second is now the front");
+        assert!(
+            second.asked_at >= before_answer,
+            "the second is stamped as it steps into the front: {:?} vs {:?}",
+            second.asked_at,
+            before_answer
+        );
+        let _ = app.permission.shown_permission();
+        let _ = app
+            .permission
+            .permission_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        let events = recorder.of_kind("permission.answer");
+        assert_eq!(events.len(), 2, "one per answer: {events:?}");
+        let latency: u64 = events[1]
+            .field("latency_ms")
+            .expect("the latency rides")
+            .parse()
+            .expect("a number");
+        assert!(
+            latency < 30_000,
+            "the second's latency counts from the front, not from its send: {events:?}"
+        );
+    }
+
+    #[test]
+    fn the_answer_records_its_resolution_latency_and_remembered_rules() {
+        // One `permission.answer` per answered ask: the resolution as
+        // loopctl names it and the time the user took, always; how many
+        // rules the memory kept, only for the answers that store — `a`,
+        // counted as the list gained them — and not for a plain `y`.
+        let (recorder, _guard) = crate::event_capture::capture();
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_permission_memory(crate::queue::PermissionMemory::default());
+        let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
+        app.permission
+            .pending_permissions
+            .push_back(crate::permission::PermissionRequest {
+                tool_name: "Bash".to_string(),
+                prompt: "Allow 'Bash' (ShellExecute) in Interactive mode?".to_string(),
+                input: serde_json::json!({ "command": "cargo test" }),
+                always: vec![crate::queue::PermissionRule::ShellPrefix {
+                    prefix: "cargo test".to_string(),
+                }],
+                never: Vec::new(),
+                reply: reply_tx,
+                asked_at: std::time::Instant::now(),
+            });
+        let _ = app.permission.shown_permission();
+        let _ = app
+            .permission
+            .permission_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
+        app.permission
+            .pending_permissions
+            .push_back(crate::permission::PermissionRequest {
+                tool_name: "Bash".to_string(),
+                prompt: "Allow 'Bash' (ShellExecute) in Interactive mode?".to_string(),
+                input: serde_json::json!({ "command": "cargo build" }),
+                always: Vec::new(),
+                never: Vec::new(),
+                reply: reply_tx,
+                asked_at: std::time::Instant::now(),
+            });
+        let _ = app.permission.shown_permission();
+        let _ = app
+            .permission
+            .permission_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        // The same ask once more: the memory already holds its rule, so
+        // the press keeps nothing and the record says so — `0`, not the
+        // one rule the ask offered.
+        let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
+        app.permission
+            .pending_permissions
+            .push_back(crate::permission::PermissionRequest {
+                tool_name: "Bash".to_string(),
+                prompt: "Allow 'Bash' (ShellExecute) in Interactive mode?".to_string(),
+                input: serde_json::json!({ "command": "cargo test" }),
+                always: vec![crate::queue::PermissionRule::ShellPrefix {
+                    prefix: "cargo test".to_string(),
+                }],
+                never: Vec::new(),
+                reply: reply_tx,
+                asked_at: std::time::Instant::now(),
+            });
+        let _ = app.permission.shown_permission();
+        let _ = app
+            .permission
+            .permission_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        let events = recorder.of_kind("permission.answer");
+        assert_eq!(events.len(), 3, "one per answer: {events:?}");
+        assert_eq!(events[0].target(), "dch::permission", "{events:?}");
+        assert_eq!(
+            events[0].field("resolution"),
+            Some("allow_once"),
+            "{events:?}"
+        );
+        assert_eq!(events[0].field("remembered"), Some("1"), "{events:?}");
+        assert!(
+            events[0].field("latency_ms").is_some(),
+            "the time the user took: {events:?}"
+        );
+        assert_eq!(
+            events[1].field("resolution"),
+            Some("allow_once"),
+            "{events:?}"
+        );
+        assert!(
+            events[1].field("remembered").is_none(),
+            "a plain `y` stores nothing: {events:?}"
+        );
+        assert_eq!(
+            events[2].field("remembered"),
+            Some("0"),
+            "a press that kept nothing says so: {events:?}"
         );
     }
 }

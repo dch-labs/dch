@@ -768,6 +768,11 @@ impl TuiApp {
                 return;
             }
             self.remove_queued(id);
+            tracing::debug!(
+                target: "dch::queue",
+                kind = "queue.refused",
+                reason = "the driver has gone",
+            );
             self.post_notice("the driver has gone — nothing more can be sent".to_string());
             self.composer.input.set_text(text);
         } else {

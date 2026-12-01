@@ -88,6 +88,7 @@ libc       = { workspace = true }
 
 [dev-dependencies]
 crossterm    = { workspace = true }
+dch-loop     = { workspace = true, features = ["testing"] }
 portable-pty = { workspace = true }
 ratatui      = { workspace = true }
 

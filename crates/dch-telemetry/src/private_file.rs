@@ -89,44 +89,65 @@ mod tests {
     use super::*;
 
     #[test]
-    fn telemetry_files_are_private_to_the_owner() {
+    fn a_private_file_is_created_and_appended_to() {
+        // The portable half of the contract: the open creates the file when
+        // it is missing and appends to what is there. The modes are Unix's
+        // to assert, in the test below.
         use std::io::Write as _;
         let dir = tempfile::tempdir().expect("a tempdir");
         let nested = dir.path().join("telemetry").join("pending").join("inst");
         create_private_dir_all(&nested).expect("the directory is made");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = |path: &Path| {
-                std::fs::metadata(path)
-                    .expect("metadata")
-                    .permissions()
-                    .mode()
-                    & 0o777
-            };
-            assert_eq!(mode(&nested), 0o700, "every created directory is private");
-            assert_eq!(mode(&dir.path().join("telemetry")), 0o700, "the root too");
-            let loose = dir.path().join("loose.jsonl");
-            std::fs::write(&loose, b"earlier\n").expect("a pre-existing file");
-            std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644))
-                .expect("loosened");
-            assert_eq!(
-                mode(&loose),
-                0o644,
-                "a looser file is left alone until opened"
-            );
-            let mut file = open_append_private(&loose).expect("reopened");
-            file.write_all(b"later\n").expect("appended");
-            assert_eq!(mode(&loose), 0o600, "tightened by the open");
-            let fresh = dir.path().join("fresh.jsonl");
-            open_append_private(&fresh).expect("created");
-            assert_eq!(mode(&fresh), 0o600, "created private");
-            assert_eq!(
-                std::fs::read_to_string(&loose).expect("read back"),
-                "earlier\nlater\n",
-                "append-only keeps what was there"
-            );
-        }
+        let loose = nested.join("loose.jsonl");
+        std::fs::write(&loose, b"earlier\n").expect("a pre-existing file");
+        let mut file = open_append_private(&loose).expect("reopened");
+        file.write_all(b"later\n").expect("appended");
+        assert_eq!(
+            std::fs::read_to_string(&loose).expect("read back"),
+            "earlier\nlater\n",
+            "append-only keeps what was there"
+        );
+        let fresh = nested.join("fresh.jsonl");
+        open_append_private(&fresh).expect("created");
+        assert!(fresh.is_file(), "the open creates the file");
+    }
+
+    // Gated as a whole: every assertion is about modes, which are Unix's.
+    #[cfg(unix)]
+    #[test]
+    fn telemetry_files_are_private_to_the_owner() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let nested = dir.path().join("telemetry").join("pending").join("inst");
+        create_private_dir_all(&nested).expect("the directory is made");
+        let mode = |path: &Path| {
+            std::fs::metadata(path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        assert_eq!(mode(&nested), 0o700, "every created directory is private");
+        assert_eq!(mode(&dir.path().join("telemetry")), 0o700, "the root too");
+        let loose = dir.path().join("loose.jsonl");
+        std::fs::write(&loose, b"earlier\n").expect("a pre-existing file");
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644)).expect("loosened");
+        assert_eq!(
+            mode(&loose),
+            0o644,
+            "a looser file is left alone until opened"
+        );
+        let mut file = open_append_private(&loose).expect("reopened");
+        file.write_all(b"later\n").expect("appended");
+        assert_eq!(mode(&loose), 0o600, "tightened by the open");
+        let fresh = dir.path().join("fresh.jsonl");
+        open_append_private(&fresh).expect("created");
+        assert_eq!(mode(&fresh), 0o600, "created private");
+        assert_eq!(
+            std::fs::read_to_string(&loose).expect("read back"),
+            "earlier\nlater\n",
+            "append-only keeps what was there"
+        );
     }
 
     #[cfg(unix)]

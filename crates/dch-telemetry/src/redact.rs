@@ -385,24 +385,34 @@ fn is_secret_key(key: &str) -> bool {
     key.ends_with("token") || SECRET_KEY_NAMES.iter().any(|name| key.contains(name))
 }
 
-/// Render a secret as a fingerprint: its first four characters, an
-/// ellipsis, and eight hex digits of its FNV-1a hash.
+/// The process's hash key, drawn by the standard library from the
+/// operating system the first time a fingerprint is asked for.
 ///
-/// A secret shorter than eight characters shows no prefix at all, only
-/// the hash, since four of six characters would be most of it. The hash is
-/// this crate's FNV-1a, not a cryptographic one: it lets a reader match two
-/// fingerprints of the same value, and nothing more.
+/// Every fingerprint in a file is keyed alike, since one process writes a
+/// file; no two processes key alike, since the key is not on disk.
+static FINGERPRINT_KEY: std::sync::OnceLock<std::collections::hash_map::RandomState> =
+    std::sync::OnceLock::new();
+
+/// Render a secret as a fingerprint: eight hex digits of a hash keyed by
+/// this process.
+///
+/// No leading characters, however long the secret — four of a password are
+/// a quarter of it. The key is the standard library's per-process one, so
+/// two fingerprints of one value match within a file, and a reader holding
+/// the file but not the key can neither confirm nor deny a guess: an
+/// unkeyed hash would let a short secret be recovered from the file by
+/// search, which is the opposite of what the scrub is for.
 /// Every fingerprint the scrubber writes has this shape, so one secret
 /// scrubbed in two places of a record reads alike in both.
 #[must_use]
 pub fn fingerprint(secret: &str) -> String {
-    let short = fnv1a64(secret.as_bytes()) & SHORT_HASH_BITS;
-    if secret.chars().count() >= 8 {
-        let prefix: String = secret.chars().take(4).collect();
-        format!("{prefix}…{short:08x}")
-    } else {
-        format!("{short:08x}")
-    }
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = FINGERPRINT_KEY
+        .get_or_init(std::collections::hash_map::RandomState::new)
+        .build_hasher();
+    hasher.write(secret.as_bytes());
+    let short = (hasher.finish() & SHORT_HASH_BITS) as u32;
+    format!("{short:08x}")
 }
 
 /// The FNV-1a 64-bit hash of `bytes`.
@@ -681,21 +691,27 @@ mod tests {
     }
 
     #[test]
-    fn a_fingerprint_never_shows_more_than_four_leading_characters() {
+    fn a_fingerprint_is_keyed_and_shows_no_leading_characters() {
+        // Eight hex digits and nothing of the secret, however long it is;
+        // one value reads alike twice in one process, two values differ; and
+        // the hash is keyed by the process, so the unkeyed FNV a reader could
+        // search offline — the review recovered `zxqjk` from `cd87e861` in
+        // under a second — is not what the file holds.
         let long = fingerprint("sk-live-0123456789");
-        assert!(long.starts_with("sk-l…"), "{long}");
+        assert_eq!(long.len(), 8, "eight hex digits and nothing else: {long}");
+        assert!(long.chars().all(|c| c.is_ascii_hexdigit()), "{long}");
+        assert!(!long.starts_with("sk-l"), "no leading characters: {long}");
         assert_eq!(
-            long.len(),
-            "sk-l…".len() + 8,
-            "four characters, an ellipsis, eight hex digits"
+            fingerprint("hunter2"),
+            fingerprint("hunter2"),
+            "one value reads alike twice"
         );
-        let short = fingerprint("abc123");
-        assert_eq!(
-            short.len(),
-            8,
-            "a six-character secret shows the hash alone: {short}"
+        assert_ne!(
+            fingerprint("zxqjk"),
+            "cd87e861",
+            "not the unkeyed hash a search recovers `zxqjk` from"
         );
-        assert!(short.chars().all(|c| c.is_ascii_hexdigit()), "{short}");
+        assert_ne!(fingerprint("hunter2"), "4908e973", "nor this one");
         assert_ne!(
             fingerprint("sk-live-0123456789"),
             fingerprint("sk-live-0123456788"),

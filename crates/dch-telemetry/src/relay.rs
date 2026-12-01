@@ -35,6 +35,14 @@ const ADMITTED_TARGETS: [&str; 7] = [
     "loopctl::compact",
 ];
 
+/// The target whose events are the loop's todo reminder.
+///
+/// The reminder's events carry no `kind` field; the relay lifts the whole
+/// target into `todo.nudge` records — the message and the `undone` count
+/// as the loop emits them — because the messages are fixed phrases, not
+/// content.
+const TODO_NUDGE_TARGET: &str = "dch_loop::todo_nudge";
+
 /// The target whose events are the provider's forensic record.
 ///
 /// loopctl's provider emits its request id and rate-limit state here at
@@ -67,7 +75,9 @@ struct SpanState {
 /// Built by the binary once the configuration is known and installed with
 /// the handle the recorder gave it; the policy is read once here, since
 /// a recorder's policy does not change under it. A disabled handle makes
-/// the layer inert at the callsite: it answers `never` for every target.
+/// the layer inert at the event: [`Self::enabled`] admits nothing, so no
+/// field is ever formatted for it — the callsite is still answered
+/// `sometimes`, as [`Layer::register_callsite`] explains.
 pub struct RelayLayer {
     handle: TelemetryHandle,
     policy: ContentPolicy,
@@ -158,6 +168,9 @@ impl RelayLayer {
             None if metadata.target().starts_with(FORENSICS_TARGET) => {
                 (Kind::ModelWire, Value::Object(fields), span)
             }
+            None if metadata.target().starts_with(TODO_NUDGE_TARGET) => {
+                (Kind::TodoNudge, Value::Object(fields), span)
+            }
             None => (Kind::TraceEvent, trace_event(metadata, fields, &span), span),
         }
     }
@@ -190,26 +203,24 @@ impl RelayLayer {
 }
 
 impl<S: Subscriber + for<'lookup> LookupSpan<'lookup>> Layer<S> for RelayLayer {
-    /// Answer whether a callsite may ever be recorded: `sometimes` for an
-    /// admitted target and level, `never` for the rest.
+    /// Answer whether a callsite may ever be recorded: always `sometimes`.
     ///
-    /// `never` is the one answer that spares the emitter the formatting
-    /// work, and it is safe only because the layer's policy is fixed for its
-    /// life; `sometimes` keeps a layer swapped into a running registry from
-    /// being cached away.
-    fn register_callsite(&self, metadata: &'static Metadata<'static>) -> Interest {
-        if self.admits(metadata) {
-            Interest::sometimes()
-        } else {
-            Interest::never()
-        }
+    /// The interest a callsite is given is cached for the whole process, and
+    /// `never` would silence it for every other subscriber the process
+    /// holds — a test binary's thread-local capture beside a registry with
+    /// this layer, for one. So the layer never says `never`: every event asks
+    /// [`Self::enabled`], the same two rules read once more, and an
+    /// unadmitted one is dropped there before any field is formatted.
+    fn register_callsite(&self, _metadata: &'static Metadata<'static>) -> Interest {
+        Interest::sometimes()
     }
 
-    /// Whether this event is admitted: the same two rules as at the
-    /// callsite, read again at the event.
+    /// Whether this event is admitted: the target and the ceiling, read
+    /// at the event.
     ///
-    /// A callsite may be reached under a level the registry never asked
-    /// about, so the target and the ceiling are checked once more here.
+    /// The callsite is answered `sometimes` for everything, so these two
+    /// rules live here alone: a callsite may be reached under a level the
+    /// registry never asked about, and the check is made for every event.
     fn enabled(&self, metadata: &Metadata<'_>, _ctx: Context<'_, S>) -> bool {
         self.admits(metadata)
     }
@@ -404,7 +415,7 @@ fn is_prompt_field(name: &str) -> bool {
 ///
 /// Both from the catalog: the gate's class and the field's name are one
 /// table there, so every gated kind a `tracing` emitter can name meets its
-/// gate here — six of them, not the tool pair alone — and the observer,
+/// gate here — five of them, not the tool pair alone — and the observer,
 /// which gates the records it writes itself, withholds the same field by
 /// the same name.
 fn gated_field(kind: Kind) -> Option<(&'static str, Capture)> {
@@ -1049,18 +1060,19 @@ mod tests {
 
     #[test]
     fn every_gated_kind_a_tracing_emitter_names_meets_its_gate() {
-        // The gate is the catalog's, not a tool pair: a `permission.ask`
-        // event's `values` and a `session.open` event's `env` pass only when
-        // their classes are captured and leave the stand-ins otherwise,
-        // while a field no gate names — `tool` — passes as it is. Both
-        // kinds are recorded at `full`, with no class captured.
+        // The gate is the catalog's, not a tool pair: a `session.open`
+        // event's `env` passes only when its class is captured and leaves
+        // the stand-in otherwise, while a field no gate names passes as it
+        // is — and a `permission.ask` event gates nothing at all: its
+        // record carries the input's field names, which are not content,
+        // whatever the classes captured.
         let (handle, sink) = recorder_at(Detail::Full, &[]);
         let records = relayed(&handle, &sink, || {
             tracing::info!(
                 target: "dch::permission",
                 kind = "permission.ask",
                 tool = "Bash",
-                values = json!({ "command": "rm -rf /" }).to_string(),
+                fields = "command,timeout",
                 "an ask"
             );
             tracing::info!(
@@ -1077,15 +1089,14 @@ mod tests {
             json!("Bash"),
             "an ungated field passes"
         );
-        assert!(
-            ask[0].data.get("values").is_none(),
-            "no values without tool_io: {ask:?}"
+        assert_eq!(
+            ask[0].data["fields"],
+            json!("command,timeout"),
+            "the field names pass without tool_io: {ask:?}"
         );
         assert!(
-            ask[0].data["values_hash"]
-                .as_str()
-                .is_some_and(|h| h.starts_with("fnv1a64:")),
-            "the stand-in instead: {ask:?}"
+            ask[0].data.get("values_hash").is_none() && ask[0].data.get("values").is_none(),
+            "no stand-in for a field the ask never sends: {ask:?}"
         );
         let open = of_kind(&records, Kind::SessionOpen);
         assert_eq!(open.len(), 1, "{records:?}");
@@ -1095,24 +1106,21 @@ mod tests {
         );
         assert!(open[0].data["env_bytes"].is_u64(), "its stand-in: {open:?}");
 
-        let (handle, sink) = recorder_at(
-            Detail::Full,
-            &[Capture::Prompts, Capture::ToolIo, Capture::Env],
-        );
+        let (handle, sink) = recorder_at(Detail::Full, &[Capture::Env]);
         let records = relayed(&handle, &sink, || {
             tracing::info!(
-                target: "dch::permission",
-                kind = "permission.ask",
-                tool = "Bash",
-                values = json!({ "command": "ls" }).to_string(),
-                "an ask"
+                target: "dch::session",
+                kind = "session.open",
+                env = json!({ "HOME": "/home/you" }).to_string(),
+                "a session opens"
             );
         });
-        let ask = of_kind(&records, Kind::PermissionAsk);
+        let open = of_kind(&records, Kind::SessionOpen);
+        assert_eq!(open.len(), 1, "{records:?}");
         assert_eq!(
-            ask[0].data["values"],
-            json!(json!({ "command": "ls" }).to_string()),
-            "with tool_io captured the field is kept: {ask:?}"
+            open[0].data["env"],
+            json!(json!({ "HOME": "/home/you" }).to_string()),
+            "with env captured the field is kept: {open:?}"
         );
     }
 
@@ -1211,5 +1219,85 @@ mod tests {
             "an unknown name is no kind"
         );
         assert_eq!(Kind::from_name(""), None, "nor an empty one");
+    }
+
+    #[test]
+    fn a_todo_nudge_event_becomes_a_todo_nudge_record() {
+        // The loop's reminder events carry no `kind`; the relay lifts the
+        // target into `todo.nudge`, the fixed-phrase message and the undone
+        // count riding as the loop emitted them.
+        let (handle, sink) = recorder_at(Detail::Full, &[]);
+        let records = relayed(&handle, &sink, || {
+            tracing::debug!(
+                target: "dch_loop::todo_nudge",
+                undone = 2,
+                "end-of-run follow-up offered"
+            );
+        });
+        let lifted = of_kind(&records, Kind::TodoNudge);
+        assert_eq!(lifted.len(), 1, "one record: {records:?}");
+        assert_eq!(
+            lifted[0].data["message"],
+            json!("end-of-run follow-up offered"),
+            "the message rides: {lifted:?}"
+        );
+        assert_eq!(lifted[0].data["undone"], json!(2), "{lifted:?}");
+    }
+
+    #[test]
+    fn the_relay_never_caches_a_callsite_away() {
+        // The interest a callsite gets is the process's, not the layer's: a
+        // `never` here would silence the callsite for every other subscriber
+        // the process holds — the dch-tui pins' thread-local captures among
+        // them. Every callsite is `sometimes`; the rules run at the event.
+        static QUIET: tracing::callsite::DefaultCallsite =
+            tracing::callsite::DefaultCallsite::new(&QUIET_META);
+        static QUIET_META: tracing::Metadata<'static> = tracing::metadata!(
+            name: "quiet",
+            target: "dch::queue",
+            level: tracing::Level::DEBUG,
+            fields: &["kind"],
+            callsite: &QUIET,
+            kind: tracing::metadata::Kind::EVENT
+        );
+        static LOUD: tracing::callsite::DefaultCallsite =
+            tracing::callsite::DefaultCallsite::new(&LOUD_META);
+        static LOUD_META: tracing::Metadata<'static> = tracing::metadata!(
+            name: "loud",
+            target: "dch::queue",
+            level: tracing::Level::INFO,
+            fields: &["kind"],
+            callsite: &LOUD,
+            kind: tracing::metadata::Kind::EVENT
+        );
+        let (handle, _sink) = recorder_at(Detail::Lifecycle, &[]);
+        let layer = RelayLayer::new(handle);
+        let quiet = Layer::<registry::Registry>::register_callsite(&layer, &QUIET_META);
+        assert!(
+            quiet.is_sometimes() && !quiet.is_never(),
+            "an unadmitted callsite is never cached away: {quiet:?}"
+        );
+        assert!(
+            Layer::<registry::Registry>::register_callsite(&layer, &LOUD_META).is_sometimes(),
+            "an admitted one too"
+        );
+    }
+
+    #[test]
+    fn a_content_event_is_admitted_as_a_trace_event() {
+        // `dch::content` is a `dch::` target like the rest: an event on it
+        // with no catalog kind is a `trace.event`, admitted and lifted —
+        // the target the content spans will ride later.
+        let (handle, sink) = recorder_at(Detail::Full, &[]);
+        let records = relayed(&handle, &sink, || {
+            tracing::debug!(target: "dch::content", turns = 1, "a content note");
+        });
+        let lifted = of_kind(&records, Kind::TraceEvent);
+        assert_eq!(lifted.len(), 1, "one record: {records:?}");
+        assert_eq!(
+            lifted[0].data["target"],
+            json!("dch::content"),
+            "the target rides: {lifted:?}"
+        );
     }
 }

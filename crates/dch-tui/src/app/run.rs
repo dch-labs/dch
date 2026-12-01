@@ -639,6 +639,7 @@ mod tests {
         app.permission
             .pending_permissions
             .push_back(crate::permission::PermissionRequest {
+                asked_at: std::time::Instant::now(),
                 tool_name: "Bash".to_string(),
                 prompt: "Allow 'Bash' (ShellExecute) in Interactive mode?".to_string(),
                 input: serde_json::json!({ "command": "cargo test" }),
@@ -682,6 +683,7 @@ mod tests {
         app.permission
             .pending_permissions
             .push_back(crate::permission::PermissionRequest {
+                asked_at: std::time::Instant::now(),
                 tool_name: "Bash".to_string(),
                 prompt: "run it?".to_string(),
                 input: serde_json::Value::Null,

@@ -1559,13 +1559,14 @@ fn the_live_case_denies_only_what_was_refused_and_blessings_survive() {
     // no reader-deny rule is minted by association.
     let mut app = TuiApp::new(dch_config::DchConfig::default());
     let memory = crate::queue::PermissionMemory::default();
-    memory.remember_rules(&[PermissionRule::ShellPrefix {
+    let _gained = memory.remember_rules(&[PermissionRule::ShellPrefix {
         prefix: "cargo build".to_string(),
     }]);
     app.set_permission_memory(memory.clone());
     app.permission
         .pending_permissions
         .push_back(crate::permission::PermissionRequest {
+            asked_at: std::time::Instant::now(),
             tool_name: "Bash".to_string(),
             prompt: "Allow 'Bash' (ShellExecute) in Interactive mode?".to_string(),
             input: serde_json::json!({
@@ -7050,5 +7051,54 @@ fn a_detached_pin_follows_its_line_across_a_zoom() {
         top_line(&app),
         Some(scrolled_no),
         "un-zooming after a zoomed scroll must land on the line the reader scrolled to: {back_top:?}"
+    );
+}
+
+#[test]
+fn a_correction_is_enqueued_as_a_correction_and_a_refused_send_says_why() {
+    // A correction the driver takes is one `queue.enqueue` of kind
+    // `correction` with its length — never its text; a send the driver
+    // cannot take, its channel gone, is one `queue.refused` naming why. A
+    // refused correction comes back the way a refused prompt does — the
+    // composer enqueues the words as a prompt and that is refused too — so
+    // the record shows the two attempts as the product made them.
+    let (recorder, _guard) = crate::event_capture::capture();
+    let mut subject = app();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    subject.host.submit_tx = Some(tx);
+    subject.correct_claimed(7, "the fixed wording".to_string());
+    drop(rx);
+    subject.submit_text("a prompt the driver cannot take".to_string());
+    subject.correct_claimed(8, "a correction it cannot take either".to_string());
+    let enqueued = recorder.of_kind("queue.enqueue");
+    let inputs: Vec<&str> = enqueued
+        .iter()
+        .map(|event| event.field("input").expect("an input kind"))
+        .collect();
+    assert_eq!(
+        inputs,
+        ["correction", "prompt", "prompt"],
+        "the correction, the prompt, and the refused correction's fallback: {enqueued:?}"
+    );
+    assert_eq!(enqueued[0].target(), "dch::queue", "{enqueued:?}");
+    assert_eq!(enqueued[0].field("chars"), Some("17"), "{enqueued:?}");
+    assert!(
+        enqueued.iter().all(
+            |event| event.values().all(|value| !value.contains("wording"))
+                && event.values().all(|value| !value.contains("cannot take"))
+        ),
+        "never the text: {enqueued:?}"
+    );
+    let refused = recorder.of_kind("queue.refused");
+    assert_eq!(
+        refused.len(),
+        3,
+        "the prompt, the correction, its fallback: {refused:?}"
+    );
+    assert!(
+        refused
+            .iter()
+            .all(|event| event.field("reason") == Some("the driver has gone")),
+        "{refused:?}"
     );
 }

@@ -287,7 +287,6 @@ gated_fields! {
     ModelRequestShape => "system_prompt";
     ToolCall => "input";
     ToolResult => "result";
-    PermissionAsk => "values";
 }
 
 macro_rules! class_doc {
@@ -337,7 +336,7 @@ catalog! {
     SessionClose => "session.close", Session, Lifecycle, -, -,
         "exit — normal or forced — the recorder's totals: records queued and dropped, sink errors, the elapsed time, and the records by kind", yes;
     ProcessSignal => "process.signal", Session, Lifecycle, -, -,
-        "the signal, the phase it arrived in and whether it forced the exit", -;
+        "the signal — SIGINT or SIGTERM, CTRL_C on Windows — the phase it arrived in (construction, run or finalize) and whether it is the one forcing the exit", yes;
     RunStart => "run.start", Run, Lifecycle, -, -,
         "the session id the run belongs to, which the recorder keys the sinks on", yes;
     RunEnd => "run.end", Run, Lifecycle, -, -,
@@ -355,23 +354,23 @@ catalog! {
     CompactionFailed => "compaction.failed", Run, Lifecycle, -, -,
         "the stage and the error of a compaction that did not complete", yes;
     CompactionManual => "compaction.manual", Run, Lifecycle, -, -,
-        "a compaction the user asked for and its outcome", -;
+        "a compaction the user asked for and its outcome — applied, declined or failed; the engine's own words stay on the notice the user reads", yes;
     Fallback => "fallback", Run, Lifecycle, -, -,
-        "from, to, turn and the stop reason of a model fallback", yes;
+        "the model left and the one taken instead", yes;
     ModelSwitch => "model.switch", Run, Lifecycle, -, -,
         "from and to of a model switch", yes;
     TransportFallback => "transport.fallback", Run, Lifecycle, -, -,
-        "the transport left and the one taken instead", yes;
+        "the turn it happened in and the stop reason that brought it about", yes;
     BudgetWarn => "budget.warn", Run, Lifecycle, -, -,
         "the dimension, the amount spent and the limit", yes;
     LoopDetected => "loop.detected", Run, Full, -, -,
-        "the pattern and the action taken", yes;
+        "the pattern detected and how many times it repeated", yes;
     ConvergenceDetected => "convergence.detected", Run, Full, -, -,
-        "the pattern and the action taken", yes;
+        "the action taken", yes;
     ToolSurface => "tool.surface", Run, Full, -, -,
         "the tools added, removed or changed", yes;
     ModelRequestShape => "model.request_shape", Model, Full, -, Prompts,
-        "model, provider family, base-url host, request knobs and the tools advertised; the `system_prompt` only when `prompts` is captured", -;
+        "model, provider family, the endpoint's host without its path — empty when the provider's stock profile names it — the turn ceiling, the context window and the tools advertised as a comma-joined list; the `system_prompt` itself only when `prompts` is captured, its length always", yes;
     ModelStream => "model.stream", Model, Lifecycle, -, -,
         "turn, model, usage, time to first delta and the delta count", yes;
     ModelFailure => "model.failure", Model, Lifecycle, -, -,
@@ -387,7 +386,7 @@ catalog! {
     ModelWire => "model.wire", Model, Lifecycle, -, -,
         "provider request id and rate-limit figures", yes;
     ModelAux => "model.aux", Model, Full, -, -,
-        "an out-of-loop request — purpose, model, duration, outcome", -;
+        "an out-of-loop request — its purpose (a session title or a context-window probe), the model, the duration and the outcome; a title's length, or the window a route gave and the route's name", yes;
     GuardRepetition => "guard.repetition", Model, Lifecycle, -, -,
         "turn, period bytes, repeats and partial text bytes", yes;
     ToolCall => "tool.call", Tool, Lifecycle, -, ToolIo,
@@ -397,33 +396,33 @@ catalog! {
     ToolDenied => "tool.denied", Tool, Lifecycle, -, -,
         "the call id and verdict of a call that never ran", yes;
     PermissionDecision => "permission.decision", Permission, Lifecycle, -, -,
-        "turn, call id, tool, args digest, verdict, rule, source, pattern and reason", yes;
+        "turn, call id, tool, args digest, verdict, rule, the configured rule's id when one denied, source, pattern and reason", yes;
     PermissionMode => "permission.mode", Permission, Lifecycle, -, -,
-        "from, to and who asked for a mode change", -;
-    PermissionAsk => "permission.ask", Permission, Full, -, ToolIo,
-        "tool, category, mode and the prompt's field names; the prompt's `values` only when `tool_io` is captured", -;
+        "from and to in their wire spellings, and who asked for a mode change", yes;
+    PermissionAsk => "permission.ask", Permission, Full, -, -,
+        "tool, category, mode and the input's field names as a comma-joined list — never a value; written only when a resolver stands to be asked", yes;
     PermissionAnswer => "permission.answer", Permission, Full, -, -,
-        "resolution, how long the user took and the rule remembered", -;
+        "the resolution as loopctl names it, how long the user took, and how many rules an `always` answer stored — absent for a plain once", yes;
     GuardRedaction => "guard.redaction", Guard, Full, -, -,
-        "the action and the bytes removed, never the secret", -;
+        "the action — a refused overwrite — and the target it names, a path, a heredoc's delimiter or a redirection's word; never the secret, and the scrub itself is loopctl's to report", yes;
     GuardWriteTarget => "guard.write_target", Guard, Full, -, -,
-        "the redirected targets and their count", -;
+        "a write-family target refused for its kind: the target, and the kind found — a pipe, a device, a directory", yes;
     QueueEnqueue => "queue.enqueue", Guard, Full, -, -,
-        "the kind of queued input and its length", -;
+        "the kind of queued input — prompt, steer or correction — and its length in characters, never its text", yes;
     QueueDrain => "queue.drain", Guard, Full, -, -,
         "how many queued inputs drained", -;
     QueueEdit => "queue.edit", Guard, Full, -, -,
-        "the edit made to the queue", -;
+        "the edited entry's index in the queue and its new length in characters", yes;
     QueueRefused => "queue.refused", Guard, Full, -, -,
-        "the queued input refused and why", -;
+        "the queued input refused — a prompt or a correction whose send the driver could not take — and why", yes;
     QuestionAsked => "question.asked", Guard, Full, -, -,
-        "how many questions were asked", -;
+        "how many questions one request asked", yes;
     QuestionAnswered => "question.answered", Guard, Full, -, -,
-        "the shape of the answer", -;
+        "how many questions were asked, how many were answered, how long the tool waited, and whether the reader vanished before the batch completed", yes;
     TodoNudge => "todo.nudge", Guard, Full, -, -,
-        "the reminder's turn and count, relayed as emitted", -;
+        "the reminder's message and undone count, relayed as the loop emits it", yes;
     ProviderChanged => "provider.changed", Guard, Lifecycle, -, -,
-        "from and to of a provider change", -;
+        "from and to of a provider change — the families as the wire spells them — with the model and the endpoint's host it moved to", yes;
     TuiFrame => "tui.frame", Tui, Lifecycle, -, -,
         "per second: draws, animation wakes, worst draw, cycle and input-to-paint percentiles, transcript rows", -;
     TuiDraw => "tui.draw", Tui, Trace, -, -,
@@ -705,8 +704,8 @@ mod tests {
         );
         assert_eq!(
             Kind::PermissionAsk.gated_field(),
-            Some("values"),
-            "permission.ask's its values"
+            None,
+            "permission.ask gates nothing: its record carries field names only"
         );
     }
 
@@ -741,30 +740,14 @@ mod tests {
         assert_eq!(
             unwritten,
             [
-                "process.signal",
-                "compaction.manual",
-                "model.request_shape",
-                "model.aux",
-                "permission.mode",
-                "permission.ask",
-                "permission.answer",
-                "guard.redaction",
-                "guard.write_target",
-                "queue.enqueue",
                 "queue.drain",
-                "queue.edit",
-                "queue.refused",
-                "question.asked",
-                "question.answered",
-                "todo.nudge",
-                "provider.changed",
                 "tui.frame",
                 "tui.draw",
                 "tui.bake",
                 "tui.resize",
                 "tui.input",
             ],
-            "the vocabulary rows, in catalog order"
+            "the vocabulary rows, in catalog order: the queue's drain, which no site can count, and the terminal's frames, which nothing writes yet"
         );
         for kind in [
             Kind::RunStart,

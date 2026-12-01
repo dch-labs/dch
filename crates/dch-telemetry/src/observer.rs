@@ -52,6 +52,14 @@ const DELTA_WINDOW: Duration = Duration::from_millis(250);
 /// bound a burst of large deltas is cut at whatever the window says.
 const DELTA_BYTES: usize = 4096;
 
+/// How dch-loop's permission layer begins a configured rule's denial, in
+/// the reason the observer reads.
+///
+/// The prefix is shared with dch-loop by word of mouth — the crates may not
+/// depend on each other — and pinned on both sides: the layer spells the
+/// id after it, and the record carries the id under its own key.
+const CONFIG_RULE_DENIAL: &str = "denied by configured rule ";
+
 /// loopctl's callbacks as records, through a [`TelemetryHandle`].
 ///
 /// The one invariant a host relies on: the observer never changes what the
@@ -543,6 +551,10 @@ impl LoopObserver for TelemetryObserver {
                 "rule_id": decision.rule_id,
                 "rule_source": spelled(&decision.rule_source),
                 "matched_pattern": decision.matched_pattern,
+                "configured_rule": decision
+                    .reason
+                    .as_deref()
+                    .and_then(|reason| reason.strip_prefix(CONFIG_RULE_DENIAL)),
                 "reason": decision.reason,
                 "ts": decision.ts,
             }),
@@ -2820,5 +2832,37 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn a_configured_rule_is_named_as_itself_on_the_decision() {
+        // A configured rule's id rides inside the reason the model reads;
+        // the decision record carries it under its own key, read off the
+        // shared prefix — and carries nothing under that key for a denial
+        // the mode itself made.
+        let (observer, handle, sink, _clock) = observer_at(Detail::Full, &ALL);
+        let mut denied = gate_decision(GateVerdict::Deny);
+        denied.decision.rule_id = "dch-permission-gate".to_string();
+        denied.decision.reason = Some("denied by configured rule no-bash".to_string());
+        observer.on_gate_decision(&denied);
+        observer.on_gate_decision(&gate_decision(GateVerdict::Deny));
+        let records = recorded(&handle, &sink);
+        let decisions = of_kind(&records, Kind::PermissionDecision);
+        assert_eq!(decisions.len(), 2, "{records:?}");
+        assert_eq!(
+            decisions[0].data["configured_rule"],
+            json!("no-bash"),
+            "the id beside the reason: {decisions:?}"
+        );
+        assert_eq!(
+            decisions[0].data["reason"],
+            json!("denied by configured rule no-bash"),
+            "the reason stays as spelled"
+        );
+        assert_eq!(
+            decisions[1].data["configured_rule"],
+            serde_json::Value::Null,
+            "a mode's own denial names no configured rule: {decisions:?}"
+        );
     }
 }

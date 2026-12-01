@@ -38,6 +38,8 @@ pub mod ask;
 pub mod bash;
 pub mod code_search;
 pub mod context;
+#[cfg(test)]
+pub(crate) mod event_capture;
 pub mod glob;
 pub mod grep;
 pub mod input;

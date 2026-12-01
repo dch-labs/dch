@@ -93,6 +93,12 @@ impl PromptQueue {
     /// text that gets sent is whatever this entry holds at the moment the
     /// turn claims it.
     pub fn push(&mut self, text: String) -> u64 {
+        tracing::debug!(
+            target: "dch::queue",
+            kind = "queue.enqueue",
+            input = "prompt",
+            chars = text.chars().count(),
+        );
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         self.entries.push_back(QueuedPrompt { id, text });
@@ -132,11 +138,24 @@ impl PromptQueue {
     /// landing on a prompt the driver claimed a moment ago reports itself
     /// instead of editing a neighbour.
     pub fn replace(&mut self, id: u64, text: String) -> bool {
-        let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) else {
-            return false;
-        };
-        entry.text = text;
-        true
+        let chars = text.chars().count();
+        let mut found = None;
+        for (index, entry) in self.entries.iter_mut().enumerate() {
+            if entry.id == id {
+                entry.text = text;
+                found = Some(index);
+                break;
+            }
+        }
+        if let Some(index) = found {
+            tracing::debug!(
+                target: "dch::queue",
+                kind = "queue.edit",
+                index,
+                chars,
+            );
+        }
+        found.is_some()
     }
 
     /// The prompt at position `index` in the waiting order.
@@ -862,5 +881,41 @@ mod tests {
         let id = queue.push("first".to_string());
         assert_eq!(queue.index_of(id), Some(0));
         assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn a_prompt_is_enqueued_with_its_length_and_an_edit_names_its_index() {
+        // Every prompt the store takes is one `queue.enqueue` of kind
+        // `prompt` with its length — never its text — and an edit is one
+        // `queue.edit` naming the entry's index and the new length.
+        let (recorder, _guard) = crate::event_capture::capture();
+        let mut queue = PromptQueue::default();
+        let first = queue.push("first".to_string());
+        let _second = queue.push("second one".to_string());
+        assert!(
+            queue.replace(first, "edited".to_string()),
+            "the entry exists"
+        );
+        assert!(!queue.replace(99, "gone".to_string()), "no entry, no event");
+        let enqueued = recorder.of_kind("queue.enqueue");
+        assert_eq!(enqueued.len(), 2, "{enqueued:?}");
+        assert_eq!(enqueued[0].target(), "dch::queue", "{enqueued:?}");
+        assert_eq!(enqueued[0].field("input"), Some("prompt"), "{enqueued:?}");
+        assert_eq!(enqueued[0].field("chars"), Some("5"), "{enqueued:?}");
+        assert_eq!(enqueued[1].field("chars"), Some("10"), "{enqueued:?}");
+        assert!(
+            enqueued
+                .iter()
+                .all(|event| event.values().all(|value| !value.contains("first"))),
+            "never the text: {enqueued:?}"
+        );
+        let edits = recorder.of_kind("queue.edit");
+        assert_eq!(
+            edits.len(),
+            1,
+            "one edit, the missing entry none: {edits:?}"
+        );
+        assert_eq!(edits[0].field("index"), Some("0"), "{edits:?}");
+        assert_eq!(edits[0].field("chars"), Some("6"), "{edits:?}");
     }
 }

@@ -11,11 +11,14 @@
 //! leaves the session untitled and the next claim tries again; a
 //! title, once landed, is never regenerated.
 
+use std::time::Instant;
+
 use loopctl::api::ApiClient;
 use loopctl::api::StreamRequest;
 use loopctl::message::Message;
 use loopctl::message::MessagePart;
 
+use crate::model_events::AuxOutcome;
 use crate::provider::create_compactor_client;
 
 /// The system prompt that frames the naming call.
@@ -74,13 +77,26 @@ pub async fn title_from_client(client: &dyn ApiClient, first_prompt: &str) -> Op
     let capped: String = first_prompt.chars().take(PROMPT_CHAR_CAP).collect();
     let request = StreamRequest::new(vec![Message::user(capped)])
         .with_system(Some(NAME_SYSTEM_PROMPT.to_string()));
-    match client.create_message(&request).await {
+    let started = Instant::now();
+    let model = client.model();
+    let mut failed = false;
+    let title = match client.create_message(&request).await {
         Ok(response) => cleaned_title(&text_of(&response.message)),
         Err(err) => {
             tracing::debug!(error = %err, "session-title call failed; the session stays unnamed");
+            failed = true;
             None
         }
-    }
+    };
+    let outcome = if failed {
+        AuxOutcome::Failed
+    } else {
+        title.as_deref().map_or(AuxOutcome::Untitled, |title| {
+            AuxOutcome::Titled(title.chars().count())
+        })
+    };
+    crate::model_events::aux_request("title", &model, started, outcome);
+    title
 }
 
 /// Every text part of a message, concatenated in order.
@@ -140,6 +156,51 @@ mod tests {
 
     fn mock() -> loopctl::testing::MockApiClient {
         loopctl::testing::MockApiClient::new("test-model").with_text_response(CANNED)
+    }
+
+    #[tokio::test]
+    async fn a_title_request_reports_its_duration_and_outcome() {
+        // One `model.aux` per naming call, with the purpose, the model, the
+        // duration and the outcome — a title's length for a reply that named
+        // one, `none` for a blank reply, `error` for a failed call — and
+        // never a word of the reply.
+        let (recorder, _guard) = crate::event_capture::capture();
+        let titled = loopctl::testing::MockApiClient::new("test-model")
+            .with_text_response("Fix the Login Loop");
+        let _ = title_from_client(&titled, "please fix the login").await;
+        let blank = loopctl::testing::MockApiClient::new("test-model").with_text_response("  ");
+        let _ = title_from_client(&blank, "name me").await;
+        let failing =
+            loopctl::testing::MockApiClient::new("test-model").with_error("endpoint down");
+        let _ = title_from_client(&failing, "name me").await;
+        let events = recorder.of_kind("model.aux");
+        assert_eq!(events.len(), 3, "one per call: {events:?}");
+        let outcomes: Vec<&str> = events
+            .iter()
+            .map(|event| event.field("outcome").expect("an outcome"))
+            .collect();
+        assert_eq!(outcomes, ["ok", "none", "error"], "{events:?}");
+        for event in &events {
+            assert_eq!(event.target(), "dch::model", "{event:?}");
+            assert_eq!(event.field("purpose"), Some("title"), "{event:?}");
+            assert_eq!(event.field("model"), Some("test-model"), "{event:?}");
+            assert!(
+                event.field("duration_ms").is_some(),
+                "the duration rides: {event:?}"
+            );
+        }
+        assert_eq!(
+            events[0].field("chars"),
+            Some("18"),
+            "the title's length: {:?}",
+            events[0]
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| event.values().all(|value| !value.contains("Fix the Login"))),
+            "no word of the reply: {events:?}"
+        );
     }
 
     #[tokio::test]

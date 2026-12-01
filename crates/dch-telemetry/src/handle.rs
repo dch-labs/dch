@@ -93,6 +93,13 @@ pub(crate) struct Shared {
     ///
     /// Read by the recorder for its drop reports and again at shutdown.
     dropped: AtomicU64,
+    /// Stop requests that reached the queue, for the recorder's pins.
+    ///
+    /// A test's observable: a stop is queued before its caller blocks on the
+    /// reply, so a pin waits on this count rather than sleeping and hoping
+    /// the other thread was scheduled.
+    #[cfg(test)]
+    stops_queued: AtomicU64,
 
     /// The records the sinks were handed, kept by the recorder.
     ///
@@ -140,6 +147,8 @@ impl Shared {
             sending: Mutex::new(()),
             queued: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
+            #[cfg(test)]
+            stops_queued: AtomicU64::new(0),
             written: AtomicU64::new(0),
             sink_errors: AtomicU64::new(0),
             started: Instant::now(),
@@ -451,8 +460,9 @@ pub enum Closing {
 pub struct Totals {
     /// The records the producers queued.
     ///
-    /// Counted as each `record` takes a sequence number, before any sink
-    /// has seen it.
+    /// Counted after a successful `try_send`: a record a full or closed
+    /// queue turns away takes a sequence number and is counted in
+    /// `dropped`, not here.
     pub queued: u64,
 
     /// The records a full or closed queue turned away.
@@ -615,11 +625,24 @@ impl TelemetryHandle {
         }) {
             return inner.shared.report(false);
         }
+        #[cfg(test)]
+        inner.shared.stops_queued.fetch_add(1, Ordering::Relaxed);
         let left = bound.saturating_sub(started.elapsed());
         match answers.recv_timeout(left) {
             Ok(report) => report,
             Err(_) => inner.shared.report(false),
         }
+    }
+
+    /// How many stop requests have reached the queue, for a pin's wait.
+    ///
+    /// Queued before the caller blocks on its reply, so the count says the
+    /// request is in the channel whatever the recorder is doing.
+    #[cfg(test)]
+    pub(crate) fn stops_queued(&self) -> u64 {
+        self.inner
+            .as_ref()
+            .map_or(0, |inner| inner.shared.stops_queued.load(Ordering::Relaxed))
     }
 
     /// The longest string a field may carry, for the host that sizes its

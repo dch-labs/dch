@@ -2687,12 +2687,17 @@ mod tests {
             wait_until(Duration::from_secs(5), || sink.batches() == 1),
             "the recorder is inside the sink's batch"
         );
+        let probe = handle.clone();
         let (first, second) = (handle.clone(), handle);
         let first = std::thread::spawn(move || first.shutdown(Duration::from_secs(5)));
         let second = std::thread::spawn(move || second.shutdown(Duration::from_secs(5)));
-        // Both stop requests are sent before the gate opens: the recorder
-        // is still inside the blocked batch and cannot have read either.
-        std::thread::sleep(Duration::from_millis(100));
+        // Both stop requests are in the queue before the gate opens — the
+        // count says so, whatever the scheduler did — and the recorder is
+        // still inside the blocked batch, so it cannot have read either.
+        assert!(
+            wait_until(Duration::from_secs(5), || probe.stops_queued() == 2),
+            "both stops are queued while the recorder is inside the sink"
+        );
         gate.open();
         let first = first.join().expect("the first caller returns");
         let second = second.join().expect("the second caller returns");
@@ -3106,7 +3111,10 @@ mod tests {
         let late = std::thread::spawn(move || {
             other.shutdown_closing(Duration::from_secs(10), Closing::Normal)
         });
-        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            wait_until(Duration::from_secs(5), || handle.stops_queued() == 1),
+            "the late caller's stop is queued while the sink is busy"
+        );
         let first = handle.shutdown_closing(Duration::from_millis(100), Closing::Normal);
         assert!(
             !first.flushed,
@@ -3943,7 +3951,10 @@ mod tests {
         let late = std::thread::spawn(move || {
             other.shutdown_closing(Duration::from_secs(10), Closing::Forced)
         });
-        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            wait_until(Duration::from_secs(5), || handle.stops_queued() == 2),
+            "the first stop is still queued and the late one has joined it"
+        );
         gate.open();
         let second = late.join().expect("the second caller's thread");
         assert!(second.flushed, "answered with the final report: {second:?}");
@@ -3987,7 +3998,10 @@ mod tests {
         let late = std::thread::spawn(move || {
             other.shutdown_closing(Duration::from_secs(10), Closing::Normal)
         });
-        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            wait_until(Duration::from_secs(5), || handle.stops_queued() == 2),
+            "the first stop is still queued and the late one has joined it"
+        );
         gate.open();
         let second = late.join().expect("the second caller's thread");
         assert!(second.flushed, "answered with the final report: {second:?}");

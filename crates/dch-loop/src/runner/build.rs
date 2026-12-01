@@ -236,6 +236,7 @@ impl RunnerBuilder<'_> {
     ///
     /// For the host that adds its own and wants to know what it added;
     /// the count a builder starts at is zero.
+    #[cfg(feature = "testing")]
     #[must_use]
     pub fn observer_count(&self) -> usize {
         self.observers.len()
@@ -245,6 +246,7 @@ impl RunnerBuilder<'_> {
     ///
     /// Each as its [`ToolMiddleware::name`] spells it, so a host can tell
     /// its own from the runner's and see where in the order it landed.
+    #[cfg(feature = "testing")]
     #[must_use]
     pub fn middleware_names(&self) -> Vec<&str> {
         self.middleware.iter().map(|step| step.name()).collect()
@@ -481,6 +483,12 @@ impl RunnerBuilder<'_> {
             session_config.context_window = discovered;
             resolved_window = discovered;
         }
+        crate::model_events::request_shape(
+            self.config,
+            &registry,
+            resolved_window,
+            session_config.system_prompt.as_deref(),
+        );
         let run_config = self.config.to_run_config();
 
         let mut managers = LoopManagers::new()

@@ -24,7 +24,10 @@
 pub mod console_observer;
 pub mod context_probe;
 pub mod error;
+#[cfg(test)]
+pub(crate) mod event_capture;
 pub mod known_windows;
+pub(crate) mod model_events;
 pub mod permission;
 pub mod project;
 pub mod prompt;
@@ -40,6 +43,7 @@ pub use console_observer::ConsoleObserver;
 pub use dch_config::Verbosity;
 pub use dch_config::{ApiConfig, ApiType, DchConfigError, TechProfile};
 pub use error::RunnerError;
+pub use model_events::base_url_host;
 pub use permission::MemorySnapshot;
 pub use permission::RememberRules;
 pub use permission::config_rules;

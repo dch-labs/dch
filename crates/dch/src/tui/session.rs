@@ -615,8 +615,6 @@ pub(crate) async fn run_tui_session(
 
 /// Assemble the driver's context from the session's resolved pieces.
 ///
-/// Assemble the driver's context from the session's resolved pieces.
-///
 /// The session builder hands over its live and base configs, its
 /// shared state, and the run's CLI statements, and the sessions root
 /// and flag overrides land here — the one place that knows where the

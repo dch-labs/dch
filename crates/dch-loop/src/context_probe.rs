@@ -24,11 +24,14 @@
 //! provider's API, not for this probe.
 
 use std::time::Duration;
+use std::time::Instant;
 
 use dch_config::ApiConfig;
 use dch_config::ApiType;
 use dch_config::FALLBACK_CONTEXT_WINDOW;
 use loopctl::api::ApiClient;
+
+use crate::model_events::AuxOutcome;
 
 /// How long discovery may wait for its answers.
 ///
@@ -80,19 +83,26 @@ pub(crate) async fn probe_context_window(
     base_url: &str,
     model: &str,
 ) -> Option<u64> {
-    probe_within(config, base_url, model, PROBE_TIMEOUT).await
+    let started = Instant::now();
+    let answer = probe_within(config, base_url, model, PROBE_TIMEOUT).await;
+    let outcome = answer.map_or(AuxOutcome::Unprobed, |(window, source)| {
+        AuxOutcome::Probed(window, source)
+    });
+    crate::model_events::aux_request("probe", model, started, outcome);
+    answer.map(|(window, _)| window)
 }
 
 /// [`probe_context_window`] under a deadline the caller states.
 ///
 /// The production wait is [`PROBE_TIMEOUT`]; a test states a short one
-/// where the production wait would be the test's whole runtime.
+/// where the production wait would be the test's whole runtime. The answer
+/// names the route that gave it.
 async fn probe_within(
     config: &ApiConfig,
     base_url: &str,
     model: &str,
     deadline: Duration,
-) -> Option<u64> {
+) -> Option<(u64, &'static str)> {
     tokio::time::timeout(deadline, ask_in_order(config, base_url, model))
         .await
         .ok()
@@ -111,8 +121,13 @@ async fn probe_within(
 /// [`FALLBACK_CONTEXT_WINDOW`] when it states none. A ceiling below
 /// that window is the answer; one at or above it is no answer, since it
 /// narrows nothing and a discovery would claim a number the caller
-/// supplied itself. Returns `None` when no question has an answer.
-async fn ask_in_order(config: &ApiConfig, base_url: &str, model: &str) -> Option<u64> {
+/// supplied itself. Returns the first answer with the route that gave it, or
+/// `None` when no question has an answer.
+async fn ask_in_order(
+    config: &ApiConfig,
+    base_url: &str,
+    model: &str,
+) -> Option<(u64, &'static str)> {
     if !matches!(
         config.api_type,
         ApiType::OpenAi | ApiType::Ollama | ApiType::SelfHosted
@@ -122,21 +137,21 @@ async fn ask_in_order(config: &ApiConfig, base_url: &str, model: &str) -> Option
     let trimmed = base_url.trim_end_matches('/');
     let root = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
     if let Some(window) = props_window(root).await {
-        return Some(window);
+        return Some((window, "capability"));
     }
     let shown = ollama_model_document(root, model).await;
     if let Some(window) = shown.as_ref().and_then(ollama_pinned_window) {
-        return Some(window);
+        return Some((window, "pinned"));
     }
     if let Some(window) = ollama_loaded_window(root, model).await {
-        return Some(window);
+        return Some((window, "served"));
     }
     if let Some(window) = listing_window(trimmed, model).await {
-        return Some(window);
+        return Some((window, "listing"));
     }
     let ceiling = shown.as_ref().and_then(ollama_model_ceiling)?;
     let assumed = config.context_window.unwrap_or(FALLBACK_CONTEXT_WINDOW);
-    (ceiling < assumed).then_some(ceiling)
+    (ceiling < assumed).then_some((ceiling, "ceiling"))
 }
 
 /// The probe's HTTP client: bounded by [`PROBE_TIMEOUT`] and following no
@@ -634,6 +649,44 @@ mod tests {
         {
             Box::pin(async { Err(ApiError::api("this client only carries an endpoint")) })
         }
+    }
+
+    #[tokio::test]
+    async fn a_probe_reports_its_window_and_its_source() {
+        // One `model.aux` per probe: the purpose, the model, how long the
+        // routes took, the window the first answering route gave and that
+        // route's name — and `none` when no route answered.
+        let (recorder, _guard) = crate::event_capture::capture();
+        let port = serve_once(r#"{"n_ctx": 262144, "total_slots": 4}"#.to_string());
+        let config = probe_config(ApiType::Ollama);
+        assert_eq!(
+            probe_context_window(
+                &config,
+                &format!("http://127.0.0.1:{port}/v1"),
+                "test-model"
+            )
+            .await,
+            Some(65_536),
+            "the capability document answers first"
+        );
+        assert_eq!(
+            probe_context_window(&config, "http://127.0.0.1:1/v1", "test-model").await,
+            None,
+            "a refused connection answers nothing"
+        );
+        let events = recorder.of_kind("model.aux");
+        assert_eq!(events.len(), 2, "one per probe: {events:?}");
+        assert_eq!(events[0].target(), "dch::model", "{events:?}");
+        assert_eq!(events[0].field("purpose"), Some("probe"), "{events:?}");
+        assert_eq!(events[0].field("model"), Some("test-model"), "{events:?}");
+        assert_eq!(events[0].field("outcome"), Some("ok"), "{events:?}");
+        assert_eq!(events[0].field("window"), Some("65536"), "{events:?}");
+        assert_eq!(
+            events[0].field("source"),
+            Some("capability"),
+            "the route that answered: {events:?}"
+        );
+        assert_eq!(events[1].field("outcome"), Some("none"), "{events:?}");
     }
 
     #[tokio::test]

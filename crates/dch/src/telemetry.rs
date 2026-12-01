@@ -13,6 +13,8 @@
 
 mod attach;
 mod configure;
+#[cfg(test)]
+pub(crate) mod event_capture;
 mod install;
 mod session;
 mod shutdown;

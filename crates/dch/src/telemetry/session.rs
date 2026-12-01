@@ -282,36 +282,85 @@ fn scrubbed_configuration(config: &dch_config::DchConfig, max_field_bytes: usize
         }
     };
     Redactor::new(Redaction::Common, max_field_bytes).scrub_and_cap(&mut value);
+    reduce_urls(&mut value);
     Some(value)
+}
+
+/// Reduce every URL-shaped string in `value` to its scheme and authority.
+///
+/// A `base_url` can carry a credential in its userinfo — `https://user:secret@host/v1`
+/// — and neither its key nor its value names a secret, so the scrub leaves it
+/// whole. What a reader of the record needs of an endpoint is its scheme and
+/// its host: the userinfo, the path and the query go, from every string in
+/// the configuration that is shaped like a URL.
+fn reduce_urls(value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            if let Some(reduced) = scheme_and_authority(text) {
+                *text = reduced;
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(reduce_urls),
+        Value::Object(fields) => fields.values_mut().for_each(reduce_urls),
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// `scheme://host[:port]` of a string shaped like an HTTP(S) URL, when it is.
+///
+/// The authority ends at the first path, query or fragment marker; whatever
+/// precedes an `@` in it is userinfo and goes.
+fn scheme_and_authority(text: &str) -> Option<String> {
+    let (scheme, rest) = text.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    Some(format!("{scheme}://{host}"))
 }
 
 /// Write `session.resume`: the session a `--resume` continued, what it
 /// restored, and from where.
 ///
 /// `messages` is the count the outcome restored; `source` says whether the
-/// machine snapshot or the display transcript seeded the history; the title
-/// and the permission mode the session ran under come as the outcome has
-/// them. The remembered permission rules are not in the record: the TUI
-/// restores them from the session file on its own.
+/// machine snapshot or the display transcript seeded the history; the
+/// permission mode the session ran under comes as the outcome has it. The
+/// remembered permission rules are not in the record: the TUI restores them
+/// from the session file on its own.
+///
+/// The title is the model's words, composed from the resumed session's first
+/// prompt: it rides only when `prompts` is captured, and its length rides
+/// otherwise — the run's shape without its words, at every other policy.
 /// Nothing is written on a disabled handle.
 pub(crate) fn resume(handle: &TelemetryHandle, outcome: &ResumeOutcome) {
     if !handle.records(Kind::SessionResume) {
         return;
+    }
+    let title = if handle.policy().captures(Capture::Prompts) {
+        json!({ "title": outcome.title })
+    } else {
+        json!({ "title_chars": outcome.title.as_ref().map(|title| title.chars().count()) })
+    };
+    let mut data = json!({
+        "session": outcome.session_id,
+        "model": outcome.model,
+        "messages": outcome.messages.len(),
+        "source": if outcome.machine.is_some() { "machine" } else { "transcript" },
+        "machine_compactions": outcome.machine_compactions,
+        "permission_mode": outcome.permission_mode,
+    });
+    if let (Some(fields), Some(title)) = (data.as_object_mut(), title.as_object()) {
+        fields.extend(title.clone());
     }
     let _taken = handle.record(Parts {
         kind: Kind::SessionResume,
         turn: None,
         call_id: None,
         span: None,
-        data: json!({
-            "session": outcome.session_id,
-            "model": outcome.model,
-            "messages": outcome.messages.len(),
-            "source": if outcome.machine.is_some() { "machine" } else { "transcript" },
-            "machine_compactions": outcome.machine_compactions,
-            "title": outcome.title,
-            "permission_mode": outcome.permission_mode,
-        }),
+        data,
     });
 }
 
@@ -378,6 +427,12 @@ mod tests {
             .map(|line| serde_json::from_str(line).expect("a record per line"))
             .collect();
         (out, records)
+    }
+
+    /// Whether `text` is a fingerprint as the scrubber writes one: eight hex
+    /// digits keyed by the process, and not a character of the secret.
+    fn is_fingerprint(text: &str) -> bool {
+        text.len() == 8 && text.chars().all(|c| c.is_ascii_hexdigit())
     }
 
     /// The one record of `kind` the recorder staged.
@@ -632,11 +687,11 @@ mod tests {
         let key = record.data["config"]["api"]["api_key"]
             .as_str()
             .expect("a fingerprint where the key was");
-        assert!(key.contains('…'), "the key's fingerprint: {key}");
+        assert!(is_fingerprint(key), "the key's fingerprint: {key}");
         let header = record.data["config"]["telemetry"]["sinks"][0]["headers_env"]["Authorization"]
             .as_str()
             .expect("a fingerprint where the header's variable was");
-        assert!(header.contains('…'), "fingerprinted by its key: {header}");
+        assert!(is_fingerprint(header), "fingerprinted by its key: {header}");
         let url = record.data["config"]["telemetry"]["sinks"][0]["url"]
             .as_str()
             .expect("the url");
@@ -672,7 +727,7 @@ mod tests {
             );
         }
         let key = value["api"]["api_key"].as_str().expect("a fingerprint");
-        assert!(key.contains('…'), "the key's fingerprint: {key}");
+        assert!(is_fingerprint(key), "the key's fingerprint: {key}");
     }
 
     #[test]
@@ -697,7 +752,7 @@ mod tests {
         let key = record.data["config"]["api"]["api_key"]
             .as_str()
             .expect("a fingerprint where the key was");
-        assert!(key.contains('…'), "the key's fingerprint: {key}");
+        assert!(is_fingerprint(key), "the key's fingerprint: {key}");
     }
 
     #[test]
@@ -718,8 +773,8 @@ mod tests {
         );
         assert_eq!(
             record.data["config"]["api"]["base_url"],
-            json!("https://api.example.test/v1"),
-            "the base URL verbatim"
+            json!("https://api.example.test"),
+            "the base URL's scheme and host — a credential can ride in its userinfo, so the path goes with it"
         );
         assert_eq!(
             record.data["config"]["api"]["model"],
@@ -731,6 +786,58 @@ mod tests {
             Value::Null,
             "the default directory, said as null"
         );
+    }
+
+    #[test]
+    fn the_resumed_title_rides_only_when_prompts_is_captured() {
+        // The title is the model's words from the first prompt: at every
+        // policy that withholds prompts the record carries its length, and
+        // with the class it carries the words themselves.
+        let outcome = resumed_outcome();
+        let ((), records) = staged(Detail::Full, &[], |handle| resume(handle, &outcome));
+        let record = one(&records, Kind::SessionResume);
+        assert_eq!(
+            record.data["title"],
+            Value::Null,
+            "no title without the class"
+        );
+        assert_eq!(
+            record.data["title_chars"],
+            json!("earlier work".chars().count()),
+            "its length: \"earlier work\""
+        );
+        let prompts = [Capture::Prompts];
+        let ((), records) = staged(Detail::Full, &prompts, |handle| resume(handle, &outcome));
+        let record = one(&records, Kind::SessionResume);
+        assert_eq!(
+            record.data["title"],
+            json!("earlier work"),
+            "the title with the class"
+        );
+        assert!(
+            record.data.get("title_chars").is_none(),
+            "and no length beside it"
+        );
+    }
+
+    #[test]
+    fn a_credentialed_base_url_is_reduced_to_its_host() {
+        // The userinfo of a URL is a credential the scrub cannot see — the
+        // key is `base_url` and the value names no secret. The record keeps
+        // the scheme and the host, which is what a reader needs, and nothing
+        // of the user or the password.
+        let config = config_from(
+            "[api]\nmodel = \"m\"\napi_type = \"openai\"\nbase_url = \"https://user:swordfish@example.internal:8443/v1?x=1\"\n",
+        );
+        let value = scrubbed_configuration(&config, 65_536).expect("the configuration serializes");
+        assert_eq!(
+            value["api"]["base_url"],
+            json!("https://example.internal:8443"),
+            "the scheme and the authority, the port kept"
+        );
+        let text = serde_json::to_string(&value).expect("serializes");
+        assert!(!text.contains("swordfish"), "the password is gone: {text}");
+        assert!(!text.contains("user:"), "and the user: {text}");
     }
 
     #[test]
@@ -756,7 +863,16 @@ mod tests {
             "a snapshot seeded the history"
         );
         assert_eq!(record.data["machine_compactions"], json!(2), "its count");
-        assert_eq!(record.data["title"], json!("earlier work"), "the title");
+        assert_eq!(
+            record.data["title"],
+            Value::Null,
+            "no title without the prompt class"
+        );
+        assert_eq!(
+            record.data["title_chars"],
+            json!("earlier work".chars().count()),
+            "its length instead"
+        );
         assert_eq!(
             record.data["permission_mode"],
             serde_json::to_value(outcome.permission_mode).expect("the mode serializes"),
