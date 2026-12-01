@@ -327,15 +327,15 @@ macro_rules! is_content {
 
 catalog! {
     SessionOpen => "session.open", Session, Lifecycle, -, Env,
-        "process and session facts at start — pid, ppid, mode, argv, version, resume origin; the `env` object only when `env` is captured", -;
+        "process and session facts at start — pid, ppid, mode, argv with the resume id redacted and the task replaced by its marker unless `prompts` is captured, version, resume origin; the `env` object only when `env` is captured", yes;
     SessionConfig => "session.config", Session, Full, Env, -,
-        "the effective configuration with secrets replaced by fingerprints", -;
+        "the file the configuration came from, and the effective configuration with every value under a secret-naming key a fingerprint and every secret-shaped string scrubbed", yes;
     SessionResume => "session.resume", Session, Lifecycle, -, -,
-        "the session id loaded, the messages restored and the remembered permissions", -;
+        "the session id loaded, the model it ran, the count of messages restored, whether the snapshot or the transcript seeded the history, the title and the permission mode it ran under", yes;
     SessionSwitch => "session.switch", Session, Lifecycle, -, -,
-        "the previous and the next session ids when a new session starts in one process", -;
+        "the previous and the next session ids when a new session starts in one process", yes;
     SessionClose => "session.close", Session, Lifecycle, -, -,
-        "the session's totals: runs, turns, tokens, cost, wall time, records by kind, drops, bytes per sink", -;
+        "exit — normal or forced — the recorder's totals: records queued and dropped, sink errors, the elapsed time, and the records by kind", yes;
     ProcessSignal => "process.signal", Session, Lifecycle, -, -,
         "the signal, the phase it arrived in and whether it forced the exit", -;
     RunStart => "run.start", Run, Lifecycle, -, -,
@@ -393,7 +393,7 @@ catalog! {
     ToolCall => "tool.call", Tool, Lifecycle, -, ToolIo,
         "turn, tool, call id and the `input`, or its bytes and hash when `tool_io` is not captured", yes;
     ToolResult => "tool.result", Tool, Lifecycle, -, ToolIo,
-        "call id, tool, is_error, duration, the result's `engine:<hex>` digest when the engine took one — its own, which no `fnv1a64:` hash matches — the `result` text only when `tool_io` is captured, and its `result_bytes` whenever a capture held the call", yes;
+        "call id, tool, is_error, duration, the result's `engine:<hex>` digest when the engine took one — its own, which no `fnv1a64:` hash matches — the `result` text only when `tool_io` is captured, and its `result_bytes` — the kept length, cut at the capture's ceiling — whenever a capture held the call", yes;
     ToolDenied => "tool.denied", Tool, Lifecycle, -, -,
         "the call id and verdict of a call that never ran", yes;
     PermissionDecision => "permission.decision", Permission, Lifecycle, -, -,
@@ -741,11 +741,6 @@ mod tests {
         assert_eq!(
             unwritten,
             [
-                "session.open",
-                "session.config",
-                "session.resume",
-                "session.switch",
-                "session.close",
                 "process.signal",
                 "compaction.manual",
                 "model.request_shape",

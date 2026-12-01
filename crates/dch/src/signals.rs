@@ -428,11 +428,18 @@ async fn bridge_loop(
 /// bridge against its own runner's signal; a session that swaps
 /// runners mid-life installs [`install_live_cancel_handler`]
 /// instead, against the shared cell the swap rewrites.
+///
+/// `finalizing` is the caller's own flag, the one
+/// [`CancelBridge::begin_finalization`] sets: a hook that must know
+/// whether a repeat's exit will be deferred reads the same flag the loop
+/// does — a telemetry close leaves a finalizing run to its guard, since
+/// the process is not leaving yet.
 pub fn install_cancel_handler(
     cancel: Arc<CancelSignal>,
+    finalizing: Arc<AtomicBool>,
     on_force: impl Fn() + Send + 'static,
 ) -> CancelBridge {
-    spawn_bridge(move || cancel.cancel(), on_force)
+    spawn_bridge(move || cancel.cancel(), on_force, finalizing)
 }
 
 /// Install the SIGINT/SIGTERM bridge against a swapped signal cell.
@@ -456,6 +463,7 @@ pub fn install_live_cancel_handler(
                 .cancel();
         },
         on_force,
+        std::sync::Arc::new(AtomicBool::new(false)),
     )
 }
 
@@ -464,13 +472,15 @@ pub fn install_live_cancel_handler(
 /// The two installers' shared body: the source is installed, the loop
 /// runs to its outcome, and a forced outcome exits the process with
 /// the interrupt status. What differs between the installers is only
-/// the fire — which signal a cooperative stop trips.
+/// the fire — which signal a cooperative stop trips. The finalizing flag
+/// is the caller's, shared with its hook; the live installer's is its own,
+/// since a TUI session never finalizes a run through this bridge.
 fn spawn_bridge(
     fire: impl Fn() + Send + 'static,
     on_force: impl Fn() + Send + 'static,
+    finalizing: std::sync::Arc<AtomicBool>,
 ) -> CancelBridge {
     let (stop, mut stop_rx) = tokio::sync::watch::channel(false);
-    let finalizing = std::sync::Arc::new(AtomicBool::new(false));
     let pending_force = std::sync::Arc::new(AtomicBool::new(false));
     let loop_finalizing = std::sync::Arc::clone(&finalizing);
     let loop_pending_force = std::sync::Arc::clone(&pending_force);
@@ -1062,10 +1072,14 @@ mod tests {
         let hook_cancel = Arc::clone(&cancel);
         let hook_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let hook_flag = Arc::clone(&hook_fired);
-        let bridge = install_cancel_handler(Arc::clone(&cancel), move || {
-            hook_cancel.cancel();
-            hook_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-        });
+        let bridge = install_cancel_handler(
+            Arc::clone(&cancel),
+            Arc::new(AtomicBool::new(false)),
+            move || {
+                hook_cancel.cancel();
+                hook_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            },
+        );
 
         unsafe { libc::kill(libc::getpid(), libc::SIGINT) };
         let cancelled = tokio::time::timeout(Duration::from_secs(5), cancel.notified()).await;
@@ -1127,7 +1141,11 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_listeners_install();
-        let bridge = install_cancel_handler(Arc::new(CancelSignal::new()), || {});
+        let bridge = install_cancel_handler(
+            Arc::new(CancelSignal::new()),
+            Arc::new(AtomicBool::new(false)),
+            || {},
+        );
         bridge.stop().await;
         // The registration outlives the bridge: the platform handler is
         // never uninstalled once installed, so a signal arriving after

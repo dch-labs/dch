@@ -270,10 +270,39 @@ async fn build_launch_runner(
 /// own exit. The bridge relays through the shared cancel-signal cell,
 /// so a press always reaches the CURRENT runner — whoever adoption
 /// last named.
-fn arm_interrupt_bridge(state: &TuiObserverState) -> crate::signals::CancelBridge {
-    crate::signals::install_live_cancel_handler(Arc::clone(&state.cancel_signal), || {
-        let _restored = dch_tui::restore_terminal();
-    })
+fn arm_interrupt_bridge(
+    state: &TuiObserverState,
+    telemetry: dch_telemetry::TelemetryHandle,
+) -> crate::signals::CancelBridge {
+    crate::signals::install_live_cancel_handler(
+        Arc::clone(&state.cancel_signal),
+        forced_exit_hook(
+            || {
+                let _restored = dch_tui::restore_terminal();
+            },
+            telemetry,
+        ),
+    )
+}
+
+/// The force hook the TUI arms against the live runner: the terminal back,
+/// then the session's close.
+///
+/// No guard drops on a forced exit — the process leaves through
+/// `process::exit` once the bridge has run the hook — so the close is the
+/// hook's to write, and it goes after the restore: the operator's screen is
+/// the durable state here, as the done-file is in headless, and the recorder
+/// is stopped first so the close is written before the exit. The restore is
+/// a parameter so the order is pinnable without a terminal; the bridge
+/// passes a closure over [`dch_tui::restore_terminal`].
+fn forced_exit_hook(
+    restore: impl Fn() + Send + 'static,
+    telemetry: dch_telemetry::TelemetryHandle,
+) -> impl Fn() + Send + 'static {
+    move || {
+        restore();
+        crate::telemetry::forced(&telemetry);
+    }
 }
 
 /// Wire the display whole, and open the run's channels.
@@ -492,8 +521,9 @@ pub(crate) async fn run_tui_session(
         install,
         &config,
         args,
-        &crate::telemetry::Instance::now(),
+        &crate::telemetry::Instance::now(crate::telemetry::Mode::Tui),
         notices.reporter(),
+        &control,
     ));
     let flag_mode = config.runner.permission_mode;
     let workdir = std::env::current_dir().map_err(|err| format!("cannot determine cwd: {err}"))?;
@@ -505,7 +535,7 @@ pub(crate) async fn run_tui_session(
     let runner = build_launch_runner(&config, &workdir, &state, &lanes, &shutting_down, &control)
         .await
         .map_err(|err| format!("agent construction: {err}"))?;
-    let signal_bridge = arm_interrupt_bridge(&state);
+    let signal_bridge = arm_interrupt_bridge(&state, telemetry.0.clone());
     let guidance = adopt_live_runner(&state, &runner);
     let questions = lanes.open(&runner);
     let model = config.api.model.clone();
@@ -1645,5 +1675,70 @@ mod tests {
             }
             _ => panic!("a resume posts exactly one update"),
         }
+    }
+
+    #[test]
+    fn the_tui_force_hook_restores_the_terminal_then_closes_the_session() {
+        // The restore goes first and the close second, proven by what the
+        // restore sees: it records a probe through the handle it was given,
+        // and the probe is queued before the close is stamped — `seq` is
+        // assigned as a record is queued, so the probe's is the lower. The
+        // file cannot tell: a forced close is written ahead of every record
+        // not yet dispatched, by its own rule, so the probe follows the
+        // close in the file. A close run first would stop the recorder
+        // before the probe arrived, and a stopped recorder takes nothing.
+        let dir = tempfile::tempdir().expect("a temp home");
+        let mut file = dch_telemetry::config::FileSinkOptions::new("tui-force".to_string());
+        file.dir = Some(dir.path().join("telemetry"));
+        let sink = dch_telemetry::FileSink::new(&file, dir.path()).expect("the file sink opens");
+        let options = dch_telemetry::TelemetryOptions {
+            policy: dch_telemetry::ContentPolicy::with_default_capture(dch_telemetry::Detail::Full),
+            flush_ms: 60_000,
+            snapshot_secs: 0,
+            ..dch_telemetry::TelemetryOptions::defaults()
+        };
+        let (handle, _join) = dch_telemetry::Recorder::spawn(options, vec![Box::new(sink)], None);
+        let probe = handle.clone();
+        let hook = forced_exit_hook(
+            move || {
+                let _taken = probe.record(dch_telemetry::Parts {
+                    kind: dch_telemetry::Kind::ToolCall,
+                    turn: None,
+                    call_id: None,
+                    span: None,
+                    data: serde_json::json!({}),
+                });
+            },
+            handle,
+        );
+        hook();
+        let path = dir
+            .path()
+            .join("telemetry")
+            .join("pending")
+            .join("tui-force")
+            .join("events.jsonl");
+        let text = std::fs::read_to_string(&path).expect("the staged file reads");
+        let records: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a record per line"))
+            .collect();
+        let probe = records
+            .iter()
+            .find(|record| record["kind"] == serde_json::json!("tool.call"))
+            .expect("the probe the restore recorded landed");
+        let close = records
+            .iter()
+            .find(|record| record["kind"] == serde_json::json!("session.close"))
+            .expect("the close landed");
+        assert!(
+            probe["seq"].as_u64().expect("a seq") < close["seq"].as_u64().expect("a seq"),
+            "the probe was queued before the close was stamped, so the restore ran first: {records:?}"
+        );
+        assert_eq!(
+            close["data"]["exit"],
+            serde_json::json!("forced"),
+            "and the close says forced: {close:?}"
+        );
     }
 }

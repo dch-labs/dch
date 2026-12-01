@@ -535,23 +535,24 @@ impl Sink for FileSink {
     /// # Errors
     ///
     /// [`SinkError::Full`] when the session cap refused at least one
-    /// record of the batch, everything else written; [`SinkError::Io`] as
-    /// `write_one` gives it, with the lines before the failure already in
-    /// the file.
+    /// record of the batch — naming their positions — everything else
+    /// written; [`SinkError::Io`] as `write_one` gives it, with the lines
+    /// before the failure already in the file.
     fn write_batch(&mut self, records: &[Record]) -> Result<(), SinkError> {
-        let mut refused = false;
-        for record in records {
+        let mut refused = Vec::new();
+        for (position, record) in records.iter().enumerate() {
             if self.cap.admits(record.kind) {
                 self.write_one(record)?;
             } else {
                 self.cap.refuse();
-                refused = true;
+                refused.push(position);
             }
         }
-        if refused {
-            return Err(SinkError::Full);
+        if refused.is_empty() {
+            Ok(())
+        } else {
+            Err(SinkError::Full(refused))
         }
-        Ok(())
     }
 
     /// Push the buffered lines to the file.
@@ -1199,8 +1200,8 @@ mod tests {
         let before = seqs(&sink.session_dir(SESSION_X).join(EVENTS_FILE)).len();
         let result = sink.write_batch(&[bulky(301, Kind::ToolResult), record(302, Kind::TurnEnd)]);
         assert!(
-            matches!(result, Err(SinkError::Full)),
-            "the cap is reported: {result:?}"
+            matches!(&result, Err(SinkError::Full(refused)) if refused == &[0]),
+            "the cap is reported, naming the record it refused: {result:?}"
         );
         sink.finish().expect("finished");
         let after = seqs(&sink.session_dir(SESSION_X).join(EVENTS_FILE));
@@ -1275,7 +1276,7 @@ mod tests {
         assert!(
             matches!(
                 sink.write_batch(&[bulky(301, Kind::ToolResult)]),
-                Err(SinkError::Full)
+                Err(SinkError::Full(_))
             ),
             "X is over its cap"
         );
@@ -1306,7 +1307,7 @@ mod tests {
         assert!(
             matches!(
                 sink.write_batch(&[bulky(1, Kind::ToolResult)]),
-                Err(SinkError::Full)
+                Err(SinkError::Full(_))
             ),
             "the resumed session's earlier bytes count against its cap"
         );

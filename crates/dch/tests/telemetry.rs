@@ -342,6 +342,173 @@ fn a_headless_run_writes_its_story_in_order() {
         .expect("the last line parses");
 }
 
+/// Every record in one events file, parsed.
+fn records_of(path: &std::path::Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(path)
+        .expect("the events file reads")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a record per line"))
+        .collect()
+}
+
+/// The kinds the totals leave out: the recorder's own notices and
+/// snapshots, and the close itself.
+const SELF_KINDS: [&str; 4] = [
+    "telemetry.dropped",
+    "telemetry.sink",
+    "metrics.snapshot",
+    "session.close",
+];
+
+#[test]
+fn a_headless_session_opens_and_closes_around_its_run() {
+    // The envelope around the story: the file opens with who ran what and
+    // how the run was configured, before the run's own `run.start`, and
+    // ends with the close, a normal one, its last line complete.
+    let sandbox = Sandbox::sse(vec![sse_text_turn("done")]);
+    let out = sandbox.dch(&["--telemetry", "say done"]);
+    assert!(
+        out.status.success(),
+        "the run completes: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let file = telemetry_file(&sandbox, &out.stderr);
+    let kinds = kinds(&file);
+    assert_eq!(
+        &kinds[..2],
+        ["session.open", "session.config"],
+        "the envelope opens the file: {kinds:?}"
+    );
+    assert!(
+        in_order(&kinds, &["session.config", "run.start"]),
+        "the run's story follows the envelope: {kinds:?}"
+    );
+    let records = records_of(&file);
+    let close = records.last().expect("the file holds records");
+    assert_eq!(
+        close["kind"],
+        json!("session.close"),
+        "the close ends the file: {close:?}"
+    );
+    assert_eq!(
+        close["data"]["exit"],
+        json!("normal"),
+        "a headless run ends on its own"
+    );
+    let run_start = of_kind(&records, "run.start")[0];
+    assert_eq!(
+        close["session"], run_start["session"],
+        "the close is stamped with the session the file is"
+    );
+    assert_eq!(
+        records[0]["session"],
+        serde_json::Value::Null,
+        "the open, written before any session was known, carries none"
+    );
+    let text = std::fs::read_to_string(&file).expect("the file reads");
+    assert!(text.ends_with('\n'), "the last line is complete");
+}
+
+#[test]
+fn session_close_totals_equal_the_records_in_the_file() {
+    // The close's per-kind figures are the file's own counts, kind for kind,
+    // for every record the totals count: the recorder's notices and
+    // snapshots, and the close itself, left out. The 256 MiB session cap
+    // refuses nothing in a scripted run, so what was dispatched is what
+    // the file holds.
+    let sandbox = Sandbox::sse(vec![
+        sse_tool_call_turn("Bash", &json!({"command": "echo working"})),
+        sse_text_turn("working on it"),
+    ]);
+    let out = sandbox.dch(&["--telemetry", "do the thing"]);
+    assert!(
+        out.status.success(),
+        "the run completes: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let file = telemetry_file(&sandbox, &out.stderr);
+    let records = records_of(&file);
+    let close = records.last().expect("the file holds records");
+    assert_eq!(close["kind"], json!("session.close"), "{close:?}");
+    let mut counted: std::collections::BTreeMap<String, u64> =
+        std::collections::BTreeMap::default();
+    for record in &records[..records.len() - 1] {
+        let kind = record["kind"].as_str().expect("a kind");
+        if SELF_KINDS.contains(&kind) {
+            continue;
+        }
+        let count = counted.entry(kind.to_string()).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+    let by_kind: std::collections::BTreeMap<String, u64> =
+        serde_json::from_value(close["data"]["by_kind"].clone()).expect("by_kind is an object");
+    assert_eq!(
+        by_kind, counted,
+        "the close carries the file's own counts: {close:?}"
+    );
+    for kind in SELF_KINDS {
+        assert!(
+            !by_kind.contains_key(kind),
+            "{kind} is a self record, left out of the totals"
+        );
+    }
+}
+
+#[test]
+fn a_resumed_session_records_the_resume() {
+    // A run saves its session; a second resumes it. The second process
+    // writes `session.resume` naming the id and the count of messages it
+    // restored, wherever the engine files the resumed run's records.
+    let sandbox = Sandbox::sse(vec![
+        sse_text_turn("first answer"),
+        sse_text_turn("second answer"),
+    ]);
+    let first = sandbox.dch(&["--telemetry", "say first"]);
+    assert!(
+        first.status.success(),
+        "the first run completes: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let id = String::from_utf8_lossy(&first.stderr)
+        .lines()
+        .rev()
+        .find(|line| line.starts_with("dch: session "))
+        .expect("the first run names its session")
+        .trim_start_matches("dch: session ")
+        .trim()
+        .to_string();
+    let second = sandbox.dch(&["--telemetry", "--resume", &id, "say second"]);
+    assert!(
+        second.status.success(),
+        "the resumed run completes: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let files = all_session_events(&sandbox.telemetry_dir());
+    let resumes: Vec<serde_json::Value> = files
+        .iter()
+        .flat_map(|file| records_of(file))
+        .filter(|record| record["kind"] == json!("session.resume"))
+        .collect();
+    assert_eq!(resumes.len(), 1, "one resume, in {files:?}");
+    let resume = &resumes[0];
+    assert_eq!(
+        resume["data"]["session"],
+        json!(id),
+        "naming the session resumed: {resume:?}"
+    );
+    let messages = resume["data"]["messages"].as_u64().expect("a count");
+    assert!(
+        messages >= 2,
+        "the first run's two messages restored: {resume:?}"
+    );
+    assert!(
+        resume["data"]["source"]
+            .as_str()
+            .is_some_and(|source| source == "machine" || source == "transcript"),
+        "the source named: {resume:?}"
+    );
+}
+
 #[test]
 fn tool_results_in_the_file_carry_the_full_text_without_the_secret() {
     // The scripted tool reads a file holding the display capture's own
@@ -377,6 +544,91 @@ fn tool_results_in_the_file_carry_the_full_text_without_the_secret() {
 }
 
 #[test]
+fn a_no_redact_run_leaves_the_content_raw_and_the_configurations_key_fingerprinted() {
+    // `--no-redact` turns the recorder's scrubbing off: the scripted tool
+    // reads a file holding the display capture's own marker, and
+    // `tool.result` carries it raw — the precondition that gives the pin
+    // its teeth. The configuration is not content: `session.config`'s copy
+    // of the API key the sandbox runs with is a fingerprint whatever the
+    // flag says — a short key's, eight hex characters and nothing of it.
+    let sandbox = Sandbox::sse(vec![
+        sse_tool_call_turn("ReadFiles", &json!({"files": ["notes.txt"]})),
+        sse_text_turn("noted"),
+    ]);
+    std::fs::write(
+        sandbox.workdir().join("notes.txt"),
+        "before the marker sk-super-secret-value after the marker\n",
+    )
+    .expect("the file is written");
+    let out = sandbox.dch(&["--telemetry", "--no-redact", "read the notes"]);
+    assert!(
+        out.status.success(),
+        "the run completes: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let records = events_under(&sandbox.telemetry_dir());
+    let results = of_kind(&records, "tool.result");
+    assert_eq!(results.len(), 1, "{records:#?}");
+    let result = results[0]["data"]["result"].as_str().expect("the text");
+    assert!(
+        result.contains("sk-super-secret-value"),
+        "with redaction off the marker reaches the result raw: {result}"
+    );
+    let configs = of_kind(&records, "session.config");
+    assert_eq!(configs.len(), 1, "{records:#?}");
+    let key = configs[0]["data"]["config"]["api"]["api_key"]
+        .as_str()
+        .expect("the key's place holds a string");
+    assert!(
+        !key.contains("dummy") && key.len() == 8 && key.chars().all(|c| c.is_ascii_hexdigit()),
+        "the key is a fingerprint whatever the flag: {key}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_argument_that_is_not_unicode_does_not_end_the_run() {
+    // A `--done-file` path with a byte UTF-8 cannot name is a legal
+    // argument — clap's `PathBuf` parser takes it — and the run records its
+    // session with the path spelled lossily, where `std::env::args` would
+    // have panicked at the open record and ended the run before its turn.
+    use std::os::unix::ffi::OsStringExt as _;
+    let sandbox = Sandbox::sse(vec![sse_text_turn("noted")]);
+    let done = sandbox.home().join(std::ffi::OsString::from_vec(vec![
+        b'd', b'o', b'n', b'e', b'-', 0xFF,
+    ]));
+    let args = [
+        std::ffi::OsString::from("--telemetry"),
+        std::ffi::OsString::from("--done-file"),
+        done.into_os_string(),
+        std::ffi::OsString::from("read the notes"),
+    ];
+    let out = sandbox.dch_os(&args);
+    assert!(
+        out.status.success(),
+        "the run completes: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let records = events_under(&sandbox.telemetry_dir());
+    let opens = of_kind(&records, "session.open");
+    assert_eq!(opens.len(), 1, "{records:#?}");
+    let listed = opens[0]["data"]["argv"]
+        .as_array()
+        .expect("argv is an array");
+    assert!(
+        listed.iter().any(|argument| argument
+            .as_str()
+            .is_some_and(|text| text.contains('\u{FFFD}'))),
+        "the path is spelled lossily in the record: {listed:?}"
+    );
+    assert_eq!(
+        of_kind(&records, "run.end").len(),
+        1,
+        "and the run went on to its end: {records:#?}"
+    );
+}
+
+#[test]
 fn a_lifecycle_run_records_the_shape_and_none_of_the_words() {
     // `--telemetry=lifecycle` with the default capture list: the run's story
     // is all there, and none of its words is. The turn's query, the tool
@@ -407,6 +659,7 @@ fn a_lifecycle_run_records_the_shape_and_none_of_the_words() {
     let records = events_under(&sandbox.telemetry_dir());
     let kinds = kinds(&file);
     for kind in [
+        "session.open",
         "run.start",
         "turn.start",
         "model.stream",
@@ -415,6 +668,7 @@ fn a_lifecycle_run_records_the_shape_and_none_of_the_words() {
         "permission.decision",
         "turn.end",
         "run.end",
+        "session.close",
     ] {
         assert!(
             kinds.iter().any(|written| written == kind),
@@ -422,6 +676,7 @@ fn a_lifecycle_run_records_the_shape_and_none_of_the_words() {
         );
     }
     for kind in [
+        "session.config",
         "turn.history",
         "model.response",
         "model.text_delta",
@@ -657,6 +912,278 @@ fn a_mode_move_keeps_telemetry_attached() {
             file.display()
         );
     }
+}
+
+#[test]
+fn a_normal_tui_exit_closes_the_file() {
+    // One prompt answered and a `/quit`: the session's file ends with the
+    // close, a normal one, its last line complete — the guard's drop after
+    // the terminal is back.
+    let sandbox = Sandbox::with_server(CannedServer::sse_with_rate_limits(belt_bodies()));
+    sandbox.extend_config("[telemetry]\nflush_ms = 60000\n");
+    let mut session = sandbox.dch_pty(&["--telemetry"]);
+    session.expect("test-model", Duration::from_secs(20));
+    session.send(b"do the thing");
+    session.send(b"\r");
+    session.expect("noted, but not closing it", Duration::from_secs(30));
+    let status = session.quit_and_finish(Duration::from_secs(20));
+    assert!(status.success(), "the TUI exits cleanly: {status:?}");
+    let file = session_events(&sandbox.telemetry_dir());
+    let records = records_of(&file);
+    let close = records.last().expect("the file holds records");
+    assert_eq!(
+        close["kind"],
+        json!("session.close"),
+        "the close ends the file: {close:?}"
+    );
+    assert_eq!(
+        close["data"]["exit"],
+        json!("normal"),
+        "a quit is a normal exit"
+    );
+    let text = std::fs::read_to_string(&file).expect("the file reads");
+    assert!(text.ends_with('\n'), "the last line is complete");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_second_interrupt_closes_the_file_within_the_forced_bound() {
+    // The run is in flight — the model's answer held back — when the
+    // interrupt lands twice, as a terminal's Ctrl+C delivers it: the first
+    // asks the runner to stop, the second, inside the double-interrupt
+    // window, forces the process out. No guard drops on that exit; the
+    // bridge's hook closes the session first, so the file holds
+    // `session.close` with `exit: forced`, and the process is gone within
+    // the bound of the second press. The signals are sent to the pid as the
+    // signal suite sends them: a `` typed into the pseudoterminal is a
+    // key the display reads, and quits the idle session with code 0.
+    let sandbox = Sandbox::with_server(CannedServer::sse_delayed(
+        vec![sse_text_turn("too late")],
+        Duration::from_secs(20),
+    ));
+    sandbox.extend_config("[telemetry]\nflush_ms = 60000\n");
+    let mut session = sandbox.dch_pty(&["--telemetry"]);
+    session.expect("test-model", Duration::from_secs(20));
+    session.send(b"hold on");
+    session.send(b"\r");
+    std::thread::sleep(Duration::from_millis(500));
+    // SAFETY: the pid names this session's child, proven live by the
+    // session's own reap on drop.
+    unsafe {
+        libc::kill(session.pid().cast_signed(), libc::SIGINT);
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let pressed = std::time::Instant::now();
+    // SAFETY: as above.
+    unsafe {
+        libc::kill(session.pid().cast_signed(), libc::SIGINT);
+    }
+    let status = session.wait_exit(Duration::from_secs(3));
+    assert_eq!(status.exit_code(), 130, "the interrupt status: {status:?}");
+    assert!(
+        pressed.elapsed() < Duration::from_secs(3),
+        "gone within the bound of the second press: {:?}",
+        pressed.elapsed()
+    );
+    let files = all_session_events(&sandbox.telemetry_dir());
+    let closes: Vec<serde_json::Value> = files
+        .iter()
+        .flat_map(|file| records_of(file))
+        .filter(|record| record["kind"] == json!("session.close"))
+        .collect();
+    assert_eq!(closes.len(), 1, "one close, in {files:?}: {closes:?}");
+    assert_eq!(
+        closes[0]["data"]["exit"],
+        json!("forced"),
+        "written as forced: {:?}",
+        closes[0]
+    );
+    assert!(
+        closes[0]["session"].is_string(),
+        "stamped with the session whose file it is: {:?}",
+        closes[0]
+    );
+}
+
+/// Wait until a session file under `root` holds a record of `kind`.
+fn wait_for_kind(root: &std::path::Path, kind: &str, timeout: Duration) {
+    let deadline = std::time::Instant::now()
+        .checked_add(timeout)
+        .expect("deadline computable");
+    loop {
+        // Read while the run is live: the root may not exist yet, and a
+        // line the sink is mid-way through writing is skipped, not parsed.
+        let files = if root.is_dir() {
+            all_session_events(root)
+        } else {
+            Vec::new()
+        };
+        let seen = files.iter().any(|file| {
+            std::fs::read_to_string(file).is_ok_and(|text| {
+                text.lines().any(|line| {
+                    serde_json::from_str::<serde_json::Value>(line)
+                        .is_ok_and(|record| record["kind"] == json!(kind))
+                })
+            })
+        });
+        if seen {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no `{kind}` record within {timeout:?}; files: {files:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_headless_double_interrupt_leaves_one_close_on_either_path() {
+    // Headless has the same force hook as the TUI and no terminal to
+    // restore: its hook writes the done-file marker, then closes the
+    // session, before the process exits. Which of the two interrupt paths
+    // ends a headless run is a race the force-quit suite leaves open — the
+    // first interrupt's cooperative cancel finishes a run in about a tenth
+    // of a second — so the pin holds the contract true on either winner:
+    // exactly one close, naming the path that won, the guard's `normal`
+    // when the run ended and the hook's `forced` when the second press got
+    // there first. Without the hook the forced path leaves no close at all.
+    // The second press follows the first closely to give the forced path
+    // its chance; the hook itself is pinned by the binary's
+    // `the_force_hook_writes_the_marker_then_closes_the_session`. A tool
+    // call keeps the run in flight when the first press lands and gives the
+    // file a `tool.call` to wait for; its `sleep` outlives the exit by a few
+    // seconds at most.
+    let sandbox = Sandbox::sse(vec![sse_tool_call_turn(
+        "Bash",
+        &json!({"command": "sleep 8"}),
+    )]);
+    sandbox.extend_config("[telemetry]\nflush_ms = 50\n");
+    let mut session = sandbox.dch_pty(&["--telemetry", "hold on"]);
+    wait_for_kind(
+        &sandbox.telemetry_dir(),
+        "tool.call",
+        Duration::from_secs(20),
+    );
+    // SAFETY: the pid names this session's child, proven live by the
+    // session's own reap on drop.
+    unsafe {
+        libc::kill(session.pid().cast_signed(), libc::SIGINT);
+    }
+    std::thread::sleep(Duration::from_millis(30));
+    let pressed = std::time::Instant::now();
+    // SAFETY: as above.
+    unsafe {
+        libc::kill(session.pid().cast_signed(), libc::SIGINT);
+    }
+    let status = session.wait_exit(Duration::from_secs(3));
+    assert_eq!(status.exit_code(), 130, "the interrupt status: {status:?}");
+    assert!(
+        pressed.elapsed() < Duration::from_secs(3),
+        "gone within the bound of the second press: {:?}",
+        pressed.elapsed()
+    );
+    let files = all_session_events(&sandbox.telemetry_dir());
+    let records: Vec<serde_json::Value> = files.iter().flat_map(|file| records_of(file)).collect();
+    let closes: Vec<&serde_json::Value> = records
+        .iter()
+        .filter(|record| record["kind"] == json!("session.close"))
+        .collect();
+    assert_eq!(closes.len(), 1, "one close, in {files:?}: {records:?}");
+    let run_ended = records
+        .iter()
+        .any(|record| record["kind"] == json!("run.end"));
+    let expected = if run_ended { "normal" } else { "forced" };
+    assert_eq!(
+        closes[0]["data"]["exit"],
+        json!(expected),
+        "the close names the path that won (the run ended: {run_ended}): {:?}",
+        closes[0]
+    );
+}
+
+#[test]
+fn a_mode_move_switches_the_session_file() {
+    // A mode move rebuilds the runner as a new engine session, adopted under
+    // a second telemetry directory; the switch ties the two files: the
+    // first ends with `session.switch` naming the second's id, and the
+    // second opens with its own `run.start` and closes with the session's
+    // close — one close for the process, in the file it ended on.
+    let sandbox = Sandbox::sse(vec![
+        sse_text_turn("first answer"),
+        sse_text_turn("second answer"),
+        sse_text_turn("third answer"),
+    ]);
+    let mut session = sandbox.dch_pty(&["--telemetry"]);
+    session.expect("test-model", Duration::from_secs(20));
+    session.send(b"first\r");
+    session.expect("first answer", Duration::from_secs(30));
+    session.send(b"/mode read_only\r");
+    session.expect("read_only", Duration::from_secs(10));
+    session.send(b"second\r");
+    session.expect("second answer", Duration::from_secs(30));
+    let (status, _screen) = session.quit_and_read(Duration::from_secs(20));
+    assert!(status.success(), "the session exits cleanly");
+    let files = all_session_events(&sandbox.telemetry_dir());
+    assert_eq!(files.len(), 2, "one file per engine session: {files:?}");
+    let (first, second) = {
+        let mut ordered: Vec<&std::path::PathBuf> = files.iter().collect();
+        ordered.sort_by_key(|file| {
+            !records_of(file)
+                .iter()
+                .any(|record| record["kind"] == json!("session.open"))
+        });
+        (ordered[0], ordered[1])
+    };
+    let first_records = records_of(first);
+    let switch = first_records.last().expect("the first file holds records");
+    assert_eq!(
+        switch["kind"],
+        json!("session.switch"),
+        "the first file ends with the switch: {switch:?}"
+    );
+    let second_id = second
+        .parent()
+        .and_then(|dir| dir.file_name())
+        .and_then(|name| name.to_str())
+        .expect("the second session's directory names its id");
+    assert_eq!(
+        switch["data"]["to"],
+        json!(second_id),
+        "naming the session the run moved to"
+    );
+    let second_records = records_of(second);
+    assert_eq!(
+        second_records[0]["kind"],
+        json!("run.start"),
+        "the second file opens with its own run start: {second_records:?}"
+    );
+    let close = second_records
+        .last()
+        .expect("the second file holds records");
+    assert_eq!(
+        close["kind"],
+        json!("session.close"),
+        "and ends with the process's close: {close:?}"
+    );
+    assert_eq!(
+        close["data"]["exit"],
+        json!("normal"),
+        "the process ended on its own, in the file it ended on"
+    );
+    assert_eq!(
+        close["data"]["by_kind"]["session.switch"],
+        json!(1),
+        "the switch is in the totals though it landed in the file being left: {}",
+        close["data"]
+    );
+    assert!(
+        first_records
+            .iter()
+            .all(|record| record["kind"] != json!("session.close")),
+        "the file being left holds no close: the process went on"
+    );
 }
 
 #[test]

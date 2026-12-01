@@ -7,7 +7,9 @@
 //! rule it applies is pinned without a recorder. The call itself builds
 //! the sinks the options name, spawns the recorder, and replaces the
 //! subscriber's slot with the log layer as `json_logs` asks for it and
-//! the relay over the recorder's handle.
+//! the relay over the recorder's handle. The call ends by opening the
+//! session's envelope — `session.open`, `session.config` and, on a resume,
+//! `session.resume` — once the recorder stands.
 
 use std::path::{Path, PathBuf};
 
@@ -22,7 +24,9 @@ use dch_telemetry::{
 };
 
 use super::install::{ExportLayers, TracingInstall};
+use super::session::{self, Mode};
 use crate::args::Args;
+use crate::resume::ResumeControl;
 
 /// What one process knows about itself when it configures the recorder.
 ///
@@ -48,20 +52,28 @@ pub(crate) struct Instance {
     /// Where the file sink puts its `telemetry` tree when the
     /// configuration names no directory: the default root's parent.
     pub config_dir: PathBuf,
+
+    /// The mode the process runs in, as `session.open` names it.
+    ///
+    /// The TUI and headless each construct their instance with their own;
+    /// the staging name does not carry it, since one process runs one mode.
+    pub mode: Mode,
 }
 
 impl Instance {
     /// This process, read now.
     ///
     /// The one construction the binary makes: the pid from the OS, the
-    /// start from the clock, the config directory from the home. Read at
-    /// `configure`, so a run's staging name carries the moment its
-    /// recorder started rather than the moment the process launched.
-    pub(crate) fn now() -> Self {
+    /// start from the clock, the config directory from the home, and the
+    /// mode the caller names. Read at `configure`, so a run's staging name
+    /// carries the moment its recorder started rather than the moment the
+    /// process launched.
+    pub(crate) fn now(mode: Mode) -> Self {
         Self {
             pid: std::process::id(),
             started: Utc::now(),
             config_dir: dch_config::config_dir(),
+            mode,
         }
     }
 
@@ -213,13 +225,16 @@ fn sink_of(sink: &SinkConfig, instance: &Instance) -> SinkOptions {
 /// the operator mid-session — a sink that cannot file its records under the
 /// session — goes through `reporter`, the ear the mode chooses: the
 /// terminal's line in headless, the display's notice in the TUI, whose
-/// terminal is the drawing.
+/// terminal is the drawing. Once the recorder stands, the session's three
+/// opening records are written before the call returns — `session.open`,
+/// `session.config` and, when `control` resumes a session, `session.resume`.
 pub(crate) fn configure(
     install: &TracingInstall,
     config: &DchConfig,
     args: &Args,
     instance: &Instance,
     reporter: SinkReporter,
+    control: &ResumeControl,
 ) -> TelemetryHandle {
     let options = options_from(config, args, instance);
     let mut said: Vec<(&'static str, String)> = Vec::new();
@@ -238,8 +253,15 @@ pub(crate) fn configure(
         let relay: ExportLayers = vec![Box::new(RelayLayer::new(handle.clone()))];
         install.set_layers(relay);
     }
-    // Said only now: a warning emitted while the sinks were built would
-    // reach no relay — none stands yet — and with no log requested, no one.
+    let resumed = match control {
+        ResumeControl::Resumed(outcome) => Some(outcome.session_id),
+        ResumeControl::Fresh { .. } => None,
+    };
+    session::open(&handle, instance.mode, args, resumed);
+    session::config(&handle, config, args.config.config_path.as_deref());
+    if let ResumeControl::Resumed(outcome) = control {
+        session::resume(&handle, outcome);
+    }
     for (sink, reason) in said {
         skipped(sink, &reason);
     }
@@ -332,6 +354,15 @@ mod tests {
             pid: 42,
             started: DateTime::from_timestamp_millis(1_700_000_000_000).expect("a time"),
             config_dir: dir.to_path_buf(),
+            mode: Mode::Headless,
+        }
+    }
+
+    /// A run that resumed nothing.
+    fn fresh() -> ResumeControl {
+        ResumeControl::Fresh {
+            session_id: None,
+            warn: None,
         }
     }
 
@@ -391,6 +422,7 @@ mod tests {
             &flags(&[]),
             &instance,
             crate::telemetry::terminal_line(),
+            &fresh(),
         );
         assert!(!handle.is_on(), "the disabled handle");
         assert_eq!(install.swaps(), 0, "no layer is set");
@@ -472,6 +504,7 @@ mod tests {
                 &flags(&[]),
                 &instance,
                 crate::telemetry::terminal_line(),
+                &fresh(),
             )
         });
         let text = buffer.text();
@@ -507,6 +540,7 @@ mod tests {
             &flags(&[]),
             &instance,
             crate::telemetry::terminal_line(),
+            &fresh(),
         );
         assert!(!handle.is_on(), "the disabled handle");
         assert_eq!(install.swaps(), 0, "no layer is set");
@@ -531,6 +565,7 @@ mod tests {
             &flags(&[]),
             &instance,
             crate::telemetry::terminal_line(),
+            &fresh(),
         );
         assert!(!handle.is_on(), "off is off");
         assert_eq!(install.swaps(), 1, "the log layer alone was swapped");
@@ -544,6 +579,7 @@ mod tests {
             &flags(&[]),
             &instance,
             crate::telemetry::terminal_line(),
+            &fresh(),
         );
         assert_eq!(
             install.swaps(),
@@ -578,7 +614,14 @@ mod tests {
                 .push(message.to_owned());
         });
         let install = TracingInstall::detached(false, None);
-        let handle = configure(&install, &config, &flags(&[]), &instance, reporter);
+        let handle = configure(
+            &install,
+            &config,
+            &flags(&[]),
+            &instance,
+            reporter,
+            &fresh(),
+        );
         assert!(handle.is_on(), "the recorder runs over the file sink");
         let pending = root.join("pending");
         std::fs::set_permissions(&pending, std::fs::Permissions::from_mode(0o500))
@@ -653,6 +696,7 @@ mod tests {
                 &flags(&[]),
                 &instance,
                 crate::telemetry::terminal_line(),
+                &fresh(),
             )
         });
         let text = buffer.text();
@@ -662,5 +706,144 @@ mod tests {
         );
         assert!(!handle.is_on(), "nothing runs");
         assert_eq!(install.layer_count(), 0, "no relay without a recorder");
+    }
+
+    /// A run that resumed a session with one restored message.
+    fn resumed() -> ResumeControl {
+        ResumeControl::Resumed(crate::resume::ResumeOutcome {
+            session_id: uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000002")
+                .expect("a uuid"),
+            model: "test-model".to_string(),
+            messages: vec![dch_tui::TuiMessage::User {
+                text: "earlier".to_string(),
+                timestamp: Utc::now(),
+                steered: false,
+                unsent: false,
+            }],
+            machine: Some(Vec::new()),
+            tokens: crate::session::SessionTokens::default(),
+            machine_compactions: 0,
+            title: None,
+            permission_mode: None,
+        })
+    }
+
+    /// The records `configure` staged for `instance`, read back once the
+    /// guard's drop has written the close.
+    fn staged_records(
+        dir: &Path,
+        instance: &Instance,
+        handle: TelemetryHandle,
+    ) -> Vec<serde_json::Value> {
+        drop(crate::telemetry::Recorder(handle));
+        let path = dir
+            .join("telemetry")
+            .join("pending")
+            .join(instance.staging_name())
+            .join("events.jsonl");
+        let text = std::fs::read_to_string(&path).expect("the staged file reads");
+        text.lines()
+            .map(|line| serde_json::from_str(line).expect("a record per line"))
+            .collect()
+    }
+
+    #[test]
+    fn a_resumed_control_opens_configures_then_resumes_in_that_order() {
+        // The envelope as every doc lists it: the session opens, the
+        // configuration is written, and the resume the control carries
+        // follows — with the resumed id already in the open record, since
+        // the open names what it continued. The guard's drop closes last.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = config_with("[telemetry]\ndetail = \"full\"\n");
+        let install = TracingInstall::detached(false, None);
+        let control = resumed();
+        let ResumeControl::Resumed(outcome) = &control else {
+            panic!("a resumed control: {control:?}");
+        };
+        let resumed_id = outcome.session_id;
+        let handle = configure(
+            &install,
+            &config,
+            &flags(&[]),
+            &instance,
+            crate::telemetry::terminal_line(),
+            &control,
+        );
+        assert!(handle.is_on(), "a live recorder");
+        let records = staged_records(dir.path(), &instance, handle);
+        let kinds: Vec<&str> = records
+            .iter()
+            .map(|record| record["kind"].as_str().expect("a kind"))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "session.open",
+                "session.config",
+                "session.resume",
+                "session.close"
+            ],
+            "the envelope in order, then the guard's close: {kinds:?}"
+        );
+        assert_eq!(
+            records[0]["data"]["mode"],
+            serde_json::json!("headless"),
+            "the instance's mode: {}",
+            records[0]
+        );
+        assert_eq!(
+            records[0]["data"]["resumed"],
+            serde_json::json!(resumed_id),
+            "the open names the session continued: {}",
+            records[0]
+        );
+        assert_eq!(
+            records[1]["data"]["path"],
+            serde_json::Value::Null,
+            "no configuration file named by the flags: {}",
+            records[1]
+        );
+        assert_eq!(
+            records[2]["data"]["session"],
+            serde_json::json!(resumed_id),
+            "the resume record names it too: {}",
+            records[2]
+        );
+    }
+
+    #[test]
+    fn a_fresh_control_opens_and_configures_with_no_resume() {
+        // A run that resumed nothing writes no resume record, and its open
+        // says so: `resumed` is null.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = config_with("[telemetry]\ndetail = \"full\"\n");
+        let install = TracingInstall::detached(false, None);
+        let handle = configure(
+            &install,
+            &config,
+            &flags(&[]),
+            &instance,
+            crate::telemetry::terminal_line(),
+            &fresh(),
+        );
+        assert!(handle.is_on(), "a live recorder");
+        let records = staged_records(dir.path(), &instance, handle);
+        let kinds: Vec<&str> = records
+            .iter()
+            .map(|record| record["kind"].as_str().expect("a kind"))
+            .collect();
+        assert_eq!(
+            kinds,
+            ["session.open", "session.config", "session.close"],
+            "no resume record for a fresh run: {kinds:?}"
+        );
+        assert_eq!(
+            records[0]["data"]["resumed"],
+            serde_json::Value::Null,
+            "nothing resumed: {}",
+            records[0]
+        );
     }
 }

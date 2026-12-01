@@ -371,14 +371,19 @@ async fn run_headless_inner(
     let hook_mode = inherited_mode.clone();
     let outcome_recorded = Arc::new(AtomicBool::new(false));
     let hook_recorded = Arc::clone(&outcome_recorded);
-    let bridge = crate::signals::install_cancel_handler(runner.cancel_signal(), move || {
-        write_force_marker_unless_recorded(
-            &force_args,
+    let finalizing = Arc::new(AtomicBool::new(false));
+    let bridge = crate::signals::install_cancel_handler(
+        runner.cancel_signal(),
+        Arc::clone(&finalizing),
+        forced_exit_hook(
+            force_args,
             session_id,
-            &hook_recorded,
-            hook_mode.as_ref(),
-        );
-    });
+            hook_recorded,
+            hook_mode,
+            telemetry.0.clone(),
+            finalizing,
+        ),
+    );
     startup_bridge.stop().await;
     let resumed_title = match &control {
         crate::resume::ResumeControl::Resumed(outcome) => outcome.title.clone(),
@@ -603,6 +608,33 @@ fn write_force_marker_unless_recorded(
     );
 }
 
+/// The force hook headless arms against the live runner: the done-file
+/// marker, then the session's close — unless the run is finalizing.
+///
+/// No guard drops on a forced exit — the process leaves through
+/// `process::exit` — so the close is the hook's to write, and it goes after
+/// the marker: the durable state first, as on every terminal path. Once
+/// the run's outcome is recorded the bridge defers a repeat's exit until the
+/// transcript is saved, and the run goes on to its guard's drop, which
+/// closes the session normally after its last records; the hook reads the
+/// bridge's own `finalizing` flag and, finding it set, leaves the recorder
+/// to the guard.
+fn forced_exit_hook(
+    args: Args,
+    session_id: uuid::Uuid,
+    recorded: Arc<AtomicBool>,
+    inherited_mode: Option<std::fs::Permissions>,
+    telemetry: dch_telemetry::TelemetryHandle,
+    finalizing: Arc<AtomicBool>,
+) -> impl Fn() + Send + 'static {
+    move || {
+        write_force_marker_unless_recorded(&args, session_id, &recorded, inherited_mode.as_ref());
+        if !finalizing.load(Ordering::SeqCst) {
+            crate::telemetry::forced(&telemetry);
+        }
+    }
+}
+
 /// The product of a successful construction phase.
 ///
 /// Bundles everything the run needs so the phase reads as one fallible
@@ -711,8 +743,9 @@ async fn construct_run(
         install,
         &config,
         args,
-        &crate::telemetry::Instance::now(),
+        &crate::telemetry::Instance::now(crate::telemetry::Mode::Headless),
         crate::telemetry::terminal_line(),
+        control,
     ));
 
     let verbosity = resolve_verbosity(args);
@@ -1283,6 +1316,123 @@ mod tests {
     use clap::Parser as _;
     use loopctl::engine::RunConfig;
     use tokio::io::AsyncWriteExt as _;
+
+    /// The text of every events file under `root`, in walk order.
+    fn events_text_under(root: &std::path::Path) -> String {
+        let mut text = String::new();
+        for entry in std::fs::read_dir(root).expect("a readable root").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                text.push_str(&events_text_under(&path));
+            } else if entry.file_name() == "events.jsonl" {
+                text.push_str(&std::fs::read_to_string(&path).expect("the file reads"));
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn the_force_hook_writes_the_marker_then_closes_the_session() {
+        // A live recorder over a file sink and a done-file asked for: by the
+        // time the hook returns it has left the marker behind and closed the
+        // session as forced — the close a process exit skips, since no
+        // guard drops on that path. The run never started here, so the file
+        // is the staged one.
+        let dir = tempfile::tempdir().expect("a temp home");
+        let done = dir.path().join("done.json");
+        let args = Args::try_parse_from(["dch", "--done-file", done.to_str().expect("a path")])
+            .expect("the arguments parse");
+        let mut file = dch_telemetry::config::FileSinkOptions::new("force".to_string());
+        file.dir = Some(dir.path().join("telemetry"));
+        let sink = dch_telemetry::FileSink::new(&file, dir.path()).expect("the file sink opens");
+        let options = dch_telemetry::TelemetryOptions {
+            policy: dch_telemetry::ContentPolicy::with_default_capture(dch_telemetry::Detail::Full),
+            flush_ms: 60_000,
+            snapshot_secs: 0,
+            ..dch_telemetry::TelemetryOptions::defaults()
+        };
+        let (handle, _join) = dch_telemetry::Recorder::spawn(options, vec![Box::new(sink)], None);
+        let hook = forced_exit_hook(
+            args,
+            uuid::Uuid::new_v4(),
+            Arc::new(AtomicBool::new(false)),
+            None,
+            handle,
+            Arc::new(AtomicBool::new(false)),
+        );
+        hook();
+        let marker = std::fs::read_to_string(&done).expect("the hook left the marker");
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&marker).is_ok(),
+            "the marker is JSON: {marker}"
+        );
+        let written = events_text_under(dir.path());
+        let close = written
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|record| record["kind"] == serde_json::json!("session.close"));
+        assert!(close.is_some(), "the hook closed the session: {written:?}");
+        assert_eq!(
+            close.map(|record| record["data"]["exit"].clone()),
+            Some(serde_json::json!("forced")),
+            "written as forced: {written:?}"
+        );
+    }
+
+    #[test]
+    fn the_force_hook_leaves_the_recorder_to_the_guard_once_finalization_began() {
+        // Once the run's outcome is recorded the bridge defers a repeat
+        // interrupt's exit until the transcript is saved, and the run goes
+        // on to its guard's drop; the hook still writes the marker but
+        // leaves the recorder running, so the session closes normally after
+        // the run's last records rather than as forced in the middle of
+        // them.
+        let dir = tempfile::tempdir().expect("a temp home");
+        let done = dir.path().join("done.json");
+        let args = Args::try_parse_from(["dch", "--done-file", done.to_str().expect("a path")])
+            .expect("the arguments parse");
+        let mut file = dch_telemetry::config::FileSinkOptions::new("force".to_string());
+        file.dir = Some(dir.path().join("telemetry"));
+        let sink = dch_telemetry::FileSink::new(&file, dir.path()).expect("the file sink opens");
+        let options = dch_telemetry::TelemetryOptions {
+            policy: dch_telemetry::ContentPolicy::with_default_capture(dch_telemetry::Detail::Full),
+            flush_ms: 60_000,
+            snapshot_secs: 0,
+            ..dch_telemetry::TelemetryOptions::defaults()
+        };
+        let (handle, _join) = dch_telemetry::Recorder::spawn(options, vec![Box::new(sink)], None);
+        let guard = crate::telemetry::Recorder(handle.clone());
+        let hook = forced_exit_hook(
+            args,
+            uuid::Uuid::new_v4(),
+            Arc::new(AtomicBool::new(false)),
+            None,
+            handle,
+            Arc::new(AtomicBool::new(true)),
+        );
+        hook();
+        let marker = std::fs::read_to_string(&done).expect("the hook left the marker");
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&marker).is_ok(),
+            "the marker is JSON: {marker}"
+        );
+        let staged = events_text_under(dir.path());
+        assert!(
+            !staged.contains("session.close"),
+            "no close while the run is still finalizing: {staged:?}"
+        );
+        drop(guard);
+        let written = events_text_under(dir.path());
+        let close = written
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|record| record["kind"] == serde_json::json!("session.close"));
+        assert_eq!(
+            close.map(|record| record["data"]["exit"].clone()),
+            Some(serde_json::json!("normal")),
+            "the guard's drop closes the session normally: {written:?}"
+        );
+    }
 
     /// Point the process's real stderr at `/dev/null` for a scope.
     ///

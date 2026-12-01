@@ -14,15 +14,19 @@
 mod attach;
 mod configure;
 mod install;
+mod session;
+mod shutdown;
 
 pub(crate) use attach::attach;
 pub(crate) use configure::{Instance, configure};
 pub(crate) use install::TracingInstall;
 pub(crate) use install::install as install_tracing;
+pub(crate) use session::Mode;
+pub(crate) use shutdown::forced;
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use dch_telemetry::SinkReporter;
+use dch_telemetry::{Closing, SinkReporter};
 
 /// An install attached to no registry, for the in-process test entries.
 ///
@@ -35,14 +39,25 @@ pub(crate) fn detached_install() -> TracingInstall {
     TracingInstall::detached(false, None)
 }
 
-/// A recorder handle that shuts the recorder down when it drops.
+/// A recorder handle that closes the session and shuts the recorder down
+/// when it drops.
 ///
 /// Dropping the last handle alone only closes the recorder's queue: the
 /// thread drains and flushes on its own schedule, and a process that
 /// exits first takes the last records with it. The guard makes the
 /// drain part of the drop — at most two seconds, after which the
 /// recorder is left to finish on its own — so every path out of the
-/// scope that kept it lands what was recorded.
+/// scope that kept it lands what was recorded, and the recorder writes
+/// `session.close` as its last record: every non-forced exit passes
+/// through a guard drop, the TUI's and headless's normal returns, the
+/// `?` that returns a construction failure once the guard exists, and a
+/// panic's unwinding alike. The exits that drop nothing close through
+/// [`forced`] instead: the second interrupt, which ends the process from
+/// the signal bridge. Two windows still have a recorder and no handler to
+/// close it — headless from `configure` until the live bridge stands,
+/// while the construction handler is armed, and the TUI from `configure`
+/// until `arm_interrupt_bridge`; an interrupt in either ends the process
+/// with the opening records under `pending/` and no close.
 pub(crate) struct Recorder(
     /// The handle the guard shuts down on drop; the mode's own clones of
     /// it record through the same recorder.
@@ -51,7 +66,9 @@ pub(crate) struct Recorder(
 
 impl Drop for Recorder {
     fn drop(&mut self) {
-        let _report = self.0.shutdown(std::time::Duration::from_secs(2));
+        let _report = self
+            .0
+            .shutdown_closing(std::time::Duration::from_secs(2), Closing::Normal);
     }
 }
 
@@ -112,6 +129,11 @@ struct NoticeSlot {
 
 impl Default for NoticeSlot {
     /// A channel that falls back to the terminal's line.
+    ///
+    /// Held lines wait for a lane to open; a channel that dies before one
+    /// does says them through the terminal's own line, which is safe
+    /// exactly then — the display opens its lane before it draws, so a
+    /// channel that died without one left no drawing to corrupt.
     fn default() -> Self {
         Self {
             post: None,
@@ -337,6 +359,65 @@ mod tests {
         assert!(
             written.contains("\"tool.call\""),
             "the queued record landed on the guard's drop: {written:?}"
+        );
+    }
+
+    #[test]
+    fn the_guard_closes_the_session_on_drop() {
+        // The guard's other half: dropping it stops the recorder with the
+        // session's close, so the file's last line is `session.close` under
+        // `exit: normal`, after the records the run queued, carrying the
+        // file's own counts — and the recorder is gone, nothing left for the
+        // process exit to kill. The run never started here, so the file is
+        // the staged one.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let mut file = dch_telemetry::config::FileSinkOptions::new("guard".to_string());
+        file.dir = Some(dir.path().join("telemetry"));
+        let sink = dch_telemetry::FileSink::new(&file, dir.path()).expect("the file sink opens");
+        let options = dch_telemetry::TelemetryOptions {
+            policy: dch_telemetry::ContentPolicy::with_default_capture(dch_telemetry::Detail::Full),
+            flush_ms: 60_000,
+            snapshot_secs: 0,
+            ..dch_telemetry::TelemetryOptions::defaults()
+        };
+        let (handle, _join) = dch_telemetry::Recorder::spawn(options, vec![Box::new(sink)], None);
+        let _taken = handle.record(dch_telemetry::Parts {
+            kind: dch_telemetry::Kind::ToolCall,
+            turn: None,
+            call_id: None,
+            span: None,
+            data: serde_json::json!({}),
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(Recorder(handle));
+        let written = everything_under(dir.path());
+        let records: Vec<dch_telemetry::Record> = written
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a record per line"))
+            .collect();
+        let close = records.last().expect("the file holds records");
+        assert_eq!(
+            close.kind,
+            dch_telemetry::Kind::SessionClose,
+            "the close is the last line: {written:?}"
+        );
+        assert_eq!(
+            close.data["exit"],
+            serde_json::json!("normal"),
+            "a guard's drop is a normal exit: {}",
+            close.data
+        );
+        assert_eq!(
+            close.data["by_kind"],
+            serde_json::json!({ "tool.call": 1 }),
+            "carrying the file's own counts: {}",
+            close.data
+        );
+        assert!(
+            records
+                .iter()
+                .any(|record| record.kind == dch_telemetry::Kind::ToolCall),
+            "after the record the run queued: {written:?}"
         );
     }
 

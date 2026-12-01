@@ -40,7 +40,9 @@ pub trait Sink: Send {
     /// # Errors
     ///
     /// [`SinkError::Full`] when the sink's own cap refused some of the
-    /// batch (the rest is written); the destination's error otherwise.
+    /// batch, naming the positions it refused — the rest is written, and
+    /// the recorder counts what was written record by record from them;
+    /// the destination's error otherwise.
     fn write_batch(&mut self, records: &[Record]) -> Result<(), SinkError>;
 
     /// Push what was written to its destination.
@@ -116,11 +118,14 @@ pub enum SinkError {
     /// The sink's byte cap for the session is reached: content records
     /// were refused and counted, everything else was written.
     ///
-    /// Refusals are counted on the sink (`Sink::refused`) and reported by
-    /// the recorder as the `session_cap` figure of a drop report; the batch
-    /// that triggered it has already written everything else.
+    /// The payload names the refused records by their positions in the
+    /// batch as the sink was given it, so the recorder's count of what was
+    /// written holds record by record. Refusals are counted on the sink
+    /// (`Sink::refused`) and reported by the recorder as the `session_cap`
+    /// figure of a drop report; the batch that triggered it has already
+    /// written everything else.
     #[error("the session reached its byte cap")]
-    Full,
+    Full(Vec<usize>),
 
     /// The sink took itself out of the run — a configuration the
     /// destination rejected, or a failure it will not recover from. The

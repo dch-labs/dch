@@ -732,6 +732,28 @@ impl Sandbox {
         child.wait_with_output().expect("dch runs to completion")
     }
 
+    /// Run the real binary with arguments that need not be Unicode.
+    ///
+    /// A path with a byte UTF-8 cannot name is a legal argument, and the
+    /// `&str` routes cannot spell it; this one takes the words as the OS
+    /// does, with the same config, home and directory as [`Self::dch`].
+    pub fn dch_os(&self, args: &[std::ffi::OsString]) -> Output {
+        use std::process::Command;
+        let mut command = Command::new(dch_binary());
+        command
+            .args(args)
+            .arg("--config")
+            .arg(&self.config_path)
+            .current_dir(self.workdir.path())
+            .env("HOME", self.home.path())
+            .env("XDG_CONFIG_HOME", self.home.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command.env_remove("RUST_LOG");
+        command.output().expect("dch runs to completion")
+    }
+
     /// Run the real binary on a 100×40 pseudoterminal and hand back the
     /// session's reader, writer, and child.
     ///
@@ -1153,6 +1175,28 @@ impl PtySession {
     /// takes the child back.
     pub fn pid(&self) -> u32 {
         self.child.process_id().expect("child reports its pid")
+    }
+
+    /// Wait for the child to exit on its own, pressing nothing.
+    ///
+    /// For an exit the test brought about itself — the forced one, whose
+    /// presses it sent — where [`Self::quit_and_finish`]'s repeated Ctrl+C
+    /// would be one press too many; the outcome is read, never forced.
+    pub fn wait_exit(&mut self, timeout: std::time::Duration) -> portable_pty::ExitStatus {
+        let deadline = std::time::Instant::now()
+            .checked_add(timeout)
+            .expect("deadline computable");
+        loop {
+            if let Some(status) = self.child.try_wait().expect("child is waitable") {
+                return status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the child never exited on its own; screen so far:\n{}",
+                self.snapshot()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     }
 
     /// Reap without signaling: the exit status once the child is dead.

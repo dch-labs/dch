@@ -42,7 +42,7 @@ mod test_support;
 
 pub use capture::{CaptureMiddleware, CaptureStore, Captured};
 pub use config::{Capture, ContentPolicy, Detail, Redaction, SinkOptions, TelemetryOptions};
-pub use handle::TelemetryHandle;
+pub use handle::{Closing, TelemetryHandle, Totals};
 pub use observer::TelemetryObserver;
 pub use record::{Kind, Parts, Record};
 pub use recorder::{Recorder, ShutdownReport, SinkReporter};

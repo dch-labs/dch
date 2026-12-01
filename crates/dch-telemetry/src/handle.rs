@@ -7,16 +7,17 @@
 //! recorder thread. A disabled handle is a `None` behind an `Arc`, and
 //! every method on it is a constant.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
 use crate::config::ContentPolicy;
 use crate::record::{Kind, Parts, Record, Recorded};
-use crate::recorder::{Item, SharedClock, ShutdownReport};
+use crate::recorder::{Item, SharedClock, ShutdownReport, StopRequest};
 
 /// How a stamped record fared with the queue.
 ///
@@ -105,6 +106,22 @@ pub(crate) struct Shared {
     /// rekeys; a notice delivery retried after a refusal is not counted
     /// again.
     sink_errors: AtomicU64,
+
+    /// When the recorder started, for the session's elapsed time.
+    ///
+    /// Taken when the shared state is made, which is when the recorder
+    /// thread is spawned; the totals read it as milliseconds since.
+    started: Instant,
+
+    /// The records the sinks took, by kind.
+    ///
+    /// Counted once per record when a batch is taken — a dispatch's batch
+    /// as the sinks write it, the recorder's own records as they are
+    /// delivered — the recorder's self records excepted
+    /// ([`Shared::is_self`]); kept under one lock, taken once per batch. A
+    /// reader of [`Shared::totals`] compares these figures with the file's
+    /// own counts.
+    by_kind: Mutex<BTreeMap<&'static str, u64>>,
 }
 
 impl Shared {
@@ -125,6 +142,67 @@ impl Shared {
             dropped: AtomicU64::new(0),
             written: AtomicU64::new(0),
             sink_errors: AtomicU64::new(0),
+            started: Instant::now(),
+            by_kind: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Whether a kind is one of the recorder's self records, which the
+    /// totals leave out.
+    ///
+    /// A reader checks the totals against a file, and the notices and the
+    /// snapshot a run's length decides would make the comparison depend on
+    /// timing rather than on what the run recorded: the two `telemetry.*`
+    /// notices, `metrics.snapshot`, and `session.close` itself. A
+    /// `session.switch` is not among them: a record of the run's own path,
+    /// counted like any other though the recorder writes it.
+    pub(crate) fn is_self(kind: Kind) -> bool {
+        matches!(
+            kind,
+            Kind::TelemetryDropped
+                | Kind::TelemetrySink
+                | Kind::MetricsSnapshot
+                | Kind::SessionClose
+        )
+    }
+
+    /// Count the records the sinks wrote, by kind, the self records
+    /// excepted.
+    ///
+    /// Called once per batch with the records some active sink wrote,
+    /// whatever the number of sinks that wrote each, so a record counts once
+    /// however many files hold it — and a record every sink refused, or none
+    /// took, is not counted, as it is in no file.
+    pub(crate) fn count_kinds<'a>(&self, records: impl IntoIterator<Item = &'a Record>) {
+        let mut by_kind = self
+            .by_kind
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for record in records {
+            if Self::is_self(record.kind) {
+                continue;
+            }
+            let count = by_kind.entry(record.kind.name()).or_insert(0);
+            *count = count.saturating_add(1);
+        }
+    }
+
+    /// The session's totals as the shared state knows them right now.
+    ///
+    /// Each figure is loaded on its own, so a reader mid-run sees a
+    /// moment's truth rather than a snapshot; the recorder reads them
+    /// after its drain, when nothing more moves.
+    pub(crate) fn totals(&self) -> Totals {
+        Totals {
+            queued: self.queued.load(Ordering::Relaxed),
+            dropped: self.dropped.load(Ordering::Relaxed),
+            sink_errors: self.sink_errors.load(Ordering::Relaxed),
+            elapsed_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            by_kind: self
+                .by_kind
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
         }
     }
 
@@ -338,6 +416,73 @@ impl std::fmt::Debug for TelemetryHandle {
     }
 }
 
+/// How a stopping run closes its session.
+///
+/// Given to [`TelemetryHandle::shutdown_closing`]. A run that ends on its
+/// own closes after the drain, with the figures the file holds; a run
+/// forced out — the second interrupt — closes the moment the stop is seen,
+/// ahead of every record not yet dispatched, since the process is leaving
+/// and may not wait for the drain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Closing {
+    /// The run ended on its own: the close follows the drain.
+    ///
+    /// Written after everything queued has been written, with the figures
+    /// the file then holds.
+    Normal,
+
+    /// The run was forced out: the close leads whatever is still queued.
+    ///
+    /// Written the moment the recorder sees the stop, with the figures
+    /// known at that moment, since the process may not wait for a drain.
+    Forced,
+}
+
+/// The session's totals, as [`TelemetryHandle::totals`] answers them and
+/// `session.close` carries them.
+///
+/// The recorder's figures for the run so far: the records the producers
+/// queued, the ones a full or closed queue turned away, the failed calls to
+/// a sink, the milliseconds since the recorder started, and the records the
+/// sinks took by kind — the recorder's own notices and snapshots left out,
+/// so a reader can check the per-kind figures against a file's counts. A
+/// disabled handle answers zeros.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Totals {
+    /// The records the producers queued.
+    ///
+    /// Counted as each `record` takes a sequence number, before any sink
+    /// has seen it.
+    pub queued: u64,
+
+    /// The records a full or closed queue turned away.
+    ///
+    /// The producers' loss, as the shutdown report carries it too.
+    pub dropped: u64,
+
+    /// The failed calls to a sink: writes, flushes, finishes and rekeys.
+    ///
+    /// One per failed call, as the shutdown report counts them.
+    pub sink_errors: u64,
+
+    /// The milliseconds since the recorder started; 0 on a disabled handle.
+    ///
+    /// Monotonic time — an `Instant`'s elapsed reading, not the wall
+    /// clock's — measured from the shared state's making, which is when the
+    /// recorder thread is spawned.
+    pub elapsed_ms: u64,
+
+    /// The records the sinks wrote, by wire name, the self records excepted.
+    ///
+    /// Counted once per record whatever the number of sinks that wrote it,
+    /// so a reader can check each figure against a file's own count: a
+    /// record the session cap refused is left out as it is out of the file,
+    /// though the rest of its batch was written. A process that switched
+    /// sessions counts every session's records, the switch among them, while
+    /// the close lands in the last file.
+    pub by_kind: BTreeMap<&'static str, u64>,
+}
+
 /// The handle every emitter writes through.
 ///
 /// Cheap to clone — an `Option<Arc<Inner>>` — and `Send + Sync`. A
@@ -436,12 +581,38 @@ impl TelemetryHandle {
     /// nobody to confirm the figures, and the report says so the same way.
     #[must_use]
     pub fn shutdown(&self, bound: Duration) -> ShutdownReport {
+        self.stop_with(bound, None)
+    }
+
+    /// Stop the recorder and close the session, waiting at most `bound`.
+    ///
+    /// As [`Self::shutdown`], and the recorder writes the `session.close`
+    /// record around its drain as `closing` says: a normal close after the
+    /// drain, carrying the totals the file then holds; a forced close the
+    /// moment the stop leaves the queue, ahead of every record not yet
+    /// dispatched, with the totals known at that moment. One close is
+    /// written however many callers stop the recorder. A disabled handle
+    /// writes nothing and answers the disabled report.
+    #[must_use]
+    pub fn shutdown_closing(&self, bound: Duration, closing: Closing) -> ShutdownReport {
+        self.stop_with(bound, Some(closing))
+    }
+
+    /// The one stop path: queue the request, wait for the report.
+    ///
+    /// [`Self::shutdown`] and [`Self::shutdown_closing`] differ only in the
+    /// closing they ask for; the request's turn behind a full queue, the
+    /// retry until the bound, and the answer are the same for both.
+    fn stop_with(&self, bound: Duration, closing: Option<Closing>) -> ShutdownReport {
         let Some(inner) = &self.inner else {
             return ShutdownReport::default();
         };
         let started = std::time::Instant::now();
         let (reply, answers) = mpsc::channel();
-        if !send_stop(&inner.tx, Item::Stop(reply), || started.elapsed() >= bound) {
+        let request = StopRequest { reply, closing };
+        if !send_stop(&inner.tx, Item::Stop(request), || {
+            started.elapsed() >= bound
+        }) {
             return inner.shared.report(false);
         }
         let left = bound.saturating_sub(started.elapsed());
@@ -463,6 +634,19 @@ impl TelemetryHandle {
             .map_or(crate::config::DEFAULT_MAX_FIELD_BYTES, |inner| {
                 inner.shared.max_field_bytes
             })
+    }
+
+    /// The session's totals so far; zeros on a disabled handle.
+    ///
+    /// Read between two records, so a figure can lag the queue by what is
+    /// in flight. The recorder's own `session.close` carries the figures
+    /// taken when it is written, which are the file's; these are for a
+    /// reader who asks while the run goes on.
+    #[must_use]
+    pub fn totals(&self) -> Totals {
+        self.inner
+            .as_ref()
+            .map_or_else(Totals::default, |inner| inner.shared.totals())
     }
 
     /// The policy in force, for the emitters that gate fields on it.
@@ -514,6 +698,17 @@ mod tests {
     use super::*;
 
     fn assert_send_sync<T: Send + Sync + 'static>() {}
+
+    #[test]
+    fn totals_on_a_disabled_handle_are_zero() {
+        // Nothing ran, so there is nothing to count: every figure zero and
+        // the per-kind map empty, as a reader of a disabled handle expects.
+        assert_eq!(
+            TelemetryHandle::disabled().totals(),
+            Totals::default(),
+            "a disabled handle counts nothing"
+        );
+    }
 
     #[test]
     fn a_disabled_handle_is_clone_and_send_sync() {
