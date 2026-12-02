@@ -10,7 +10,7 @@ authors.workspace = true
 description = "The flight recorder for dch: records, the recorder, and the sinks"
 
 [dependencies]
-loopctl     = { workspace = true, features = ["redaction"] }
+loopctl     = { workspace = true, features = ["redaction", "metrics"] }
 serde       = { workspace = true }
 serde_json  = { workspace = true }
 thiserror   = { workspace = true }

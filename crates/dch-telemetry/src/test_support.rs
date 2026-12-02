@@ -156,6 +156,14 @@ pub enum Behaviour {
     /// For the notice pins: a sink that takes a run's records and then
     /// refuses the recorder's own record about them.
     FailFrom(usize, &'static str),
+
+    /// Fail this many batches with `Io` and this text, then take
+    /// everything.
+    ///
+    /// A disk that is gone for a write and back for the next: the count
+    /// drops by one at the start of each failing call, so a sink told
+    /// `FailTimes(1, ..)` costs the run exactly one sink error.
+    FailTimes(usize, &'static str),
 }
 
 /// A sink that keeps every record it is handed and can be told to
@@ -379,23 +387,36 @@ impl RecordingSink {
     /// The batch is counted first, so a test polling `batches` knows the
     /// recorder has reached this sink even when the behaviour then blocks
     /// or fails. A `Keep` or `SlowFinish` sink appends the batch; `Block`
-    /// waits first; `Fail` and `Disable` return without taking anything.
+    /// waits first; `Fail` and `Disable` return without taking anything, and
+    /// `FailTimes` does while it has counts left — the count drops under the
+    /// behaviour's lock, so a failing call is spent exactly once.
     fn take(&self, records: &[Record]) -> Result<(), SinkError> {
         let seen = self.batches().saturating_add(1);
         *self
             .batches
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = seen;
-        let behaviour = self
-            .behaviour
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let behaviour = {
+            let mut behaviour = self
+                .behaviour
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Behaviour::FailTimes(left, text) = &mut *behaviour
+                && *left > 0
+            {
+                *left = left.saturating_sub(1);
+                return Err(SinkError::Io(text.to_string()));
+            }
+            behaviour.clone()
+        };
         match behaviour {
             Behaviour::FailFrom(after, text) if seen > u64::try_from(after).unwrap_or(u64::MAX) => {
                 return Err(SinkError::Io(text.to_string()));
             }
-            Behaviour::Keep | Behaviour::SlowFinish(_) | Behaviour::FailFrom(..) => {}
+            Behaviour::Keep
+            | Behaviour::SlowFinish(_)
+            | Behaviour::FailFrom(..)
+            | Behaviour::FailTimes(..) => {}
             Behaviour::Block(gate) => gate.wait(Duration::from_secs(10)),
             Behaviour::Fail(text) => return Err(SinkError::Io(text.to_string())),
             Behaviour::Disable(text) => return Err(SinkError::Disabled(text.to_string())),

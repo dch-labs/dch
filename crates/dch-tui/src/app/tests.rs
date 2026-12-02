@@ -1,6 +1,7 @@
 //! The whole-app integration pins: frames rendered end to end,
 //! commands driven through the panel, and the loop's wake-and-drain
 //! rhythms.
+use super::caches::BakeCause;
 use super::composer::relativize;
 use super::context::{CONTEXT_BAR_CELLS, context_bar_fill, context_bar_readout};
 use super::keys::key_survives_the_sheet;
@@ -2434,7 +2435,7 @@ fn a_render_invalidation_resets_the_frozen_stream_whole() {
         app.freeze.frozen_upto > 0,
         "fixture premise: a block settled into the freeze"
     );
-    app.invalidate_conversation_renders();
+    app.invalidate_conversation_renders(BakeCause::Fold);
     assert!(
         app.freeze.frozen_lines.is_empty() && app.freeze.frozen_upto == 0,
         "the invalidation drops the frozen prefix with the bake"
@@ -6021,7 +6022,7 @@ fn a_thinking_section_folding_above_the_pin_leaves_the_pinned_line_in_place() {
     app.expansion.expanded_thinking.remove("m0b0");
     app.note_block_reshape("m0b0");
     app.bake.conversation_generation = app.bake.conversation_generation.saturating_add(1);
-    app.bake.rebake_whole();
+    app.bake.rebake_whole(BakeCause::Fold);
     pane.draw(|frame| app.render(frame))
         .expect("the folding draw");
     assert_eq!(
@@ -6468,7 +6469,7 @@ fn a_click_after_a_detached_frame_and_a_following_one_maps_through_the_following
 
     // A click and a draw at one width: the plain path, the top row kept.
     app.expansion.expanded_tools.remove(&call_id);
-    app.bake.rebake_whole();
+    app.bake.rebake_whole(BakeCause::Fold);
     follow_on_a_continuation(&mut app, &mut pane);
     let expected_line = line(&app);
     let summary_row = block_rows_of(&app, &call_id)[0];
@@ -6538,7 +6539,7 @@ fn an_occurrence_the_last_frame_did_not_paint_takes_no_note() {
     app.expansion.expanded_tools.remove(&retried);
     app.note_call_reshape(&retried);
     app.bake.conversation_generation = app.bake.conversation_generation.saturating_add(1);
-    app.bake.rebake_whole();
+    app.bake.rebake_whole(BakeCause::Fold);
     pane.draw(|frame| app.render(frame))
         .expect("the folding draw");
     assert_eq!(
@@ -7101,4 +7102,21 @@ fn a_correction_is_enqueued_as_a_correction_and_a_refused_send_says_why() {
             .all(|event| event.field("reason") == Some("the driver has gone")),
         "{refused:?}"
     );
+}
+
+#[test]
+fn a_resize_emits_the_new_size() {
+    // The resize event asks for a repaint and says the new size, as
+    // the event spelled it, on the relay's dch target.
+    let (recorder, _guard) = crate::event_capture::capture();
+    let mut app = TuiApp::new(dch_config::DchConfig::default());
+    assert!(
+        app.handle_event(&crossterm::event::Event::Resize(120, 40)),
+        "a resize is handled"
+    );
+    let resizes = recorder.of_kind("tui.resize");
+    assert_eq!(resizes.len(), 1, "{:?}", recorder.events());
+    assert_eq!(resizes[0].target(), "dch::tui");
+    assert_eq!(resizes[0].field("cols"), Some("120"));
+    assert_eq!(resizes[0].field("rows"), Some("40"));
 }

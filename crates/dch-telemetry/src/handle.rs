@@ -13,6 +13,7 @@ use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use loopctl::metrics::MetricsObserver;
 use uuid::Uuid;
 
 use crate::config::ContentPolicy;
@@ -129,6 +130,14 @@ pub(crate) struct Shared {
     /// reader of [`Shared::totals`] compares these figures with the file's
     /// own counts.
     by_kind: Mutex<BTreeMap<&'static str, u64>>,
+
+    /// loopctl's metrics observer, when the recorder was spawned with one.
+    ///
+    /// Set once at spawn, before the first handle is cloned, and read by
+    /// [`TelemetryHandle::metrics_observer`]: the binary registers it on a
+    /// runner as a second observer, so the engine's callbacks fill the
+    /// rollup a snapshot carries.
+    metrics_observer: Option<Arc<MetricsObserver>>,
 }
 
 impl Shared {
@@ -136,7 +145,8 @@ impl Shared {
     ///
     /// The sequence starts at one, so the first record is 1 and the counters
     /// a reader sees after a run count records, not increments; the session
-    /// is unknown until a `run.start` names one.
+    /// is unknown until a `run.start` names one, and no loopctl observer is
+    /// kept until [`Shared::with_observer`] names one.
     pub(crate) fn new(policy: ContentPolicy, clock: SharedClock, max_field_bytes: usize) -> Self {
         Self {
             seq: AtomicU64::new(1),
@@ -153,7 +163,27 @@ impl Shared {
             sink_errors: AtomicU64::new(0),
             started: Instant::now(),
             by_kind: Mutex::new(BTreeMap::new()),
+            metrics_observer: None,
         }
+    }
+
+    /// The same state, keeping loopctl's observer for the handle to hand
+    /// out.
+    ///
+    /// Called by the spawn that has the hooks, before the state is shared
+    /// and the first handle cloned; `None` keeps what `new` made.
+    pub(crate) fn with_observer(mut self, observer: Option<Arc<MetricsObserver>>) -> Self {
+        self.metrics_observer = observer;
+        self
+    }
+
+    /// The observer the recorder was spawned with, for a runner to
+    /// register.
+    ///
+    /// A clone of the `Arc` the hooks hold, so one observer serves the
+    /// process and its figures stay cumulative across its sessions.
+    pub(crate) fn metrics_observer(&self) -> Option<Arc<MetricsObserver>> {
+        self.metrics_observer.clone()
     }
 
     /// Whether a kind is one of the recorder's self records, which the
@@ -302,6 +332,13 @@ impl Shared {
     /// notice it already refused is not a new failure and is not counted.
     pub(crate) fn count_sink_error(&self) {
         self.sink_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The sink errors counted so far.
+    ///
+    /// For the metrics snapshot; the figure the shutdown report carries.
+    pub(crate) fn sink_errors(&self) -> u64 {
+        self.sink_errors.load(Ordering::Relaxed)
     }
 
     /// Count a record the queue took, after a successful `try_send`.
@@ -682,6 +719,20 @@ impl TelemetryHandle {
             .map_or_else(ContentPolicy::off, |inner| inner.shared.policy.clone())
     }
 
+    /// loopctl's metrics observer behind this handle, when there is one.
+    ///
+    /// The observer the recorder was spawned with, for a runner to register
+    /// as a second observer beside the telemetry observer, so the engine's
+    /// callbacks fill the rollup every `metrics.snapshot` carries under
+    /// `loopctl`. `None` on a disabled handle, and on a recorder spawned
+    /// without the hooks.
+    #[must_use]
+    pub fn metrics_observer(&self) -> Option<Arc<MetricsObserver>> {
+        self.inner
+            .as_ref()
+            .and_then(|inner| inner.shared.metrics_observer())
+    }
+
     /// Build a handle over `inner`, for the recorder that spawns it.
     ///
     /// The only constructor that yields a live handle.
@@ -730,6 +781,54 @@ mod tests {
             TelemetryHandle::disabled().totals(),
             Totals::default(),
             "a disabled handle counts nothing"
+        );
+    }
+
+    #[test]
+    fn every_stamp_takes_the_next_number_and_the_session_in_turn() {
+        // The sequence starts at one and advances by one per stamp, read
+        // under the sending lock so no two records share a number or skip
+        // one; the clocks are read at the stamp, so a manual clock moved
+        // between stamps shows in `mono_ns`; and the session rides once
+        // set, `None` before. A stamp alone queues nothing: the counters
+        // the report reads are the recorder's to move.
+        let (clock, control) = crate::test_support::ManualClock::shared();
+        let shared = Shared::new(ContentPolicy::default(), clock, 1024);
+        let parts = |kind| Parts {
+            kind,
+            turn: None,
+            call_id: None,
+            span: None,
+            data: serde_json::json!({}),
+        };
+        let first = shared.stamp(parts(Kind::RunStart));
+        assert_eq!(first.seq, 1, "the sequence starts at one");
+        assert_eq!(first.session, None, "no session before one is set");
+        control.advance_nanos(2_000_000);
+        let session = Uuid::new_v4();
+        shared.set_session(Some(session));
+        let second = shared.stamp(parts(Kind::RunEnd));
+        assert_eq!(second.seq, 2, "the next number, with none skipped");
+        assert_eq!(
+            second.mono_ns, 2_000_000,
+            "the monotonic clock is read at the stamp"
+        );
+        assert!(
+            second.ts_us >= first.ts_us,
+            "the wall clock never runs backwards between stamps"
+        );
+        assert_eq!(second.session, Some(session), "the session set in between");
+        assert_eq!(second.kind, Kind::RunEnd, "and the parts' own kind");
+        let report = shared.report(false);
+        assert_eq!(
+            (
+                report.queued,
+                report.written,
+                report.dropped,
+                report.sink_errors
+            ),
+            (0, 0, 0, 0),
+            "a stamp queues nothing: {report:?}"
         );
     }
 

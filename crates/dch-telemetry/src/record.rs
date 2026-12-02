@@ -424,17 +424,17 @@ catalog! {
     ProviderChanged => "provider.changed", Guard, Lifecycle, -, -,
         "from and to of a provider change — the families as the wire spells them — with the model and the endpoint's host it moved to", yes;
     TuiFrame => "tui.frame", Tui, Lifecycle, -, -,
-        "per second: draws, animation wakes, worst draw, cycle and input-to-paint percentiles, transcript rows", -;
+        "per second of drawing: draws, animation wakes, the worst draw, the cycle and input-to-draw percentiles, and the transcript's rows", yes;
     TuiDraw => "tui.draw", Tui, Trace, -, -,
-        "one draw's duration and cause", -;
+        "one draw's duration and the arm that asked for it", yes;
     TuiBake => "tui.bake", Tui, Full, -, -,
-        "a transcript bake's duration, rows and cause", -;
+        "a transcript bake's duration, the rows it baked, and the cause noted at its invalidation", yes;
     TuiResize => "tui.resize", Tui, Full, -, -,
-        "columns and rows", -;
+        "the terminal's new columns and rows", yes;
     TuiInput => "tui.input", Tui, Trace, Input, -,
         "the key code and modifiers, never the composed text", -;
     MetricsSnapshot => "metrics.snapshot", Telemetry, Lifecycle, -, -,
-        "the recorder's own figures: records written, drops, and the bytes each sink has written", yes;
+        "dch's metric series, loopctl's rollup when hooked in, and the recorder's own figures — written on its timer and after every run's end", yes;
     TraceEvent => "trace.event", Telemetry, Lifecycle, -, -,
         "level, target, message, fields and span path of a relayed event", yes;
     TraceSpan => "trace.span", Telemetry, Full, -, -,
@@ -504,7 +504,8 @@ pub struct Record {
 
     /// The turn the record belongs to, where one applies.
     ///
-    /// Numbered from one within a run; `None` outside a turn.
+    /// Numbered from zero within a run, as the engine numbers its turns;
+    /// `None` outside a turn.
     pub turn: Option<usize>,
 
     /// The tool call id, where one applies.
@@ -611,7 +612,7 @@ pub struct Parts<'a> {
 
     /// The turn, when the producer is inside one.
     ///
-    /// Numbered from one within a run.
+    /// Numbered from zero within a run, as the engine numbers its turns.
     pub turn: Option<usize>,
 
     /// The tool call id, when the record is about a call.
@@ -637,7 +638,7 @@ pub struct Parts<'a> {
 ///
 /// Returned by `record`, which is `#[must_use]` for what it tells:
 /// `Queued` means the record is in the queue, `Skipped` that it is not,
-/// and only the queue-full case is counted as a drop. What the sinks then
+/// and only a full or closed queue is counted as a drop. What the sinks then
 /// do with a queued record is theirs to say.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Recorded {
@@ -739,15 +740,8 @@ mod tests {
             .collect();
         assert_eq!(
             unwritten,
-            [
-                "queue.drain",
-                "tui.frame",
-                "tui.draw",
-                "tui.bake",
-                "tui.resize",
-                "tui.input",
-            ],
-            "the vocabulary rows, in catalog order: the queue's drain, which no site can count, and the terminal's frames, which nothing writes yet"
+            ["queue.drain", "tui.input"],
+            "the vocabulary rows, in catalog order: the queue's drain, which no site can count, and the terminal's input, which nothing writes"
         );
         for kind in [
             Kind::RunStart,

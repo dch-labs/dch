@@ -75,9 +75,10 @@ struct SpanState {
 /// Built by the binary once the configuration is known and installed with
 /// the handle the recorder gave it; the policy is read once here, since
 /// a recorder's policy does not change under it. A disabled handle makes
-/// the layer inert at the event: [`Self::enabled`] admits nothing, so no
-/// field is ever formatted for it — the callsite is still answered
-/// `sometimes`, as [`Layer::register_callsite`] explains.
+/// the layer inert at the event: its `admits` answers no for every
+/// target, so no field is ever formatted for it — `enabled` only lets the
+/// stack go on, and the callsite is still answered `sometimes`, as
+/// [`Layer::register_callsite`] explains.
 pub struct RelayLayer {
     handle: TelemetryHandle,
     policy: ContentPolicy,
@@ -209,20 +210,25 @@ impl<S: Subscriber + for<'lookup> LookupSpan<'lookup>> Layer<S> for RelayLayer {
     /// `never` would silence it for every other subscriber the process
     /// holds — a test binary's thread-local capture beside a registry with
     /// this layer, for one. So the layer never says `never`: every event asks
-    /// [`Self::enabled`], the same two rules read once more, and an
+    /// [`Self::on_event`], the same two rules read once more, and an
     /// unadmitted one is dropped there before any field is formatted.
     fn register_callsite(&self, _metadata: &'static Metadata<'static>) -> Interest {
         Interest::sometimes()
     }
 
-    /// Whether this event is admitted: the target and the ceiling, read
-    /// at the event.
+    /// Whether an event is enabled for the stack this layer sits in:
+    /// always.
     ///
-    /// The callsite is answered `sometimes` for everything, so these two
-    /// rules live here alone: a callsite may be reached under a level the
-    /// registry never asked about, and the check is made for every event.
-    fn enabled(&self, metadata: &Metadata<'_>, _ctx: Context<'_, S>) -> bool {
-        self.admits(metadata)
+    /// A layered subscriber asks its outer layers first and switches an
+    /// event off for all of them when one answers `false` here. A refusal
+    /// from this layer would silence every layer above it for every target
+    /// it does not admit — loopctl's metrics layer, which listens to
+    /// `loopctl::metrics` alone, lost its own events that way. Admission is
+    /// settled in [`Self::on_event`], the two rules read at the event,
+    /// before any field is formatted; this answer only lets the stack go
+    /// on, so a sibling layer keeps its own targets.
+    fn enabled(&self, _metadata: &Metadata<'_>, _ctx: Context<'_, S>) -> bool {
+        true
     }
 
     /// Record a span's opening: its `trace.span` open record, and the state
@@ -528,6 +534,7 @@ fn wide(value: impl Debug, fits: Option<Value>) -> Value {
 mod tests {
     use super::*;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use tracing_subscriber::prelude::*;
@@ -1124,30 +1131,59 @@ mod tests {
         );
     }
 
+    /// Counts how many times it was displayed: the probe for whether a
+    /// field was ever formatted.
+    struct Counter(Arc<AtomicUsize>);
+
+    impl std::fmt::Display for Counter {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            f.write_str("step")
+        }
+    }
+
     #[test]
-    fn an_unrelated_target_is_never_enabled() {
+    fn an_unrelated_target_is_dropped_and_never_vetoes_the_stack() {
+        // The relay switches no callsite off: a `false` from `enabled`
+        // disables an event for every layer above it in a stack, which is
+        // how loopctl's metrics layer lost its own target. An unadmitted
+        // event reaches `on_event` and is dropped there, before any of its
+        // fields is formatted; an admitted one is read and offered.
         let (handle, sink) = recorder_at(Detail::Full, &[]);
         let layer = RelayLayer::new(handle.clone());
+        let unrelated = Arc::new(AtomicUsize::new(0));
+        let metrics_target = Arc::new(AtomicUsize::new(0));
+        let guard = Arc::new(AtomicUsize::new(0));
         tracing::subscriber::with_default(registry().with(layer), || {
             assert!(
-                !tracing::enabled!(target: "some::other", Level::DEBUG),
-                "an unrelated target is never enabled"
+                tracing::enabled!(target: "some::other", Level::DEBUG),
+                "the relay vetoes no target: the stack stays enabled"
             );
-            assert!(
-                tracing::enabled!(target: "dch::guard", Level::DEBUG),
-                "a dch target is"
+            tracing::debug!(target: "some::other", step = %Counter(Arc::clone(&unrelated)));
+            tracing::debug!(
+                target: "loopctl::metrics",
+                step = %Counter(Arc::clone(&metrics_target))
             );
-            assert!(
-                tracing::enabled!(target: "dch_loop::todo_nudge", Level::DEBUG),
-                "a workspace crate's target is"
-            );
-            assert!(
-                !tracing::enabled!(target: "loopctl::metrics", Level::DEBUG),
-                "the metrics target is the metrics layer's alone"
+            tracing::debug!(
+                target: "dch::guard",
+                kind = "guard.redaction",
+                step = %Counter(Arc::clone(&guard))
             );
         });
         let _report = handle.shutdown(Duration::from_secs(2));
-        assert!(sink.records().is_empty(), "nothing was offered");
+        assert_eq!(
+            unrelated.load(Ordering::Relaxed),
+            0,
+            "an unrelated target's field is never formatted"
+        );
+        assert_eq!(
+            metrics_target.load(Ordering::Relaxed),
+            0,
+            "the metrics target is the metrics layer's alone: the relay drops it unread"
+        );
+        assert_eq!(guard.load(Ordering::Relaxed), 1, "a dch target's field is");
+        let records = sink.records();
+        assert_eq!(records.len(), 1, "the dch::guard event alone: {records:?}");
     }
 
     #[test]
@@ -1168,40 +1204,53 @@ mod tests {
 
     #[test]
     fn a_disabled_handle_makes_the_relay_inert() {
+        // Over a disabled handle no event is read, whatever its target or
+        // level — not a WARN on a dch target, not the engine's spans, not
+        // its forensics — while the stack stays enabled for its other
+        // layers; over a live one the same holds for an unrelated target.
+        let formatted = Arc::new(AtomicUsize::new(0));
         let layer = RelayLayer::new(TelemetryHandle::default());
         tracing::subscriber::with_default(registry().with(layer), || {
             assert!(
-                !tracing::enabled!(target: "dch::guard", Level::WARN),
-                "a disabled handle enables no target, not even a WARN"
+                tracing::enabled!(target: "dch::guard", Level::WARN),
+                "the stack stays enabled for its other layers"
             );
-            assert!(
-                !tracing::enabled!(target: "dch_loop::todo_nudge", Level::DEBUG),
-                "nor a workspace crate's target"
-            );
-            assert!(
-                !tracing::enabled!(target: "loopctl::engine", Level::INFO),
-                "nor the engine's spans"
-            );
-            assert!(
-                !tracing::enabled!(target: "loopctl::provider::forensics", Level::DEBUG),
-                "nor its forensics"
+            tracing::warn!(target: "dch::guard", step = %Counter(Arc::clone(&formatted)));
+            tracing::debug!(target: "loopctl::engine", step = %Counter(Arc::clone(&formatted)));
+            tracing::debug!(
+                target: "loopctl::provider::forensics",
+                step = %Counter(Arc::clone(&formatted))
             );
         });
+        assert_eq!(
+            formatted.load(Ordering::Relaxed),
+            0,
+            "a disabled handle reads nothing"
+        );
 
         let (handle, sink) = recorder_at(Detail::Full, &[]);
         let live = RelayLayer::new(handle.clone());
+        let unrelated = Arc::new(AtomicUsize::new(0));
         tracing::subscriber::with_default(registry().with(live), || {
             assert!(
                 tracing::enabled!(target: "dch::guard", Level::DEBUG),
-                "DEBUG at full"
+                "DEBUG at full is admitted"
             );
-            assert!(
-                !tracing::enabled!(target: "some::other", Level::DEBUG),
-                "still no unrelated target"
-            );
+            tracing::debug!(target: "dch::guard", "admitted");
+            tracing::debug!(target: "some::other", step = %Counter(Arc::clone(&unrelated)));
         });
         let _report = handle.shutdown(Duration::from_secs(2));
-        assert!(sink.records().is_empty(), "nothing was offered");
+        assert_eq!(
+            unrelated.load(Ordering::Relaxed),
+            0,
+            "an unrelated target is dropped unread"
+        );
+        assert_eq!(
+            sink.records().len(),
+            1,
+            "the admitted event alone: {:?}",
+            sink.records()
+        );
     }
 
     #[test]

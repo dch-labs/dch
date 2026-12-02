@@ -46,7 +46,16 @@ impl TuiApp {
                 self.retire_theme_browse_if_gone();
                 true
             }
-            Event::Resize(_, _) => true,
+            Event::Resize(cols, rows) => {
+                tracing::debug!(
+                    target: "dch::tui",
+                    kind = "tui.resize",
+                    cols,
+                    rows,
+                    "terminal resized"
+                );
+                true
+            }
             Event::FocusGained => {
                 self.pacing.full_repaint_due = Some(Instant::now());
                 true

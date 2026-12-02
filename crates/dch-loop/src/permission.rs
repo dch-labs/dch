@@ -87,7 +87,10 @@ fn denial_reason(rule_id: &str, mode: PermissionMode, category: ToolCategory) ->
 ///
 /// A `tracing` event the telemetry relay lifts into `permission.ask`. The
 /// field names are joined by commas, and read only when something listens
-/// (`tracing::enabled!`), so an ask costs the check and nothing else.
+/// for the target (`tracing::enabled!`): with telemetry installed the relay
+/// answers `sometimes` for every callsite, so they are read and the relay's
+/// own admission decides; with nothing listening an ask costs the check and
+/// nothing else.
 fn ask_event(mode: PermissionMode, ctx: &ToolDispatchContext, shape: &CallShape) {
     if !tracing::enabled!(target: "dch::permission", tracing::Level::DEBUG) {
         return;

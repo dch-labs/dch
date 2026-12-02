@@ -49,8 +49,10 @@ pub(crate) enum AuxOutcome {
 /// the resolved context window and the system prompt's length. The prompt
 /// itself rides beside for a relay whose policy captures `prompts`, and is
 /// dropped by one whose does not. The list and the host are built only when
-/// something listens, so a run without telemetry pays the check and nothing
-/// else.
+/// something listens for the target: with telemetry installed the relay
+/// answers `sometimes` for every callsite, so the fields are built and the
+/// relay's own admission decides whether the record is written; a run with
+/// nothing listening pays the check and nothing else.
 pub(crate) fn request_shape(
     config: &dch_config::DchConfig,
     registry: &ToolRegistry,

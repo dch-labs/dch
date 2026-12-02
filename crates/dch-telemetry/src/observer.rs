@@ -1061,7 +1061,7 @@ struct ToolResultEnd<'a> {
 struct TurnEnd<'a> {
     /// The turn that ended.
     ///
-    /// Numbered from one within a run, as the context numbers it.
+    /// Numbered from zero within a run, as the context numbers it.
     turn: usize,
 
     /// Whether the loop committed the turn's messages to the history.
@@ -1601,8 +1601,14 @@ mod tests {
         for (name, expected, call) in hand_built_callbacks() {
             let (observer, handle, sink, _clock) = observer_at(Detail::Full, &ALL);
             call(&observer);
+            // The callback's own records: the recorder's are left out, since
+            // a run's end forces a metrics snapshot after the `run.end`.
             let records = recorded(&handle, &sink);
-            let mut kinds: Vec<Kind> = records.iter().map(|record| record.kind).collect();
+            let mut kinds: Vec<Kind> = records
+                .iter()
+                .filter(|record| !crate::handle::Shared::is_self(record.kind))
+                .map(|record| record.kind)
+                .collect();
             kinds.sort();
             let mut sorted = expected;
             sorted.sort();

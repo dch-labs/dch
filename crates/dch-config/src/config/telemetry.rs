@@ -107,7 +107,7 @@ pub struct TelemetryConfig {
 
     /// How often the recorder emits a metrics snapshot, in seconds.
     ///
-    /// Defaults to 30.
+    /// 30 by default; zero switches the snapshot off.
     #[serde(default = "default_snapshot_secs")]
     pub snapshot_secs: u64,
 
@@ -168,10 +168,12 @@ pub enum DetailConfig {
     /// the level `full` names.
     Full,
 
-    /// Full; in this build no record is written at `trace` alone.
+    /// Full, and the per-draw `tui.draw` records; nothing else is written
+    /// at `trace` alone.
     ///
-    /// The level is kept for per-draw records, none of which this build
-    /// writes. The raw stream deltas are not a record at any level: the
+    /// The level is kept for the per-draw records, `tui.draw` the one kind
+    /// it alone writes, and `tui.input` stays in the vocabulary with no
+    /// writer. The raw stream deltas are not a record at any level: the
     /// coalesced ones are recorded at `full`.
     Trace,
 }
@@ -244,8 +246,11 @@ pub enum CaptureConfig {
 
     /// Which keys were pressed.
     ///
-    /// Key codes and modifiers, never the composed text; off by default,
-    /// since a session's keystrokes are its operator's own.
+    /// Key codes and modifiers, never the composed text. No record is of
+    /// this class in this build: the `tui.input` record is in the
+    /// catalog's vocabulary with no writer, so a sink that lists this class
+    /// captures nothing. Off by default, since a session's keystrokes are
+    /// its operator's own.
     Input,
 
     /// Hostname, argv, cwd, terminal, the full configuration.

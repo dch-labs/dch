@@ -27,7 +27,7 @@ mod todos;
 
 pub use self::clipboard::CopyAnswer;
 
-use self::caches::{BakeMeta, BakeOutputs, LaneCaches, TranscriptBake};
+use self::caches::{BakeCause, BakeMeta, BakeOutputs, LaneCaches, TranscriptBake};
 use self::clipboard::{CopyState, SelectionCopier};
 #[cfg(test)]
 use self::completion::CompletionCycle;
@@ -712,7 +712,7 @@ impl TuiApp {
     /// and the terminal's canvas are the caller's to land: they follow
     /// the palette by different routes and at different moments.
     pub(crate) fn swap_theme(&mut self, theme: Theme) -> Theme {
-        self.invalidate_conversation_renders();
+        self.invalidate_conversation_renders(BakeCause::Theme);
         std::mem::replace(&mut self.theme, theme)
     }
 
@@ -732,7 +732,7 @@ impl TuiApp {
             && self.expansion.expanded_tools.remove(&id)
         {
             self.note_call_reshape(&id);
-            self.bake.rebake_whole();
+            self.bake.rebake_whole(BakeCause::Fold);
         } else {
             self.bake.bump_generation();
         }
@@ -925,7 +925,7 @@ impl TuiApp {
         self.plan.todo_changes.clear();
         self.plan.todo_section_changes.clear();
         self.seed_messages(transcript);
-        self.bake.rebake_whole();
+        self.bake.rebake_whole(BakeCause::Resume);
         self.expansion.expanded_thinking.clear();
         self.expansion.expanded_compactions.clear();
         self.pointer.selection = None;
@@ -1349,7 +1349,7 @@ impl TuiApp {
     /// not linger until the next real event.
     pub fn set_verbosity(&mut self, verbosity: Verbosity) {
         self.display.verbosity = verbosity;
-        self.invalidate_conversation_renders();
+        self.invalidate_conversation_renders(BakeCause::Verbosity);
     }
 
     /// Advance to the next verbosity mode, wrapping around.
@@ -2189,9 +2189,8 @@ impl TuiApp {
     /// own metadata lives on the bake's `conversation_bake_meta`
     /// field.
     fn bake_conversation_cache(&mut self, text_area: Rect, width: u16) {
-        if self.bake.conversation_cache_width != width
-            || self.conversation.len() < self.bake.conversation_baked_through
-        {
+        let resized = self.bake.conversation_cache_width != width;
+        if resized || self.conversation.len() < self.bake.conversation_baked_through {
             self.bake.conversation_cache.clear();
             self.bake.conversation_bake.clear();
             self.bake.conversation_bake_meta = BakeMeta::default();
@@ -2199,23 +2198,31 @@ impl TuiApp {
             self.bake.conversation_baked_prev_user = None;
             self.bake.conversation_cache_width = width;
         }
-        // Every rebuild forfeits the selection, as it always did:
-        // line indexes shift under it.
         self.pointer.selection = None;
         self.pointer.drag_position = None;
         let bake_end = self.conversation.len().saturating_sub(1);
         if bake_end > self.bake.conversation_baked_through {
+            let started = Instant::now();
             let mut prev_user = self.bake.conversation_baked_prev_user;
             let baked_start = self.bake.conversation_baked_through;
             let mut baked = BakeOutputs {
                 lines: std::mem::take(&mut self.bake.conversation_bake),
                 ..BakeOutputs::default()
             };
+            let rows_before = baked.lines.len();
             self.conversation_lines(text_area, baked_start, bake_end, &mut prev_user, &mut baked);
             self.bake.conversation_baked_prev_user = prev_user;
             self.bake.conversation_baked_through = bake_end;
+            let rows = baked.lines.len().saturating_sub(rows_before);
             self.bake.conversation_bake = baked.lines;
             self.bake.conversation_bake_meta.adopt(baked.meta);
+            let noted = self.bake.pending_cause.take();
+            let cause = if resized {
+                BakeCause::Resize
+            } else {
+                noted.unwrap_or(BakeCause::Stream)
+            };
+            Self::note_bake(started.elapsed(), rows, cause);
         }
         let mut tail = BakeOutputs::default();
         let mut tail_prev = self.bake.conversation_baked_prev_user;
@@ -2245,6 +2252,26 @@ impl TuiApp {
         self.bake.message_ranges = merged.message_ranges;
         self.bake.message_units = merged.message_units;
         self.bake.conversation_cache_generation = self.bake.conversation_generation;
+    }
+
+    /// Say how long one bake's increment took, as a `tui.bake` record.
+    ///
+    /// The duration around the increment the pass baked, the rows it
+    /// produced — the increment's own count, not the bake's whole length,
+    /// so a pass that appends a message reports that message's rows — and
+    /// the cause the invalidation noted; one record per pass that bakes
+    /// and none for a pass that had nothing to bake, so an idle frame
+    /// costs nothing. The relay lifts it at `full` detail.
+    fn note_bake(took: Duration, rows: usize, cause: BakeCause) {
+        let duration_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
+        tracing::debug!(
+            target: "dch::tui",
+            kind = "tui.bake",
+            duration_ms,
+            rows,
+            cause = cause.as_str(),
+            "transcript bake"
+        );
     }
 
     /// The running turn's live elapsed line, when one runs.
@@ -2724,7 +2751,7 @@ impl TuiApp {
                 if let Some(TuiMessage::System { text, .. }) = self.conversation.get_mut(index) {
                     *text = line.text;
                     if index < self.bake.conversation_baked_through {
-                        self.bake.rebake_whole();
+                        self.bake.rebake_whole(BakeCause::Stream);
                     } else {
                         self.bake.bump_generation();
                     }

@@ -20,14 +20,19 @@ use dch_telemetry::{CaptureMiddleware, CaptureStore, TelemetryHandle, TelemetryO
 /// alike.
 const CAPTURE_CEILING_FACTOR: usize = 4;
 
-/// Add the telemetry observer and the tool capture to `builder`.
+/// Add the telemetry observer and the tool capture to `builder`, and
+/// loopctl's metrics observer behind the handle as a second observer.
 ///
 /// With a disabled handle the builder comes back untouched: no observer,
 /// no middleware, nothing for the engine to call. Otherwise one
 /// [`CaptureStore`] is made and shared between the two — the capture
 /// fills it around each tool call, the observer takes from it at each
 /// tool result — and the capture's ceiling is the handle's own field cap,
-/// times [`CAPTURE_CEILING_FACTOR`].
+/// times [`CAPTURE_CEILING_FACTOR`]. A handle whose recorder was spawned
+/// with loopctl's metrics hooked in carries that observer, and it is
+/// registered beside the telemetry one, so the engine's callbacks fill the
+/// rollup every `metrics.snapshot` carries; a handle without it adds
+/// nothing.
 pub(crate) fn attach<'a>(
     builder: dch_loop::RunnerBuilder<'a>,
     handle: &TelemetryHandle,
@@ -41,9 +46,13 @@ pub(crate) fn attach<'a>(
         .saturating_mul(CAPTURE_CEILING_FACTOR);
     let observer = TelemetryObserver::new(handle.clone()).with_captures(Arc::clone(&captures));
     let capture = CaptureMiddleware::new(captures, ceiling);
-    builder
+    let builder = builder
         .with_observer(Arc::new(observer) as Arc<dyn loopctl::observer::LoopObserver>)
-        .with_middleware(Arc::new(capture) as Arc<dyn loopctl::middleware::ToolMiddleware>)
+        .with_middleware(Arc::new(capture) as Arc<dyn loopctl::middleware::ToolMiddleware>);
+    match handle.metrics_observer() {
+        Some(metrics) => builder.with_observer(metrics as Arc<dyn loopctl::observer::LoopObserver>),
+        None => builder,
+    }
 }
 
 #[cfg(test)]
@@ -89,6 +98,41 @@ mod tests {
             live.middleware_names(),
             ["telemetry-capture"],
             "the capture, under its own name"
+        );
+        let _report = handle.shutdown(std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_hooked_handle_adds_loopctls_observer_as_a_second_observer() {
+        // A recorder spawned with loopctl's metrics hooked in hands its
+        // observer out through the handle, and `attach` registers it beside
+        // the telemetry observer: two observers for the engine to call, the
+        // capture still the one middleware.
+        let options = dch_telemetry::TelemetryOptions {
+            policy: dch_telemetry::ContentPolicy::with_default_capture(dch_telemetry::Detail::Full),
+            snapshot_secs: 0,
+            ..dch_telemetry::TelemetryOptions::defaults()
+        };
+        let hooks = dch_telemetry::Hooks {
+            agent: Some(Arc::new(loopctl::metrics::MetricsObserver::new())),
+            registry: Some(Arc::new(loopctl::metrics::MetricsRegistry::default())),
+        };
+        let (handle, _join) =
+            dch_telemetry::Recorder::spawn_with_hooks(options, Vec::new(), None, hooks);
+        assert!(
+            handle.metrics_observer().is_some(),
+            "the handle hands the observer out"
+        );
+        let live = attach(builder(), &handle);
+        assert_eq!(
+            live.observer_count(),
+            2,
+            "the telemetry observer and loopctl's, both registered"
+        );
+        assert_eq!(
+            live.middleware_names(),
+            ["telemetry-capture"],
+            "the capture is still the one middleware"
         );
         let _report = handle.shutdown(std::time::Duration::from_secs(1));
     }

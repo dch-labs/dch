@@ -295,14 +295,12 @@ fn summary(record: &Record) -> String {
         | Kind::QuestionAnswered
         | Kind::TodoNudge
         | Kind::ProviderChanged => guard_line(record.kind, data),
-        Kind::QueueDrain
-        | Kind::TuiFrame
-        | Kind::TuiDraw
-        | Kind::TuiBake
-        | Kind::TuiResize
-        | Kind::TuiInput => default_line(data),
+        Kind::QueueDrain | Kind::TuiInput => default_line(data),
+        Kind::TuiFrame | Kind::TuiDraw | Kind::TuiBake | Kind::TuiResize => {
+            tui_line(record.kind, data)
+        }
         Kind::TraceSpan | Kind::TraceEvent => trace_line(record.kind, data),
-        Kind::MetricsSnapshot => "—".to_owned(),
+        Kind::MetricsSnapshot => metrics_line(data),
         Kind::TelemetryDropped | Kind::TelemetrySink => telemetry_line(record.kind, data),
     }
 }
@@ -708,6 +706,77 @@ fn telemetry_line(kind: Kind, data: &Value) -> String {
     }
 }
 
+/// The terminal's own records: a second of frames, a draw, a bake, a resize.
+///
+/// `tui.frame` by its draws, its worst draw and its cycle p95 — the input
+/// p95 only when the second took input; `tui.draw` its duration and the
+/// arm that asked for it; `tui.bake` its duration, the rows it baked and
+/// the cause noted at its invalidation; `tui.resize` the new size.
+fn tui_line(kind: Kind, data: &Value) -> String {
+    match kind {
+        Kind::TuiFrame => {
+            let mut parts = vec![
+                format!("{} draws", thousands(number_of(data, "draws").unwrap_or(0))),
+                format!(
+                    "worst {}",
+                    duration(number_of(data, "worst_draw_ms").unwrap_or(0))
+                ),
+                format!(
+                    "cycle p95 {}",
+                    duration(number_of(data, "cycle_p95_ms").unwrap_or(0))
+                ),
+            ];
+            if let Some(input) = number_of(data, "input_p95_ms") {
+                parts.push(format!("input p95 {}", duration(input)));
+            }
+            join(&parts)
+        }
+        Kind::TuiDraw => {
+            let mut parts = vec![duration(number_of(data, "took_ms").unwrap_or(0))];
+            push_text(&mut parts, data, "cause");
+            join(&parts)
+        }
+        Kind::TuiBake => {
+            let mut parts = vec![duration(number_of(data, "duration_ms").unwrap_or(0))];
+            parts.push(format!(
+                "{} rows",
+                thousands(number_of(data, "rows").unwrap_or(0))
+            ));
+            push_text(&mut parts, data, "cause");
+            join(&parts)
+        }
+        Kind::TuiResize => format!(
+            "{}×{}",
+            thousands(number_of(data, "cols").unwrap_or(0)),
+            thousands(number_of(data, "rows").unwrap_or(0))
+        ),
+        _ => join(&[]),
+    }
+}
+
+/// A snapshot's own figures.
+///
+/// `metrics.snapshot` by the series its `dch` block holds, and the records
+/// and drops its `telemetry` block names.
+fn metrics_line(data: &Value) -> String {
+    let series = data
+        .get("dch")
+        .and_then(|dch| dch.get("series"))
+        .and_then(Value::as_array)
+        .map_or(0, |series| u64::try_from(series.len()).unwrap_or(u64::MAX));
+    let figure = |key: &str| {
+        data.get("telemetry")
+            .and_then(|own| own.get(key))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    join(&[
+        format!("{} series", thousands(series)),
+        format!("records {}", thousands(figure("records"))),
+        format!("dropped {}", thousands(figure("dropped"))),
+    ])
+}
+
 /// A kind with no table entry: its numeric and boolean fields, and nothing
 /// else — a string the table does not name never prints.
 ///
@@ -742,8 +811,9 @@ fn page(lines: &[String]) -> String {
 
 /// The totals as their lines: a block per subject, each omitted when its
 /// records are absent — records by kind, runs and turns with outcomes,
-/// tokens by direction and cost, the wall time, the tools, the permissions,
-/// the telemetry's own. Percentiles are nearest-rank over the samples.
+/// tokens by direction and cost, the wall time, the terminal's own frames,
+/// the tools, the permissions, the telemetry's own. Percentiles are
+/// nearest-rank over the samples.
 ///
 /// Lines, so the show and the tail share them; the verbs print them under
 /// the timeline, and the golden pins the shape.
@@ -757,6 +827,9 @@ pub(crate) fn stats_lines(records: &[Record]) -> Vec<String> {
         lines.extend(tokens_block(records));
     }
     lines.extend(wall_block(records));
+    if records.iter().any(|r| r.kind == Kind::TuiFrame) {
+        lines.extend(frames_block(records));
+    }
     if records.iter().any(|r| r.kind == Kind::ToolResult) {
         lines.extend(tools_block(records));
     }
@@ -956,6 +1029,79 @@ fn permissions_block(records: &[Record]) -> Vec<String> {
         duration(percentile(&latency, 50)),
         duration(latency.iter().copied().max().unwrap_or(0))
     )]
+}
+
+/// The terminal's own, over the `tui.frame` records the file holds.
+///
+/// The seconds of drawing as the spans between consecutive records by
+/// `mono_ns`, the first of a process from its own first record; the draws
+/// per second of drawing over that span; and the worst draw, the worst
+/// cycle p95 and the worst input p95 over every record. A maximum over the
+/// file, so an idle second before a draw counts at its length rather than
+/// as one, and the input figure rides only when a record carries one. The
+/// clock's origin moves where a new process begins in the file, as
+/// `offsets` reads it, so a resumed file's second process counts its
+/// drawing from its own opening record, never from the one before it.
+fn frames_block(records: &[Record]) -> Vec<String> {
+    let mut base: Option<u64> = None;
+    let mut previous_seq = 0_u64;
+    let mut previous_ms = 0_u64;
+    let mut drawing_ms = 0_u64;
+    let mut count = 0_u64;
+    let mut draws = 0_u64;
+    let mut worst = 0_u64;
+    let mut cycle_p95 = 0_u64;
+    let mut input_p95: Option<u64> = None;
+    for record in records {
+        let restart = match base {
+            None => true,
+            Some(base) => record.seq <= previous_seq || record.mono_ns < base,
+        };
+        if restart {
+            base = Some(record.mono_ns);
+        }
+        previous_seq = record.seq;
+        let at_ms = millis(record.mono_ns);
+        if !restart {
+            drawing_ms = drawing_ms.saturating_add(at_ms.saturating_sub(previous_ms));
+        }
+        previous_ms = at_ms;
+        if record.kind != Kind::TuiFrame {
+            continue;
+        }
+        count = count.saturating_add(1);
+        draws = draws.saturating_add(number_of(&record.data, "draws").unwrap_or(0));
+        worst = worst.max(number_of(&record.data, "worst_draw_ms").unwrap_or(0));
+        cycle_p95 = cycle_p95.max(number_of(&record.data, "cycle_p95_ms").unwrap_or(0));
+        if let Some(input) = number_of(&record.data, "input_p95_ms") {
+            input_p95 = Some(input_p95.map_or(input, |seen| seen.max(input)));
+        }
+    }
+    let tenths = draws
+        .checked_mul(10_000)
+        .and_then(|scaled| scaled.checked_div(drawing_ms))
+        .unwrap_or(0);
+    let input = input_p95.map_or_else(String::new, |input| {
+        format!("  input p95 {}", duration(input))
+    });
+    vec![format!(
+        "frames    {} records  {}.{} s of drawing  mean {}.{:01} draws/s  worst {}  cycle p95 {}{input}",
+        thousands(count),
+        drawing_ms / 1_000,
+        (drawing_ms / 100) % 10,
+        tenths / 10,
+        tenths % 10,
+        duration(worst),
+        duration(cycle_p95)
+    )]
+}
+
+/// A monotonic reading in nanoseconds, as whole milliseconds.
+///
+/// Truncating, and only for the frame block's spans and figures, which the
+/// reader prints in milliseconds.
+fn millis(nanos: u64) -> u64 {
+    nanos / 1_000_000
 }
 
 /// The telemetry's own: drops by reason, sink errors, and the close's totals.
@@ -2251,6 +2397,38 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
     }
 
     #[test]
+    fn the_frame_block_measures_each_process_in_its_own_clock() {
+        // A resumed file: the first process draws two seconds, a second
+        // apart, from its opening record; the second process's clock
+        // restarts near zero, and its first frame counts from its own
+        // opening record. Four seconds of drawing in all, and never the three
+        // a span from the old clock's last frame would saturate to.
+        let frame = |seq: u64, at_ms: u64| {
+            at(
+                seq,
+                at_ms,
+                Kind::TuiFrame,
+                json!({ "draws": 10, "worst_draw_ms": 5, "cycle_p95_ms": 4 }),
+            )
+        };
+        let records = vec![
+            at(1, 0, Kind::SessionOpen, json!({})),
+            frame(2, 1_000),
+            frame(3, 2_000),
+            at(1, 10, Kind::SessionOpen, json!({})),
+            frame(2, 1_010),
+            frame(3, 2_010),
+        ];
+        let lines = stats_lines(&records);
+        let frame_line =
+            "frames    4 records  4.0 s of drawing  mean 10.0 draws/s  worst 5 ms  cycle p95 4 ms";
+        assert!(
+            lines.iter().any(|line| line == frame_line),
+            "two clocks, each drawn from its own opening record: {lines:?}"
+        );
+    }
+
+    #[test]
     fn every_written_kind_has_its_summary_or_the_default() {
         let marker = json!({
             "text": "MARKER-CONTENT", "error": "MARKER-CONTENT",
@@ -3447,6 +3625,116 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             size(1_048_575),
             "1.0 MB",
             "a carry that fills the kilobyte moves into the megabyte"
+        );
+    }
+
+    #[test]
+    fn show_stats_prints_the_frame_block() {
+        // Three seconds of drawing a second apart, then one idle second
+        // three hundred seconds long, the file opening a second before the
+        // first frame: 303.0 s of drawing at 0.3 draws/s, the worst draw and
+        // the worst cycle and input p95 over every record — the idle second
+        // counted at its length, not as one. And each terminal record's own
+        // row in the timeline.
+        let records = vec![
+            at(1, 0, Kind::SessionOpen, json!({})),
+            at(
+                2,
+                1_000,
+                Kind::TuiFrame,
+                json!({ "draws": 60, "worst_draw_ms": 41, "cycle_p95_ms": 18, "input_p95_ms": 12 }),
+            ),
+            at(
+                3,
+                2_000,
+                Kind::TuiFrame,
+                json!({ "draws": 30, "worst_draw_ms": 9, "cycle_p95_ms": 20, "input_p95_ms": 7 }),
+            ),
+            at(
+                4,
+                3_000,
+                Kind::TuiFrame,
+                json!({ "draws": 0, "worst_draw_ms": 0, "cycle_p95_ms": 4 }),
+            ),
+            at(
+                5,
+                303_000,
+                Kind::TuiFrame,
+                json!({ "draws": 10, "worst_draw_ms": 3, "cycle_p95_ms": 3 }),
+            ),
+        ];
+        let lines = stats_lines(&records);
+        let frame_line = "frames    4 records  303.0 s of drawing  mean 0.3 draws/s  worst 41 ms  cycle p95 20 ms  input p95 12 ms";
+        assert!(
+            lines.iter().any(|line| line == frame_line),
+            "the frame block, every figure over the file: {lines:?}"
+        );
+        assert_eq!(
+            summary(&records[1]),
+            "60 draws  worst 41 ms  cycle p95 18 ms  input p95 12 ms"
+        );
+        assert_eq!(
+            summary(&records[4]),
+            "10 draws  worst 3 ms  cycle p95 3 ms",
+            "no input figure for a second without it"
+        );
+        assert_eq!(
+            summary(&at(
+                6,
+                0,
+                Kind::TuiDraw,
+                json!({ "took_ms": 12, "cause": "stream" })
+            )),
+            "12 ms  stream"
+        );
+        assert_eq!(
+            summary(&at(
+                7,
+                0,
+                Kind::TuiBake,
+                json!({ "duration_ms": 8, "rows": 2000, "cause": "theme" })
+            )),
+            "8 ms  2,000 rows  theme"
+        );
+        assert_eq!(
+            summary(&at(
+                8,
+                0,
+                Kind::TuiResize,
+                json!({ "cols": 120, "rows": 40 })
+            )),
+            "120×40"
+        );
+        assert_eq!(
+            summary(&at(
+                9,
+                0,
+                Kind::MetricsSnapshot,
+                json!({ "dch": { "series": [{}, {}, {}] }, "telemetry": { "records": 40, "dropped": 1 } })
+            )),
+            "3 series  records 40  dropped 1"
+        );
+        let without_input = vec![
+            at(
+                1,
+                0,
+                Kind::TuiFrame,
+                json!({ "draws": 5, "worst_draw_ms": 2, "cycle_p95_ms": 1 }),
+            ),
+            at(
+                2,
+                1_000,
+                Kind::TuiFrame,
+                json!({ "draws": 5, "worst_draw_ms": 2, "cycle_p95_ms": 1 }),
+            ),
+        ];
+        assert_eq!(
+            frames_block(&without_input),
+            vec![
+                "frames    2 records  1.0 s of drawing  mean 10.0 draws/s  worst 2 ms  cycle p95 1 ms"
+                    .to_owned()
+            ],
+            "no input clause when no record carries one, and the second between two frames"
         );
     }
 }

@@ -4,7 +4,9 @@
 //! learns the session a record names — a `run.start`'s own, or any record's
 //! envelope, stamped with the session its producer published — writes to
 //! every sink that takes
-//! the kind, flushes on the interval, emits a metrics snapshot on its own,
+//! the kind, counts it into the metrics store, flushes on the interval,
+//! emits a metrics snapshot on its own — dch's series, loopctl's rollup and
+//! the recorder's own figures — after every run's end and on its timer,
 //! and reports drops and sink errors as records of its own. Nothing a
 //! sink does can block a producer — producers only ever `try_send` — and
 //! nothing that fails here propagates: it is counted, and reported.
@@ -15,11 +17,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use loopctl::metrics::{MetricsObserver, MetricsRegistry};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::config::{Detail, TelemetryOptions};
 use crate::handle::{Closing, Inner, Shared, TelemetryHandle};
+use crate::metrics::MetricsStore;
 use crate::record::{Kind, Parts, Record};
 use crate::redact::Redactor;
 use crate::sink::{Sink, SinkError};
@@ -230,6 +234,50 @@ pub(crate) struct StopRequest {
 /// retried until it can, and said once.
 pub type SinkReporter = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// loopctl's metrics, handed to the recorder so a snapshot can carry
+/// them.
+///
+/// The binary creates the observer and the registry when telemetry is on
+/// and hooks both in here; every `metrics.snapshot` then carries loopctl's
+/// rollup under `loopctl` beside dch's own series. A recorder spawned with
+/// none writes `null` there, and the handle hands the observer to a runner
+/// as a second observer only when there is one.
+#[derive(Clone, Default)]
+pub struct Hooks {
+    /// The observer loopctl's callbacks fill.
+    ///
+    /// `None` when the caller hooked none in: the snapshot's `agent` is
+    /// `null` then, and the `loopctl` block still stands while a registry
+    /// is hooked.
+    pub agent: Option<Arc<MetricsObserver>>,
+
+    /// The registry loopctl's own metric events fill.
+    ///
+    /// `None` when the caller hooked none in: a snapshot then carries
+    /// `null` for the registry and only dch's own series.
+    pub registry: Option<Arc<MetricsRegistry>>,
+}
+
+impl std::fmt::Debug for Hooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hooks")
+            .field("agent", &self.agent.is_some())
+            .field("registry", &self.registry.is_some())
+            .finish()
+    }
+}
+
+impl Hooks {
+    /// No hooks: what a recorder spawned without loopctl's metrics has.
+    ///
+    /// Both hooks `None`, so every snapshot carries dch's own series and
+    /// nothing of loopctl's.
+    #[must_use]
+    pub fn none() -> Self {
+        Self::default()
+    }
+}
+
 /// Starts the recorder.
 ///
 /// A unit struct: everything it does is in [`Recorder::spawn`].
@@ -263,7 +311,30 @@ impl Recorder {
         sinks: Vec<Box<dyn Sink>>,
         reporter: Option<SinkReporter>,
     ) -> (TelemetryHandle, Option<JoinHandle<()>>) {
-        Self::spawn_with_clock(options, sinks, Arc::new(SystemClock::default()), reporter)
+        Self::spawn_with_hooks(options, sinks, reporter, Hooks::none())
+    }
+
+    /// [`Recorder::spawn`] with loopctl's metrics hooked in.
+    ///
+    /// Everything is as [`Recorder::spawn`] describes, and the hooks hand
+    /// the recorder loopctl's observer and registry: every snapshot then
+    /// carries their rollup under `loopctl`, and the handle can hand the
+    /// observer to a runner as a second observer
+    /// ([`TelemetryHandle::metrics_observer`]).
+    #[must_use]
+    pub fn spawn_with_hooks(
+        options: TelemetryOptions,
+        sinks: Vec<Box<dyn Sink>>,
+        reporter: Option<SinkReporter>,
+        hooks: Hooks,
+    ) -> (TelemetryHandle, Option<JoinHandle<()>>) {
+        Self::spawn_with_clock(
+            options,
+            sinks,
+            Arc::new(SystemClock::default()),
+            reporter,
+            hooks,
+        )
     }
 
     /// [`Recorder::spawn`] over a clock the caller supplies.
@@ -279,6 +350,7 @@ impl Recorder {
         sinks: Vec<Box<dyn Sink>>,
         clock: SharedClock,
         reporter: Option<SinkReporter>,
+        hooks: Hooks,
     ) -> (TelemetryHandle, Option<JoinHandle<()>>) {
         let TelemetryOptions {
             policy,
@@ -292,7 +364,9 @@ impl Recorder {
         if policy.detail == Detail::Off {
             return (TelemetryHandle::disabled(), None);
         }
-        let shared = Arc::new(Shared::new(policy, clock, max_field_bytes));
+        let shared = Arc::new(
+            Shared::new(policy, clock, max_field_bytes).with_observer(hooks.agent.clone()),
+        );
         let (tx, rx) = mpsc::sync_channel(queue.max(1));
         let inner = Arc::new(Inner::new(tx, Arc::clone(&shared)));
         let settings = RunnerSettings {
@@ -301,7 +375,7 @@ impl Recorder {
             snapshot_every: snapshot_secs.saturating_mul(NANOS_PER_SEC),
             reporter,
         };
-        let runner = Runner::new(Arc::clone(&shared), rx, sinks, settings);
+        let runner = Runner::new(Arc::clone(&shared), rx, sinks, settings, hooks);
         let joined = thread::Builder::new()
             .name(THREAD_NAME.to_string())
             .spawn(move || runner.run());
@@ -313,7 +387,8 @@ impl Recorder {
     ///
     /// Compiled only under `cfg(test)`. A test usually builds its options
     /// once and changes them between runs, so the value is cloned here
-    /// rather than moved; the reporter is the test's own or none.
+    /// rather than moved; the reporter is the test's own or none, and no
+    /// loopctl metrics are hooked in.
     #[cfg(test)]
     pub(crate) fn spawn_for_test(
         options: &TelemetryOptions,
@@ -321,7 +396,23 @@ impl Recorder {
         clock: SharedClock,
         reporter: Option<SinkReporter>,
     ) -> (TelemetryHandle, Option<JoinHandle<()>>) {
-        Self::spawn_with_clock(options.clone(), sinks, clock, reporter)
+        Self::spawn_with_clock(options.clone(), sinks, clock, reporter, Hooks::none())
+    }
+
+    /// [`Recorder::spawn_for_test`] with loopctl's metrics hooked in.
+    ///
+    /// The pins' entrance to the rollup: the same borrowed options and
+    /// manual clock as `spawn_for_test`, with the observer and the registry
+    /// a test builds handed to the recorder as a live run hands them.
+    #[cfg(test)]
+    pub(crate) fn spawn_for_test_with_hooks(
+        options: &TelemetryOptions,
+        sinks: Vec<Box<dyn Sink>>,
+        clock: SharedClock,
+        reporter: Option<SinkReporter>,
+        hooks: Hooks,
+    ) -> (TelemetryHandle, Option<JoinHandle<()>>) {
+        Self::spawn_with_clock(options.clone(), sinks, clock, reporter, hooks)
     }
 }
 
@@ -458,6 +549,19 @@ struct Runner {
     /// Checked once per tick against the monotonic clock.
     snapshot_every: u64,
 
+    /// The metrics store: dch's own series, counted from the records.
+    ///
+    /// Every record some sink takes is counted here once, after the
+    /// scrubbing, and so is each notice the recorder makes, at the moment
+    /// it makes it; a snapshot reads the store and never resets it.
+    metrics: MetricsStore,
+
+    /// loopctl's metrics, when the caller hooked them in.
+    ///
+    /// Read at each snapshot for the `loopctl` block; both `None` writes
+    /// `null` there.
+    hooks: Hooks,
+
     /// The session learned from the last record that named one.
     ///
     /// A `run.start` in its data, any record in its envelope; a change
@@ -532,6 +636,7 @@ impl Runner {
         rx: Receiver<Item>,
         sinks: Vec<Box<dyn Sink>>,
         settings: RunnerSettings,
+        hooks: Hooks,
     ) -> Self {
         Self {
             shared,
@@ -550,6 +655,8 @@ impl Runner {
             redactor: settings.redactor,
             flush_every: settings.flush_every,
             snapshot_every: settings.snapshot_every,
+            metrics: MetricsStore::default(),
+            hooks,
             reporter: settings.reporter,
             session: None,
             reported_dropped: 0,
@@ -639,13 +746,16 @@ impl Runner {
     /// Write the session's close as the recorder's own record.
     ///
     /// The totals as the shared state knows them at this moment, the close
-    /// itself left out, so a reader can check them against the file; `exit`
-    /// says whether the run ended on its own or was forced out.
-    /// Distributed and delivered like every notice, under the session the
-    /// sinks are keyed to.
+    /// itself left out of `by_kind`, so a reader can check them against the
+    /// file; `exit` says whether the run ended on its own or was forced out;
+    /// and `metrics` is the store's reading, the close itself already
+    /// counted into `dch.telemetry.records` — the one figure a reader can
+    /// check against the file's last line. Distributed and delivered like
+    /// every notice, under the session the sinks are keyed to.
     fn close(&mut self, exit: &'static str) {
         let totals = self.shared.totals();
-        let notice = self.shared.stamp(Parts {
+        let _ = self.set_bytes();
+        let mut notice = self.shared.stamp(Parts {
             kind: Kind::SessionClose,
             turn: None,
             call_id: None,
@@ -659,7 +769,11 @@ impl Runner {
                 "by_kind": totals.by_kind,
             }),
         });
-        self.distribute(std::slice::from_ref(&notice));
+        self.metrics.count(&notice);
+        if let Some(data) = notice.data.as_object_mut() {
+            data.insert("metrics".to_string(), json!(self.metrics.snapshot()));
+        }
+        self.queue_notices(std::slice::from_ref(&notice));
         self.deliver_pending();
     }
 
@@ -714,10 +828,13 @@ impl Runner {
     /// another — is reported and written while the sinks still key to it;
     /// the sinks are rekeyed; and the records from it on get the new
     /// session even when a producer stamped them before the switch was
-    /// published. Then the rest goes to every active sink, and a batch that
-    /// ended a run or a turn flushes the sinks, so a reader never waits for
-    /// the interval to see a turn's end. The recorder's own notices — a
-    /// sink's failure, a drop report — are otherwise left pending for
+    /// published. Then the rest goes to every active sink and is counted
+    /// into the metrics store, a batch that ended a run is followed by one
+    /// metrics snapshot — whatever the snapshot timer says — and a batch
+    /// that ended a run or a turn flushes the sinks, so a reader never
+    /// waits for the interval to see a turn's end. The recorder's own
+    /// notices — a sink's failure, a drop report — are otherwise left
+    /// pending for
     /// [`settle`](Self::settle), which delivers them once the queue behind
     /// the batch is written; a dispatch never drains itself, so no frame of
     /// the thread's stack waits on how long producers keep the queue full.
@@ -750,6 +867,9 @@ impl Runner {
             start = index;
         }
         self.write_to_sinks(batch.get(start..).unwrap_or(&[]));
+        if batch.iter().any(|record| record.kind == Kind::RunEnd) {
+            self.snapshot();
+        }
         let ended_something = batch
             .iter()
             .any(|record| matches!(record.kind, Kind::RunEnd | Kind::TurnEnd));
@@ -839,7 +959,9 @@ impl Runner {
     /// The by-kind totals count each record some active sink wrote: a
     /// whole batch on `Ok`, the batch less the positions a
     /// [`SinkError::Full`] names, nothing on any other answer — so a capped
-    /// session's figures still equal its file's own counts.
+    /// session's figures still equal its file's own counts — and the
+    /// metrics store counts the same records, after the scrubbing, so
+    /// their labels are the scrubber's.
     fn write_to_sinks(&mut self, records: &[Record]) {
         let mut said: Vec<Record> = Vec::new();
         let mut written = vec![false; records.len()];
@@ -895,13 +1017,15 @@ impl Runner {
                 }
             }
         }
-        self.shared.count_kinds(
-            records
-                .iter()
-                .zip(&written)
-                .filter(|(_, wrote)| **wrote)
-                .map(|(record, _)| record),
-        );
+        let written_records = records
+            .iter()
+            .zip(&written)
+            .filter(|(_, wrote)| **wrote)
+            .map(|(record, _)| record);
+        self.shared.count_kinds(written_records.clone());
+        for record in written_records {
+            self.metrics.count(record);
+        }
         self.distribute(&said);
     }
 
@@ -1088,7 +1212,29 @@ impl Runner {
     /// session the sinks are keyed to, not the one the handles publish:
     /// a notice is written into the file the sink is on, and must carry
     /// that file's session — the handles may already publish the next one.
+    ///
+    /// Each notice is counted into the metrics store first, so the store
+    /// reads it at the moment it is made: a drop report feeds
+    /// `dch.telemetry.dropped`, a sink's failure `dch.telemetry.sink_errors`,
+    /// and every notice `dch.telemetry.records` by kind. The close is the
+    /// one exception, counted by [`close`](Self::close) before it reads the
+    /// store and handed to [`queue_notices`](Self::queue_notices).
     fn distribute(&mut self, notices: &[Record]) {
+        for notice in notices {
+            self.metrics.count(notice);
+        }
+        self.queue_notices(notices);
+    }
+
+    /// Put notices on every active sink's pending list, counted already.
+    ///
+    /// Every notice is cloned per sink, scrubbed as any record is, and
+    /// stamped with the session the sinks are keyed to rather than the one
+    /// the handles publish; the lists are bounded, so a sink that never
+    /// drains loses its oldest notices rather than growing without end.
+    /// The metrics store saw each notice before this call, in `distribute`,
+    /// so what a sink drops here is still counted.
+    fn queue_notices(&mut self, notices: &[Record]) {
         for state in &mut self.sinks {
             if !state.active {
                 continue;
@@ -1174,29 +1320,37 @@ impl Runner {
         self.distribute(std::slice::from_ref(&notice));
     }
 
-    /// Emit a `metrics.snapshot` with the recorder's own figures.
+    /// Emit a `metrics.snapshot` with the store's reading.
     ///
-    /// `data.telemetry` carries the records written, the drops so far, and
-    /// the bytes each active sink has written, as an array of `{sink,
-    /// bytes}` so two sinks of a kind stay apart. Like every record the
-    /// recorder makes, it is stamped under the sending lock and queued on
-    /// the sinks' pending lists.
+    /// Three blocks: `dch`, the store's series after each active sink's
+    /// lifetime bytes are set; `loopctl`, the rollup of the observer and
+    /// the registry the caller hooked in, or `null` when none; and
+    /// `telemetry`, the records written, the drops so far, the sink errors
+    /// and the bytes each active sink has written, as an array of `{sink,
+    /// bytes}` so two sinks of a kind stay apart. The record is counted
+    /// into the store only as it is distributed, after this reading, so no
+    /// snapshot counts itself. Like every record the recorder makes, it is
+    /// stamped under the sending lock and queued on the sinks' pending
+    /// lists.
     fn snapshot(&mut self) {
-        let bytes: Vec<Value> = self
-            .sinks
-            .iter()
-            .filter(|state| state.active)
-            .map(|state| {
-                json!({
-                    "sink": state.sink.name(),
-                    "bytes": state.sink.bytes_written(),
-                })
+        let bytes = self.set_bytes();
+        let loopctl = (self.hooks.agent.is_some() || self.hooks.registry.is_some()).then(|| {
+            json!({
+                "agent": self.hooks.agent.as_ref().map(|agent| json!(agent.snapshot())),
+                "registry": self
+                    .hooks
+                    .registry
+                    .as_deref()
+                    .map(|registry| json!(registry.snapshot())),
             })
-            .collect();
+        });
         let data = json!({
+            "dch": self.metrics.snapshot(),
+            "loopctl": loopctl,
             "telemetry": {
                 "records": self.shared.written(),
                 "dropped": self.shared.dropped(),
+                "sink_errors": self.shared.sink_errors(),
                 "bytes": bytes,
             }
         });
@@ -1208,6 +1362,32 @@ impl Runner {
             data,
         });
         self.distribute(std::slice::from_ref(&notice));
+    }
+
+    /// Set each active sink's lifetime bytes in the store, and spell them
+    /// as the `{sink, bytes}` array a snapshot carries.
+    ///
+    /// Read from the sinks, not counted by the recorder: a sink alone knows
+    /// what it wrote, and a sink taken out of the run is not asked. The
+    /// store's figure is set rather than grown, so the next snapshot reads
+    /// the lifetime total as it stood. The close sets the store the same
+    /// way and carries the figure as the `dch.telemetry.bytes` series of its
+    /// `metrics` block, taking no array.
+    fn set_bytes(&mut self) -> Vec<Value> {
+        let bytes: Vec<(&'static str, u64)> = self
+            .sinks
+            .iter()
+            .filter(|state| state.active)
+            .map(|state| (state.sink.name(), state.sink.bytes_written()))
+            .collect();
+        let spelled = bytes
+            .iter()
+            .map(|(sink, bytes)| json!({ "sink": sink, "bytes": bytes }))
+            .collect();
+        for (sink, bytes) in bytes {
+            self.metrics.set_bytes(sink, bytes);
+        }
+        spelled
     }
 
     /// Flush every active sink.
@@ -2123,7 +2303,13 @@ mod tests {
             snapshot_every: 0,
             reporter: None,
         };
-        let mut runner = Runner::new(Arc::clone(&shared), rx, vec![Box::new(sink)], settings);
+        let mut runner = Runner::new(
+            Arc::clone(&shared),
+            rx,
+            vec![Box::new(sink)],
+            settings,
+            Hooks::none(),
+        );
         // X's own run start went through first, as it would in a run: the
         // producer published X as it sent the record, so the sink was
         // rekeyed to X and the handles stamp X from then on. The recorder
@@ -2293,7 +2479,13 @@ mod tests {
             snapshot_every: 0,
             reporter: None,
         };
-        let mut runner = Runner::new(Arc::clone(&shared), rx, vec![Box::new(sink)], settings);
+        let mut runner = Runner::new(
+            Arc::clone(&shared),
+            rx,
+            vec![Box::new(sink)],
+            settings,
+            Hooks::none(),
+        );
         let run_start = |session: uuid::Uuid| {
             shared.stamp(Parts {
                 kind: Kind::RunStart,
@@ -2391,7 +2583,13 @@ mod tests {
             snapshot_every: 0,
             reporter: None,
         };
-        let mut runner = Runner::new(Arc::clone(&shared), rx, vec![Box::new(sink)], settings);
+        let mut runner = Runner::new(
+            Arc::clone(&shared),
+            rx,
+            vec![Box::new(sink)],
+            settings,
+            Hooks::none(),
+        );
         // Two sends as the producer makes them, each publishing before it
         // stamps; only X's record is in the queue when the recorder runs.
         shared.set_session(Some(SESSION_X));
@@ -4018,5 +4216,499 @@ mod tests {
             "the first request's closing, whatever the surplus asked: {}",
             closes[0].data
         );
+    }
+
+    /// A `run.end` that says the run succeeded, as the observer spells it.
+    fn run_end_ok() -> Parts<'static> {
+        Parts {
+            kind: Kind::RunEnd,
+            data: json!({ "success": true }),
+            ..one(Kind::RunEnd)
+        }
+    }
+
+    /// One scalar series of a snapshot's `dch` block, by metric and labels.
+    fn series_of(snapshot: &Record, name: &str, labels: &[(&str, &str)]) -> Value {
+        snapshot.data["dch"]["series"]
+            .as_array()
+            .expect("the dch block lists its series")
+            .iter()
+            .find(|series| {
+                series["name"] == json!(name)
+                    && labels
+                        .iter()
+                        .all(|(key, value)| series["labels"][*key] == json!(value))
+            })
+            .map_or(Value::Null, |series| series["value"].clone())
+    }
+
+    /// The snapshot a sink holds, by the order it was written in.
+    fn snapshots_of(sink: &Arc<RecordingSink>) -> Vec<Record> {
+        sink.records()
+            .into_iter()
+            .filter(|record| record.kind == Kind::MetricsSnapshot)
+            .collect()
+    }
+
+    #[test]
+    fn a_snapshot_is_forced_after_every_run_end() {
+        // The snapshot timer is off, so every snapshot in the sink was
+        // forced: one after each `run.end`, the next record after it, and
+        // none after a `turn.end` that ends a batch of its own. The
+        // snapshot is read after its `run.end` was written, so it counts it.
+        let (clock, control) = ManualClock::shared();
+        let sink = Arc::new(RecordingSink::new("clocked"));
+        let options = TelemetryOptions {
+            flush_ms: 1,
+            snapshot_secs: 0,
+            ..on_options()
+        };
+        let (handle, join) = Recorder::spawn_for_test(
+            &options,
+            vec![Box::new(SharedSink(Arc::clone(&sink)))],
+            clock,
+            None,
+        );
+        assert_eq!(handle.record(run_end_ok()), Recorded::Queued);
+        assert!(
+            wait_until(Duration::from_secs(5), || sink.records().len() == 2),
+            "the run's end, then its snapshot: {:?}",
+            sink.records()
+        );
+        assert_eq!(handle.record(one(Kind::TurnEnd)), Recorded::Queued);
+        assert!(
+            wait_until(Duration::from_secs(5), || sink.records().len() == 3),
+            "the turn's end: {:?}",
+            sink.records()
+        );
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(sink.records().len(), 3, "a turn's end forces no snapshot");
+        assert_eq!(handle.record(run_end_ok()), Recorded::Queued);
+        assert!(
+            wait_until(Duration::from_secs(5), || sink.records().len() == 5),
+            "the second run's end, then its snapshot: {:?}",
+            sink.records()
+        );
+        control.advance_nanos(10 * NANOS_PER_SEC);
+        std::thread::sleep(Duration::from_millis(120));
+        let kinds: Vec<Kind> = sink.records().iter().map(|record| record.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                Kind::RunEnd,
+                Kind::MetricsSnapshot,
+                Kind::TurnEnd,
+                Kind::RunEnd,
+                Kind::MetricsSnapshot,
+            ],
+            "each snapshot follows its run's end, and a tick writes none on its own: {:?}",
+            sink.records()
+        );
+        let first = sink.records()[1].clone();
+        assert_eq!(
+            first.data["telemetry"]["records"],
+            json!(1),
+            "read after the run.end was written"
+        );
+        assert_eq!(
+            series_of(&first, "dch.runs", &[("outcome", "ok")]),
+            json!(1),
+            "so the run is counted in it"
+        );
+        let _taken = handle.shutdown(Duration::from_secs(5));
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+    }
+
+    #[test]
+    fn snapshots_carry_the_self_counters() {
+        // Three records reach the sinks and a full queue turns a fourth
+        // away while the first sink holds the recorder in its gate; once
+        // the gate opens, the second sink fails that one batch and takes
+        // the rest. The snapshot's self block says the three figures, and
+        // the close's totals agree with it.
+        let (clock, control) = ManualClock::shared();
+        let gate = Arc::new(Gate::default());
+        let held = Arc::new(RecordingSink::with_behaviour(
+            "held",
+            Behaviour::Block(Arc::clone(&gate)),
+        ));
+        let flaky = Arc::new(RecordingSink::with_behaviour(
+            "flaky",
+            Behaviour::FailTimes(1, "disk gone"),
+        ));
+        let options = TelemetryOptions {
+            queue: 2,
+            // Both timers are checked in the same tick once the clock moves,
+            // the flush first: the drop report is made and counted before
+            // the snapshot reads the store.
+            flush_ms: 1,
+            snapshot_secs: 1,
+            ..on_options()
+        };
+        let (handle, join) = Recorder::spawn_for_test(
+            &options,
+            vec![
+                Box::new(SharedSink(Arc::clone(&held))),
+                Box::new(SharedSink(Arc::clone(&flaky))),
+            ],
+            clock,
+            None,
+        );
+        assert_eq!(
+            handle.record(one(Kind::TurnEnd)),
+            Recorded::Queued,
+            "taken into the batch"
+        );
+        assert!(
+            wait_until(Duration::from_secs(5), || held.batches() == 1),
+            "the recorder is in the held sink"
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                handle.record(one(Kind::TurnEnd)),
+                Recorded::Queued,
+                "two fill the queue"
+            );
+        }
+        assert_eq!(
+            handle.record(one(Kind::TurnEnd)),
+            Recorded::Skipped,
+            "the fourth finds it full"
+        );
+        gate.open();
+        assert!(
+            wait_until(Duration::from_secs(5), || held.records().len() >= 3),
+            "the three written records reach the held sink: {:?}",
+            held.records()
+        );
+        // The flaky sink lost the first batch — the run's first record —
+        // and took everything after it: the notice about that failure on
+        // its retry, then the two records of the second batch.
+        assert!(
+            wait_until(Duration::from_secs(5), || flaky.records().len() >= 3),
+            "the notice and the second batch reach the flaky sink: {:?}",
+            flaky.records()
+        );
+        let notices: Vec<Record> = flaky
+            .records()
+            .into_iter()
+            .filter(|record| record.kind == Kind::TelemetrySink)
+            .collect();
+        assert_eq!(
+            notices.len(),
+            1,
+            "one failure, said once: {:?}",
+            flaky.records()
+        );
+        assert_eq!(notices[0].data["event"], json!("failed"));
+        assert_eq!(notices[0].data["sink"], json!("flaky"));
+        control.advance_nanos(2 * NANOS_PER_SEC);
+        assert!(
+            wait_until(Duration::from_secs(5), || !snapshots_of(&held).is_empty()),
+            "the snapshot lands on its timer: {:?}",
+            held.records()
+        );
+        let snapshot = snapshots_of(&held)[0].clone();
+        assert_eq!(
+            snapshot.data["telemetry"]["records"],
+            json!(3),
+            "the records the sinks were handed"
+        );
+        assert_eq!(snapshot.data["telemetry"]["dropped"], json!(1));
+        assert_eq!(
+            snapshot.data["telemetry"]["sink_errors"],
+            json!(1),
+            "the one failed batch, not its retried notice"
+        );
+        assert_eq!(
+            snapshot.data["telemetry"]["bytes"],
+            json!([
+                { "sink": "held", "bytes": 0 },
+                { "sink": "flaky", "bytes": 0 },
+            ]),
+            "each active sink's own lifetime figure, in the sinks' order"
+        );
+        assert_eq!(
+            series_of(
+                &snapshot,
+                "dch.telemetry.dropped",
+                &[("reason", "queue_full")]
+            ),
+            json!(1),
+            "the drop report, counted where it was made"
+        );
+        assert_eq!(
+            series_of(&snapshot, "dch.telemetry.sink_errors", &[("sink", "flaky")]),
+            json!(1),
+            "the sink's failure, counted where it was made"
+        );
+        assert_eq!(
+            series_of(&snapshot, "dch.telemetry.records", &[("kind", "turn.end")]),
+            json!(3)
+        );
+        let report = handle.shutdown_closing(Duration::from_secs(5), Closing::Normal);
+        assert!(
+            report.flushed,
+            "the recorder confirms its figures: {report:?}"
+        );
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+        let close = held
+            .records()
+            .into_iter()
+            .find(|record| record.kind == Kind::SessionClose)
+            .expect("the close");
+        assert_eq!(close.data["queued"], json!(3), "the close's totals");
+        assert_eq!(close.data["dropped"], json!(1));
+        assert_eq!(close.data["sink_errors"], json!(1));
+    }
+
+    #[test]
+    fn a_snapshot_carries_the_loopctl_rollup_when_an_observer_is_attached() {
+        use loopctl::metrics::{MetricsLayer, MetricsObserver, MetricsRegistry};
+        use loopctl::observer::{LoopObserver, RunEndContext, RunStartContext, StreamContext};
+        use tracing_subscriber::filter::Targets;
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        // A run through the observer — its start, one stream success, its
+        // end — and one metric event through the layer into the registry;
+        // the snapshot then carries both rollups exactly as they stand, and
+        // a recorder spawned without the hooks writes `null` there.
+        let observer = Arc::new(MetricsObserver::new());
+        let registry = Arc::new(MetricsRegistry::default());
+        observer.on_run_start(&RunStartContext {
+            session_id: SESSION_X,
+        });
+        observer.on_stream_success(&StreamContext::new(1, "test-model", 800, 90));
+        observer.on_run_end(
+            &RunEndContext::new(true, None, 1, 4_000).with_usage_totals(800, 90, 0, 0, 0),
+        );
+        tracing::subscriber::with_default(
+            tracing_subscriber::registry()
+                .with(MetricsLayer::new(Arc::clone(&registry)))
+                .with(Targets::new().with_target("loopctl::metrics", tracing::Level::DEBUG)),
+            || {
+                tracing::debug!(target: "loopctl::metrics", metric = "loopctl.memoize.hits");
+            },
+        );
+        let hooks = Hooks {
+            agent: Some(Arc::clone(&observer)),
+            registry: Some(Arc::clone(&registry)),
+        };
+        let options = TelemetryOptions {
+            snapshot_secs: 1,
+            ..on_options()
+        };
+        let (clock, control) = ManualClock::shared();
+        let sink = Arc::new(RecordingSink::new("kept"));
+        let (handle, join) = Recorder::spawn_for_test_with_hooks(
+            &options,
+            vec![Box::new(SharedSink(Arc::clone(&sink)))],
+            clock,
+            None,
+            hooks,
+        );
+        assert!(
+            handle.metrics_observer().is_some(),
+            "the handle hands the observer out"
+        );
+        assert_eq!(handle.record(one(Kind::TurnEnd)), Recorded::Queued);
+        // The record reaches the sink first, so the recorder thread has
+        // taken its start reading before the clock moves past the timer.
+        assert!(
+            wait_until(Duration::from_secs(5), || !sink.records().is_empty()),
+            "the record reaches the sink: {:?}",
+            sink.records()
+        );
+        control.advance_nanos(2 * NANOS_PER_SEC);
+        assert!(
+            wait_until(Duration::from_secs(5), || !snapshots_of(&sink).is_empty()),
+            "the snapshot lands: {:?}",
+            sink.records()
+        );
+        let snapshot = snapshots_of(&sink)[0].clone();
+        assert_eq!(
+            snapshot.data["loopctl"]["agent"],
+            serde_json::to_value(observer.snapshot()).expect("the observer's rollup"),
+            "the agent block is the observer's own snapshot"
+        );
+        assert_eq!(
+            snapshot.data["loopctl"]["registry"],
+            serde_json::to_value(registry.snapshot()).expect("the registry's snapshot"),
+            "the registry block is the registry's own snapshot"
+        );
+        assert_eq!(
+            snapshot.data["loopctl"]["registry"]["series"][0]["name"],
+            json!("loopctl.memoize.hits"),
+            "the event the layer took is in it"
+        );
+        let _taken = handle.shutdown(Duration::from_secs(5));
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+
+        let (clock, control) = ManualClock::shared();
+        let sink = Arc::new(RecordingSink::new("bare"));
+        let (handle, join) = Recorder::spawn_for_test(
+            &options,
+            vec![Box::new(SharedSink(Arc::clone(&sink)))],
+            clock,
+            None,
+        );
+        assert!(
+            handle.metrics_observer().is_none(),
+            "no hooks, no observer to hand out"
+        );
+        assert_eq!(handle.record(one(Kind::TurnEnd)), Recorded::Queued);
+        assert!(
+            wait_until(Duration::from_secs(5), || !sink.records().is_empty()),
+            "the record reaches the sink: {:?}",
+            sink.records()
+        );
+        control.advance_nanos(2 * NANOS_PER_SEC);
+        assert!(
+            wait_until(Duration::from_secs(5), || !snapshots_of(&sink).is_empty()),
+            "the snapshot lands: {:?}",
+            sink.records()
+        );
+        let snapshot = snapshots_of(&sink)[0].clone();
+        assert_eq!(
+            snapshot.data["loopctl"],
+            Value::Null,
+            "no hooks, a null block rather than an empty rollup"
+        );
+        let _taken = handle.shutdown(Duration::from_secs(5));
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+    }
+
+    #[test]
+    fn a_registry_alone_still_opens_the_loopctl_block() {
+        // Either hook opens the block: with a registry and no observer the
+        // snapshot's `loopctl` stands with `agent` null and the registry's
+        // rollup in its place — a host that hooks only loopctl's metric
+        // events still sees them.
+        use loopctl::metrics::MetricsRegistry;
+        let registry = Arc::new(MetricsRegistry::default());
+        let hooks = Hooks {
+            agent: None,
+            registry: Some(Arc::clone(&registry)),
+        };
+        let options = TelemetryOptions {
+            snapshot_secs: 1,
+            ..on_options()
+        };
+        let (clock, control) = ManualClock::shared();
+        let sink = Arc::new(RecordingSink::new("kept"));
+        let (handle, join) = Recorder::spawn_for_test_with_hooks(
+            &options,
+            vec![Box::new(SharedSink(Arc::clone(&sink)))],
+            clock,
+            None,
+            hooks,
+        );
+        assert!(
+            handle.metrics_observer().is_none(),
+            "no observer was hooked, so none is handed out"
+        );
+        let _taken = handle.record(one(Kind::TurnEnd));
+        assert!(
+            wait_until(Duration::from_secs(5), || !sink.records().is_empty()),
+            "the record reaches the sink: {:?}",
+            sink.records()
+        );
+        control.advance_nanos(2 * NANOS_PER_SEC);
+        assert!(
+            wait_until(Duration::from_secs(5), || !snapshots_of(&sink).is_empty()),
+            "the snapshot lands: {:?}",
+            sink.records()
+        );
+        let snapshot = snapshots_of(&sink)[0].clone();
+        assert_eq!(
+            snapshot.data["loopctl"]["agent"],
+            Value::Null,
+            "no observer hooked, so no agent rollup: {}",
+            snapshot.data["loopctl"]
+        );
+        assert_eq!(
+            snapshot.data["loopctl"]["registry"],
+            serde_json::to_value(registry.snapshot()).expect("the registry's snapshot"),
+            "the registry's rollup stands on its own"
+        );
+        let _taken = handle.shutdown(Duration::from_secs(5));
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+    }
+
+    #[test]
+    fn a_close_carries_the_final_metrics() {
+        // A run's records — a start, a turn, a tool result, the end — then a
+        // normal close: the close's `metrics` is the store's reading after
+        // every one of them, the forced snapshot included, and the close
+        // itself is counted in it exactly once.
+        let sink = Arc::new(RecordingSink::new("kept"));
+        let (handle, join) = spawn(on_options(), vec![Box::new(SharedSink(Arc::clone(&sink)))]);
+        assert_eq!(handle.record(run_start_for(SESSION_X)), Recorded::Queued);
+        assert_eq!(
+            handle.record(Parts {
+                kind: Kind::TurnEnd,
+                data: json!({
+                    "success": true,
+                    "duration_ms": 860,
+                    "stop_reason": "end_turn",
+                    "tokens": { "input": 800, "output": 90 },
+                }),
+                ..one(Kind::TurnEnd)
+            }),
+            Recorded::Queued
+        );
+        assert_eq!(
+            handle.record(Parts {
+                kind: Kind::ToolResult,
+                data: json!({ "tool": "Read", "is_error": false, "duration_ms": 65 }),
+                ..one(Kind::ToolResult)
+            }),
+            Recorded::Queued
+        );
+        assert_eq!(handle.record(run_end_ok()), Recorded::Queued);
+        let report = handle.shutdown_closing(Duration::from_secs(5), Closing::Normal);
+        assert!(
+            report.flushed,
+            "the recorder confirms its figures: {report:?}"
+        );
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+        let records = sink.records();
+        let (close, body) = records.split_last().expect("the close");
+        assert_eq!(close.kind, Kind::SessionClose, "the close is last");
+        let mut expected = MetricsStore::default();
+        for record in body {
+            expected.count(record);
+        }
+        expected.count(close);
+        // The close sets the sink's lifetime bytes before it reads, and a
+        // recording sink writes none.
+        expected.set_bytes("kept", 0);
+        assert_eq!(
+            close.data["metrics"],
+            serde_json::to_value(expected.snapshot()).expect("the reading serializes"),
+            "the close carries the final reading, series for series"
+        );
+        let close_counted = close.data["metrics"]["series"]
+            .as_array()
+            .expect("the metrics block lists its series")
+            .iter()
+            .find(|series| {
+                series["name"] == json!("dch.telemetry.records")
+                    && series["labels"]["kind"] == json!("session.close")
+            })
+            .expect("the close counts itself");
+        assert_eq!(close_counted["value"], json!(1));
     }
 }

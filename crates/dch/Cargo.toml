@@ -72,7 +72,7 @@ dch-tui = { workspace = true }
 dch-config = { workspace = true }
 dch-tools   = { workspace = true }
 dch-telemetry = { workspace = true }
-loopctl    = { workspace = true }
+loopctl    = { workspace = true, features = ["metrics"] }
 clap       = { workspace = true }
 tokio      = { workspace = true, features = ["signal", "net", "io-util"] }
 serde       = { workspace = true }

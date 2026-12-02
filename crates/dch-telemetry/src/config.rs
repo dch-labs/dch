@@ -47,10 +47,12 @@ pub enum Detail {
     /// sink records.
     Full,
 
-    /// Full; in this build no record is written at `trace` alone.
+    /// Full, and the per-draw `tui.draw` records; nothing else is written
+    /// at `trace` alone.
     ///
-    /// The level is kept for per-draw records, none of which this build
-    /// writes. The raw stream deltas are not a record at any level: the
+    /// The level is kept for the per-draw records, `tui.draw` the one kind
+    /// it alone writes, and `tui.input` stays in the vocabulary with no
+    /// writer. The raw stream deltas are not a record at any level: the
     /// coalesced ones are recorded at `full` when `responses` is captured.
     Trace,
 }
@@ -104,8 +106,10 @@ pub enum Capture {
 
     /// Which keys were pressed (`tui.input`).
     ///
-    /// Key codes and modifiers, never the composed text; off by default, since
-    /// a session's keystrokes are its operator's own.
+    /// Key codes and modifiers, never the composed text. No site writes the
+    /// record in this build — it is one of the catalog's two vocabulary rows
+    /// — so a sink that lists `input` alone captures nothing. Off by default,
+    /// since a session's keystrokes are its operator's own.
     Input,
 
     /// Hostname, argv, cwd, terminal, the full configuration.

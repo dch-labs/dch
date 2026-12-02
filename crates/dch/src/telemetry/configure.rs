@@ -6,12 +6,14 @@
 //! process knows about itself go in, the options come out — so every
 //! rule it applies is pinned without a recorder. The call itself builds
 //! the sinks the options name, spawns the recorder, and replaces the
-//! subscriber's slot with the log layer as `json_logs` asks for it and
-//! the relay over the recorder's handle. The call ends by opening the
-//! session's envelope — `session.open`, `session.config` and, on a resume,
-//! `session.resume` — once the recorder stands.
+//! subscriber's slot with the log layer as `json_logs` asks for it, the
+//! relay over the recorder's handle and loopctl's metrics layer under its
+//! own filter. The call ends by opening the session's envelope —
+//! `session.open`, `session.config` and, on a resume, `session.resume` —
+//! once the recorder stands.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use dch_config::{CaptureConfig, DchConfig, DetailConfig, SinkConfig};
@@ -19,9 +21,10 @@ use dch_telemetry::config::{
     FileSinkOptions, HttpSinkOptions, LangfuseSinkOptions, OtlpSinkOptions,
 };
 use dch_telemetry::{
-    Capture, Detail, FileSink, Recorder, Redaction, RelayLayer, Sink, SinkOptions, SinkReporter,
-    TelemetryHandle, TelemetryOptions,
+    Capture, Detail, FileSink, Hooks, Recorder, Redaction, RelayLayer, Sink, SinkOptions,
+    SinkReporter, TelemetryHandle, TelemetryOptions,
 };
+use loopctl::metrics::{MetricsLayer, MetricsObserver, MetricsRegistry};
 
 use super::install::{ExportLayers, TracingInstall};
 use super::session::{self, Mode};
@@ -166,8 +169,8 @@ fn capture_of(class: CaptureConfig) -> Capture {
 ///
 /// None listed with a detail above `off` means one file sink with every
 /// option at its default — the rule the configuration's docs point at.
-/// The export sinks are carried as they are; which of them this build
-/// can open is decided when the sinks are built, not here.
+/// The export sinks are carried by name; which of them this build can
+/// open is decided when the sinks are built, not here.
 fn sinks_from(config: &DchConfig, detail: Detail, instance: &Instance) -> Vec<SinkOptions> {
     let sinks: Vec<SinkOptions> = config
         .telemetry
@@ -186,8 +189,9 @@ fn sinks_from(config: &DchConfig, detail: Detail, instance: &Instance) -> Vec<Si
 /// One configured sink, in the crate's vocabulary.
 ///
 /// A file sink carries its four knobs across as they are; the three
-/// export sinks carry nothing: the binary skips them as unsupported, and
-/// their options have no fields to fill.
+/// export sinks carry nothing yet — each converts to its default options,
+/// since the binary skips it as unsupported when the sinks are built, and
+/// their options have no fields to fill today.
 fn sink_of(sink: &SinkConfig, instance: &Instance) -> SinkOptions {
     match sink {
         SinkConfig::File {
@@ -225,9 +229,14 @@ fn sink_of(sink: &SinkConfig, instance: &Instance) -> SinkOptions {
 /// the operator mid-session — a sink that cannot file its records under the
 /// session — goes through `reporter`, the ear the mode chooses: the
 /// terminal's line in headless, the display's notice in the TUI, whose
-/// terminal is the drawing. Once the recorder stands, the session's three
-/// opening records are written before the call returns — `session.open`,
-/// `session.config` and, when `control` resumes a session, `session.resume`.
+/// terminal is the drawing. A live recorder is spawned with loopctl's
+/// metrics hooked in — one observer and one registry for the process, so
+/// every snapshot carries their rollup — and the slot then holds the relay
+/// and, after it, loopctl's metrics layer, the one
+/// listener of `loopctl::metrics`. Once the recorder stands, the session's
+/// three opening records are written before the call returns —
+/// `session.open`, `session.config` and, when `control` resumes a session,
+/// `session.resume`.
 pub(crate) fn configure(
     install: &TracingInstall,
     config: &DchConfig,
@@ -243,15 +252,21 @@ pub(crate) fn configure(
     } else {
         build_sinks(&options, &instance.config_dir, &mut said)
     };
+    let mut registry: Option<Arc<MetricsRegistry>> = None;
     let (handle, _join) = if sinks.is_empty() {
         (TelemetryHandle::disabled(), None)
     } else {
-        Recorder::spawn(options, sinks, Some(reporter))
+        let store = Arc::new(MetricsRegistry::default());
+        let hooks = Hooks {
+            agent: Some(Arc::new(MetricsObserver::new())),
+            registry: Some(Arc::clone(&store)),
+        };
+        registry = Some(store);
+        Recorder::spawn_with_hooks(options, sinks, Some(reporter), hooks)
     };
     install.rebuild_log_layer(config.telemetry.json_logs, &config.telemetry.level);
     if handle.is_on() {
-        let relay: ExportLayers = vec![Box::new(RelayLayer::new(handle.clone()))];
-        install.set_layers(relay);
+        install.set_layers(layers_over(&handle, registry));
     }
     let resumed = match control {
         ResumeControl::Resumed(outcome) => Some(outcome.session_id),
@@ -266,6 +281,26 @@ pub(crate) fn configure(
         skipped(sink, &reason);
     }
     handle
+}
+
+/// The telemetry slot's layers over a live handle: the relay, and loopctl's
+/// metrics layer when a registry stands behind it.
+///
+/// The relay first and the metrics layer after it. Neither carries a
+/// per-layer filter: the slot holds its layers as a boxed list inside a
+/// reload slot, and `tracing` gives a filtered layer its id only when it
+/// is composed with `.with()` — in the list it has none and panics at its
+/// first event. Each layer does its own gate instead, before any field is
+/// formatted: the relay drops what it does not admit in `on_event`, and
+/// the metrics layer returns at once for any target but `loopctl::metrics`,
+/// which the relay never admits. The registry is the one the recorder's
+/// hooks hold, so what the layer stores is what a snapshot carries.
+fn layers_over(handle: &TelemetryHandle, registry: Option<Arc<MetricsRegistry>>) -> ExportLayers {
+    let mut layers: ExportLayers = vec![Box::new(RelayLayer::new(handle.clone()))];
+    if let Some(registry) = registry {
+        layers.push(Box::new(MetricsLayer::new(registry)));
+    }
+    layers
 }
 
 /// The sinks built and opened, in the options' order, with every sink
@@ -844,6 +879,161 @@ mod tests {
             serde_json::Value::Null,
             "nothing resumed: {}",
             records[0]
+        );
+    }
+
+    #[test]
+    fn an_off_run_leaves_the_metrics_slot_empty() {
+        // At `off` nothing is swapped into the slot, metrics layer
+        // included; a live run swaps the relay and loopctl's metrics layer,
+        // two layers, and its handle hands loopctl's observer out.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let off = config_with("[telemetry]\ndetail = \"off\"\n");
+        let install = TracingInstall::detached(false, None);
+        let handle = configure(
+            &install,
+            &off,
+            &flags(&[]),
+            &instance,
+            crate::telemetry::terminal_line(),
+            &fresh(),
+        );
+        assert!(!handle.is_on(), "the disabled handle at off");
+        assert_eq!(install.swaps(), 0, "no layer is set at off");
+        assert_eq!(install.layer_count(), 0, "and the slot holds nothing");
+
+        let on = config_with("[telemetry]\ndetail = \"full\"\n");
+        let handle = configure(
+            &install,
+            &on,
+            &flags(&[]),
+            &instance,
+            crate::telemetry::terminal_line(),
+            &fresh(),
+        );
+        assert!(handle.is_on(), "a live recorder over the file sink");
+        assert!(handle.metrics_observer().is_some(), "hooked in");
+        assert_eq!(install.swaps(), 1, "one swap for the live run");
+        assert_eq!(
+            install.layer_count(),
+            2,
+            "the relay and loopctl's metrics layer"
+        );
+        let records = staged_records(dir.path(), &instance, handle);
+        assert!(
+            records
+                .iter()
+                .any(|record| record["kind"] == "session.close"),
+            "the run closes: {records:?}"
+        );
+    }
+
+    /// A sink that keeps every record it is handed, for a pin to read.
+    #[derive(Clone, Default)]
+    struct KeepingSink(Arc<std::sync::Mutex<Vec<dch_telemetry::Record>>>);
+
+    impl Sink for KeepingSink {
+        fn name(&self) -> &'static str {
+            "keeping"
+        }
+
+        fn accepts(&self, _kind: dch_telemetry::Kind) -> bool {
+            true
+        }
+
+        fn write_batch(
+            &mut self,
+            records: &[dch_telemetry::Record],
+        ) -> Result<(), dch_telemetry::SinkError> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(records);
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), dch_telemetry::SinkError> {
+            Ok(())
+        }
+
+        fn rekey(&mut self, _session: Option<uuid::Uuid>) -> Result<(), dch_telemetry::SinkError> {
+            Ok(())
+        }
+
+        fn finish(&mut self) -> Result<(), dch_telemetry::SinkError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_metrics_layer_is_the_only_listener_of_loopctl_metrics() {
+        use dch_telemetry::Kind;
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        // The slot's shape over one recorder, as `layers_over` builds it:
+        // a boxed list of the relay and loopctl's metrics layer, neither
+        // filtered, each gating itself. A metric event on
+        // `loopctl::metrics` naming a metric loopctl's catalog does not know
+        // reaches the metrics layer — which counts the name as drift — and
+        // no record; a `dch::*` event beside it reaches the relay alone.
+        let _capture = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure_benign_global();
+
+        let kept = KeepingSink::default();
+        let options = TelemetryOptions {
+            policy: dch_telemetry::ContentPolicy::with_default_capture(Detail::Full),
+            snapshot_secs: 0,
+            ..TelemetryOptions::defaults()
+        };
+        let (handle, _join) = Recorder::spawn(options, vec![Box::new(kept.clone())], None);
+        let registry = Arc::new(MetricsRegistry::default());
+        let layers: Vec<
+            Box<dyn tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync>,
+        > = vec![
+            Box::new(RelayLayer::new(handle.clone())),
+            Box::new(MetricsLayer::new(Arc::clone(&registry))),
+        ];
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layers), || {
+            tracing::debug!(
+                target: "loopctl::metrics",
+                metric = "loopctl.no.such.metric"
+            );
+            tracing::debug!(target: "dch::x", "the second event");
+        });
+        let report = handle.shutdown_closing(
+            std::time::Duration::from_secs(5),
+            dch_telemetry::Closing::Normal,
+        );
+        assert!(report.flushed, "the recorder drained: {report:?}");
+        let records = kept
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let lifted: Vec<&dch_telemetry::Record> = records
+            .iter()
+            .filter(|record| record.kind == Kind::TraceEvent)
+            .collect();
+        assert_eq!(
+            lifted.len(),
+            1,
+            "the relay lifted the dch::x event alone: {records:?}"
+        );
+        assert_eq!(lifted[0].data["target"], serde_json::json!("dch::x"));
+        assert_eq!(
+            registry.snapshot().unknown_metric,
+            1,
+            "the metrics layer heard its event and refused the name as drift"
+        );
+        assert!(
+            records
+                .iter()
+                .all(|record| record.data.get("target")
+                    != Some(&serde_json::json!("loopctl::metrics"))),
+            "no metric event reached a record: {records:?}"
         );
     }
 }

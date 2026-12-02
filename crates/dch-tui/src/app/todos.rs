@@ -3,6 +3,7 @@
 //! section's scroll geometry, and the tool-detail expansion state.
 
 use super::TuiApp;
+use super::caches::BakeCause;
 use super::selection::Stick;
 use std::collections::HashMap;
 
@@ -248,7 +249,7 @@ impl TuiApp {
             self.scroll.stick = Stick::Hold;
         }
         note(self);
-        self.bake.rebake_whole();
+        self.bake.rebake_whole(BakeCause::Fold);
         self.pointer.selection = None;
         self.pointer.drag_position = None;
     }
@@ -279,7 +280,7 @@ impl TuiApp {
             self.expansion.auto_expanded_todo = None;
             if folded {
                 self.note_call_reshape(&id);
-                self.bake.rebake_whole();
+                self.bake.rebake_whole(BakeCause::Fold);
             }
         }
     }
@@ -370,7 +371,7 @@ impl TuiApp {
             self.tools.tool_details.remove(&retired);
             if self.expansion.expanded_tools.remove(&retired) {
                 self.note_call_reshape(&retired);
-                self.bake.rebake_whole();
+                self.bake.rebake_whole(BakeCause::Fold);
             }
         }
         self.tools.tool_details.insert(

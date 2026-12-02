@@ -344,6 +344,62 @@ fn a_headless_run_writes_its_story_in_order() {
         "the sequence is contiguous, every number once: {seqs:?}"
     );
     eprintln!("the story, {} lines: {}", records.len(), kinds.join(" "));
+    // The turns are numbered from zero, as the engine numbers them, and
+    // every kind of a turn carries its number: the tool call and the turn
+    // end of the first turn both say 0. Each turn end carries the context
+    // window the model was configured with and the context tokens after
+    // the turn, which grow with the turn; the history carries the first
+    // turn's three messages — the prompt, the tool call, the tool result in
+    // the user's role, as the engine keeps its history — and the second
+    // turn's one, from the three before it.
+    assert_eq!(
+        of_kind(&records, "tool.call")[0]["data"]["turn"],
+        json!(0),
+        "the first turn's tool call carries its number"
+    );
+    let ends = of_kind(&records, "turn.end");
+    let numbers: Vec<u64> = ends
+        .iter()
+        .map(|end| end["data"]["turn"].as_u64().expect("a turn number"))
+        .collect();
+    assert_eq!(
+        numbers,
+        [0, 1],
+        "the turn ends numbered from zero: {ends:?}"
+    );
+    for end in &ends {
+        assert_eq!(
+            end["data"]["context_window"],
+            json!(200_000),
+            "the configured window rides every turn end: {end:?}"
+        );
+        assert_eq!(end["data"]["success"], json!(true), "{end:?}");
+    }
+    let context: Vec<u64> = ends
+        .iter()
+        .map(|end| end["data"]["context_tokens"].as_u64().expect("a count"))
+        .collect();
+    assert!(
+        context[0] > 0 && context[1] > context[0],
+        "the context grows with the turn: {context:?}"
+    );
+    let history = of_kind(&records, "turn.history");
+    let roles = |index: usize| -> Vec<String> {
+        history[index]["data"]["messages"]
+            .as_array()
+            .expect("the messages")
+            .iter()
+            .map(|message| message["role"].as_str().expect("a role").to_string())
+            .collect()
+    };
+    assert_eq!(
+        roles(0),
+        ["user", "assistant", "user"],
+        "the first turn's history: the prompt, the call, the result"
+    );
+    assert_eq!(history[0]["data"]["reset"], json!(true), "{history:?}");
+    assert_eq!(history[1]["data"]["from"], json!(3), "{history:?}");
+    assert_eq!(roles(1), ["assistant"], "the second turn's answer alone");
     let text = std::fs::read_to_string(&file).expect("the file reads");
     assert!(text.ends_with('\n'), "the last line is complete");
     serde_json::from_str::<serde_json::Value>(text.lines().next_back().expect("a last line"))
@@ -572,11 +628,22 @@ fn a_resumed_session_records_the_resume() {
         json!(id),
         "naming the session resumed: {resume:?}"
     );
-    let messages = resume["data"]["messages"].as_u64().expect("a count");
-    assert!(
-        messages >= 2,
-        "the first run's two messages restored: {resume:?}"
+    assert_eq!(
+        resume["data"]["messages"],
+        json!(2),
+        "the first run's prompt and answer restored, exactly: {resume:?}"
     );
+    assert_eq!(
+        resume["data"]["source"],
+        json!("machine"),
+        "from the machine snapshot: {resume:?}"
+    );
+    assert_eq!(
+        resume["data"]["machine_compactions"],
+        json!(0),
+        "a one-turn session compacts nothing: {resume:?}"
+    );
+    assert_eq!(resume["data"]["model"], json!("test-model"), "{resume:?}");
     assert!(
         resume["data"]["source"]
             .as_str()
@@ -2094,5 +2161,172 @@ fn show_prints_no_content_by_default() {
     assert!(
         only.contains("run.start"),
         "the totals cover the whole session:\n{only}"
+    );
+}
+
+#[test]
+fn a_short_tui_session_records_frame_seconds() {
+    // A run whose answer is held back for three seconds keeps the display
+    // animating from its claim to its landing — a display at rest draws
+    // nothing, so no frame lane would close — and the session sits on its
+    // answer a while before the quit: every second of drawing closes a
+    // `tui.frame` record, a second apart by `mono_ns`, each with its draws
+    // and its cycle figures; the snapshot timer, set to a second, writes
+    // `metrics.snapshot` records at least a second apart; the close
+    // carries the metrics, `dch.telemetry.records` among them; no
+    // `tui.draw` is written at `full` detail, which lifts no trace; and
+    // the show names the frame records in one frame line under the story.
+    let sandbox = Sandbox::with_server(CannedServer::sse_scheduled(vec![(
+        sse_text_turn("frame seconds"),
+        Duration::from_secs(3),
+    )]));
+    sandbox.extend_config("[telemetry]\nsnapshot_secs = 1\nflush_ms = 60000\n");
+    let mut session = sandbox.dch_pty(&["--telemetry"]);
+    session.expect("test-model", Duration::from_secs(20));
+    session.send(b"draw for a while");
+    session.send(b"\r");
+    session.expect("frame seconds", Duration::from_secs(30));
+    std::thread::sleep(Duration::from_millis(1_500));
+    let status = session.quit_and_finish(Duration::from_secs(20));
+    assert!(status.success(), "the TUI exits cleanly: {status:?}");
+    let files = all_session_events(&sandbox.telemetry_dir());
+    let [file] = files.as_slice() else {
+        panic!("one session's file: {files:?}");
+    };
+    let records = records_of(file);
+    let frames = of_kind(&records, "tui.frame");
+    assert!(
+        frames.len() >= 2,
+        "a frame record per second of the held-back run, in {:?}",
+        kinds_of(&records)
+    );
+    for pair in frames.windows(2) {
+        let earlier = pair[0]["mono_ns"].as_u64().unwrap_or(0);
+        let later = pair[1]["mono_ns"].as_u64().unwrap_or(0);
+        let gap_ms = later.saturating_sub(earlier) / 1_000_000;
+        assert!(
+            (900..=2_500).contains(&gap_ms),
+            "the frame records a second apart, not {gap_ms} ms: {pair:?}"
+        );
+    }
+    for frame in &frames {
+        assert!(
+            frame["data"]["draws"]
+                .as_u64()
+                .is_some_and(|draws| draws >= 1),
+            "a second of drawing has its draws: {frame:?}"
+        );
+        assert!(
+            frame["data"]["cycle_p95_ms"].is_u64(),
+            "and its cycle figures: {frame:?}"
+        );
+    }
+    let snapshots = of_kind(&records, "metrics.snapshot");
+    assert!(
+        snapshots.len() >= 2,
+        "the snapshot timer writes one a second: {:?}",
+        kinds_of(&records)
+    );
+    // A run's end forces one snapshot of its own, so two consecutive ones
+    // may stand closer than a second; the timer's are the span between the
+    // first and the last.
+    let first_ms = snapshots[0]["mono_ns"].as_u64().unwrap_or(0) / 1_000_000;
+    let last_ms = snapshots
+        .last()
+        .and_then(|snapshot| snapshot["mono_ns"].as_u64())
+        .unwrap_or(0)
+        / 1_000_000;
+    assert!(
+        last_ms.saturating_sub(first_ms) >= 1_000,
+        "two snapshots a second apart, the timer's: {first_ms} to {last_ms} ms"
+    );
+    assert!(
+        of_kind(&records, "tui.draw").is_empty(),
+        "`full` detail lifts no trace: {:?}",
+        of_kind(&records, "tui.draw")
+    );
+    let close = records
+        .iter()
+        .find(|record| record["kind"] == json!("session.close"))
+        .expect("the close ends the file");
+    let names: Vec<&str> = close["data"]["metrics"]["series"]
+        .as_array()
+        .expect("the close carries the metrics as series")
+        .iter()
+        .filter_map(|series| series["name"].as_str())
+        .collect();
+    assert!(
+        names.contains(&"dch.telemetry.records"),
+        "the close's metrics count the records: {names:?}"
+    );
+    let id = file
+        .parent()
+        .and_then(|dir| dir.file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let show = sandbox.dch(&["--telemetry-show", id]);
+    assert!(
+        show.status.success(),
+        "exit 0: {}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+    let text = String::from_utf8_lossy(&show.stdout);
+    let frame_line = text
+        .lines()
+        .find(|line| line.starts_with("frames    "))
+        .unwrap_or_default();
+    assert!(
+        frame_line.starts_with(&format!("frames    {} records", frames.len())),
+        "the frame block counts the file's frame records:\n{text}"
+    );
+    assert!(
+        frame_line.contains(" s of drawing  mean ") && frame_line.contains(" cycle p95 "),
+        "the block's figures:\n{frame_line}"
+    );
+}
+
+#[test]
+#[ignore = "a budget pin, run by hand on a quiet machine: \
+    cargo test -p dch --test telemetry turning_telemetry_on -- --ignored --nocapture"]
+fn turning_telemetry_on_costs_a_run_nothing_measurable() {
+    // The same headless run ten times with the recorder off and ten times
+    // on, interleaved so a drift of the machine lands on both alike: the
+    // wall time around each run, both medians printed with their ratio,
+    // and the ratio under 1.05 — telemetry on costs a run nothing
+    // measurable. Run by hand three times; the figures go in the findings.
+    const RUNS: usize = 10;
+    const RATIO_BOUND: f64 = 1.05;
+    let sandbox = Sandbox::sse(vec![sse_text_turn("done"); 2 * RUNS]);
+    let mut off = Vec::new();
+    let mut on = Vec::new();
+    for _ in 0..RUNS {
+        for (telemetry, samples) in [(false, &mut off), (true, &mut on)] {
+            let args: Vec<&str> = if telemetry {
+                vec!["--telemetry", "say done"]
+            } else {
+                vec!["say done"]
+            };
+            let started = std::time::Instant::now();
+            let out = sandbox.dch(&args);
+            let took = started.elapsed();
+            assert!(
+                out.status.success(),
+                "the run completes: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            samples.push(took);
+        }
+    }
+    off.sort();
+    on.sort();
+    let median = |samples: &[Duration]| samples[samples.len() / 2];
+    let (off_median, on_median) = (median(&off), median(&on));
+    let ratio = on_median.as_secs_f64() / off_median.as_secs_f64();
+    eprintln!(
+        "the wall of a headless run, median of {RUNS}: telemetry off {off_median:?}, on {on_median:?}, ratio {ratio:.2}"
+    );
+    assert!(
+        ratio < RATIO_BOUND,
+        "telemetry on costs {ratio:.2}x the run: {on_median:?} against {off_median:?}"
     );
 }
