@@ -198,6 +198,12 @@ Common options:
 | `--no-redact` | Disable secrets redaction for this run |
 | `--done-file PATH` | Write a JSON completion status to PATH (single-run mode) |
 | `--telemetry[=DETAIL]` | Record this run with the flight recorder: `full` alone, or `lifecycle`, `full` or `trace` named; into a file under the telemetry directory when the configuration lists no sink |
+| `--telemetry-list [COUNT\|all]` | List the recorded telemetry sessions, newest first, and exit — the ten most recent alone, more by a count, `all` for every one; sessions still staged under `pending/` follow |
+| `--telemetry-show SESSION` | Print one recorded session's timeline and totals, and exit — one line per record with its offset, kind, turn and numbers, never content; the session by its id or by a `pending` name |
+| `--telemetry-tail SESSION` | Follow one recorded session as it is written — the timeline as it stands, then each new record — until it closes or Ctrl+C; through a `pending` session's adoption too |
+| `--telemetry-kind KIND` | Show only these record kinds in a timeline; repeatable — the totals still cover the whole session |
+| `--telemetry-full` | Add each shown record's `data` as JSON under its line: what the file holds, scrubbed and capped as it was written |
+| `--telemetry-dir PATH` | The telemetry root to read, when the file sink was not the default one |
 | `-v, --verbose` / `-q, --quiet` | Adjust verbosity — repeat `-v` to step up (`-v` narrates a single run, `-vv` adds token and duration detail; in the TUI the flags set the initial tool-line verbosity). A single-run invocation is quiet by default |
 
 Themes: `dch` (the house palette and the default — an
@@ -652,6 +658,10 @@ the settings screen, and `[telemetry] level` installs a
 log when `RUST_LOG` names none (the HTTP, OTLP and Langfuse export sinks
 are accepted and not built); a TUI on a terminal whose log file cannot be
 opened logs nothing rather than into the drawing, and says so on start.
+The reader reads it back without a run: `--telemetry-list`,
+`--telemetry-show <session>` and `--telemetry-tail <session>` — one line
+per record, numbers and identifiers only, content under `--telemetry-full`
+and only as the file holds it.
 
 ## License
 

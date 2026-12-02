@@ -17,6 +17,7 @@ mod configure;
 pub(crate) mod event_capture;
 mod install;
 mod session;
+pub(crate) mod show;
 mod shutdown;
 
 pub(crate) use attach::attach;

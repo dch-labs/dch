@@ -32,6 +32,7 @@ pub mod config;
 mod handle;
 pub mod observer;
 pub mod private_file;
+pub mod read;
 pub mod record;
 pub mod recorder;
 pub mod redact;

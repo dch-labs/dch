@@ -1,0 +1,996 @@
+//! Reading the telemetry back: which sessions a root holds, and one
+//! session's records, file by file.
+//!
+//! The reader is the mirror of [`crate::sink::file`]: the same layout —
+//! `<root>/<session id>/events.jsonl` beside its rotated parts
+//! `events.NNNN.jsonl`, and `pending/<instance>/` for a session no run has
+//! named yet — read in the order the sink wrote it. It never trusts a line
+//! whole: a kind the catalog does not know is counted and skipped; a torn
+//! line is counted rather than raised — the last line of the last file while
+//! the writer has not finished it, and a line another process completed with
+//! its newline wherever it sits, the trace a crash mid-write leaves on a
+//! session the next run resumes; and a JSON line that is not a record is an
+//! error naming its file and line.
+
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use serde_json::Value;
+
+use crate::record::{Kind, Record};
+use crate::sink::file::{EVENTS_FILE, PENDING_DIR};
+
+/// One recorded session under a root.
+///
+/// What [`sessions`] lists: the directory, its size and the time of its
+/// newest write. The id is the directory's name, as the sink spells it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionEntry {
+    /// The session's id — the name of its directory.
+    ///
+    /// The sink's `rekey` names the directory after the session a run adopted.
+    pub id: uuid::Uuid,
+
+    /// The directory its files live in.
+    ///
+    /// `<root>/<id>`: the spelling the retention keeps and the reader reads.
+    pub dir: PathBuf,
+
+    /// The bytes of its events files, the parts and the live one together.
+    ///
+    /// The sum over `events.jsonl` and every rotated part beside it.
+    pub bytes: u64,
+
+    /// The newest write among its files: what "newest first" sorts by.
+    ///
+    /// The listing orders on it, newest first; a tie falls back to the id.
+    pub modified: SystemTime,
+}
+
+/// A session staged under `pending/`, which no run has named yet.
+///
+/// What [`read_pending`] returns, one per staging directory: the name the
+/// operator refers to it by until a `run.start` adopts it, and what it holds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingEntry {
+    /// The staging directory's name, `<instance>` or `<instance>.<n>`.
+    ///
+    /// The configure step's `<pid>-<started-ms>`, with the suffix a session switch adds.
+    pub name: String,
+
+    /// The staging directory.
+    ///
+    /// `<root>/pending/<name>`, removed once a run adopts the file.
+    pub dir: PathBuf,
+
+    /// The time of the file's newest write.
+    ///
+    /// What the retention judges a staging directory stale by.
+    pub modified: SystemTime,
+
+    /// The staged records, read as any session's are.
+    ///
+    /// The same parser and the same torn-line rule as an adopted session's.
+    pub outcome: ReadOutcome,
+}
+
+/// One session's records, read whole.
+///
+/// The records come back in file order — the parts ascending, then the live
+/// file, line by line — and nothing is sorted: a gap in `seq` is the
+/// renderer's to mark, and a resumed file's two processes are told apart by
+/// their `session.open` records, not by ordering.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ReadOutcome {
+    /// The records that parsed, in file order.
+    ///
+    /// The lines that parsed, in the order the files were written.
+    pub records: Vec<Record>,
+
+    /// How many torn lines were counted rather than raised.
+    ///
+    /// The last line of the last file while the writer has not finished it
+    /// — a process killed mid-write leaves exactly that — and every complete
+    /// line that is not JSON at all, wherever it sits: the trace a crash left
+    /// on a session the next run resumed. Each is counted, and every record
+    /// around them is present.
+    pub torn_lines: usize,
+
+    /// How many lines carried a kind the catalog does not know.
+    ///
+    /// A newer writer's kinds, skipped one by one; the file is still read.
+    pub unknown_kinds: usize,
+}
+
+/// Why a session could not be read.
+///
+/// The reader's only failure modes: a file the operating system would not
+/// hand over, and a line that is not a record. A torn line is not a failure
+/// — it is counted.
+#[derive(Debug, thiserror::Error)]
+pub enum ReadError {
+    /// A file could not be read, named with the system's reason.
+    ///
+    /// The path and the system's reason, as one message.
+    #[error("{0}")]
+    Io(String),
+
+    /// A line that is neither a record, an unknown kind nor a torn line.
+    ///
+    /// A complete line that is neither JSON, an object, a known kind nor a record.
+    #[error("{}: {line}: {reason}", path.display())]
+    BadLine {
+        /// The file the line is in.
+        ///
+        /// The events file, as the reader found it.
+        path: PathBuf,
+
+        /// The line's number, from one, counting every line of the file.
+        ///
+        /// Physical lines, the blank ones included.
+        line: usize,
+
+        /// Why it is not a record.
+        ///
+        /// One of five spellings: `no kind`, `not a JSON object`, `not a
+        /// record` (one that will not deserialize), `not UTF-8` (a complete
+        /// part of the file), or `an incomplete line before the file's end`.
+        /// A complete line that does not parse as JSON at all is none of
+        /// these — it is counted torn.
+        reason: String,
+    },
+}
+
+/// What one file's text holds.
+///
+/// [`parse_part`]'s answer: the records that parsed, the count of the kinds
+/// the catalog does not know, the count of the complete lines that are not
+/// JSON at all, and the text after the last newline — a line the writer may
+/// not have finished — handed back unjudged for the caller to judge by its
+/// place.
+#[derive(Debug, Default, PartialEq)]
+pub struct Parsed {
+    /// The records that parsed, in file order.
+    ///
+    /// The lines that parsed, in the order the files were written.
+    pub records: Vec<Record>,
+
+    /// How many lines carried a kind the catalog does not know.
+    ///
+    /// A newer writer's kinds, skipped one by one; the file is still read.
+    pub unknown_kinds: usize,
+
+    /// How many complete lines were not JSON at all.
+    ///
+    /// A line another process completed with its newline — the trace of a
+    /// crash mid-write on a session the next run resumes — counted wherever
+    /// it sits, so the file is still read; the count rides to the header.
+    pub torn_lines: usize,
+
+    /// The text after the file's last newline, when it is not blank.
+    ///
+    /// `None` when the file ends on a newline, or when the text after the
+    /// last one is blank; a torn line otherwise.
+    pub trailing: Option<String>,
+}
+
+/// The recorded sessions under `root`, newest first.
+///
+/// Every UUID-named directory under `root` that holds an events file or a
+/// part, with the bytes of those files and the time of the newest write
+/// among them; `pending/` is not a session and is skipped, as is any
+/// directory with another name. A root that does not exist is an empty
+/// list: nothing has recorded yet.
+///
+/// # Errors
+///
+/// [`ReadError::Io`] when the root cannot be listed or an entry's metadata
+/// cannot be read.
+pub fn sessions(root: &Path) -> Result<Vec<SessionEntry>, ReadError> {
+    let mut entries = Vec::new();
+    for dir in subdirectories(root)? {
+        let Some(name) = dir.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Ok(id) = name.parse::<uuid::Uuid>() else {
+            continue;
+        };
+        let files = events_files(&dir)?;
+        if files.is_empty() {
+            continue;
+        }
+        let mut bytes = 0_u64;
+        let mut modified = None;
+        for path in files {
+            let meta = match std::fs::metadata(&path) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(ReadError::Io(format!("{}: {error}", path.display())));
+                }
+            };
+            bytes = bytes.saturating_add(meta.len());
+            let written = meta
+                .modified()
+                .map_err(|error| ReadError::Io(format!("{}: {error}", path.display())))?;
+            modified = Some(match modified {
+                Some(seen) if seen >= written => seen,
+                _ => written,
+            });
+        }
+        let Some(modified) = modified else {
+            continue;
+        };
+        entries.push(SessionEntry {
+            id,
+            dir,
+            bytes,
+            modified,
+        });
+    }
+    entries.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.id.cmp(&b.id)));
+    Ok(entries)
+}
+
+/// One session's records: the parts ascending, then the live file.
+///
+/// Every line of every file in turn, through [`parse_part`]; the text after
+/// the last file's last newline is a torn line, counted, while the same text
+/// in any other file is a [`ReadError::BadLine`], since only the last file is
+/// still being written. A directory whose live file is missing but whose
+/// parts exist reads as its parts — a crash between a rotation's rename and
+/// its reopen leaves exactly that.
+///
+/// # Errors
+///
+/// [`ReadError::Io`] when the directory cannot be listed, holds no events
+/// file, or a file cannot be read; [`ReadError::BadLine`] for a JSON line
+/// that is not a record, a complete part that is not UTF-8, or an incomplete
+/// line anywhere but the last file's end. A complete line that is not JSON
+/// at all is counted torn, wherever it sits.
+pub fn read_session(dir: &Path) -> Result<ReadOutcome, ReadError> {
+    let mut files = events_files(dir)?;
+    if files.is_empty() {
+        return Err(ReadError::Io(format!("{}: no events file", dir.display())));
+    }
+    let mut outcome;
+    let mut retried = false;
+    'files: loop {
+        let last = files.len().saturating_sub(1);
+        outcome = ReadOutcome::default();
+        for (index, path) in files.iter().enumerate() {
+            let bytes = match std::fs::read(path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound && !retried => {
+                    retried = true;
+                    files = events_files(dir)?;
+                    if files.is_empty() {
+                        return Err(ReadError::Io(format!("{}: no events file", dir.display())));
+                    }
+                    continue 'files;
+                }
+                Err(error) => {
+                    return Err(ReadError::Io(format!("{}: {error}", path.display())));
+                }
+            };
+            let (complete, rest) = split_last_newline(&bytes);
+            let text = std::str::from_utf8(complete).map_err(|error| {
+                let line = complete
+                    .iter()
+                    .take(error.valid_up_to())
+                    .fold(0_usize, |lines, &byte| {
+                        lines.saturating_add(usize::from(byte == b'\n'))
+                    })
+                    .saturating_add(1);
+                ReadError::BadLine {
+                    path: path.clone(),
+                    line,
+                    reason: format!("not UTF-8: {error}"),
+                }
+            })?;
+            let newlines = text.matches('\n').count();
+            let mut parsed = parse_part(path, text)?;
+            let rest = String::from_utf8_lossy(rest);
+            if !rest.trim().is_empty() {
+                parsed.trailing = Some(rest.into_owned());
+            }
+            if let Some(trailing) = parsed.trailing.take() {
+                if index == last {
+                    outcome.torn_lines = outcome.torn_lines.saturating_add(1);
+                } else {
+                    return Err(ReadError::BadLine {
+                        path: path.clone(),
+                        line: newlines.saturating_add(1),
+                        reason: format!("an incomplete line before the file's end: {trailing:?}"),
+                    });
+                }
+            }
+            outcome.records.append(&mut parsed.records);
+            outcome.unknown_kinds = outcome.unknown_kinds.saturating_add(parsed.unknown_kinds);
+            outcome.torn_lines = outcome.torn_lines.saturating_add(parsed.torn_lines);
+        }
+        break;
+    }
+    Ok(outcome)
+}
+
+/// The file's bytes split at its last newline: the complete part, and the
+/// bytes after it.
+///
+/// The complete part ends on the newline when there is one; the rest is the
+/// writer's unfinished line whatever its bytes — a cut that lands inside a
+/// multibyte character makes it no less torn, and the kernel cuts partial
+/// writes at page boundaries, so for text heavy with such characters it
+/// lands there more often than not.
+fn split_last_newline(bytes: &[u8]) -> (&[u8], &[u8]) {
+    match bytes.iter().rposition(|&byte| byte == b'\n') {
+        Some(at) => bytes.split_at(at.saturating_add(1)),
+        None => (&[], bytes),
+    }
+}
+
+/// The sessions staged under `root/pending/`, by name.
+///
+/// One [`PendingEntry`] per staging directory that holds an events file,
+/// each read as any session's records are; a directory without one — a
+/// process that died between making it and opening the file — is passed
+/// over, and a `pending/` that does not exist is an empty list.
+///
+/// # Errors
+///
+/// As [`read_session`] for each staging directory found, and
+/// [`ReadError::Io`] when `pending/` cannot be listed.
+pub fn read_pending(root: &Path) -> Result<Vec<PendingEntry>, ReadError> {
+    let pending = root.join(PENDING_DIR);
+    let mut entries = Vec::new();
+    for dir in subdirectories(&pending)? {
+        if !dir.join(EVENTS_FILE).is_file() {
+            continue;
+        }
+        let name = dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        let outcome = match read_session(&dir) {
+            Ok(outcome) => outcome,
+            Err(_) if !dir.join(EVENTS_FILE).is_file() => continue,
+            Err(error) => return Err(error),
+        };
+        let modified = std::fs::metadata(dir.join(EVENTS_FILE))
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        entries.push(PendingEntry {
+            name,
+            dir,
+            modified,
+            outcome,
+        });
+    }
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(entries)
+}
+
+/// Parse one file's text into records, judging every complete line.
+///
+/// The one parser both paths share. A complete line that is a JSON object
+/// whose `kind` the catalog knows becomes a [`Record`]; one whose `kind` it
+/// does not know is counted in [`Parsed::unknown_kinds`] and skipped, so a
+/// newer writer's file still reads; a blank line is no record and is passed
+/// over; a complete line that is not JSON at all is counted in
+/// [`Parsed::torn_lines`], since a crash mid-write leaves one behind on a
+/// session the next run resumes; and a JSON line that is not a record is a
+/// [`ReadError::BadLine`] naming the line. The text after the last newline
+/// is returned unjudged in [`Parsed::trailing`]: the caller knows whether
+/// the file is the last one being written.
+///
+/// # Errors
+///
+/// [`ReadError::BadLine`] for a complete line that is a JSON object without
+/// a `kind`, or one that fails to deserialize as a record.
+pub fn parse_part(path: &Path, text: &str) -> Result<Parsed, ReadError> {
+    let mut parsed = Parsed::default();
+    let mut rest = text;
+    let mut line = 0_usize;
+    while !rest.is_empty() {
+        line = line.saturating_add(1);
+        let Some((complete, next)) = rest.split_once('\n') else {
+            if !rest.trim().is_empty() {
+                parsed.trailing = Some(rest.to_owned());
+            }
+            break;
+        };
+        rest = next;
+        if complete.trim().is_empty() {
+            continue;
+        }
+        match parse_line(complete) {
+            Ok(Some(record)) => parsed.records.push(record),
+            Ok(None) => parsed.unknown_kinds = parsed.unknown_kinds.saturating_add(1),
+            Err(LineFault::NotJson) => {
+                parsed.torn_lines = parsed.torn_lines.saturating_add(1);
+            }
+            Err(LineFault::NotRecord(reason)) => {
+                return Err(ReadError::BadLine {
+                    path: path.to_path_buf(),
+                    line,
+                    reason,
+                });
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+/// Why a complete line is not a record.
+///
+/// The two judgments a line that is not a record can take: torn, which the
+/// reader counts and reads on, and raised, which fails the session naming
+/// the line.
+#[derive(Debug)]
+enum LineFault {
+    /// The line does not parse as JSON.
+    ///
+    /// The prefix of a record a crash left, completed by the next run's
+    /// newline; counted torn, since the file is still a session's. The
+    /// parser's reason is not kept: a torn line has no other story.
+    NotJson,
+
+    /// The line parses as JSON and is not a record.
+    ///
+    /// Not an object, no `kind`, or a record that will not deserialize —
+    /// a writer's fault rather than a crash's; raised.
+    NotRecord(String),
+}
+
+/// One complete line: a record, an unknown kind, or why it is neither.
+///
+/// A line that does not parse as JSON is [`LineFault::NotJson`], a torn
+/// line another process completed; a JSON value that is not a record object
+/// is [`LineFault::NotRecord`], which the reader raises.
+///
+/// # Errors
+///
+/// [`LineFault::NotJson`] when the line does not parse, and
+/// [`LineFault::NotRecord`] when it parses and is not a record.
+fn parse_line(line: &str) -> Result<Option<Record>, LineFault> {
+    let value: Value = serde_json::from_str(line).map_err(|_error| LineFault::NotJson)?;
+    let Value::Object(fields) = &value else {
+        return Err(LineFault::NotRecord("not a JSON object".to_owned()));
+    };
+    let Some(kind) = fields.get("kind").and_then(Value::as_str) else {
+        return Err(LineFault::NotRecord("no kind".to_owned()));
+    };
+    if Kind::from_name(kind).is_none() {
+        return Ok(None);
+    }
+    serde_json::from_value::<Record>(value)
+        .map(Some)
+        .map_err(|error| LineFault::NotRecord(format!("not a record: {error}")))
+}
+
+/// The events files of `dir`, the parts by number ascending, the live one last.
+///
+/// # Errors
+///
+/// [`ReadError::Io`] when `dir` cannot be listed.
+fn events_files(dir: &Path) -> Result<Vec<PathBuf>, ReadError> {
+    let mut parts: Vec<(u64, PathBuf)> = Vec::new();
+    let mut live = None;
+    for path in subdirectories_and_files(dir)? {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if name == EVENTS_FILE {
+            live = Some(path);
+        } else if let Some(number) = part_number(name) {
+            parts.push((number, path));
+        }
+    }
+    parts.sort_by_key(|(number, _)| *number);
+    let mut files: Vec<PathBuf> = parts.into_iter().map(|(_, path)| path).collect();
+    files.extend(live);
+    Ok(files)
+}
+
+/// A rotated part's number, when `name` spells one: `events.<digits>.jsonl`.
+///
+/// A file the sink rotated out.
+fn part_number(name: &str) -> Option<u64> {
+    name.strip_prefix("events.")?
+        .strip_suffix(".jsonl")?
+        .parse()
+        .ok()
+}
+
+/// Every entry under `dir`; an absent `dir` is no entries.
+///
+/// # Errors
+///
+/// [`ReadError::Io`] when `dir` cannot be listed or an entry cannot be read.
+fn subdirectories_and_files(dir: &Path) -> Result<Vec<PathBuf>, ReadError> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(ReadError::Io(format!("{}: {error}", dir.display()))),
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| ReadError::Io(format!("{}: {error}", dir.display())))?;
+        paths.push(entry.path());
+    }
+    Ok(paths)
+}
+
+/// Every directory under `dir`; an absent `dir` is no directories.
+///
+/// # Errors
+///
+/// As [`subdirectories_and_files`].
+fn subdirectories(dir: &Path) -> Result<Vec<PathBuf>, ReadError> {
+    Ok(subdirectories_and_files(dir)?
+        .into_iter()
+        .filter(|path| path.is_dir())
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::time::Duration;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::config::FileSinkOptions;
+    use crate::sink::Sink as _;
+    use crate::sink::file::FileSink;
+    use crate::test_support::{SESSION_X, SESSION_Y, record};
+
+    /// The sink's options with the root fixed to the test's directory.
+    fn options(root: &Path, instance: &str) -> FileSinkOptions {
+        FileSinkOptions {
+            dir: Some(root.to_path_buf()),
+            ..FileSinkOptions::new(instance.to_string())
+        }
+    }
+
+    /// A record carrying a `4 KiB` string, to reach a rotation with few records.
+    fn bulky(seq: u64, kind: Kind) -> Record {
+        let mut record = record(seq, kind);
+        record.data = json!({ "text": "x".repeat(4_096) });
+        record
+    }
+
+    /// Write `records` as a session's files, the sink's spelling of a line.
+    fn write_lines(path: &Path, lines: &[String]) {
+        fs::create_dir_all(path.parent().unwrap()).expect("the directory");
+        fs::write(path, lines.concat()).expect("the file");
+    }
+
+    fn line_of(record: &Record) -> String {
+        format!("{}\n", serde_json::to_string(record).expect("serializes"))
+    }
+
+    /// A session directory with two files: a part and a live file.
+    fn two_part_session(root: &Path) -> PathBuf {
+        let dir = root.join(SESSION_X.to_string());
+        write_lines(
+            &dir.join("events.0001.jsonl"),
+            &[
+                line_of(&record(1, Kind::RunStart)),
+                line_of(&record(2, Kind::TurnEnd)),
+            ],
+        );
+        write_lines(&dir.join(EVENTS_FILE), &[line_of(&record(3, Kind::RunEnd))]);
+        dir
+    }
+
+    #[test]
+    fn the_reader_concatenates_rotated_parts_in_order() {
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let tiny = FileSinkOptions {
+            rotate_mb: 1,
+            ..options(&root, "inst-1")
+        };
+        let mut sink = FileSink::new(&tiny, dir.path()).expect("the sink opens");
+        sink.rekey(Some(SESSION_X)).expect("rekeyed");
+        let batch: Vec<Record> = (1..=300_u64).map(|seq| bulky(seq, Kind::TurnEnd)).collect();
+        sink.write_batch(&batch).expect("written");
+        sink.finish().expect("finished");
+        let session_dir = sink.session_dir(SESSION_X);
+        assert!(
+            session_dir.join("events.0001.jsonl").exists(),
+            "the fixture rotated a part out"
+        );
+        let outcome = read_session(&session_dir).expect("reads");
+        let seqs: Vec<u64> = outcome.records.iter().map(|record| record.seq).collect();
+        assert_eq!(
+            seqs,
+            (1..=300).collect::<Vec<u64>>(),
+            "contiguous across the part, then the live file"
+        );
+        assert_eq!(outcome.torn_lines, 0, "nothing was torn");
+    }
+
+    #[test]
+    fn a_torn_last_line_is_reported_not_fatal() {
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let mut sink =
+            FileSink::new(&options(&root, "inst-1"), dir.path()).expect("the sink opens");
+        sink.rekey(Some(SESSION_X)).expect("rekeyed");
+        sink.write_batch(&[record(1, Kind::RunStart), record(2, Kind::TurnEnd)])
+            .expect("written");
+        sink.finish().expect("finished");
+        let file = sink.session_dir(SESSION_X).join(EVENTS_FILE);
+        let mut text = fs::read_to_string(&file).expect("reads");
+        text.push_str("{\"seq\":3,\"kind\":\"run.st");
+        fs::write(&file, text).expect("torn");
+        let outcome = read_session(&sink.session_dir(SESSION_X)).expect("a torn line is not fatal");
+        assert_eq!(outcome.torn_lines, 1, "the one torn line is counted");
+        assert_eq!(
+            outcome.records.len(),
+            2,
+            "every record before it is present"
+        );
+    }
+
+    #[test]
+    fn a_torn_line_in_an_earlier_part_is_an_error() {
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let session = two_part_session(dir.path());
+        let part = session.join("events.0001.jsonl");
+        let mut text = fs::read_to_string(&part).expect("reads");
+        text.push_str("{\"seq\":9,\"kind\":\"tu");
+        fs::write(&part, text).expect("torn");
+        let error = read_session(&session).expect_err("an earlier part is complete on disk");
+        match error {
+            ReadError::BadLine { path, line, reason } => {
+                assert_eq!(path, part, "names the file");
+                assert_eq!(line, 3, "and the line after its last complete one");
+                assert!(reason.contains("incomplete"), "{reason}");
+            }
+            ReadError::Io(reason) => panic!("a BadLine, not Io({reason})"),
+        }
+    }
+
+    #[test]
+    fn a_line_another_process_completed_is_counted_torn_not_raised() {
+        // A crash mid-flush leaves a partial trailing line; the next run
+        // adopts the session and the sink completes it with a newline before
+        // its own records. The reader counts that line torn and reads the
+        // session — the flight recorder is read exactly when it is needed.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let session = dir.path().join("98276523-dbf9-4f9a-be98-4a8e9b8b75c0");
+        fs::create_dir_all(&session).expect("the session directory");
+        let file = session.join(EVENTS_FILE);
+        // The sink completes the partial line with its newline before the
+        // staged bytes, as the resume does.
+        let text = [
+            line_of(&record(1, Kind::RunStart)),
+            "{\"seq\":2,\"kind\":\"turn.st\n".to_owned(),
+            line_of(&record(3, Kind::RunStart)),
+            line_of(&record(4, Kind::TurnEnd)),
+        ]
+        .concat();
+        fs::write(&file, text).expect("the resumed file");
+        let outcome = read_session(&session).expect("a completed torn line is not fatal");
+        assert_eq!(outcome.records.len(), 3, "every whole record is present");
+        assert_eq!(
+            outcome.records[1].seq, 3,
+            "the records after the torn line are read"
+        );
+        assert_eq!(outcome.torn_lines, 1, "the completed line is counted torn");
+        assert_eq!(outcome.unknown_kinds, 0, "and is not an unknown kind");
+    }
+
+    #[test]
+    fn a_tail_cut_inside_a_multibyte_character_is_torn_not_an_error() {
+        // The kernel cuts a partial write at a page boundary; for text heavy
+        // with multibyte characters the cut lands inside one more often than
+        // not. The bytes after the last newline are torn whatever they are.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let session = dir.path().join("98276523-dbf9-4f9a-be98-4a8e9b8b75c0");
+        fs::create_dir_all(&session).expect("the session directory");
+        let file = session.join(EVENTS_FILE);
+        let mut bytes = line_of(&record(1, Kind::RunStart)).into_bytes();
+        let cut: Vec<u8> = line_of(&bulky(2, Kind::ToolResult)).into_bytes()[..40].to_vec();
+        bytes.extend_from_slice(&cut);
+        bytes.extend_from_slice(&[0xE4, 0xB8]);
+        fs::write(&file, &bytes).expect("a tail cut mid-character");
+        let outcome = read_session(&session).expect("a torn tail is not an error");
+        assert_eq!(
+            outcome.records.len(),
+            1,
+            "the whole record before it is read"
+        );
+        assert_eq!(outcome.torn_lines, 1, "the cut tail is counted torn");
+    }
+
+    #[test]
+    fn a_complete_part_that_is_not_utf8_is_an_error_naming_its_line() {
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let session = dir.path().join("98276523-dbf9-4f9a-be98-4a8e9b8b75c0");
+        fs::create_dir_all(&session).expect("the session directory");
+        let file = session.join(EVENTS_FILE);
+        let mut bytes = line_of(&record(1, Kind::RunStart)).into_bytes();
+        bytes.extend_from_slice(&[0xFF, 0xFE, b'\n']);
+        bytes.extend_from_slice(line_of(&record(2, Kind::TurnEnd)).as_bytes());
+        fs::write(&file, &bytes).expect("an invalid complete line");
+        match read_session(&session).expect_err("a complete line that is not UTF-8 is raised") {
+            ReadError::BadLine { path, line, reason } => {
+                assert_eq!(path, file, "names the file");
+                assert_eq!(line, 2, "and the line");
+                assert!(reason.starts_with("not UTF-8"), "{reason}");
+            }
+            ReadError::Io(reason) => panic!("a BadLine, not Io({reason})"),
+        }
+    }
+
+    #[test]
+    fn a_json_object_that_is_not_a_record_is_still_an_error() {
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let session = dir.path().join("98276523-dbf9-4f9a-be98-4a8e9b8b75c0");
+        fs::create_dir_all(&session).expect("the session directory");
+        let file = session.join(EVENTS_FILE);
+        write_lines(
+            &file,
+            &[
+                line_of(&record(1, Kind::RunStart)),
+                "{\"kind\":\"run.start\",\"seq\":\"two\"}\n".to_owned(),
+            ],
+        );
+        match read_session(&session).expect_err("a known kind that will not deserialize is raised")
+        {
+            ReadError::BadLine { line, reason, .. } => {
+                assert_eq!(line, 2, "the line is named");
+                assert!(reason.starts_with("not a record"), "{reason}");
+            }
+            ReadError::Io(reason) => panic!("a BadLine, not Io({reason})"),
+        }
+    }
+
+    #[test]
+    fn a_staging_directory_without_an_events_file_is_not_a_session() {
+        // The sink makes the directory and then opens the file; a process
+        // that dies between the two leaves an empty directory behind. The
+        // listing passes over it rather than failing for every session.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let stray = root.join("pending").join("9999-1");
+        fs::create_dir_all(&stray).expect("the empty staging directory");
+        let staged = root.join("pending").join("90904-1764294612345");
+        fs::create_dir_all(&staged).expect("the staging directory");
+        write_lines(
+            &staged.join(EVENTS_FILE),
+            &[line_of(&record(1, Kind::SessionOpen))],
+        );
+        let pending = read_pending(&root).expect("an empty staging directory is not a failure");
+        assert_eq!(
+            pending.len(),
+            1,
+            "only the staging directory with a file is listed"
+        );
+        assert_eq!(pending[0].name, "90904-1764294612345", "by its name");
+    }
+
+    #[test]
+    fn an_unknown_kind_is_counted_and_skipped() {
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let session = dir.path().join(SESSION_X.to_string());
+        let newer = "{\"seq\":2,\"ts\":\"1970-01-01T00:00:00.000002Z\",\"ts_us\":2,\"mono_ns\":2000,\"session\":null,\"turn\":null,\"call_id\":null,\"span\":null,\"kind\":\"no.such.kind\",\"data\":{\"n\":1}}\n";
+        write_lines(
+            &session.join(EVENTS_FILE),
+            &[
+                line_of(&record(1, Kind::RunStart)),
+                newer.to_owned(),
+                line_of(&record(3, Kind::RunEnd)),
+            ],
+        );
+        let outcome = read_session(&session).expect("an unknown kind is not fatal");
+        assert_eq!(outcome.unknown_kinds, 1, "counted");
+        let seqs: Vec<u64> = outcome.records.iter().map(|record| record.seq).collect();
+        assert_eq!(seqs, [1, 3], "its neighbours are present");
+    }
+
+    #[test]
+    fn sessions_are_listed_newest_first_and_skip_pending() {
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let ids = [
+            uuid::Uuid::from_u128(1),
+            uuid::Uuid::from_u128(2),
+            uuid::Uuid::from_u128(3),
+        ];
+        for (index, id) in ids.iter().enumerate() {
+            let session = root.join(id.to_string());
+            write_lines(
+                &session.join(EVENTS_FILE),
+                &[line_of(&record(1, Kind::RunStart))],
+            );
+            let stamped = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000 + index as u64 * 60);
+            fs::File::options()
+                .write(true)
+                .open(session.join(EVENTS_FILE))
+                .expect("opens")
+                .set_modified(stamped)
+                .expect("stamped");
+        }
+        write_lines(
+            &root.join(PENDING_DIR).join("42-1").join(EVENTS_FILE),
+            &[line_of(&record(1, Kind::SessionOpen))],
+        );
+        let listed = sessions(&root).expect("lists");
+        let names: Vec<uuid::Uuid> = listed.iter().map(|entry| entry.id).collect();
+        assert_eq!(
+            names,
+            [ids[2], ids[1], ids[0]],
+            "newest first, pending/ skipped"
+        );
+        assert_eq!(
+            listed[0].dir,
+            root.join(ids[2].to_string()),
+            "the directory is named by the id"
+        );
+        assert_eq!(
+            listed[0].bytes,
+            fs::metadata(listed[0].dir.join(EVENTS_FILE))
+                .expect("stats")
+                .len(),
+            "the bytes are the files'"
+        );
+        assert_eq!(
+            sessions(&root.join("elsewhere")).expect("an absent root"),
+            Vec::<SessionEntry>::new(),
+            "an absent root is an empty list"
+        );
+    }
+
+    #[test]
+    fn records_round_trip_through_file_and_reader() {
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let mut sink =
+            FileSink::new(&options(&root, "inst-1"), dir.path()).expect("the sink opens");
+        sink.rekey(Some(SESSION_X)).expect("rekeyed");
+        let kinds = [
+            Kind::RunStart,
+            Kind::TurnEnd,
+            Kind::ToolCall,
+            Kind::ModelStream,
+            Kind::SessionClose,
+        ];
+        let mut written: Vec<Record> = Vec::new();
+        for seq in 1..=500_u64 {
+            let index = usize::try_from(seq % (kinds.len() as u64)).expect("a small index");
+            let kind = kinds[index];
+            let mut record = record(seq, kind);
+            record.session = Some(SESSION_X);
+            record.turn = Some(usize::try_from(seq % 7).expect("a small turn"));
+            record.call_id = (seq % 3 == 0).then(|| format!("call_{seq}"));
+            record.data = json!({
+                "model": "m",
+                "tokens": seq,
+                "nested": { "in": [1, "two", null, true], "out": "x".repeat(50) },
+                // Quarters, exactly representable: a float the file cannot
+                // round-trip to its own bits would fail the pin for serde_json's
+                // sake, not for a lost field's.
+                "cost": f64::from((seq % 4) as u8) / 4.0,
+            });
+            written.push(record);
+        }
+        sink.write_batch(&written).expect("written");
+        sink.finish().expect("finished");
+        let outcome = read_session(&sink.session_dir(SESSION_X)).expect("reads");
+        if let Some((index, (back, sent))) = outcome
+            .records
+            .iter()
+            .zip(&written)
+            .enumerate()
+            .find(|(_, (back, sent))| back != sent)
+        {
+            panic!("record {index} differs:\n  back: {back:?}\n  sent: {sent:?}");
+        }
+        assert_eq!(outcome.records, written, "field for field");
+    }
+
+    #[test]
+    fn a_resumed_file_reads_as_two_processes_records() {
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let mut first =
+            FileSink::new(&options(&root, "inst-1"), dir.path()).expect("the sink opens");
+        first.rekey(Some(SESSION_X)).expect("rekeyed");
+        first
+            .write_batch(&[record(1, Kind::SessionOpen), record(2, Kind::RunStart)])
+            .expect("written");
+        first.finish().expect("finished");
+        // The first process's last write lacks its newline: the adoption's
+        // leading newline is what keeps the next record off its line.
+        let file = first.session_dir(SESSION_X).join(EVENTS_FILE);
+        let text = fs::read_to_string(&file).expect("reads");
+        fs::write(&file, text.trim_end_matches('\n')).expect("no newline");
+        let mut second =
+            FileSink::new(&options(&root, "inst-2"), dir.path()).expect("the sink opens");
+        second
+            .write_batch(&[record(1, Kind::SessionResume), record(2, Kind::RunStart)])
+            .expect("staged");
+        second
+            .rekey(Some(SESSION_X))
+            .expect("adopted into the resumed file");
+        second.finish().expect("finished");
+        let outcome = read_session(&first.session_dir(SESSION_X)).expect("no BadLine");
+        let seqs: Vec<u64> = outcome.records.iter().map(|record| record.seq).collect();
+        assert_eq!(
+            seqs,
+            [1, 2, 1, 2],
+            "both processes' records, the second's seq from 1"
+        );
+        assert_eq!(
+            outcome.torn_lines, 0,
+            "the adoption's newline left nothing torn"
+        );
+    }
+
+    #[test]
+    fn a_staged_session_is_read_by_its_pending_name() {
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let mut sink = FileSink::new(&options(&root, "90904-1764294612345"), dir.path())
+            .expect("the sink opens");
+        sink.write_batch(&[record(1, Kind::SessionOpen)])
+            .expect("staged");
+        sink.finish().expect("finished");
+        let pending = read_pending(&root).expect("reads");
+        assert_eq!(pending.len(), 1, "one staging directory");
+        assert_eq!(
+            pending[0].name, "90904-1764294612345",
+            "by its instance name"
+        );
+        assert_eq!(pending[0].outcome.records.len(), 1, "and its records");
+        assert_eq!(
+            pending[0].dir,
+            root.join(PENDING_DIR).join("90904-1764294612345"),
+            "the staging directory under pending/, named by the instance"
+        );
+        assert_eq!(
+            read_pending(&root.join(SESSION_Y.to_string())).expect("absent"),
+            Vec::<PendingEntry>::new(),
+            "an absent pending/ is an empty list"
+        );
+    }
+
+    #[test]
+    fn a_session_with_parts_and_no_live_file_reads_as_its_parts() {
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let session = two_part_session(dir.path());
+        fs::remove_file(session.join(EVENTS_FILE)).expect("the crash between rename and reopen");
+        let outcome = read_session(&session).expect("the parts are enough");
+        let seqs: Vec<u64> = outcome.records.iter().map(|record| record.seq).collect();
+        assert_eq!(seqs, [1, 2], "the part's records");
+    }
+
+    #[test]
+    fn a_line_that_is_not_an_object_names_its_line() {
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let session = dir.path().join(SESSION_X.to_string());
+        write_lines(
+            &session.join(EVENTS_FILE),
+            &[
+                line_of(&record(1, Kind::RunStart)),
+                "[1, 2]\n".to_owned(),
+                "not json\n".to_owned(),
+            ],
+        );
+        match read_session(&session).expect_err("not a record") {
+            ReadError::BadLine { line, reason, .. } => {
+                assert_eq!(line, 2, "the first bad line");
+                assert!(reason.contains("object"), "{reason}");
+            }
+            ReadError::Io(reason) => panic!("a BadLine, not Io({reason})"),
+        }
+    }
+}

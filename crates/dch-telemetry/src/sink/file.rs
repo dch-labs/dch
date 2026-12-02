@@ -27,14 +27,18 @@ const MIB: u64 = 1024 * 1024;
 /// The live file's name inside a session directory.
 ///
 /// A rotated part is `events.NNNN.jsonl` beside it.
-const EVENTS_FILE: &str = "events.jsonl";
+pub(crate) const EVENTS_FILE: &str = "events.jsonl";
 
 /// The directory a session is staged under before its id is known.
 ///
 /// The retention removes nothing under it but a staging directory nothing
 /// has written to for a day — one left by a process that died before its
-/// first rekey — and never the one a live sink is writing.
-const PENDING_DIR: &str = "pending";
+/// first rekey — and never the one a live sink is writing: the sink touches
+/// its staging file at every flush, so its directory stays inside the
+/// window for as long as the process runs. A process suspended for longer
+/// than the window loses its directory, and its first run then fails to
+/// adopt.
+pub(crate) const PENDING_DIR: &str = "pending";
 
 /// The file being appended to, and where it lives.
 ///
@@ -240,14 +244,16 @@ impl FileSink {
     ///
     /// [`SinkError::Io`] when the staging directory cannot be made or its
     /// file opened. The sink has nowhere to write without it, so the
-    /// constructor fails rather than returning a sink that drops. Called
-    /// again by `switch_to`, which opens the fresh file before it touches
-    /// the session state, so a failure there leaves the old session whole.
+    /// constructor fails rather than returning a sink that drops; and the
+    /// directory it just made goes with the failure, so no empty staging
+    /// directory is left behind for a listing to trip on. Called again by
+    /// `switch_to`, which opens the fresh file before it touches the
+    /// session state, so a failure there leaves the old session whole.
     fn open_staging(&mut self) -> Result<(), SinkError> {
         let dir = self.staging_dir();
         create_private_dir_all(&dir)?;
         let path = dir.join(EVENTS_FILE);
-        let file = open_append_private(&path)?;
+        let file = open_staging_file(&dir, &path, open_append_private)?;
         self.writer = Some(SessionFile {
             dir,
             path,
@@ -559,7 +565,12 @@ impl Sink for FileSink {
     ///
     /// The lines are appended through a `BufWriter`, so until this runs a
     /// reader may see the file one buffer behind; the recorder calls it on
-    /// its interval, after a run or turn ends, and before `finish`.
+    /// its interval, after a run or turn ends, and before `finish`. While
+    /// the sink is still staging, each flush also touches the staging file:
+    /// its time is what the retention reads, and the interval is the tick a
+    /// live sink can always be counted on to reach — so a process alive for
+    /// longer than the window keeps its directory, and one that died does
+    /// not.
     ///
     /// # Errors
     ///
@@ -567,6 +578,13 @@ impl Sink for FileSink {
     fn flush(&mut self) -> Result<(), SinkError> {
         if let Some(current) = self.writer.as_mut() {
             current.writer.flush()?;
+            if self.session.is_none() {
+                current
+                    .writer
+                    .get_ref()
+                    .set_modified(SystemTime::now())
+                    .ok();
+            }
         }
         Ok(())
     }
@@ -826,8 +844,10 @@ const RECENT_SESSION: Duration = Duration::from_hours(24);
 /// A directory counts as a session, or as a staging directory, only by its
 /// signature: it holds an events file. The root is the operator's to point
 /// at any directory, and another tool may fill it with directories named
-/// like ids; one without an events file is never a candidate and is never
-/// touched, however old. An entry the sink cannot stat or remove is
+/// like ids; in the root's scan one without an events file is never a
+/// candidate and is never touched, however old — under `pending/` the
+/// reclamation takes an empty one once the window passes. An entry the sink
+/// cannot stat or remove is
 /// skipped and noted in the debug log rather than failing the sink: a
 /// telemetry directory it cannot tidy is still one it can write to.
 fn retain_newest(root: &Path, keep: usize, live: Uuid, now: SystemTime) {
@@ -917,11 +937,41 @@ fn is_recent(written: SystemTime, now: SystemTime) -> bool {
     }
 }
 
+/// Open the staging file, taking the directory with the failure.
+///
+/// The directory was made for the file; without the file it is a stray a
+/// listing would have to pass over, so a failed open removes it while it is
+/// this process's own and still empty. The opener is a parameter so the
+/// cleanup is pinned without a failing disk.
+///
+/// # Errors
+///
+/// [`SinkError::Io`] with the opener's reason, the directory removed.
+fn open_staging_file(
+    dir: &Path,
+    path: &Path,
+    open: impl FnOnce(&Path) -> std::io::Result<File>,
+) -> Result<File, SinkError> {
+    match open(path) {
+        Ok(file) => Ok(file),
+        Err(error) => {
+            if let Err(removal) = fs::remove_dir(dir) {
+                tracing::debug!(target: "dch::telemetry", %removal, path = %dir.display(), "the empty staging directory stayed after its file refused to open");
+            }
+            Err(error.into())
+        }
+    }
+}
+
 /// Remove every staging directory under `pending` that nothing has
 /// written to for the recent window.
 ///
 /// A process that died before its first rekey leaves one behind; one still
-/// being written is another process's live staging, and stays.
+/// being written is another process's live staging, and stays — its file is
+/// touched at every flush. A directory without an events file is aged by
+/// its own time: the process that made it died before the file was opened,
+/// and past the window the directory is reclaimed too — only while it is
+/// empty, so a directory another tool has put a file in is left alone.
 fn reclaim_stale_pending(pending: &Path, now: SystemTime) {
     let Ok(entries) = fs::read_dir(pending) else {
         return;
@@ -939,7 +989,18 @@ fn reclaim_stale_pending(pending: &Path, now: SystemTime) {
                     tracing::debug!(target: "dch::telemetry", %error, path = %path.display(), "retention could not remove a stale staging directory");
                 }
             }
-            Ok(None) => {}
+            Ok(None) => {
+                let stale = fs::metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .is_ok_and(|made| !is_recent(made, now));
+                let empty = fs::read_dir(&path).is_ok_and(|mut entries| entries.next().is_none());
+                if stale
+                    && empty
+                    && let Err(error) = fs::remove_dir(&path)
+                {
+                    tracing::debug!(target: "dch::telemetry", %error, path = %path.display(), "retention could not reclaim an empty staging directory");
+                }
+            }
             Err(error) => {
                 tracing::debug!(target: "dch::telemetry", %error, path = %path.display(), "retention skipped a staging directory it cannot read");
             }
@@ -1355,15 +1416,133 @@ mod tests {
         assert_eq!(sink.session(), Some(SESSION_X), "the retry adopts");
     }
 
+    #[test]
+    fn a_live_sink_touches_its_staging_file_at_every_flush_so_the_retention_spares_it() {
+        // A TUI opens, stages its opening records and sits idle past the
+        // window; the recorder's interval flush keeps touching the staging
+        // file, so another process's retention reads the file as written to
+        // now and leaves the directory — the first prompt then adopts as it
+        // should. The flush is the interval's call, not `finish`'s, which
+        // runs once at the end.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let now = SystemTime::now();
+        let mut sink = FileSink::new(&options(&root), dir.path()).expect("the sink opens");
+        let staged = root.join(PENDING_DIR).join(INSTANCE).join(EVENTS_FILE);
+        File::open(&staged)
+            .expect("the staged file opens")
+            .set_modified(now - Duration::from_hours(48))
+            .expect("aged past the window");
+        sink.flush().expect("flushed");
+        let touched = std::fs::metadata(&staged)
+            .expect("the staged file stats")
+            .modified()
+            .expect("its time");
+        assert!(
+            is_recent(touched, now),
+            "the flush moved the staging file's time inside the window: {touched:?}"
+        );
+        retain_newest(&root, 1, Uuid::from_u128(0x9999), now);
+        assert!(
+            staged.is_file(),
+            "a live sink's staging directory is never reclaimed, however long it has been open"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_event_less_staging_directory_holding_a_foreign_file_stays() {
+        // Aging a directory takes a handle on it: Unix's. The reclamation
+        // takes an empty staging directory past the window and nothing
+        // else — a directory another tool has put a file in is not the
+        // sink's to remove, however old.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let now = SystemTime::now();
+        let stray = root.join(PENDING_DIR).join("9999-1");
+        create_private_dir_all(&stray).expect("the staging directory");
+        std::fs::write(stray.join("precious.txt"), b"not telemetry").expect("a foreign file");
+        File::open(&stray)
+            .expect("the directory opens")
+            .set_modified(now - Duration::from_hours(48))
+            .expect("aged past the window");
+        retain_newest(&root, 1, Uuid::from_u128(0x9999), now);
+        assert!(
+            stray.join("precious.txt").is_file(),
+            "a staging directory that is not empty is never reclaimed"
+        );
+    }
+
+    #[test]
+    fn an_empty_staging_directory_inside_the_window_stays() {
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let now = SystemTime::now();
+        let empty = root.join(PENDING_DIR).join("9999-1");
+        create_private_dir_all(&empty).expect("an empty staging directory");
+        retain_newest(&root, 1, Uuid::from_u128(0x9999), now);
+        assert!(
+            empty.is_dir(),
+            "made just now: not yet the retention's to take"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_staging_directory_past_the_window_is_reclaimed() {
+        // Aging a directory takes a handle on it: Unix's, as the pin above
+        // the reclamation notes.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let now = SystemTime::now();
+        let empty = root.join(PENDING_DIR).join("9999-1");
+        create_private_dir_all(&empty).expect("an empty staging directory");
+        File::open(&empty)
+            .expect("the directory opens")
+            .set_modified(now - Duration::from_hours(48))
+            .expect("aged past the window");
+        retain_newest(&root, 1, Uuid::from_u128(0x9999), now);
+        assert!(
+            !empty.exists(),
+            "a process that died before opening its file: reclaimed"
+        );
+    }
+
+    #[test]
+    fn a_staging_directory_whose_file_cannot_open_is_removed() {
+        // The sink makes the directory and then opens the file; when the
+        // open fails the directory goes with the failure, so no empty one is
+        // left behind for a listing to trip on. The failing opener stands in
+        // for the disk that would not hand over the file.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let staging = dir.path().join("pending").join("inst-1");
+        create_private_dir_all(&staging).expect("the staging directory");
+        let path = staging.join(EVENTS_FILE);
+        let refused = open_staging_file(&staging, &path, |_| {
+            Err(std::io::Error::other("No space left on device"))
+        });
+        assert!(refused.is_err(), "the open's failure is the sink's");
+        assert!(!staging.exists(), "and the directory it made is removed");
+        create_private_dir_all(&staging).expect("the staging directory again");
+        let opened = open_staging_file(&staging, &path, open_append_private).expect("opened");
+        drop(opened);
+        assert!(staging.is_dir(), "a successful open leaves the directory");
+        assert!(path.is_file(), "with its file");
+    }
+
+    // Gated for cause, like the read-only-directory pins: aging a directory
+    // takes a handle on it, and `File::open` on a directory is Unix's. The
+    // rule under test runs everywhere.
     #[cfg(unix)]
     #[test]
     fn a_uuid_directory_without_an_events_file_is_never_a_retention_candidate() {
         // The root is whatever directory the operator named, and another
         // tool may fill it with directories named like ids. Only a directory
-        // holding an events file is a session's. The unrelated directory
-        // and the staging one are aged by their own time as well, so a
-        // retention that fell back to it would take both; the oldest real
-        // session goes, and the newest stays.
+        // holding an events file is a session's. The unrelated directory is
+        // aged by its own time as well, so a retention that fell back to it
+        // would take it; the oldest real session goes, and the newest stays.
+        // The empty staging one, aged too, is the stray the reclamation
+        // takes: a process that died before opening its file.
         let dir = tempfile::tempdir().expect("a tempdir");
         let root = dir.path().join("telemetry");
         let now = SystemTime::now();
@@ -1393,7 +1572,10 @@ mod tests {
             unrelated.exists(),
             "and a directory without an events file is never a candidate"
         );
-        assert!(staging.exists(), "nor is a staging directory without one");
+        assert!(
+            !staging.exists(),
+            "an empty staging directory past the window is the reclamation's"
+        );
     }
 
     #[test]

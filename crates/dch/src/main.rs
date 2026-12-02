@@ -3,8 +3,9 @@
 //! Run-mode dispatch: a task argument or a piped stdin routes to the
 //! single-run headless mode (one task, non-interactive, exit code to the
 //! shell); otherwise the interactive TUI session is hosted.
-//! `--list-sessions` prints the session table and exits before any
-//! mode; `--resume` resolves to a control both modes continue from.
+//! `--list-sessions` and the three `--telemetry-*` verbs print and exit
+//! before any mode; `--resume` resolves to a control both modes continue
+//! from.
 
 // Tests assert on internals and fixtures: panicking helpers,
 // `unwrap` and `expect` on states the fixture itself built, and
@@ -50,15 +51,29 @@ fn wants_headless(args: &args::Args) -> bool {
 
 /// Whether the runtime-failure path may write the done-file marker.
 ///
-/// The normal dispatch serves the listing verb before the single-run
-/// mode and never writes a marker for it; this bootstrap-time mirror
-/// of that ordering keeps `--done-file`'s "ignored outside headless
-/// mode" promise true even when the runtime itself fails to
-/// construct. A resumed run is served by the mode it resumes into —
-/// a task argument or a piped stdin still selects headless, so the
-/// marker rules follow the mode, not the resume flag.
+/// The normal dispatch serves the print-and-leave verbs before the
+/// single-run mode and never writes a marker for them; this bootstrap-time
+/// mirror of that ordering keeps `--done-file`'s "ignored outside headless
+/// mode" promise true even when the runtime itself fails to construct. A
+/// resumed run is served by the mode it resumes into — a task argument or
+/// a piped stdin still selects headless, so the marker rules follow the
+/// mode, not the resume flag.
 pub(crate) fn bootstrap_marker_applies(args: &args::Args, stdin_is_terminal: bool) -> bool {
-    args.list_sessions.is_none() && selects_single_run(args.task.as_deref(), stdin_is_terminal)
+    prints_and_leaves(args) && selects_single_run(args.task.as_deref(), stdin_is_terminal)
+}
+
+/// Whether `args` names a verb that prints and leaves.
+///
+/// The session listing and the three telemetry verbs — `--telemetry-list`,
+/// `--telemetry-show` and `--telemetry-tail` — read what the recorder wrote
+/// and exit: they host no TUI and run no single run, so both mode decisions
+/// consult this before anything else. A piped stdin beside one of them is
+/// still not a headless run.
+fn prints_and_leaves(args: &args::Args) -> bool {
+    args.list_sessions.is_none()
+        && args.telemetry_list.is_none()
+        && args.telemetry_show.is_none()
+        && args.telemetry_tail.is_none()
 }
 
 /// The mode decision over the task argument and the stdin kind.
@@ -72,16 +87,20 @@ fn selects_single_run(task: Option<&str>, stdin_is_terminal: bool) -> bool {
 
 /// Whether this invocation hosts the interactive TUI.
 ///
-/// The mirror of [`wants_headless`]: no task, a terminal stdin, and no
-/// listing verb — a table print leaves as soon as it has printed, so
-/// its traces keep the ordinary channel.
-fn hosts_tui(args: &args::Args) -> bool {
-    args.list_sessions.is_none() && !wants_headless(args)
+/// No print-and-leave verb, and no single run: a task argument or a piped
+/// stdin selects headless ([`selects_single_run`]), and a table print
+/// leaves as soon as it has printed, so its traces keep the ordinary
+/// channel and no log file is made for it.
+fn hosts_tui(args: &args::Args, stdin_is_terminal: bool) -> bool {
+    prints_and_leaves(args) && !selects_single_run(args.task.as_deref(), stdin_is_terminal)
 }
 
 fn main() -> std::process::ExitCode {
     let args = args::parse_args();
-    let install = std::sync::Arc::new(telemetry::install_tracing(hosts_tui(&args)));
+    let install = std::sync::Arc::new(telemetry::install_tracing(hosts_tui(
+        &args,
+        std::io::stdin().is_terminal(),
+    )));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -103,6 +122,25 @@ fn main() -> std::process::ExitCode {
     runtime.block_on(async move {
         if let Some(limit) = args.list_sessions {
             resume::run_list_sessions(limit);
+        }
+        if args.telemetry_list.is_some()
+            || args.telemetry_show.is_some()
+            || args.telemetry_tail.is_some()
+        {
+            let root = telemetry::show::telemetry_root(args.telemetry_dir.as_deref());
+            let options = telemetry::show::ShowOptions {
+                kinds: (!args.telemetry_kind.is_empty()).then_some(args.telemetry_kind.clone()),
+                full: args.telemetry_full,
+            };
+            if let Some(limit) = args.telemetry_list {
+                telemetry::show::run_list(&root, limit);
+            }
+            if let Some(session) = &args.telemetry_show {
+                telemetry::show::run_show(&root, session, &options);
+            }
+            if let Some(session) = &args.telemetry_tail {
+                telemetry::show::run_tail(&root, session, &options).await;
+            }
         }
         let control = resume::resolve_resume(&args);
         if wants_headless(&args) {
@@ -144,6 +182,34 @@ mod tests {
     #[test]
     fn only_a_terminal_stdin_without_a_task_launches_the_tui() {
         assert!(!selects_single_run(None, true));
+    }
+
+    #[test]
+    fn the_print_and_leave_verbs_neither_host_the_tui_nor_take_the_bootstrap_marker() {
+        // Each print-and-leave verb — the session listing and the three
+        // telemetry verbs — leaves as soon as it has printed: on a terminal
+        // it is not the TUI's host, so its traces keep the ordinary channel
+        // and no log file is made for it; and beside a piped stdin, which
+        // would otherwise select a single run, it writes no marker — the
+        // piped case is the one where the guard decides, so it is the one
+        // asserted.
+        let id = "98276523-dbf9-4f9a-be98-4a8e9b8b75c0";
+        for words in [
+            vec!["dch", "--list-sessions"],
+            vec!["dch", "--telemetry-list"],
+            vec!["dch", "--telemetry-show", id],
+            vec!["dch", "--telemetry-tail", "42-7"],
+        ] {
+            let args = args::Args::try_parse_from(words).expect("the verb parses");
+            assert!(
+                !hosts_tui(&args, true),
+                "on a terminal, a table print is still not the TUI's host: {args:?}"
+            );
+            assert!(
+                !bootstrap_marker_applies(&args, false),
+                "a piped stdin does not make a print-and-leave verb a marker-taking run: {args:?}"
+            );
+        }
     }
 
     #[test]

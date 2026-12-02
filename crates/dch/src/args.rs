@@ -47,6 +47,63 @@ fn parse_list_count(value: &str) -> Result<ListCount, String> {
     }
 }
 
+/// Which recorded session a telemetry verb names.
+///
+/// An adopted session by its id, or one still staged under `pending/` by the
+/// name the listing prints for it — `<pid>-<started-ms>`, with the `.<n>` the
+/// sink adds for a process's later staging. Until a run names a session its
+/// id does not exist, so the verbs take either.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionRef {
+    /// An adopted session, by its id.
+    ///
+    /// A `run.start` named it; its directory is the id.
+    Session(uuid::Uuid),
+
+    /// A session staged under `pending/`, by its staging directory's name.
+    ///
+    /// No run has named it yet; the name is the listing's.
+    Pending(String),
+}
+
+/// Parse a `--telemetry-show` or `--telemetry-tail` value: a session id or a
+/// pending instance's name.
+///
+/// # Errors
+///
+/// Refuses anything that is neither a uuid nor `<digits>-<digits>` with an
+/// optional `.<digits>` — clap surfaces the message as the flag's usage
+/// error, before any file is read.
+fn parse_session_ref(value: &str) -> Result<SessionRef, String> {
+    if let Ok(id) = value.parse::<uuid::Uuid>() {
+        return Ok(SessionRef::Session(id));
+    }
+    if is_instance_name(value) {
+        return Ok(SessionRef::Pending(value.to_owned()));
+    }
+    Err(format!(
+        "expected a session id or a pending instance name (<pid>-<started-ms>), got '{value}'"
+    ))
+}
+
+/// Whether `text` spells a staging directory's name: `<pid>-<started-ms>`,
+/// optionally with the sink's `.<n>` for a later staging of the process.
+///
+/// Digits only, one dash, and the sink's `.<n>` allowed after the started time.
+fn is_instance_name(text: &str) -> bool {
+    let Some((pid, rest)) = text.split_once('-') else {
+        return false;
+    };
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    if !digits(pid) {
+        return false;
+    }
+    match rest.split_once('.') {
+        None => digits(rest),
+        Some((started, counter)) => digits(started) && digits(counter) && !counter.contains('.'),
+    }
+}
+
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "dch",
@@ -221,7 +278,9 @@ pub struct Args {
     /// telemetry directory. `--telemetry=lifecycle`,
     /// `=full` or `=trace` names a level; `off` is refused, as the flag
     /// exists to record. It overrides `[telemetry] detail` and, when
-    /// the configuration lists no sink, guarantees a file sink.
+    /// the configuration lists no sink, guarantees a file sink. Read a
+    /// session back with `--telemetry-show`, follow one with
+    /// `--telemetry-tail`.
     #[arg(
         long,
         value_name = "DETAIL",
@@ -232,6 +291,89 @@ pub struct Args {
         help_heading = "Telemetry"
     )]
     pub telemetry: Option<dch_config::DetailConfig>,
+
+    /// List the recorded telemetry sessions and exit.
+    ///
+    /// Newest first, one line each — the id, when it was opened, its mode
+    /// and its record count — limited by default to the ten most recent; a
+    /// value widens it: a count (`--telemetry-list 30`) or `all` for every
+    /// one. The sessions still staged under `pending/` follow, marked
+    /// `pending`. An empty root is the answer "nothing", exit 0.
+    #[arg(
+        long,
+        value_name = "COUNT|all",
+        value_parser = parse_list_count,
+        num_args = 0..=1,
+        default_missing_value = "10",
+        help_heading = "Telemetry",
+        conflicts_with_all = ["telemetry_show", "telemetry_tail", "list_sessions", "resume", "task", "continue_session"]
+    )]
+    pub telemetry_list: Option<ListCount>,
+
+    /// Print one recorded session's timeline and totals, and exit.
+    ///
+    /// The session by its id, or by the `pending` name the listing prints
+    /// for one no run has adopted yet. One line per record — its offset,
+    /// kind, turn and the numbers the kind carries — and never content:
+    /// `--telemetry-full` adds each record's `data` as JSON under its line.
+    /// `--telemetry-kind` narrows the timeline; the totals always cover the
+    /// whole session. Read the file back with `--telemetry-show`.
+    #[arg(
+        long,
+        value_name = "SESSION",
+        value_parser = parse_session_ref,
+        help_heading = "Telemetry",
+        conflicts_with_all = ["telemetry_tail", "telemetry_list", "list_sessions", "resume", "task", "continue_session"]
+    )]
+    pub telemetry_show: Option<SessionRef>,
+
+    /// Follow one recorded session as it is written, until it closes or
+    /// Ctrl+C.
+    ///
+    /// The timeline as it stands, then each new record as its line
+    /// completes, every 200 ms; it ends on the session's close or on
+    /// Ctrl+C, exit 0 either way. A `pending` session is followed through
+    /// its adoption into the session a run names, and `adopted as <id>`
+    /// says which.
+    #[arg(
+        long,
+        value_name = "SESSION",
+        value_parser = parse_session_ref,
+        help_heading = "Telemetry",
+        conflicts_with_all = ["telemetry_show", "telemetry_list", "list_sessions", "resume", "task", "continue_session"]
+    )]
+    pub telemetry_tail: Option<SessionRef>,
+
+    /// Show only these kinds in a telemetry timeline; repeatable.
+    ///
+    /// Each value is a record kind as the catalog spells it (`tool.call`,
+    /// `run.end`); the timeline shows the named kinds alone, and the totals
+    /// still cover the whole session.
+    #[arg(
+        long,
+        value_name = "KIND",
+        action = clap::ArgAction::Append,
+        help_heading = "Telemetry"
+    )]
+    pub telemetry_kind: Vec<String>,
+
+    /// Print each shown record's `data` as JSON under its line.
+    ///
+    /// What the file holds, and nothing more: each record's `data` as the
+    /// recorder wrote it — scrubbed and capped before the file saw it, unless
+    /// `--no-redact` is in force, under which only `session.config` is
+    /// scrubbed.
+    #[arg(long, help_heading = "Telemetry")]
+    pub telemetry_full: bool,
+
+    /// The telemetry root to read, when the file sink was not the default
+    /// one.
+    ///
+    /// Default: the `telemetry` directory under the configuration directory.
+    /// A `[[telemetry.sinks]]` entry whose `dir` names another root is the
+    /// operator's to name here.
+    #[arg(long, value_name = "PATH", help_heading = "Telemetry")]
+    pub telemetry_dir: Option<PathBuf>,
 }
 
 /// Parse one `--telemetry` spelling onto [`dch_config::DetailConfig`].
@@ -433,15 +575,18 @@ mod tests {
         // records nothing would cost the run its telemetry in silence.
         assert_eq!(
             parse(&["--telemetry"]).unwrap().telemetry,
-            Some(dch_config::DetailConfig::Full)
+            Some(dch_config::DetailConfig::Full),
+            "the bare flag records at full"
         );
         assert_eq!(
             parse(&["--telemetry=trace"]).unwrap().telemetry,
-            Some(dch_config::DetailConfig::Trace)
+            Some(dch_config::DetailConfig::Trace),
+            "a detail word is taken as spelled"
         );
         assert_eq!(
             parse(&["--telemetry=lifecycle"]).unwrap().telemetry,
-            Some(dch_config::DetailConfig::Lifecycle)
+            Some(dch_config::DetailConfig::Lifecycle),
+            "and lifecycle is one of the words"
         );
         let off = parse(&["--telemetry=off"]).unwrap_err();
         assert!(
@@ -567,6 +712,119 @@ mod tests {
                 "README.md must document the `{flag}` flag"
             );
         }
+    }
+
+    #[test]
+    fn a_session_reference_parses_a_uuid_or_a_pending_name() {
+        let id = "98276523-dbf9-4f9a-be98-4a8e9b8b75c0";
+        assert_eq!(
+            parse(&["--telemetry-show", id]).unwrap().telemetry_show,
+            Some(SessionRef::Session(id.parse().unwrap())),
+            "a uuid is an adopted session"
+        );
+        for pending in ["90904-1764294612345", "90904-1764294612345.2"] {
+            assert_eq!(
+                parse(&["--telemetry-tail", pending])
+                    .unwrap()
+                    .telemetry_tail,
+                Some(SessionRef::Pending(pending.to_owned())),
+                "a staging directory's name, {pending}, is a pending session"
+            );
+        }
+        for junk in [
+            "90904",
+            "90904-abc",
+            "90904-1764294612345.",
+            "90904-1764294612345.2.3",
+            "90904-1764294612345-7",
+        ] {
+            let error = parse(&["--telemetry-show", junk]).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "{junk} is neither a session id nor a pending name"
+            );
+        }
+        // A value with a leading dash never reaches the parser: clap's own
+        // unknown-argument error, still a usage error, still exit 2.
+        let error = parse(&["--telemetry-show", "-1764294612345"]).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::UnknownArgument,
+            "a leading dash is clap's unknown argument, never a reference"
+        );
+    }
+
+    #[test]
+    fn two_verbs_together_are_a_usage_error() {
+        let id = "98276523-dbf9-4f9a-be98-4a8e9b8b75c0";
+        let pairs: [&[&str]; 9] = [
+            &["--telemetry-show", id, "--telemetry-tail", id],
+            &["--telemetry-list", "--telemetry-show", id],
+            &["--telemetry-tail", id, "--telemetry-list", "3"],
+            &["say hi", "--telemetry-show", id],
+            &["--resume", id, "--telemetry-list"],
+            &["--list-sessions", "--telemetry-tail", id],
+            &["--continue", "--telemetry-list"],
+            &["--continue", "--telemetry-show", id],
+            &["--continue", "--telemetry-tail", id],
+        ];
+        for pair in pairs {
+            let error = parse(pair).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{pair:?} is clap's conflict, before any path is touched"
+            );
+        }
+        // The listing's shape is `--list-sessions`': absent count means ten.
+        assert_eq!(
+            parse(&["--telemetry-list"]).unwrap().telemetry_list,
+            Some(ListCount::Count(10)),
+            "alone, the listing means the ten most recent"
+        );
+        assert_eq!(
+            parse(&["--telemetry-list", "3"]).unwrap().telemetry_list,
+            Some(ListCount::Count(3)),
+            "a count widens the window"
+        );
+        assert_eq!(
+            parse(&["--telemetry-list", "all"]).unwrap().telemetry_list,
+            Some(ListCount::All),
+            "`all` removes the cap"
+        );
+        // The modifiers stand beside a verb and default to nothing.
+        let args = parse(&[
+            "--telemetry-show",
+            id,
+            "--telemetry-kind",
+            "tool.call",
+            "--telemetry-kind",
+            "run.end",
+            "--telemetry-full",
+            "--telemetry-dir",
+            "/tmp/elsewhere",
+        ])
+        .unwrap();
+        assert_eq!(args.telemetry_kind, ["tool.call", "run.end"], "appendable");
+        assert!(args.telemetry_full, "the flag was given");
+        assert_eq!(
+            args.telemetry_dir,
+            Some(PathBuf::from("/tmp/elsewhere")),
+            "the root is taken as given"
+        );
+        let plain = parse(&[]).unwrap();
+        assert!(
+            plain.telemetry_kind.is_empty() && !plain.telemetry_full,
+            "no kind filter and no full output unless asked for"
+        );
+        assert_eq!(
+            plain.telemetry_dir, None,
+            "the default root without the flag"
+        );
+        assert_eq!(plain.telemetry_list, None, "no verb unless asked");
+        assert_eq!(plain.telemetry_show, None, "no show unless asked");
+        assert_eq!(plain.telemetry_tail, None, "no tail unless asked");
     }
 
     #[test]

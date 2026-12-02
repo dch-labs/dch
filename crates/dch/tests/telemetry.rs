@@ -1657,3 +1657,442 @@ fn a_level_in_the_configuration_installs_a_log_without_rust_log() {
         "the text shape, as no json_logs was asked: {stderr}"
     );
 }
+
+/// A second `dch` process the test reads while it runs and waits on after.
+///
+/// The tail's seat: stdout and stderr piped and drained in the background so
+/// the child never blocks on a full pipe, the lines snapshotted on demand,
+/// and a kill on drop so a failing test leaves no follower behind.
+struct Follower {
+    child: std::process::Child,
+    lines: Shared,
+}
+
+impl Follower {
+    /// Spawn `dch` with `args` under the sandbox's home and telemetry root.
+    fn spawn(sandbox: &common::Sandbox, args: &[&str]) -> Self {
+        use std::process::{Command, Stdio};
+        let mut command = Command::new(common::dch_binary());
+        command
+            .args(args)
+            .current_dir(sandbox.workdir())
+            .env("HOME", sandbox.home())
+            .env("XDG_CONFIG_HOME", sandbox.home())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command.env_remove("RUST_LOG");
+        let mut child = command.spawn().expect("the follower spawns");
+        let lines: Shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        for pipe in [
+            child.stdout.take().map(Either::Out),
+            child.stderr.take().map(Either::Err),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let lines = std::sync::Arc::clone(&lines);
+            std::thread::spawn(move || drain(pipe, lines));
+        }
+        Self { child, lines }
+    }
+
+    /// The lines captured so far.
+    fn snapshot(&self) -> String {
+        self.lines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .join("\n")
+    }
+
+    /// Wait until `line` is among the captured lines, within `timeout`.
+    ///
+    /// The drain threads run on their own, so the exit is not the moment
+    /// the last line lands; a reader waits for the line itself.
+    fn wait_for_line(&self, line: &str, timeout: Duration) {
+        let deadline = std::time::Instant::now()
+            .checked_add(timeout)
+            .expect("deadline computable");
+        while !self.snapshot().contains(line) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the line never landed within {timeout:?}:\n{}",
+                self.snapshot()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Wait for the child to exit within `timeout`; `None` if it never did.
+    fn wait_exit(&mut self, timeout: Duration) -> Option<std::process::ExitStatus> {
+        let deadline = std::time::Instant::now()
+            .checked_add(timeout)
+            .expect("deadline computable");
+        loop {
+            if let Some(status) = self.child.try_wait().expect("the follower is waitable") {
+                return Some(status);
+            }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// Either of a child's pipes, as one type a thread can read.
+enum Either {
+    /// The child's stdout.
+    Out(std::process::ChildStdout),
+    /// The child's stderr.
+    Err(std::process::ChildStderr),
+}
+
+impl std::io::Read for Either {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Either::Out(pipe) => pipe.read(buf),
+            Either::Err(pipe) => pipe.read(buf),
+        }
+    }
+}
+
+/// Read `pipe` line by line into `lines` on its own thread, until it closes.
+fn drain(pipe: impl std::io::Read + Send + 'static, lines: Shared) {
+    use std::io::BufRead as _;
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(pipe).lines().map_while(Result::ok) {
+            lines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(line);
+        }
+    });
+}
+
+/// The follower's captured lines, shared with its reader threads.
+type Shared = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+impl Drop for Follower {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            self.child.kill().ok();
+            self.child.wait().ok();
+        }
+    }
+}
+
+/// The first adopted session's id under the root, once one exists.
+fn wait_for_session_dir(sandbox: &common::Sandbox, timeout: Duration) -> String {
+    let deadline = std::time::Instant::now()
+        .checked_add(timeout)
+        .expect("deadline computable");
+    loop {
+        if let Ok(entries) = std::fs::read_dir(sandbox.telemetry_dir()) {
+            let found = entries.flatten().map(|entry| entry.path()).find(|path| {
+                path.is_dir()
+                    && path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .and_then(|name| name.parse::<uuid::Uuid>().ok())
+                        .is_some()
+                    && path.join("events.jsonl").is_file()
+            });
+            if let Some(path) = found {
+                return path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default()
+                    .to_owned();
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no session was adopted under {} in {timeout:?}",
+            sandbox.telemetry_dir().display()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The id a headless `--telemetry` run adopted, from its stderr's last word.
+fn session_id_of(sandbox: &common::Sandbox, stderr: &[u8]) -> String {
+    telemetry_file(sandbox, stderr)
+        .parent()
+        .and_then(|dir| dir.file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+#[test]
+fn show_prints_the_session_a_run_just_wrote() {
+    // The reader's first job: a run writes a file, and the verb reads it
+    // back as a human would — the session named, the run's story one line
+    // per record, and the totals under it with the one turn the run had.
+    let sandbox = Sandbox::sse(vec![sse_text_turn("done")]);
+    let out = sandbox.dch(&["--telemetry", "say done"]);
+    assert!(
+        out.status.success(),
+        "the run completes: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let id = session_id_of(&sandbox, &out.stderr);
+    let show = sandbox.dch(&["--telemetry-show", &id]);
+    assert!(
+        show.status.success(),
+        "exit 0: {}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+    let text = String::from_utf8_lossy(&show.stdout);
+    assert!(
+        text.contains(&format!("dch telemetry — session {id}")),
+        "the session named:\n{text}"
+    );
+    assert!(
+        text.contains("· headless ·"),
+        "the mode from session.open:\n{text}"
+    );
+    assert!(text.contains("+0.000s  session.open"), "{text}");
+    assert!(
+        text.contains(" run.start") && text.contains(" run.end"),
+        "{text}"
+    );
+    assert!(
+        text.contains("turns     1  · ok 1  · error 0"),
+        "the totals count the turn:\n{text}"
+    );
+    assert!(
+        text.contains("exit normal"),
+        "the close is the last story line:\n{text}"
+    );
+    // Local, and the day the session opened: across a midnight that falls
+    // between the run and this read, yesterday is the right day too.
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let yesterday = (chrono::Local::now() - chrono::Duration::days(1))
+        .format("%Y-%m-%d")
+        .to_string();
+    assert!(
+        text.contains(&format!("opened {today}")) || text.contains(&format!("opened {yesterday}")),
+        "the header's wall time is local, the day of the run:\n{text}"
+    );
+}
+
+#[test]
+fn list_names_the_recorded_sessions_newest_first() {
+    // Two runs, two sessions: the listing names both, the later first, each
+    // with the count of records its file holds; the cap hides the older one
+    // and says how many it hid.
+    let sandbox = Sandbox::sse(vec![sse_text_turn("done"), sse_text_turn("done")]);
+    let first = sandbox.dch(&["--telemetry", "say done"]);
+    assert!(first.status.success(), "the first run records: {first:?}");
+    let second = sandbox.dch(&["--telemetry", "say done"]);
+    assert!(
+        second.status.success(),
+        "and so does the second: {second:?}"
+    );
+    let first_id = session_id_of(&sandbox, &first.stderr);
+    let second_id = session_id_of(&sandbox, &second.stderr);
+    assert_ne!(first_id, second_id, "two runs, two sessions");
+    let list = sandbox.dch(&["--telemetry-list", "all"]);
+    assert!(list.status.success(), "the listing verb succeeds: {list:?}");
+    let text = String::from_utf8_lossy(&list.stdout);
+    let later = text.find(&second_id).expect("the later run is listed");
+    let earlier = text.find(&first_id).expect("the earlier run is listed");
+    assert!(later < earlier, "newest first:\n{text}");
+    let count = kinds(
+        &sandbox
+            .telemetry_dir()
+            .join(&second_id)
+            .join("events.jsonl"),
+    )
+    .len();
+    let line = text
+        .lines()
+        .find(|line| line.contains(&second_id))
+        .unwrap_or_default();
+    assert!(
+        line.contains(&format!("{count} records")) && line.contains("headless"),
+        "the mode and the record count from one read: {line}"
+    );
+    let capped = sandbox.dch(&["--telemetry-list", "1"]);
+    let capped = String::from_utf8_lossy(&capped.stdout);
+    assert!(
+        capped.contains(&second_id) && !capped.contains(&first_id),
+        "{capped}"
+    );
+    assert!(capped.contains("… and 1 more"), "{capped}");
+}
+
+#[test]
+fn tail_follows_a_session_until_it_closes() {
+    // The tail attaches while the TUI's first run is still in flight — the
+    // model's answer is held back — prints the run's lines as they land, and
+    // exits by itself once `/quit` closes the session.
+    let sandbox = Sandbox::with_server(CannedServer::sse_delayed(
+        vec![sse_text_turn("done")],
+        Duration::from_secs(4),
+    ));
+    let mut session = sandbox.dch_pty(&["--telemetry"]);
+    session.expect("test-model", Duration::from_secs(20));
+    session.send(b"do the thing\r");
+    let id = wait_for_session_dir(&sandbox, Duration::from_secs(20));
+    let root = sandbox.telemetry_dir().display().to_string();
+    let mut tail = Follower::spawn(
+        &sandbox,
+        &["--telemetry-tail", &id, "--telemetry-dir", &root],
+    );
+    let deadline = std::time::Instant::now()
+        .checked_add(Duration::from_secs(20))
+        .expect("deadline computable");
+    while !tail.snapshot().contains("run.start") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the tail prints the run's first lines while the TUI runs:\n{}",
+            tail.snapshot()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        tail.snapshot()
+            .contains(&format!("dch telemetry — session {id}")),
+        "{}",
+        tail.snapshot()
+    );
+    session.expect("done", Duration::from_secs(30));
+    let status = session.quit_and_finish(Duration::from_secs(30));
+    assert!(status.success(), "the TUI exits cleanly: {status:?}");
+    let exit = tail
+        .wait_exit(Duration::from_secs(20))
+        .expect("the tail exits by itself once the session closes");
+    assert!(exit.success(), "exit 0 on the close: {exit:?}");
+    // The pipes are drained on their own threads, which the exit does not
+    // wait for: the last lines can land a moment after the child is gone.
+    tail.wait_for_line("session.close", Duration::from_secs(5));
+    assert!(
+        tail.snapshot().contains("session.close"),
+        "and it printed the close on its way out:\n{}",
+        tail.snapshot()
+    );
+}
+
+#[test]
+fn show_refuses_two_verbs_at_once() {
+    // Two verbs together are clap's usage error: exit 2, the message on
+    // stderr, nothing on stdout and no file read.
+    let sandbox = Sandbox::sse(vec![sse_text_turn("done")]);
+    let id = "98276523-dbf9-4f9a-be98-4a8e9b8b75c0";
+    let out = sandbox.dch(&["--telemetry-show", id, "--telemetry-tail", id]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty(), "nothing is read or printed");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("cannot be used with"), "{stderr}");
+}
+
+#[test]
+fn show_names_a_missing_session_and_exits_one() {
+    // A session the root does not hold: the task's message on stderr, exit 1,
+    // for either verb and either spelling of the reference.
+    let sandbox = Sandbox::sse(vec![sse_text_turn("done")]);
+    let root = sandbox.telemetry_dir().display().to_string();
+    let id = "0f3c9a1e-0000-4000-8000-000000000001";
+    for verb in ["--telemetry-show", "--telemetry-tail"] {
+        let out = sandbox.dch(&[verb, id, "--telemetry-dir", &root]);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{verb}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!("no telemetry for session {id} under {root}")),
+            "{verb}: {stderr}"
+        );
+        assert!(out.stdout.is_empty(), "{verb}: nothing on stdout");
+    }
+    let out = sandbox.dch(&[
+        "--telemetry-show",
+        "90904-1764294612345",
+        "--telemetry-dir",
+        &root,
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "the verb fails on a missing session"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("no telemetry for session 90904-1764294612345"),
+        "a pending name that does not exist is a missing session too"
+    );
+    // An absent root is the listing's answer "nothing", exit 0.
+    let elsewhere = format!("{root}/elsewhere");
+    let empty = sandbox.dch(&["--telemetry-list", "--telemetry-dir", &elsewhere]);
+    assert!(empty.status.success(), "nothing to list is not a failure");
+    assert!(empty.stdout.is_empty(), "nothing to list");
+}
+
+#[test]
+fn show_prints_no_content_by_default() {
+    // A tool read a file holding a plain phrase — not a secret, which the
+    // scrubber would take before the file — and the file holds the result's
+    // text. The timeline prints the result's length and never the phrase;
+    // `--telemetry-full` prints what the file holds, which is the point of
+    // the flag.
+    let phrase = "the plain phrase about the garden";
+    let sandbox = Sandbox::sse(vec![
+        sse_tool_call_turn("Read", &json!({ "file_path": "note.txt" })),
+        sse_text_turn("done"),
+    ]);
+    std::fs::write(sandbox.workdir().join("note.txt"), phrase).expect("the note");
+    let out = sandbox.dch(&["--telemetry", "read the note"]);
+    assert!(
+        out.status.success(),
+        "the run completes: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let file = telemetry_file(&sandbox, &out.stderr);
+    assert!(
+        std::fs::read_to_string(&file)
+            .unwrap_or_default()
+            .contains(phrase),
+        "the fixture's premise: the file holds the result's text under --telemetry"
+    );
+    let id = session_id_of(&sandbox, &out.stderr);
+    let show = sandbox.dch(&["--telemetry-show", &id]);
+    let text = String::from_utf8_lossy(&show.stdout);
+    assert!(show.status.success(), "the show verb succeeds: {show:?}");
+    assert!(!text.contains(phrase), "no content by default:\n{text}");
+    assert!(
+        text.contains("tool.result") && text.contains("Read"),
+        "the result's line:\n{text}"
+    );
+    let full = sandbox.dch(&["--telemetry-show", &id, "--telemetry-full"]);
+    let full = String::from_utf8_lossy(&full.stdout);
+    assert!(
+        full.contains(phrase),
+        "the flag prints what the file holds:\n{full}"
+    );
+    // The kind filter narrows the timeline alone: one result line, the totals
+    // still naming every kind the file holds.
+    let only = sandbox.dch(&["--telemetry-show", &id, "--telemetry-kind", "tool.result"]);
+    let only = String::from_utf8_lossy(&only.stdout);
+    let timeline: Vec<&str> = only
+        .lines()
+        .skip(2)
+        .skip_while(|line| line.is_empty())
+        .take_while(|line| !line.is_empty())
+        .collect();
+    assert_eq!(timeline.len(), 1, "one tool.result line:\n{only}");
+    assert!(
+        only.contains("run.start"),
+        "the totals cover the whole session:\n{only}"
+    );
+}
