@@ -107,7 +107,8 @@ pub struct TelemetryConfig {
 
     /// How often the recorder emits a metrics snapshot, in seconds.
     ///
-    /// 30 by default; zero switches the snapshot off.
+    /// 30 by default, and 1 to 3600 only: there is no off switch, since a
+    /// run's end always writes one snapshot of its own.
     #[serde(default = "default_snapshot_secs")]
     pub snapshot_secs: u64,
 
@@ -256,13 +257,16 @@ pub enum CaptureConfig {
     /// Hostname, argv, cwd, terminal, the full configuration.
     ///
     /// On by default for the file sink, whose disk is the operator's own;
-    /// an export sink's policy keeps none of the content classes.
+    /// an export sink's policy keeps none of the content classes unless its
+    /// own `capture` lists them.
     Env,
 }
 
 /// One `[[telemetry.sinks]]` entry: a destination, tagged by `type`.
 ///
-/// A `file` sink writes under the operator's own disk. The three export
+/// A `file` sink writes under the operator's own disk. An `http` sink is
+/// built in the binary's default build, its `telemetry-http` feature, and
+/// skipped with a notice in a build without it; the OTLP and Langfuse
 /// sinks are not built in this build: a table of one of their types is
 /// skipped at startup with a notice, and its keys are validated at load
 /// and nothing more. A key a sink table does not know is refused at load,
@@ -314,14 +318,15 @@ pub enum SinkConfig {
 
     /// Records batched and posted to a URL.
     ///
-    /// Not built in this build: a table of this type is skipped at startup
-    /// with a notice. Its keys are validated at load — the scheme, the
-    /// figures' ranges, the header mapping — and nothing reads them.
+    /// Built in the binary's default build — its `telemetry-http` feature —
+    /// and skipped with a notice in a build without it. Its keys are
+    /// validated at load: the scheme, the figures' ranges, the header
+    /// mapping.
     Http {
         /// The endpoint, with an `http://` or `https://` scheme.
         ///
-        /// The scheme is checked at load. Whether the collector answers is
-        /// not: nothing in this build requests the address.
+        /// The scheme is checked at load; whether the collector answers is
+        /// found at the first post.
         url: String,
 
         /// A header name to the environment variable that holds its value.
@@ -349,10 +354,11 @@ pub enum SinkConfig {
         #[serde(default = "default_timeout_secs")]
         timeout_secs: u64,
 
-        /// The content classes the table lists for the sink.
+        /// The content classes the sink exports, narrowing the global
+        /// policy.
         ///
-        /// Validated at load as every key is; nothing reads it in this
-        /// build, since the sink is skipped at startup.
+        /// A class leaves only when the global `capture` lists it too; an
+        /// empty list is metadata only.
         #[serde(default)]
         capture: Vec<CaptureConfig>,
     },

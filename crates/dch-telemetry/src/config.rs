@@ -68,14 +68,15 @@ pub enum Detail {
 /// the set lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Capture {
-    /// `turn.start.query`, `turn.history`, the system prompt of
-    /// `model.request_shape`.
+    /// `turn.start.query`, `turn.history`, `session.resume`'s title, the
+    /// system prompt of `model.request_shape`.
     ///
     /// On by default at `full` for the file sink. The prompt is the
     /// operator's words to the model, and the most sensitive field on the
-    /// wire; an export sink's policy keeps no class at all
+    /// wire; the OTLP and Langfuse sinks keep no class at all and the http
+    /// sink only the classes its own `capture` list names
     /// ([`SinkOptions::policy`]), so no content leaves the machine through
-    /// one.
+    /// an export sink unless the operator listed it there.
     Prompts,
 
     /// `model.response` and the two coalesced delta kinds: the model's text
@@ -114,8 +115,10 @@ pub enum Capture {
 
     /// Hostname, argv, cwd, terminal, the full configuration.
     ///
-    /// On for the file sink and off for every export sink: the operator's own
-    /// disk may hold it, a hosted collector may not.
+    /// On for the file sink and off for every export sink by default: the
+    /// operator's own disk may hold it, a hosted collector may not. An http
+    /// sink whose `capture` lists it exports the environment's records,
+    /// narrowed by the global policy.
     Env,
 }
 
@@ -295,7 +298,8 @@ pub struct TelemetryOptions {
     /// How often the recorder emits a `metrics.snapshot`, in seconds.
     ///
     /// 30 by default, the figure the configuration ships; zero switches the
-    /// snapshot off.
+    /// snapshot off here, though the configuration refuses zero, so no run
+    /// of the binary reaches it.
     pub snapshot_secs: u64,
 
     /// The sinks, written in order.
@@ -342,9 +346,11 @@ impl Default for TelemetryOptions {
 /// tables the binary reads.
 ///
 /// One variant per `type` the `[[telemetry.sinks]]` table accepts. The
-/// binary resolves a table into one of these; only the file variant has a
-/// sink behind it, and the three export variants narrow the policy as
-/// export sinks from the start.
+/// binary resolves a table into one of these; the file variant has a sink
+/// behind it in every build, the http variant has one under the
+/// `http-sink` feature, and every export variant narrows the policy to its
+/// own `capture` list — empty for the OTLP and Langfuse variants, which
+/// keep no class at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SinkOptions {
     /// The local JSONL file, one directory per session.
@@ -354,9 +360,9 @@ pub enum SinkOptions {
 
     /// The HTTP export: records batched and posted to a URL.
     ///
-    /// A table of type `http` resolves to this, and the binary reports
-    /// the sink as unsupported and skips it: nothing exports over HTTP
-    /// from this crate.
+    /// A table of type `http` resolves to this. Under the `http-sink`
+    /// feature the binary builds the sink from it; without the feature the
+    /// binary reports the sink as unsupported and skips it.
     Http(HttpSinkOptions),
 
     /// The OTLP export: the run as a trace over OTLP.
@@ -378,14 +384,21 @@ impl SinkOptions {
     /// The policy this sink records under.
     ///
     /// The file sink keeps the global policy as is — it is the operator's
-    /// own disk. An export sink keeps the global detail and **none** of the
-    /// content classes: the crate's export options carry no capture list, so
-    /// no content leaves the machine through one.
+    /// own disk. The http sink keeps the global detail and captures the
+    /// classes its own list names, which can only narrow: the detail is the
+    /// global one's, so a class is captured from `Full` up only, and a
+    /// class the global policy does not capture never reaches the record.
+    /// The two other export sinks capture none of the classes, since their
+    /// options carry no list: no content leaves the machine through one.
     #[must_use]
     pub fn policy(&self, global: &ContentPolicy) -> ContentPolicy {
         match self {
             Self::File(_) => global.clone(),
-            Self::Http(_) | Self::Otlp(_) | Self::Langfuse(_) => ContentPolicy {
+            Self::Http(http) => ContentPolicy {
+                detail: global.detail,
+                capture: http.capture.clone(),
+            },
+            Self::Otlp(_) | Self::Langfuse(_) => ContentPolicy {
                 detail: global.detail,
                 capture: BTreeSet::new(),
             },
@@ -459,10 +472,97 @@ impl FileSinkOptions {
 
 /// The HTTP export's configuration.
 ///
-/// Empty: the binary reports a sink of this type as unsupported and skips
-/// it, so there is nothing for it to carry.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct HttpSinkOptions {}
+/// What the binary resolves from a `[[telemetry.sinks]]` table of type
+/// `http`: the endpoint, the headers with their values read from the
+/// environment, the batch and timeout figures, and the content classes the
+/// sink captures.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HttpSinkOptions {
+    /// The endpoint the batches are posted to, over `http` or `https`.
+    ///
+    /// As configured; the sink parses it when it builds its client, and a
+    /// URL that does not parse makes the sink unbuildable there.
+    pub url: String,
+
+    /// The configured headers with their values, resolved by the binary
+    /// from the environment.
+    ///
+    /// Resolved before the sink is built, so the sink never reads the
+    /// environment, and the hand-written [`Debug`] prints a header by
+    /// name alone.
+    pub headers: Vec<(String, String)>,
+
+    /// The configured headers whose variable the environment did not hold
+    /// in a usable form.
+    ///
+    /// Each as the header's name and the variable's, with the reason it was
+    /// not read — not set, set but empty, or not Unicode; the binary says
+    /// them and skips the sink, since a header sent empty is worse than
+    /// none.
+    pub unset_headers: Vec<(String, String)>,
+
+    /// Records per batch.
+    ///
+    /// 500 by default; a batch is posted once it holds this many records or
+    /// once `batch_secs` has passed since its first.
+    pub batch_records: usize,
+
+    /// The longest a batch waits for its size, in seconds.
+    ///
+    /// 5 by default, counted from the batch's first record.
+    pub batch_secs: u64,
+
+    /// The bound on one request, in seconds.
+    ///
+    /// 10 by default; a request that outlives it is a transport error and
+    /// goes through the retry ladder.
+    pub timeout_secs: u64,
+
+    /// The content classes the sink captures.
+    ///
+    /// Narrowing the global policy's: the sink records under the global
+    /// detail, and a class listed here that the global policy does not
+    /// capture still never reaches the wire, since the emitters withhold
+    /// the field.
+    pub capture: BTreeSet<Capture>,
+}
+
+impl Default for HttpSinkOptions {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            headers: Vec::new(),
+            unset_headers: Vec::new(),
+            batch_records: 500,
+            batch_secs: 5,
+            timeout_secs: 10,
+            capture: BTreeSet::new(),
+        }
+    }
+}
+
+impl std::fmt::Debug for HttpSinkOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let url = match self.url.split_once('?') {
+            Some((before, _)) => format!("{before}?<query>"),
+            None => self.url.clone(),
+        };
+        let headers: Vec<String> = self
+            .headers
+            .iter()
+            .map(|(name, _)| format!("{name}: <set>"))
+            .collect();
+        f.debug_struct("HttpSinkOptions")
+            .field("url", &url)
+            .field("headers", &headers)
+            .field("unset_headers", &self.unset_headers)
+            .field("batch_records", &self.batch_records)
+            .field("batch_secs", &self.batch_secs)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("capture", &self.capture)
+            .finish()
+    }
+}
 
 /// The OTLP export's configuration.
 ///
@@ -583,7 +683,7 @@ mod tests {
     }
 
     #[test]
-    fn an_export_sink_keeps_the_detail_and_no_content_class() {
+    fn an_export_sink_keeps_the_detail_and_only_its_own_capture_list() {
         let global = ContentPolicy::with_default_capture(Detail::Full);
         assert_eq!(
             SinkOptions::File(FileSinkOptions::new("x".to_string())).policy(&global),
@@ -591,13 +691,16 @@ mod tests {
             "the file sink keeps the global policy as is"
         );
         for sink in [
-            SinkOptions::Http(HttpSinkOptions {}),
+            SinkOptions::Http(HttpSinkOptions::default()),
             SinkOptions::Otlp(OtlpSinkOptions {}),
             SinkOptions::Langfuse(LangfuseSinkOptions {}),
         ] {
             let policy = sink.policy(&global);
             assert_eq!(policy.detail, Detail::Full, "the detail travels");
-            assert!(policy.capture.is_empty(), "and no content class does");
+            assert!(
+                policy.capture.is_empty(),
+                "and a list-less export sink keeps no class"
+            );
             assert!(
                 !policy.records(Kind::TurnHistory),
                 "a prompts record stays home"

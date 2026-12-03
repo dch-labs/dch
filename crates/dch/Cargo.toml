@@ -10,6 +10,10 @@ authors.workspace = true
 description = "A terminal-based agentic coding assistant built on loopctl"
 autotests = false
 
+[features]
+default = ["telemetry-http"]
+telemetry-http = ["dch-telemetry/http-sink"]
+
 [[bin]]
 name = "dch"
 path = "src/main.rs"

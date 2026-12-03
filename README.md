@@ -655,8 +655,10 @@ at `info` or louder on the `dch::*`, `dch_loop::*`, `dch_tools::*` and
 `agent.turn`, `agent.tool`), the provider's rate-limit forensics, and the
 `debug` events on those same targets; the detail level is editable from
 the settings screen, and `[telemetry] level` installs a
-log when `RUST_LOG` names none (the HTTP, OTLP and Langfuse export sinks
-are accepted and not built); a TUI on a terminal whose log file cannot be
+log when `RUST_LOG` names none (an `http` sink is built in the default
+build — its records posted as NDJSON to its URL, stripped of every class
+its `capture` line does not list; the OTLP and Langfuse export sinks are
+accepted and not built); a TUI on a terminal whose log file cannot be
 opened logs nothing rather than into the drawing, and says so on start.
 The reader reads it back without a run: `--telemetry-list`,
 `--telemetry-show <session>` and `--telemetry-tail <session>` — one line

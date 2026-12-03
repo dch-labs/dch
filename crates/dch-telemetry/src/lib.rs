@@ -51,4 +51,6 @@ pub use record::{Kind, Parts, Record};
 pub use recorder::{Hooks, Recorder, ShutdownReport, SinkReporter};
 pub use relay::RelayLayer;
 pub use sink::file::FileSink;
+#[cfg(feature = "http-sink")]
+pub use sink::http::HttpSink;
 pub use sink::{Sink, SinkError};

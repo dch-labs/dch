@@ -7,16 +7,20 @@
 
 use uuid::Uuid;
 
+use crate::config::ContentPolicy;
 use crate::record::{Kind, Record};
 
 pub mod file;
+#[cfg(feature = "http-sink")]
+pub mod http;
 
 /// Where a batch of records goes.
 ///
 /// The recorder calls the methods in one order — `rekey` when the session
 /// changes, `write_batch` for each batch, `flush` on the interval,
-/// `finish` once at the end — and an error from any of them is the
-/// recorder's to report, never the caller's to see.
+/// `finish_within` once at the end, its default calling `finish` — and an
+/// error from any of them is the recorder's to report, never the caller's
+/// to see.
 pub trait Sink: Send {
     /// The sink's name, the key its byte count is reported under.
     ///
@@ -48,9 +52,11 @@ pub trait Sink: Send {
     /// Push what was written to its destination.
     ///
     /// Called on the recorder's flush interval and once more just before
-    /// `finish`. A sink that buffers must make every accepted record
-    /// visible to a reader of the destination here; one that writes through
-    /// may do nothing.
+    /// `finish_within`. A sink that buffers must make every accepted record
+    /// visible to a reader of the destination here — unless it posts on an
+    /// interval of its own, as the http sink does, which answers only its
+    /// standing failure here and drains at `finish_within`; one that writes
+    /// through may do nothing.
     ///
     /// # Errors
     ///
@@ -72,16 +78,38 @@ pub trait Sink: Send {
     /// The destination's error — a file that cannot be moved or opened.
     fn rekey(&mut self, session: Option<Uuid>) -> Result<(), SinkError>;
 
-    /// The last call: flush and make everything written durable.
+    /// Flush and make everything written durable: what [`Self::finish_within`]
+    /// asks by default.
     ///
-    /// The last call the sink receives, after a final flush: make everything
-    /// written durable. A sink that cannot must still return, since the
-    /// recorder's shutdown waits on this call within its bound.
+    /// The last call the sink receives when it keeps that default, after a
+    /// final flush. A sink that overrides `finish_within` runs its own end
+    /// there and is never called here by the recorder, so its durability
+    /// work belongs in the override. A sink that cannot make everything
+    /// durable must still return, since the recorder's shutdown waits on
+    /// `finish_within` within its bound.
     ///
     /// # Errors
     ///
     /// The destination's error.
     fn finish(&mut self) -> Result<(), SinkError>;
+
+    /// Make everything written durable, within `bound`.
+    ///
+    /// The last call the sink receives, after a final flush: what
+    /// [`Self::finish`] asks, with the time the recorder may spend on it.
+    /// A sink that posts to a destination waits here for what it still
+    /// holds and answers [`SinkError::Io`] when the bound runs out first; a
+    /// sink with nothing to wait for ignores the bound. The default calls
+    /// `finish`, which is the whole of it for every sink that writes
+    /// through.
+    ///
+    /// # Errors
+    ///
+    /// The destination's error, or the bound running out with work undone.
+    fn finish_within(&mut self, bound: std::time::Duration) -> Result<(), SinkError> {
+        let _ = bound;
+        self.finish()
+    }
 
     /// The records the sink's own cap refused since the current session
     /// began, for the drop report; a sink without a cap refuses nothing.
@@ -101,6 +129,27 @@ pub trait Sink: Send {
     fn bytes_written(&self) -> u64 {
         0
     }
+
+    /// The policy an export sink records under, or `None` for a sink that
+    /// keeps its records on the machine.
+    ///
+    /// A sink that answers with a policy sends its records off the machine,
+    /// and the recorder hands it a copy of every batch with the content that
+    /// policy does not capture removed — the kind's gated field unless the
+    /// class is captured, and `trace.event`'s message and `run.end`'s
+    /// unfinished input always. The file sink answers `None` and writes the
+    /// operator's own records as the recorder scrubbed them.
+    fn export(&self) -> Option<&ContentPolicy> {
+        None
+    }
+
+    /// Learn the recorder's handle, once the recorder stands.
+    ///
+    /// The sinks are built before the recorder is, so a sink that needs the
+    /// handle — to book a drop it makes on its own time, or to say a notice
+    /// — receives it here, right after the recorder is spawned. A sink that
+    /// needs nothing of the recorder ignores it.
+    fn set_handle(&self, _handle: crate::handle::TelemetryHandle) {}
 }
 
 /// Why a sink could not take what the recorder handed it.
@@ -136,6 +185,18 @@ pub enum SinkError {
     /// text names the reason, as the destination gave it.
     #[error("{0}")]
     Disabled(String),
+
+    /// The sink gave the batch up: nothing of it was written, and the sink
+    /// stays in the run.
+    ///
+    /// A full outbox, a destination that failed every attempt, or a batch
+    /// set aside at shutdown: the payload names the reason with one of the
+    /// recorder's drop words, and the recorder books every record of the
+    /// batch under it — in the dropped total and in the per-reason `drops`
+    /// of the next drop report. Not the session cap's word: [`Self::Full`]
+    /// is booked as a cap refusal, and an outbox must never borrow it.
+    #[error("the sink dropped the batch: {reason}")]
+    Dropped { reason: &'static str },
 }
 
 /// The per-session byte cap: what a session has written so far against

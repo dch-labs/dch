@@ -21,6 +21,8 @@
 
 mod common;
 
+#[cfg(feature = "telemetry-http")]
+use common::ScriptedServer;
 use common::{CannedServer, Sandbox, sse_text_turn, sse_tool_call_turn};
 use serde_json::json;
 use std::time::Duration;
@@ -1277,7 +1279,10 @@ fn a_second_interrupt_closes_the_file_within_the_forced_bound() {
     unsafe {
         libc::kill(session.pid().cast_signed(), libc::SIGINT);
     }
-    std::thread::sleep(Duration::from_millis(200));
+    // The first press is read before the second is sent: standard signals
+    // do not queue, and two landing before the bridge polls again coalesce
+    // into one cooperative cancel.
+    session.expect("interrupt received", Duration::from_secs(5));
     let pressed = std::time::Instant::now();
     // SAFETY: as above.
     unsafe {
@@ -1635,6 +1640,7 @@ fn json_logs_emits_one_json_object_per_line() {
 }
 
 #[test]
+#[cfg(not(feature = "telemetry-http"))]
 fn a_skipped_export_sink_is_recorded_in_the_file_and_reported() {
     // A configured file sink beside an export sink this build lacks: the
     // skip is said once the relay stands, so the run's own file holds it
@@ -1670,6 +1676,51 @@ fn a_skipped_export_sink_is_recorded_in_the_file_and_reported() {
             .is_some_and(|reason| reason.contains("not built in this build")),
         "{skips:#?}"
     );
+}
+
+#[test]
+#[cfg(feature = "telemetry-http")]
+fn a_configured_http_sink_is_built_not_skipped() {
+    // The same table with the sink built: nothing is skipped — no skip
+    // line for the operator, no `skipped` notice in the file — and the
+    // server takes the run's records, posted as the run leaves.
+    let server = ScriptedServer::start(Vec::new());
+    let sandbox = belt_session();
+    sandbox.extend_config(&format!(
+        "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"file\"\n\
+         \n[[telemetry.sinks]]\ntype = \"http\"\nurl = \"{}\"\n",
+        server.url()
+    ));
+    let out = sandbox.dch(&["do the thing"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "the run completes: {stderr}");
+    assert!(
+        !stderr.contains("skipped"),
+        "nothing skipped, nothing said: {stderr}"
+    );
+    assert!(
+        server.wait_for_requests(1, Duration::from_secs(10)),
+        "the sink posted to the server: {:?}",
+        server.requests()
+    );
+    let taken = server.requests();
+    let wire = taken
+        .iter()
+        .map(|served| served.body.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        wire.contains("\"run.start\"") && wire.contains("\"run.end\""),
+        "the run's records on the wire:\n{wire}"
+    );
+    let records = events_under(&sandbox.telemetry_dir());
+    let skipped: Vec<&serde_json::Value> = records
+        .iter()
+        .filter(|record| {
+            record["kind"] == "telemetry.sink" && record["data"]["sink"] == json!("http")
+        })
+        .collect();
+    assert!(skipped.is_empty(), "no skip notice: {skipped:#?}");
 }
 
 #[test]
@@ -2328,5 +2379,147 @@ fn turning_telemetry_on_costs_a_run_nothing_measurable() {
     assert!(
         ratio < RATIO_BOUND,
         "telemetry on costs {ratio:.2}x the run: {on_median:?} against {off_median:?}"
+    );
+}
+
+#[test]
+#[cfg(feature = "telemetry-http")]
+fn the_last_batch_leaves_with_the_run() {
+    // An http sink batching at 500 records or sixty seconds holds the whole
+    // session until the exit; the guard's drop on a blocking thread lets the
+    // runtime poll the sink's finish, so the server's last body holds the
+    // `session.close` that only the finish could have sent — the guard
+    // dropped on the runtime's own thread would starve the batcher and
+    // lose it.
+    let server = ScriptedServer::start(Vec::new());
+    let sandbox = Sandbox::sse(vec![sse_text_turn("last batch")]);
+    sandbox.extend_config(&format!(
+        "[telemetry]\nflush_ms = 60000\n\n[[telemetry.sinks]]\ntype = \"http\"\nurl = \"{}\"\n\
+         batch_records = 500\nbatch_secs = 60\n",
+        server.url()
+    ));
+    let mut session = sandbox.dch_pty(&["--telemetry"]);
+    session.expect("test-model", Duration::from_secs(20));
+    session.send(b"last batch");
+    session.send(b"\r");
+    session.expect("last batch", Duration::from_secs(30));
+    let status = session.quit_and_finish(Duration::from_secs(20));
+    assert!(status.success(), "the TUI exits cleanly: {status:?}");
+    assert!(
+        server.wait_for_requests(1, Duration::from_secs(10)),
+        "the exit posted the held batch: {:?}",
+        server.requests()
+    );
+    let taken = server.requests();
+    let last = taken.last().expect("a request").body.clone();
+    assert!(
+        last.contains("\"session.close\""),
+        "the close only the finish could send, in the last body:\n{last}"
+    );
+    assert!(
+        last.contains("\"run.start\"") && last.contains("\"turn.end\""),
+        "with the run it held:\n{last}"
+    );
+}
+
+#[test]
+#[cfg(feature = "telemetry-http")]
+fn a_run_with_an_http_sink_sends_metadata_and_keeps_the_run_intact() {
+    // A headless run with a marker in its prompt and an http sink
+    // capturing nothing: the server's bodies hold the run's shape —
+    // `run.start` and `run.end` — and never the marker; and the run is the
+    // run it would be without the sink, by exit code and stdout alike.
+    let server = ScriptedServer::start(Vec::new());
+    let with_sink = Sandbox::sse(vec![sse_text_turn("ANSWER-MARK-9c2e")]);
+    with_sink.extend_config(&format!(
+        "[telemetry]\n\n[[telemetry.sinks]]\ntype = \"http\"\nurl = \"{}\"\n\
+         batch_records = 500\nbatch_secs = 60\n",
+        server.url()
+    ));
+    let plain = Sandbox::sse(vec![sse_text_turn("ANSWER-MARK-9c2e")]);
+    let sink_run = with_sink.dch(&["--telemetry", "MARKER-PROMPT-7f3a please"]);
+    let plain_run = plain.dch(&["--telemetry", "MARKER-PROMPT-7f3a please"]);
+    assert!(
+        server.wait_for_requests(1, Duration::from_secs(10)),
+        "the sink posted: {:?}",
+        server.requests()
+    );
+    let wire: String = server
+        .requests()
+        .iter()
+        .map(|served| served.body.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        wire.contains("\"run.start\"") && wire.contains("\"run.end\""),
+        "the run's shape on the wire:\n{wire}"
+    );
+    let leaking: Vec<String> = wire
+        .lines()
+        .filter(|line| line.contains("MARKER-PROMPT-7f3a"))
+        .map(|line| line.chars().take(600).collect())
+        .collect();
+    assert!(leaking.is_empty(), "the prompt never leaves: {leaking:#?}");
+    assert_eq!(
+        sink_run.status.code(),
+        plain_run.status.code(),
+        "the same exit code"
+    );
+    assert_eq!(sink_run.stdout, plain_run.stdout, "the same stdout");
+    assert!(
+        sink_run.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&sink_run.stderr)
+    );
+}
+
+#[test]
+#[cfg(feature = "telemetry-http")]
+fn a_run_with_an_http_sink_capturing_responses_sends_the_text() {
+    // The same run with the sink capturing `responses`: the bodies hold the
+    // model's scripted answer — `model.response` with its text — and still
+    // never the prompt.
+    let server = ScriptedServer::start(Vec::new());
+    let sandbox = Sandbox::sse(vec![sse_text_turn("ANSWER-MARK-9c2e")]);
+    sandbox.extend_config(&format!(
+        "[telemetry]\n\n[[telemetry.sinks]]\ntype = \"http\"\nurl = \"{}\"\n\
+         batch_records = 500\nbatch_secs = 60\ncapture = [\"responses\"]\n",
+        server.url()
+    ));
+    let out = sandbox.dch(&["--telemetry", "MARKER-PROMPT-7f3a please"]);
+    assert!(
+        out.status.success(),
+        "the run completes: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        server.wait_for_requests(1, Duration::from_secs(10)),
+        "the sink posted: {:?}",
+        server.requests()
+    );
+    let wire: String = server
+        .requests()
+        .iter()
+        .map(|served| served.body.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let responses: Vec<&str> = wire
+        .lines()
+        .filter(|line| line.contains("\"model.response\""))
+        .collect();
+    assert!(
+        responses
+            .iter()
+            .any(|line| line.contains("ANSWER-MARK-9c2e")),
+        "the model's text, through `model.response`: {wire}"
+    );
+    let leaking: Vec<String> = wire
+        .lines()
+        .filter(|line| line.contains("MARKER-PROMPT-7f3a"))
+        .map(|line| line.chars().take(600).collect())
+        .collect();
+    assert!(
+        leaking.is_empty(),
+        "the prompt still never leaves: {leaking:#?}"
     );
 }

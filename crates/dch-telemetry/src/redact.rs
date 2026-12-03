@@ -388,8 +388,10 @@ fn is_secret_key(key: &str) -> bool {
 /// The process's hash key, drawn by the standard library from the
 /// operating system the first time a fingerprint is asked for.
 ///
-/// Every fingerprint in a file is keyed alike, since one process writes a
-/// file; no two processes key alike, since the key is not on disk.
+/// Every fingerprint one process writes is keyed alike; no two processes
+/// key alike, since the key is not on disk — so a resumed session's file,
+/// written by two, holds two keys, told apart by its `session.open`
+/// records.
 static FINGERPRINT_KEY: std::sync::OnceLock<std::collections::hash_map::RandomState> =
     std::sync::OnceLock::new();
 
@@ -398,7 +400,8 @@ static FINGERPRINT_KEY: std::sync::OnceLock<std::collections::hash_map::RandomSt
 ///
 /// No leading characters, however long the secret — four of a password are
 /// a quarter of it. The key is the standard library's per-process one, so
-/// two fingerprints of one value match within a file, and a reader holding
+/// two fingerprints of one value match within one process's part of a file
+/// — a resumed session's file holds two keys — and a reader holding
 /// the file but not the key can neither confirm nor deny a guess: an
 /// unkeyed hash would let a short secret be recovered from the file by
 /// search, which is the opposite of what the scrub is for.

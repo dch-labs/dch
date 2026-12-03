@@ -17,6 +17,8 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use dch_config::{CaptureConfig, DchConfig, DetailConfig, SinkConfig};
+#[cfg(feature = "telemetry-http")]
+use dch_telemetry::HttpSink;
 use dch_telemetry::config::{
     FileSinkOptions, HttpSinkOptions, LangfuseSinkOptions, OtlpSinkOptions,
 };
@@ -188,10 +190,11 @@ fn sinks_from(config: &DchConfig, detail: Detail, instance: &Instance) -> Vec<Si
 
 /// One configured sink, in the crate's vocabulary.
 ///
-/// A file sink carries its four knobs across as they are; the three
-/// export sinks carry nothing yet — each converts to its default options,
-/// since the binary skips it as unsupported when the sinks are built, and
-/// their options have no fields to fill today.
+/// A file sink carries its four knobs across as they are; the http sink
+/// carries its table across through `http_options`, which reads each
+/// header's variable now; the two other export sinks convert to their
+/// default options, since the binary skips them as unsupported when the
+/// sinks are built.
 fn sink_of(sink: &SinkConfig, instance: &Instance) -> SinkOptions {
     match sink {
         SinkConfig::File {
@@ -206,10 +209,70 @@ fn sink_of(sink: &SinkConfig, instance: &Instance) -> SinkOptions {
             keep_sessions: *keep_sessions,
             max_session_mb: *max_session_mb,
         }),
-        SinkConfig::Http { .. } => SinkOptions::Http(HttpSinkOptions::default()),
+        SinkConfig::Http {
+            url,
+            headers_env,
+            batch_records,
+            batch_secs,
+            timeout_secs,
+            capture,
+        } => SinkOptions::Http(http_options(
+            url,
+            headers_env,
+            *batch_records,
+            *batch_secs,
+            *timeout_secs,
+            capture,
+        )),
         SinkConfig::Otlp { .. } => SinkOptions::Otlp(OtlpSinkOptions::default()),
         SinkConfig::Langfuse { .. } => SinkOptions::Langfuse(LangfuseSinkOptions::default()),
     }
+}
+
+/// The http sink's options from its table, each header read from the
+/// environment here and now.
+///
+/// The value is resolved once, at this mapping, so neither the sink nor
+/// any later code reads the environment for it. A variable the environment
+/// does not hold — or holds empty, or in text that is not Unicode — is
+/// kept beside the resolved headers, by the header's name and the
+/// variable's with the reason, for [`build_sinks`] to say and to skip the
+/// sink by: a header sent empty would be a credential the collector
+/// rejects. The capture list maps class by class, as [`capture_of`] spells
+/// them.
+fn http_options(
+    url: &str,
+    headers_env: &std::collections::BTreeMap<String, String>,
+    batch_records: usize,
+    batch_secs: u64,
+    timeout_secs: u64,
+    capture: &[CaptureConfig],
+) -> HttpSinkOptions {
+    let mut options = HttpSinkOptions {
+        url: url.to_owned(),
+        batch_records,
+        batch_secs,
+        timeout_secs,
+        ..HttpSinkOptions::default()
+    };
+    options.capture = capture.iter().copied().map(capture_of).collect();
+    for (name, variable) in headers_env {
+        let unset = match std::env::var(variable) {
+            Ok(value) if value.is_empty() => Some("is set but empty"),
+            Ok(value) => {
+                options.headers.push((name.clone(), value));
+                None
+            }
+            Err(std::env::VarError::NotPresent) => Some("is not set"),
+            Err(std::env::VarError::NotUnicode(_)) => Some("holds text that is not Unicode"),
+        };
+        if let Some(why) = unset {
+            options
+                .unset_headers
+                .push((name.clone(), format!("{variable}, which {why}")));
+        }
+    }
+    options
 }
 
 /// Start the recorder and load the layers: the one call each mode makes
@@ -307,9 +370,13 @@ fn layers_over(handle: &TelemetryHandle, registry: Option<Arc<MetricsRegistry>>)
 /// left out said into `said`.
 ///
 /// A file sink that cannot open its file is skipped — a telemetry tree
-/// that cannot be made must not fail the run — and the three export sinks
-/// are skipped as unsupported in this build; each leaves its name and
-/// its reason with the caller, to be said once the layers stand.
+/// that cannot be made must not fail the run. The http sink is skipped
+/// when one of its headers names a variable the environment does not hold,
+/// saying the variable and never the header; built under the
+/// `telemetry-http` feature otherwise, and skipped as unsupported without
+/// it. The two other export sinks are skipped as unsupported in every
+/// build; each leaves its name and its reason with the caller, to be said
+/// once the layers stand.
 fn build_sinks(
     options: &TelemetryOptions,
     config_dir: &Path,
@@ -325,10 +392,36 @@ fn build_sinks(
                     format!("the file sink could not be opened and is skipped: {err}"),
                 )),
             },
-            SinkOptions::Http(_) => said.push((
-                "http",
-                "this sink is not built in this build and is skipped".to_string(),
-            )),
+            SinkOptions::Http(http) => {
+                if http.unset_headers.is_empty() {
+                    #[cfg(feature = "telemetry-http")]
+                    {
+                        let policy = SinkOptions::Http(http.clone()).policy(&options.policy);
+                        match HttpSink::spawn(http, policy) {
+                            Ok(sink) => sinks.push(Box::new(sink)),
+                            Err(err) => said.push((
+                                "http",
+                                format!("the http sink could not be started and is skipped: {err}"),
+                            )),
+                        }
+                    }
+                    #[cfg(not(feature = "telemetry-http"))]
+                    said.push((
+                        "http",
+                        "this sink is not built in this build and is skipped".to_string(),
+                    ));
+                } else {
+                    let variables: Vec<String> = http
+                        .unset_headers
+                        .iter()
+                        .map(|(name, unread)| format!("header {name} reads the variable {unread}"))
+                        .collect();
+                    said.push((
+                        "http",
+                        format!("the http sink is skipped: {}", variables.join("; ")),
+                    ));
+                }
+            }
             SinkOptions::Otlp(_) => said.push((
                 "otlp",
                 "this sink is not built in this build and is skipped".to_string(),
@@ -368,6 +461,7 @@ fn skipped(sink: &'static str, reason: &str) {
 mod tests {
     use super::*;
     use clap::Parser as _;
+    use dch_telemetry::{ContentPolicy, Kind};
 
     use crate::telemetry::test_support::{Buffer, CAPTURE_LOCK, ensure_benign_global};
 
@@ -1034,6 +1128,203 @@ mod tests {
                 .all(|record| record.data.get("target")
                     != Some(&serde_json::json!("loopctl::metrics"))),
             "no metric event reached a record: {records:?}"
+        );
+    }
+
+    #[test]
+    fn headers_come_from_the_environment_only() {
+        // The variable's value is read once, at the mapping, and lands in
+        // the header under its configured name; with the variable unset no
+        // header is built empty, no sink stands, and the one notice names
+        // the variable and never a value.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = config_with(
+            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"http\"\nurl = \"https://logs.example/x\"\
+             \n[telemetry.sinks.headers_env]\nX-Test = \"DCH_TEST_HTTP_TOKEN\"\n",
+        );
+        let _environment = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: the variable is this pin's alone, and the suite's lock
+        // keeps every other reader of it out until the pin is done.
+        unsafe { std::env::set_var("DCH_TEST_HTTP_TOKEN", "t0k") };
+        let options = options_from(&config, &flags(&[]), &instance);
+        let [SinkOptions::Http(http)] = options.sinks.as_slice() else {
+            panic!("one http sink: {:?}", options.sinks)
+        };
+        assert_eq!(
+            http.headers,
+            vec![("X-Test".to_owned(), "t0k".to_owned())],
+            "the header carries the variable's value"
+        );
+        assert!(http.unset_headers.is_empty(), "{http:?}");
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("DCH_TEST_HTTP_TOKEN") };
+
+        let options = options_from(&config, &flags(&[]), &instance);
+        let [SinkOptions::Http(http)] = options.sinks.as_slice() else {
+            panic!("one http sink: {:?}", options.sinks)
+        };
+        assert!(http.headers.is_empty(), "never an empty header: {http:?}");
+        assert_eq!(
+            http.unset_headers,
+            vec![(
+                "X-Test".to_owned(),
+                "DCH_TEST_HTTP_TOKEN, which is not set".to_owned()
+            )]
+        );
+        let mut said = Vec::new();
+        let sinks = build_sinks(&options, dir.path(), &mut said);
+        assert!(sinks.is_empty(), "no http sink is built");
+        assert_eq!(said.len(), 1, "one notice: {said:?}");
+        assert_eq!(said[0].0, "http");
+        assert!(
+            said[0].1.contains("DCH_TEST_HTTP_TOKEN") && !said[0].1.contains("t0k"),
+            "naming the variable, never a value: {}",
+            said[0].1
+        );
+    }
+
+    #[test]
+    fn an_empty_environment_variable_is_an_unset_header() {
+        // A variable exported with no value — `export TOKEN=` in a shell, a
+        // line with nothing after the `=` — reads as `Ok("")`, and a header
+        // built from it would go to the collector empty, the credential it
+        // rejects. It is an unset header instead: no header is built, no
+        // sink stands, and the one notice says the variable is set but
+        // empty, never a value.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = config_with(
+            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"http\"\nurl = \"https://logs.example/x\"\n[telemetry.sinks.headers_env]\nX-Test = \"DCH_TEST_HTTP_TOKEN\"\n",
+        );
+        let _environment = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: the variable is this pin's alone, and the suite's lock
+        // keeps every other reader of it out until the pin is done.
+        unsafe { std::env::set_var("DCH_TEST_HTTP_TOKEN", "") };
+        let options = options_from(&config, &flags(&[]), &instance);
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("DCH_TEST_HTTP_TOKEN") };
+        let [SinkOptions::Http(http)] = options.sinks.as_slice() else {
+            panic!("one http sink: {:?}", options.sinks)
+        };
+        assert!(http.headers.is_empty(), "never an empty header: {http:?}");
+        assert_eq!(
+            http.unset_headers,
+            vec![(
+                "X-Test".to_owned(),
+                "DCH_TEST_HTTP_TOKEN, which is set but empty".to_owned()
+            )],
+            "{http:?}"
+        );
+        let mut said = Vec::new();
+        let sinks = build_sinks(&options, dir.path(), &mut said);
+        assert!(sinks.is_empty(), "no http sink is built");
+        assert_eq!(said.len(), 1, "one notice: {said:?}");
+        assert!(
+            said[0]
+                .1
+                .contains("DCH_TEST_HTTP_TOKEN, which is set but empty"),
+            "the reason in the sink's own words: {}",
+            said[0].1
+        );
+    }
+
+    #[test]
+    fn a_sink_capture_narrows_the_global_policy() {
+        // A sink listing `responses` captures that class under a `full`
+        // global policy and no other; under `lifecycle` it captures nothing,
+        // since a class is captured from `full` up only. The sink's list
+        // narrows the global policy and never widens it.
+        let mut http = HttpSinkOptions::default();
+        http.capture.insert(Capture::Responses);
+        let sink = SinkOptions::Http(http);
+        let policy = sink.policy(&ContentPolicy::with_default_capture(Detail::Full));
+        assert!(policy.captures(Capture::Responses), "the listed class");
+        assert!(
+            !policy.captures(Capture::Prompts),
+            "a class the global captures and the sink does not list"
+        );
+        assert_eq!(policy.detail, Detail::Full, "the global detail");
+        assert!(
+            policy.records(Kind::ModelResponse) && !policy.records(Kind::TurnHistory),
+            "the records the class gates follow the list"
+        );
+        let policy = sink.policy(&ContentPolicy::with_default_capture(Detail::Lifecycle));
+        assert!(
+            !policy.captures(Capture::Responses),
+            "the global detail gates the class: a sink cannot widen"
+        );
+        assert_eq!(policy.detail, Detail::Lifecycle);
+        assert!(
+            !policy.records(Kind::ModelResponse),
+            "and so the record is not offered"
+        );
+    }
+
+    #[test]
+    fn the_options_debug_never_shows_a_header_value() {
+        // A header's value is a token the operator read from the
+        // environment, and a URL's query can carry one too: the Debug shows
+        // the header by name as `<set>` and the query as `<query>`, and
+        // neither value anywhere.
+        let http = HttpSinkOptions {
+            url: "https://logs.example/x?token=q1".to_owned(),
+            headers: vec![("Authorization".to_owned(), "s3cr3t".to_owned())],
+            ..HttpSinkOptions::default()
+        };
+        let text = format!("{http:?}");
+        assert!(
+            !text.contains("s3cr3t") && !text.contains("q1"),
+            "no value printed: {text}"
+        );
+        assert!(
+            text.contains("Authorization: <set>") && text.contains("?<query>"),
+            "the name and the masked query: {text}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "telemetry-http")]
+    async fn with_the_feature_the_http_sink_is_built_from_the_config() {
+        // An http table resolves to a sink built on the test's runtime:
+        // one sink, named `http`, and nothing said.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = config_with(
+            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"http\"\nurl = \"http://127.0.0.1:1/\"\n",
+        );
+        let options = options_from(&config, &flags(&[]), &instance);
+        let mut said = Vec::new();
+        let sinks = build_sinks(&options, dir.path(), &mut said);
+        assert_eq!(sinks.len(), 1, "one sink built: {said:?}");
+        assert_eq!(sinks[0].name(), "http");
+        assert!(said.is_empty(), "nothing said: {said:?}");
+    }
+
+    #[test]
+    #[cfg(not(feature = "telemetry-http"))]
+    fn without_the_feature_the_http_sink_is_the_skipped_sink_warning() {
+        // Without the feature the same table is the skip it always was:
+        // said with the build's reason, and no sink.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = config_with(
+            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"http\"\nurl = \"http://127.0.0.1:1/\"\n",
+        );
+        let options = options_from(&config, &flags(&[]), &instance);
+        let mut said = Vec::new();
+        let sinks = build_sinks(&options, dir.path(), &mut said);
+        assert!(sinks.is_empty(), "no sink");
+        assert_eq!(said.len(), 1, "one line said: {said:?}");
+        assert_eq!(said[0].0, "http");
+        assert!(
+            said[0].1.contains("not built in this build"),
+            "{}",
+            said[0].1
         );
     }
 }

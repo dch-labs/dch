@@ -1149,7 +1149,7 @@ fn cost_of(
 /// whole history again, as a reset. The prefix is checked by [`chain_of`]
 /// over its first `len` messages, each by the hash of its serialized form,
 /// so a change to any one of them is seen; every message is serialized
-/// once here, to chain the prefix and to carry the additions.
+/// twice here — once to a value for the record, once to text for the chain.
 fn history_delta(history: &[Message], baseline: &HistoryBaseline) -> (Value, HistoryBaseline) {
     let serialized: Vec<Value> = history.iter().map(spelled).collect();
     let prefix_holds = serialized.get(..baseline.len).and_then(chain_of) == baseline.chain;

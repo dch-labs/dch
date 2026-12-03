@@ -17,8 +17,7 @@ use tracing_subscriber::registry::LookupSpan;
 
 use crate::config::{Capture, ContentPolicy, Detail};
 use crate::handle::TelemetryHandle;
-use crate::record::{Kind, Parts};
-use crate::redact::fnv1a64;
+use crate::record::{Kind, Parts, stand_in};
 
 /// The target prefixes the relay admits.
 ///
@@ -428,30 +427,6 @@ fn gated_field(kind: Kind) -> Option<(&'static str, Capture)> {
     kind.gated_field().zip(kind.field_gate())
 }
 
-/// Replace a gated field with its stand-ins: the bytes and the hash of
-/// its spelling.
-///
-/// The two figures the observer writes for a tool call it records itself,
-/// by the same names and over the same bytes, so a reader sees one shape
-/// for a withheld field whichever path the record took: a string field is
-/// taken as its own text, since a `tracing` emitter passes a tool's input
-/// as the JSON text it serialized itself, and re-encoding that text would
-/// add quotes to what the observer hashed without them.
-///
-/// A tool result's stand-in is the `fnv1a64` of its text; the observer's
-/// own record of a result carries the engine's digest under the `engine:`
-/// label instead, and the two never match.
-fn stand_in(fields: &mut Map<String, Value>, field: &str, value: &Value) {
-    let spelled = value
-        .as_str()
-        .map_or_else(|| value.to_string(), str::to_owned);
-    fields.insert(format!("{field}_bytes"), json!(spelled.len()));
-    fields.insert(
-        format!("{field}_hash"),
-        json!(format!("fnv1a64:{:016x}", fnv1a64(spelled.as_bytes()))),
-    );
-}
-
 /// The visitor that turns an event's or a span's fields into a JSON object.
 ///
 /// Strings, bools and the four number widths land as themselves; anything
@@ -533,6 +508,7 @@ fn wide(value: impl Debug, fits: Option<Value>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::redact::fnv1a64;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;

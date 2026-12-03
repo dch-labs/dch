@@ -1,6 +1,12 @@
 //! Test doubles: a record builder, a sink that keeps what it is handed and
 //! can be told to misbehave, and a clock the tests set by hand.
 
+#[cfg(feature = "http-sink")]
+use std::future::Future;
+#[cfg(feature = "http-sink")]
+use std::pin::Pin;
+#[cfg(feature = "http-sink")]
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -143,6 +149,13 @@ pub enum Behaviour {
     /// record carries.
     Disable(&'static str),
 
+    /// Give every batch up as dropped, under this reason.
+    ///
+    /// The recorder books the batch's records under the reason — in the
+    /// dropped total and the next drop report's `drops` — and the sink
+    /// stays in the run, as a sink with a full outbox does.
+    Dropped(&'static str),
+
     /// Sleep this long in `finish`, the stuck sink.
     ///
     /// Batches and flushes run normally; only the last call stalls, which is
@@ -166,6 +179,40 @@ pub enum Behaviour {
     FailTimes(usize, &'static str),
 }
 
+/// What one call to the scripted sink decides before it acts.
+///
+/// Decided under the behaviour's lock and carried out without it, so a
+/// `Block` never holds the lock a `set_behaviour` needs.
+enum Action {
+    /// Take the batch.
+    ///
+    /// The sink's normal path: the batch is recorded as written.
+    Take,
+
+    /// Wait for the gate, then take the batch.
+    ///
+    /// The batch is held until the gate opens, so a test can queue a
+    /// second batch behind a busy sink.
+    Wait(Arc<Gate>),
+
+    /// Refuse the batch with an I/O error carrying the text.
+    ///
+    /// The recorder records the sink's error and carries on handing it
+    /// batches.
+    Fail(&'static str),
+
+    /// Refuse the batch as a sink taken out of the run.
+    ///
+    /// The sink answers disabled, so the recorder stops handing it
+    /// batches.
+    Disable(&'static str),
+
+    /// Give the batch up as dropped, under the reason.
+    ///
+    /// Nothing of it is recorded; the recorder books it under the reason.
+    Dropped(&'static str),
+}
+
 /// A sink that keeps every record it is handed and can be told to
 /// misbehave.
 ///
@@ -180,6 +227,13 @@ pub struct RecordingSink {
     ///
     /// Chosen by the test; two sinks in one test are told apart by it.
     name: &'static str,
+
+    /// The policy the sink exports under, once a test sets it.
+    ///
+    /// `None` until then: a recording sink keeps its records on the machine
+    /// like the file sink, and only a test of the export gate asks it to
+    /// export.
+    exporting: std::sync::OnceLock<crate::config::ContentPolicy>,
 
     /// The one kind this sink takes, when it is picky; `None` takes all.
     ///
@@ -243,6 +297,7 @@ impl RecordingSink {
     pub fn new(name: &'static str) -> Self {
         Self {
             name,
+            exporting: std::sync::OnceLock::new(),
             accepts_only: None,
             records: Mutex::new(Vec::new()),
             behaviour: Mutex::new(Behaviour::Keep),
@@ -293,6 +348,14 @@ impl RecordingSink {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = behaviour;
         sink
+    }
+
+    /// Export under `policy`: the recorder hands this sink stripped copies.
+    ///
+    /// Set once, before the recorder runs; the export gate is read on
+    /// every batch.
+    pub fn set_export(&self, policy: crate::config::ContentPolicy) {
+        let _set = self.exporting.set(policy);
     }
 
     /// Change what the sink does from its next call on.
@@ -387,39 +450,45 @@ impl RecordingSink {
     /// The batch is counted first, so a test polling `batches` knows the
     /// recorder has reached this sink even when the behaviour then blocks
     /// or fails. A `Keep` or `SlowFinish` sink appends the batch; `Block`
-    /// waits first; `Fail` and `Disable` return without taking anything, and
-    /// `FailTimes` does while it has counts left — the count drops under the
-    /// behaviour's lock, so a failing call is spent exactly once.
+    /// waits first; `Fail`, `FailFrom` past its take and `FailTimes` while
+    /// it has counts left return without taking anything.
     fn take(&self, records: &[Record]) -> Result<(), SinkError> {
         let seen = self.batches().saturating_add(1);
         *self
             .batches
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = seen;
-        let behaviour = {
+        let action = {
             let mut behaviour = self
                 .behaviour
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Behaviour::FailTimes(left, text) = &mut *behaviour
-                && *left > 0
-            {
-                *left = left.saturating_sub(1);
-                return Err(SinkError::Io(text.to_string()));
+            match &mut *behaviour {
+                Behaviour::FailFrom(after, text)
+                    if seen > u64::try_from(*after).unwrap_or(u64::MAX) =>
+                {
+                    Action::Fail(text)
+                }
+                Behaviour::FailTimes(left, text) if *left > 0 => {
+                    *left = left.saturating_sub(1);
+                    Action::Fail(text)
+                }
+                Behaviour::Keep
+                | Behaviour::SlowFinish(_)
+                | Behaviour::FailFrom(..)
+                | Behaviour::FailTimes(..) => Action::Take,
+                Behaviour::Dropped(reason) => Action::Dropped(reason),
+                Behaviour::Block(gate) => Action::Wait(Arc::clone(gate)),
+                Behaviour::Fail(text) => Action::Fail(text),
+                Behaviour::Disable(text) => Action::Disable(text),
             }
-            behaviour.clone()
         };
-        match behaviour {
-            Behaviour::FailFrom(after, text) if seen > u64::try_from(after).unwrap_or(u64::MAX) => {
-                return Err(SinkError::Io(text.to_string()));
-            }
-            Behaviour::Keep
-            | Behaviour::SlowFinish(_)
-            | Behaviour::FailFrom(..)
-            | Behaviour::FailTimes(..) => {}
-            Behaviour::Block(gate) => gate.wait(Duration::from_secs(10)),
-            Behaviour::Fail(text) => return Err(SinkError::Io(text.to_string())),
-            Behaviour::Disable(text) => return Err(SinkError::Disabled(text.to_string())),
+        match action {
+            Action::Take => {}
+            Action::Wait(gate) => gate.wait(Duration::from_secs(10)),
+            Action::Fail(text) => return Err(SinkError::Io(text.to_string())),
+            Action::Disable(text) => return Err(SinkError::Disabled(text.to_string())),
+            Action::Dropped(reason) => return Err(SinkError::Dropped { reason }),
         }
         self.records
             .lock()
@@ -504,6 +573,15 @@ impl Sink for RecordingSink {
     /// sink takes everything.
     fn accepts(&self, kind: Kind) -> bool {
         self.accepts_only.is_none_or(|only| only == kind)
+            && self
+                .exporting
+                .get()
+                .is_none_or(|policy| policy.records(kind))
+    }
+
+    /// The export policy a test set, or `None` for a sink on the machine.
+    fn export(&self) -> Option<&crate::config::ContentPolicy> {
+        self.exporting.get()
     }
 
     /// Take one batch under the current behaviour.
@@ -566,6 +644,15 @@ impl Sink for SharedSink {
     /// be through the sink itself.
     fn accepts(&self, kind: Kind) -> bool {
         self.0.accepts(kind)
+    }
+
+    /// The export policy the recording sink was given, or `None`.
+    ///
+    /// Forwarded as the sink's own answer, so the recorder strips for a
+    /// shared recording sink exactly as it would for the export sink it
+    /// stands in for.
+    fn export(&self) -> Option<&crate::config::ContentPolicy> {
+        self.0.export()
     }
 
     /// Hand the batch to the shared recording sink, under its behaviour.
@@ -791,5 +878,371 @@ pub fn text_turn() -> MockResponse {
         text: "done".to_string(),
         tool_call: None,
         stop_reason: "end_turn".to_string(),
+    }
+}
+
+/// One scripted answer of a [`ScriptedPoster`].
+#[derive(Debug, Clone, Copy)]
+#[cfg(feature = "http-sink")]
+pub struct Scripted {
+    /// The status to answer.
+    pub status: u16,
+
+    /// The `Retry-After` header to send, when scripted.
+    pub retry_after: Option<&'static str>,
+
+    /// The body to answer.
+    pub body: &'static str,
+
+    /// How long to wait before answering, on the runtime's (paused) clock.
+    pub after: Duration,
+
+    /// How long to hold the runtime's thread before answering, in real
+    /// time: a late answer a caller's bound can run out against.
+    pub hold: Duration,
+}
+
+#[cfg(feature = "http-sink")]
+impl Scripted {
+    /// Answer `status` at once.
+    pub fn status(status: u16) -> Self {
+        Self {
+            status,
+            retry_after: None,
+            body: "",
+            after: Duration::ZERO,
+            hold: Duration::ZERO,
+        }
+    }
+
+    /// Answer `status` after `after` of the runtime's clock.
+    pub fn after(status: u16, after: Duration) -> Self {
+        Self {
+            after,
+            ..Self::status(status)
+        }
+    }
+
+    /// Hold the thread `hold` in real time before this answer.
+    pub fn held(mut self, hold: Duration) -> Self {
+        self.hold = hold;
+        self
+    }
+
+    /// Send this `Retry-After` with the answer.
+    pub fn retry_after(mut self, retry_after: &'static str) -> Self {
+        self.retry_after = Some(retry_after);
+        self
+    }
+
+    /// Answer this `body`.
+    pub fn body(mut self, body: &'static str) -> Self {
+        self.body = body;
+        self
+    }
+}
+
+/// One post as the scripted poster keeps it: the headers and the body.
+#[cfg(feature = "http-sink")]
+type Post = (Vec<(String, String)>, String);
+
+/// A scripted poster: answers in the order scripted, and keeps what it was
+/// asked to post.
+///
+/// The pins' stand-in for the wire: no socket, every wait on the runtime's
+/// clock, so the pins run under `tokio::time::pause`. A script that runs
+/// out answers `200`.
+#[cfg(feature = "http-sink")]
+pub struct ScriptedPoster {
+    script: Mutex<std::collections::VecDeque<Scripted>>,
+    posts: Mutex<Vec<Post>>,
+    stamps: Mutex<Vec<tokio::time::Instant>>,
+    /// How many posts ran to their answer.
+    ///
+    /// Counted after the scripted wait, so a request the batcher cancelled
+    /// on the way is asked for and never answered.
+    answered: Arc<std::sync::atomic::AtomicU64>,
+}
+
+#[cfg(feature = "http-sink")]
+impl Scripted {
+    /// A plain `200`.
+    fn status_ok() -> Self {
+        Self::status(200)
+    }
+}
+
+#[cfg(feature = "http-sink")]
+impl ScriptedPoster {
+    /// A poster answering `script` in order.
+    pub fn new(script: Vec<Scripted>) -> Arc<Self> {
+        Arc::new(Self {
+            script: Mutex::new(script.into()),
+            posts: Mutex::new(Vec::new()),
+            stamps: Mutex::new(Vec::new()),
+            answered: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        })
+    }
+
+    /// The bodies it was asked to post, in order.
+    pub fn bodies(&self) -> Vec<String> {
+        self.posts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(_, body)| body.clone())
+            .collect()
+    }
+
+    /// When each post was asked for, on the runtime's clock.
+    /// How many posts ran to their answer: a request the batcher cancelled
+    /// on the way is asked for and never answered.
+    pub fn answered(&self) -> u64 {
+        self.answered.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn stamps(&self) -> Vec<tokio::time::Instant> {
+        self.stamps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The headers of the first post.
+    pub fn headers(&self) -> Vec<(String, String)> {
+        self.posts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .first()
+            .map_or_default(|(headers, _)| headers.clone())
+    }
+}
+
+#[cfg(feature = "http-sink")]
+impl crate::sink::http::Poster for ScriptedPoster {
+    fn post<'a>(
+        &'a self,
+        headers: &'a [(String, String)],
+        body: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<crate::sink::http::Answer, String>> + Send + 'a>> {
+        self.posts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((headers.to_vec(), body.to_owned()));
+        self.stamps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(tokio::time::Instant::now());
+        let answered = Arc::clone(&self.answered);
+        let next = self
+            .script
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front()
+            .unwrap_or_else(Scripted::status_ok);
+        Box::pin(async move {
+            if next.hold > Duration::ZERO {
+                std::thread::sleep(next.hold);
+            }
+            tokio::time::sleep(next.after).await;
+            answered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(crate::sink::http::Answer {
+                status: next.status,
+                retry_after: next.retry_after.map(ToOwned::to_owned),
+                body: next.body.to_owned(),
+            })
+        })
+    }
+}
+
+/// One scripted answer of a [`ScriptedServer`].
+#[derive(Debug, Clone)]
+#[cfg(feature = "http-sink")]
+pub struct Serve {
+    /// The status to answer.
+    pub status: u16,
+
+    /// The headers to send with it.
+    pub headers: Vec<(&'static str, String)>,
+
+    /// The body to answer.
+    pub body: &'static str,
+}
+
+#[cfg(feature = "http-sink")]
+impl Serve {
+    /// Answer `status` with an empty body.
+    pub fn status(status: u16) -> Self {
+        Self {
+            status,
+            headers: Vec::new(),
+            body: "",
+        }
+    }
+
+    /// Answer `status` with `body`.
+    pub fn with_body(status: u16, body: &'static str) -> Self {
+        Self {
+            status,
+            headers: Vec::new(),
+            body,
+        }
+    }
+}
+
+/// One request a [`ScriptedServer`] took.
+#[derive(Debug, Clone)]
+#[cfg(feature = "http-sink")]
+pub struct Served {
+    /// The method.
+    pub method: String,
+
+    /// The path and query.
+    pub path: String,
+
+    /// The headers, in the order they came.
+    pub headers: Vec<(String, String)>,
+
+    /// The body.
+    pub body: String,
+}
+
+/// A scripted HTTP server on `127.0.0.1`, a thread per connection.
+///
+/// The real poster's stand-in destination: it reads one request by its
+/// `Content-Length`, answers the next scripted response, and keeps the
+/// request. Real time and real sockets — the one place the pins use them.
+#[cfg(feature = "http-sink")]
+pub struct ScriptedServer {
+    port: u16,
+    requests: Arc<Mutex<Vec<Served>>>,
+    /// Whether the listener's thread is told to stop.
+    ///
+    /// Set by `Drop`; the accept loop polls it between attempts.
+    stop: Arc<AtomicBool>,
+
+    /// The listener's thread, kept so `Drop` can wait for it.
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(feature = "http-sink")]
+impl ScriptedServer {
+    /// Start the server answering `answers` in order, `200` once they run
+    /// out.
+    ///
+    /// The listener's thread ends when the server is dropped, and a
+    /// connection that never finishes its request costs its thread no more
+    /// than the read timeout.
+    pub fn start(answers: Vec<Serve>) -> Self {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
+        listener
+            .set_nonblocking(true)
+            .expect("a non-blocking listener");
+        let port = listener.local_addr().expect("bound").port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let taken = Arc::clone(&requests);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut answers: std::collections::VecDeque<Serve> = answers.into();
+        let stopping = Arc::clone(&stop);
+        let join = std::thread::spawn(move || {
+            while !stopping.load(std::sync::atomic::Ordering::Relaxed) {
+                let Ok((stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let answer = answers.pop_front().unwrap_or_else(|| Serve::status(200));
+                let requests = Arc::clone(&taken);
+                std::thread::spawn(move || {
+                    let mut stream = stream;
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(10)))
+                        .expect("a read timeout");
+                    let mut raw = Vec::new();
+                    let mut byte = [0_u8; 1];
+                    let head_end = b"\r\n\r\n";
+                    while !raw.windows(4).any(|window| window == head_end) {
+                        let Ok(n) = stream.read(&mut byte) else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        raw.push(byte[0]);
+                    }
+                    let head = String::from_utf8_lossy(&raw).into_owned();
+                    let mut lines = head.lines();
+                    let request_line = lines.next().unwrap_or_default().to_owned();
+                    let mut headers = Vec::new();
+                    for line in lines {
+                        if let Some((name, value)) = line.split_once(':') {
+                            headers.push((name.trim().to_owned(), value.trim().to_owned()));
+                        }
+                    }
+                    let length: usize = headers
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, value)| value.parse().ok())
+                        .unwrap_or(0);
+                    let mut body = vec![0_u8; length];
+                    if stream.read_exact(&mut body).is_err() {
+                        return;
+                    }
+                    let mut parts = request_line.split(' ');
+                    let served = Served {
+                        method: parts.next().unwrap_or_default().to_owned(),
+                        path: parts.next().unwrap_or_default().to_owned(),
+                        headers,
+                        body: String::from_utf8_lossy(&body).into_owned(),
+                    };
+                    requests
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(served);
+                    let mut lines = vec![format!(
+                        "HTTP/1.1 {} X\r\nContent-Length: {}",
+                        answer.status,
+                        answer.body.len()
+                    )];
+                    for (name, value) in &answer.headers {
+                        lines.push(format!("{name}: {value}"));
+                    }
+                    let response = format!("{}\r\n\r\n{}", lines.join("\r\n"), answer.body);
+                    let _written = stream.write_all(response.as_bytes());
+                });
+            }
+        });
+        Self {
+            port,
+            requests,
+            stop,
+            join: Some(join),
+        }
+    }
+
+    /// The URL to post to.
+    pub fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/", self.port)
+    }
+
+    /// The requests taken so far.
+    pub fn requests(&self) -> Vec<Served> {
+        self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+#[cfg(feature = "http-sink")]
+impl Drop for ScriptedServer {
+    /// Stop the listener's thread and wait for it.
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(join) = self.join.take()
+            && join.join().is_err()
+        {
+            tracing::debug!(target: "dch::telemetry", "the scripted server's thread panicked");
+        }
     }
 }

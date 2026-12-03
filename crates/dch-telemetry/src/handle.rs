@@ -8,6 +8,8 @@
 //! every method on it is a constant.
 
 use std::collections::BTreeMap;
+#[cfg(feature = "http-sink")]
+use std::sync::Weak;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -35,6 +37,20 @@ enum Sent {
     /// Counted, and reported in the next `telemetry.dropped`.
     Dropped,
 }
+
+/// The reasons a sink gives a batch up, as the drop report spells them.
+///
+/// Each a sink's own word: the http sink's outbox, its exhausted retries,
+/// the batch a rejection disabled it mid-flight, and the batch it set aside
+/// at shutdown. The queue-full drop and the session cap have their named
+/// fields in the report and are not in the table; a sink naming a reason
+/// the table does not hold is counted in the dropped total alone.
+pub(crate) const DROP_REASONS: [&str; 4] = [
+    "http_outbox",
+    "http_retry_exhausted",
+    "http_rejected",
+    "http_shutdown",
+];
 
 /// What the handles and the recorder share, with no sender in it.
 ///
@@ -90,10 +106,27 @@ pub(crate) struct Shared {
     /// The first figure of the shutdown report.
     queued: AtomicU64,
 
+    /// The records a full or closed queue turned away, and every record a
+    /// sink gave up.
+    ///
+    /// Read again at shutdown for the report and the close; the drop
+    /// reports read the two halves below, each against its own last
+    /// reading, so no figure of theirs is derived from two counters a
+    /// sink's thread may move between.
+    dropped: AtomicU64,
+
     /// The records a full or closed queue turned away.
     ///
-    /// Read by the recorder for its drop reports and again at shutdown.
-    dropped: AtomicU64,
+    /// The queue's half of `dropped`, kept on its own so the drop report
+    /// reads it without subtracting the sinks' half from the total: the
+    /// producers bump it, the recorder reads the difference.
+    queue_dropped: AtomicU64,
+
+    /// The records the sinks gave up, by [`DROP_REASONS`] entry.
+    ///
+    /// A fixed table, so a reason is an index and counting one needs no
+    /// lock; the drop report reads the differences since its last reading.
+    drops: [AtomicU64; DROP_REASONS.len()],
     /// Stop requests that reached the queue, for the recorder's pins.
     ///
     /// A test's observable: a stop is queued before its caller blocks on the
@@ -157,6 +190,8 @@ impl Shared {
             sending: Mutex::new(()),
             queued: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
+            queue_dropped: AtomicU64::new(0),
+            drops: std::array::from_fn(|_| AtomicU64::new(0)),
             #[cfg(test)]
             stops_queued: AtomicU64::new(0),
             written: AtomicU64::new(0),
@@ -312,6 +347,14 @@ impl Shared {
         self.dropped.load(Ordering::Relaxed)
     }
 
+    /// The records a full or closed queue turned away.
+    ///
+    /// The queue's half of the drops, for the drop report to read against
+    /// its own last reading.
+    pub(crate) fn queue_dropped(&self) -> u64 {
+        self.queue_dropped.load(Ordering::Relaxed)
+    }
+
     /// The records the sinks were handed so far.
     ///
     /// For the metrics snapshot.
@@ -351,9 +394,50 @@ impl Shared {
 
     /// Count a record dropped — a full or closed queue.
     ///
-    /// The gap the sequence shows and this count agree.
-    fn count_dropped(&self) {
+    /// The gap the sequence shows and this count agree; the total and the
+    /// queue's own half grow together, on the producer's thread.
+    pub(crate) fn count_dropped(&self) {
         self.dropped.fetch_add(1, Ordering::Relaxed);
+        self.queue_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count `n` records a sink gave up under `reason`, one of
+    /// [`DROP_REASONS`].
+    ///
+    /// The total grows by `n` whatever the reason, so the close's figure
+    /// counts every drop; the reason's own slot grows only when the table
+    /// knows the word. A count of zero books nothing. The total is bumped
+    /// after the slot, and a drop report reads the slots without reading
+    /// the total, so a report never carries one drop under two names.
+    pub(crate) fn note_drop(&self, reason: &'static str, n: u64) {
+        for (slot, known) in self.drops.iter().zip(DROP_REASONS) {
+            if known == reason {
+                slot.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+        if n > 0 {
+            self.dropped.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
+    /// The reasons that moved since `last` read them, with their counts;
+    /// `last` is brought up to date.
+    ///
+    /// In table order, and only the entries that grew: a report carries
+    /// what moved since the one before it, nothing else.
+    pub(crate) fn drops_since(
+        &self,
+        last: &mut [u64; DROP_REASONS.len()],
+    ) -> Vec<(&'static str, u64)> {
+        let mut moved = Vec::new();
+        for ((slot, known), seen) in self.drops.iter().zip(DROP_REASONS).zip(last.iter_mut()) {
+            let now = slot.load(Ordering::Relaxed);
+            if now > *seen {
+                moved.push((known, now.saturating_sub(*seen)));
+                *seen = now;
+            }
+        }
+        moved
     }
 
     /// The counters as they stand, with `flushed` saying whether the
@@ -370,6 +454,61 @@ impl Shared {
             sink_errors: self.sink_errors.load(Ordering::Relaxed),
             flushed,
         }
+    }
+}
+
+/// A handle's bookkeeping without its sender, for a sink that keeps one.
+///
+/// Made by [`TelemetryHandle::sink_side`]: the shared counters a sink books
+/// its drops into, and a weak view of the handle for its notices, so a
+/// sink in the recorder outlives the producers without keeping the queue
+/// open. A notice after the recorder is gone is skipped, since there is
+/// nothing left to record into.
+#[cfg(feature = "http-sink")]
+pub(crate) struct SinkSide {
+    /// The counters the sink books its drops into.
+    ///
+    /// The same `Arc<Shared>` every handle holds, so a drop booked here is
+    /// in the drop report and the close's figure as if a handle had booked
+    /// it; `None` for a disabled handle's side, which books nothing.
+    shared: Option<Arc<Shared>>,
+
+    /// A weak view of the handle, for the sink's own notices.
+    ///
+    /// Upgraded for the length of one `record` call and dropped again, so
+    /// the queue's sender is alive only while a notice is on its way in;
+    /// once the recorder is gone the upgrade fails and the notice is
+    /// skipped, there being nothing left to record into.
+    inner: Option<Weak<Inner>>,
+}
+
+#[cfg(feature = "http-sink")]
+impl SinkSide {
+    /// Count `n` records a sink gave up under `reason`, for a sink that
+    /// drops on its own time.
+    ///
+    /// The http sink's batcher runs off the recorder thread and gives
+    /// batches up there; the next drop report carries the reason — unless
+    /// the sink books it at its finish, after the recorder's last report,
+    /// when the shutdown report alone carries it. Nothing is booked without
+    /// a recorder behind the side.
+    pub(crate) fn note_drop(&self, reason: &'static str, n: u64) {
+        if let Some(shared) = &self.shared {
+            shared.note_drop(reason, n);
+        }
+    }
+
+    /// Record one notice through the handle, while the recorder stands.
+    ///
+    /// The handle's own path — the policy check, the stamping, the one
+    /// `try_send` — over a handle that lives only for the call; skipped
+    /// once the recorder that made the side is gone.
+    #[must_use]
+    pub(crate) fn record(&self, parts: Parts<'_>) -> Recorded {
+        let Some(inner) = self.inner.as_ref().and_then(Weak::upgrade) else {
+            return Recorded::Skipped;
+        };
+        TelemetryHandle { inner: Some(inner) }.record(parts)
     }
 }
 
@@ -488,11 +627,12 @@ pub enum Closing {
 /// `session.close` carries them.
 ///
 /// The recorder's figures for the run so far: the records the producers
-/// queued, the ones a full or closed queue turned away, the failed calls to
-/// a sink, the milliseconds since the recorder started, and the records the
-/// sinks took by kind — the recorder's own notices and snapshots left out,
-/// so a reader can check the per-kind figures against a file's counts. A
-/// disabled handle answers zeros.
+/// queued, the ones dropped — a full or closed queue's refusals and every
+/// record a sink gave up alike — the failed calls to a sink, the
+/// milliseconds since the recorder started, and the records the sinks took
+/// by kind — the recorder's own notices and snapshots left out, so a reader
+/// can check the per-kind figures against a file's counts. A disabled
+/// handle answers zeros.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Totals {
     /// The records the producers queued.
@@ -502,9 +642,11 @@ pub struct Totals {
     /// `dropped`, not here.
     pub queued: u64,
 
-    /// The records a full or closed queue turned away.
+    /// Every record dropped: a full or closed queue's refusals, and every
+    /// record a sink gave up.
     ///
-    /// The producers' loss, as the shutdown report carries it too.
+    /// The whole loss, as the shutdown report and the close carry it; the
+    /// drop reports hold the split by reason.
     pub dropped: u64,
 
     /// The failed calls to a sink: writes, flushes, finishes and rekeys.
@@ -631,6 +773,23 @@ impl TelemetryHandle {
         self.stop_with(bound, None)
     }
 
+    /// The handle's bookkeeping without its sender, for a sink that keeps
+    /// one.
+    ///
+    /// A sink lives in the recorder, outliving every producer: a handle kept
+    /// there would keep the queue's sender alive past the last producer's
+    /// drop, and the recorder's loop would never see the queue close. The
+    /// side holds the shared counters and a weak view of the rest, so the
+    /// sink books its drops and says its notices while the recorder stands
+    /// and holds nothing of the queue.
+    #[cfg(feature = "http-sink")]
+    pub(crate) fn sink_side(&self) -> SinkSide {
+        SinkSide {
+            shared: self.inner.as_ref().map(|inner| Arc::clone(&inner.shared)),
+            inner: self.inner.as_ref().map(Arc::downgrade),
+        }
+    }
+
     /// Stop the recorder and close the session, waiting at most `bound`.
     ///
     /// As [`Self::shutdown`], and the recorder writes the `session.close`
@@ -656,7 +815,11 @@ impl TelemetryHandle {
         };
         let started = std::time::Instant::now();
         let (reply, answers) = mpsc::channel();
-        let request = StopRequest { reply, closing };
+        let request = StopRequest {
+            reply,
+            closing,
+            bound,
+        };
         if !send_stop(&inner.tx, Item::Stop(request), || {
             started.elapsed() >= bound
         }) {
@@ -782,6 +945,38 @@ mod tests {
             Totals::default(),
             "a disabled handle counts nothing"
         );
+    }
+
+    #[test]
+    fn a_sink_drop_is_booked_under_its_word_and_only_the_table_holds_words() {
+        // The reason table in its order: a sink's drop moves its word's slot
+        // by its count, the total by the same, and a word the table does not
+        // hold moves the total alone; a count of zero books nothing; and
+        // the difference is read once — a second reading since the same
+        // baseline is empty.
+        let (clock, _control) = crate::test_support::ManualClock::shared();
+        let shared = Shared::new(ContentPolicy::default(), clock, 1024);
+        shared.note_drop("http_retry_exhausted", 2);
+        shared.note_drop("http_outbox", 5);
+        shared.note_drop("a_word_no_table_holds", 3);
+        shared.note_drop("http_shutdown", 0);
+        assert_eq!(
+            shared.dropped(),
+            10,
+            "two, five and three; the zero books nothing"
+        );
+        assert_eq!(
+            shared.queue_dropped(),
+            0,
+            "the queue's half untouched by a sink"
+        );
+        let mut seen = [0_u64; DROP_REASONS.len()];
+        assert_eq!(
+            shared.drops_since(&mut seen),
+            vec![("http_outbox", 5), ("http_retry_exhausted", 2)],
+            "in table order, the word outside it in no slot, the zero in none"
+        );
+        assert!(shared.drops_since(&mut seen).is_empty(), "read once");
     }
 
     #[test]

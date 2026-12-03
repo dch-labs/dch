@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
 use crate::config::FileSinkOptions;
-use crate::private_file::{create_private_dir_all, open_append_private};
+use crate::private_file::{create_new_private, create_private_dir_all, open_append_private};
 use crate::record::{Kind, Record};
 use crate::sink::{SessionCap, Sink, SinkError};
 
@@ -311,7 +311,8 @@ impl FileSink {
             (0, None)
         };
         let was_resumed = resumed.is_some();
-        self.move_to(target_dir, target, resumed, prior, staged_len);
+        let parts = parts_bytes(&target_dir);
+        self.move_to(target_dir, target, resumed, prior, parts, staged_len);
         self.session = Some(session);
         if was_resumed {
             drop(fs::remove_dir_all(&staging_dir));
@@ -348,18 +349,20 @@ impl FileSink {
     }
 
     /// Point the live file at the session's path with `prior` bytes
-    /// already behind it, counting those bytes toward the rotation and
-    /// the cap.
+    /// already behind it and `parts` in its rotated parts, counting both
+    /// toward the cap and the live bytes toward the rotation.
     ///
-    /// A fresh session has `prior` zero; a resumed one carries what its
-    /// file already held, so the rotation threshold is measured from the
-    /// file's real size and the cap from its real use.
+    /// A fresh session has both zero; a resumed one carries what its file
+    /// already held, so the rotation threshold is measured from the live
+    /// file's real size and the cap from the session's real use across
+    /// every part it ever wrote.
     fn move_to(
         &mut self,
         target_dir: PathBuf,
         target: PathBuf,
         resumed: Option<BufWriter<File>>,
         prior: u64,
+        parts: u64,
         staged: usize,
     ) {
         let Some(current) = self.writer.as_mut() else {
@@ -371,7 +374,7 @@ impl FileSink {
         current.dir = target_dir;
         current.path = target;
         current.bytes = prior.saturating_add(u64::try_from(staged).unwrap_or(u64::MAX));
-        self.cap.add(prior);
+        self.cap.add(prior.saturating_add(parts));
     }
 
     /// Apply the retention once the live session is known, sparing it.
@@ -438,28 +441,36 @@ impl FileSink {
     /// `events.NNNN.jsonl`, one past the highest number already in the
     /// directory, so a resumed session continues its own sequence rather
     /// than starting over; the reader concatenates the parts in that order
-    /// and then the live file. The live file is recreated empty and
-    /// private, and its byte count restarts at zero — the session cap's
-    /// count does not.
+    /// and then the live file. The live file is emptied in place, and its
+    /// byte count restarts at zero — the session cap's count does not.
+    ///
+    /// The part's name is claimed rather than assumed: two processes
+    /// resuming one session both rotate, and a part named by a listing
+    /// alone can be the other's. The part is created new under that name,
+    /// which fails when the name is taken — then the next is tried — the
+    /// live file's bytes are copied into it, and the live file is emptied
+    /// in place, so every writer's open handle stays on the live file and
+    /// nothing is renamed from under it. Whatever another process appended
+    /// during the copy is kept at the head of the emptied file: a window
+    /// of milliseconds and no line lost, where a replaced part was a
+    /// window of microseconds and a whole part.
     ///
     /// # Errors
     ///
-    /// [`SinkError::Io`] when the directory cannot be listed or the file
-    /// renamed; the line that triggered the rotation is then not written.
-    /// [`SinkError::Disabled`] when the successor cannot be opened after
-    /// the rename: the live path is then gone, and a sink that cannot
-    /// write leaves the run rather than failing every batch.
+    /// [`SinkError::Io`] when the directory cannot be listed, the part
+    /// cannot be created or filled, or the live file cannot be emptied;
+    /// the line that triggered the rotation is then not written.
     fn rotate(&mut self) -> Result<(), SinkError> {
         let Some(current) = self.writer.as_mut() else {
             return Ok(());
         };
         current.writer.flush()?;
-        let part = next_part(&current.dir)?;
-        fs::rename(&current.path, current.dir.join(part))?;
-        let file = open_append_private(&current.path)
-            .map_err(|error| SinkError::Disabled(format!("rotation left no live file: {error}")))?;
-        current.writer = BufWriter::new(file);
-        current.bytes = 0;
+        let (_part, copied) = claim_part(&current.path, &current.dir)?;
+        let tail = tail_of(&current.path, copied)?;
+        let live = current.writer.get_mut();
+        live.set_len(0)?;
+        live.write_all(&tail)?;
+        current.bytes = u64::try_from(tail.len()).unwrap_or(u64::MAX);
         Ok(())
     }
 
@@ -791,6 +802,111 @@ fn is_directory_name(name: &str) -> bool {
 /// than failing, so a session that rotates ten thousand times is still
 /// ordered correctly.
 ///
+/// The bytes of the rotated parts under `dir`, a resumed session's
+/// earlier writing.
+///
+/// Summed best effort: a part whose size cannot be read is skipped and
+/// said at `debug`, since the cap is a bound on what a session may still
+/// write, and an unreadable part makes it looser by its size and nothing
+/// else.
+fn parts_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("events.") && name.ends_with(".jsonl") && name != EVENTS_FILE
+        })
+        .filter_map(|entry| match entry.metadata() {
+            Ok(meta) => Some(meta.len()),
+            Err(error) => {
+                tracing::debug!(
+                    target: "dch::telemetry",
+                    %error,
+                    path = %entry.path().display(),
+                    "a rotated part's size could not be read; the cap does not count it"
+                );
+                None
+            }
+        })
+        .fold(0_u64, u64::saturating_add)
+}
+
+/// Copy `live` into a new part under the next free name in `dir`,
+/// claiming the name exclusively.
+///
+/// A new file fails with `AlreadyExists` where a rename would replace, so
+/// a part another process claimed between the listing and the creation
+/// sends this to the next name; the listing is taken again each time,
+/// since the other's part is in it by then. The part is private like the
+/// live file, and the answer is its path with the byte count copied.
+/// Bounded, so a directory that fills names as fast as they are listed
+/// ends in an error rather than a loop.
+///
+/// # Errors
+///
+/// [`SinkError::Io`] when the live file cannot be opened or read, a part
+/// cannot be created or written, the directory cannot be listed, or every
+/// name tried was taken.
+fn claim_part(live: &Path, dir: &Path) -> Result<(PathBuf, u64), SinkError> {
+    claim_part_with(live, dir, |_| {})
+}
+
+/// [`claim_part`] over a hook run between the listing and the creation.
+///
+/// The pin's seam: another writer's part is put under the offered name in
+/// that gap, the interleave a listing alone cannot see.
+///
+/// # Errors
+///
+/// As for [`claim_part`].
+fn claim_part_with(
+    live: &Path,
+    dir: &Path,
+    mut between: impl FnMut(&Path),
+) -> Result<(PathBuf, u64), SinkError> {
+    let mut input = File::open(live)?;
+    for _ in 0..64 {
+        let part = next_part(dir)?;
+        between(&dir.join(&part));
+        let mut out = match create_new_private(&dir.join(&part)) {
+            Ok(out) => out,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let copied = std::io::copy(&mut input, &mut out)?;
+        return Ok((dir.join(part), copied));
+    }
+    Err(SinkError::Io(
+        "64 part names were taken as fast as they were listed".to_string(),
+    ))
+}
+
+/// The bytes of `live` past its first `copied` ones, as written to the
+/// part.
+///
+/// What another process appended while the copy ran, kept for the emptied
+/// live file's head; nothing when the file grew by none.
+///
+/// # Errors
+///
+/// [`SinkError::Io`] when the live file cannot be measured, opened or read
+/// past `copied`.
+fn tail_of(live: &Path, copied: u64) -> Result<Vec<u8>, SinkError> {
+    let len = fs::metadata(live)?.len();
+    if len <= copied {
+        return Ok(Vec::new());
+    }
+    let mut file = File::open(live)?;
+    file.seek(std::io::SeekFrom::Start(copied))?;
+    let mut tail = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut tail)?;
+    Ok(tail)
+}
+
 /// # Errors
 ///
 /// [`SinkError::Io`] when the directory cannot be listed.
@@ -1188,6 +1304,81 @@ mod tests {
     }
 
     #[test]
+    fn a_rotation_claims_its_part_name_and_never_replaces_a_taken_one() {
+        // Two writers on one session: the other process's part lands under
+        // the very name this rotation's listing offered, between the
+        // listing and the creation — the interleave a rename would turn
+        // into a replaced part. The claim fails on the taken name, takes
+        // the next, and leaves the other's part byte for byte.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let session_dir = root.join(SESSION_X.to_string());
+        create_private_dir_all(&session_dir).expect("the session directory");
+        let live = session_dir.join(EVENTS_FILE);
+        let batch: Vec<Record> = (1..=300_u64).map(|seq| bulky(seq, Kind::TurnEnd)).collect();
+        let mut text = Vec::new();
+        for record in &batch {
+            serde_json::to_writer(&mut text, record).expect("serializable");
+            text.push(b'\n');
+        }
+        std::fs::write(&live, &text).expect("a live file past the rotation size");
+        let mut claims = 0;
+        let (part, copied) = claim_part_with(&live, &session_dir, |offered| {
+            claims += 1;
+            if claims == 1 {
+                std::fs::write(offered, b"the other process's part\n")
+                    .expect("the other's part lands first");
+            }
+        })
+        .expect("the claim stands");
+        assert_eq!(
+            part,
+            session_dir.join("events.0002.jsonl"),
+            "the next name after the taken one"
+        );
+        assert_eq!(
+            copied,
+            text.len() as u64,
+            "the live file's bytes, all of them"
+        );
+        assert_eq!(
+            std::fs::read_to_string(session_dir.join("events.0001.jsonl"))
+                .expect("the taken part reads"),
+            "the other process's part\n",
+            "a taken part name is never replaced"
+        );
+        assert_eq!(
+            std::fs::read(&part).expect("the new part reads"),
+            text,
+            "the part holds the live file's bytes"
+        );
+        assert_eq!(claims, 2, "one refusal, then the next name");
+    }
+
+    #[test]
+    fn an_emptied_live_file_keeps_what_another_writer_appended_during_the_copy() {
+        // The copy reads the live file to its end; a line that lands after
+        // that, before the emptying, is the tail the emptying keeps at the
+        // head of the live file, so no writer's line is lost to a rotation
+        // it did not make.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let live = dir.path().join("events.jsonl");
+        std::fs::write(&live, b"first\nsecond\n").expect("the live file");
+        let (_part, copied) = claim_part(&live, dir.path()).expect("the claim stands");
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&live)
+            .expect("the live file opens")
+            .write_all(b"late\n")
+            .expect("another writer appends after the copy read its fill");
+        let tail = tail_of(&live, copied).expect("the tail");
+        assert_eq!(
+            tail, b"late\n",
+            "the late line is the tail the emptying keeps"
+        );
+    }
+
+    #[test]
     fn retention_keeps_the_newest_sessions_only() {
         let dir = tempfile::tempdir().expect("a tempdir");
         let root = dir.path().join("telemetry");
@@ -1371,6 +1562,43 @@ mod tests {
                 Err(SinkError::Full(_))
             ),
             "the resumed session's earlier bytes count against its cap"
+        );
+        assert!(
+            sink.write_batch(&[record(2, Kind::TurnEnd)]).is_ok(),
+            "metadata still flows"
+        );
+    }
+
+    #[test]
+    fn a_resumed_sessions_rotated_parts_count_toward_its_cap() {
+        // The session wrote past its rotation before the resume: a part of
+        // a mebibyte sits beside a live file of a few bytes. The cap counts
+        // every byte the session ever wrote, so a content record is refused
+        // at once; the live file's own measure starts from its own bytes,
+        // so metadata flows.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let session_dir = root.join(SESSION_X.to_string());
+        create_private_dir_all(&session_dir).expect("the session directory");
+        std::fs::write(
+            session_dir.join("events.0001.jsonl"),
+            vec![b'x'; 1024 * 1024 + 16],
+        )
+        .expect("the part");
+        std::fs::write(session_dir.join(EVENTS_FILE), b"{}\n").expect("the live file");
+        let capped = FileSinkOptions {
+            max_session_mb: 1,
+            ..options(&root)
+        };
+        let mut sink = FileSink::new(&capped, dir.path()).expect("the sink opens");
+        sink.rekey(Some(SESSION_X))
+            .expect("rekeyed to the resumed session");
+        assert!(
+            matches!(
+                sink.write_batch(&[bulky(1, Kind::ToolResult)]),
+                Err(SinkError::Full(_))
+            ),
+            "the part's bytes count against the cap, not the live file's alone"
         );
         assert!(
             sink.write_batch(&[record(2, Kind::TurnEnd)]).is_ok(),

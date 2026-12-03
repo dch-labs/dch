@@ -1991,3 +1991,154 @@ mod tests {
         );
     }
 }
+
+/// One scripted response of a [`ScriptedServer`].
+#[derive(Debug, Clone)]
+pub struct Serve {
+    /// The status to answer.
+    pub status: u16,
+
+    /// The headers to send with it.
+    pub headers: Vec<(&'static str, String)>,
+
+    /// The body to answer.
+    pub body: &'static str,
+}
+
+impl Serve {
+    /// Answer `status` with an empty body.
+    pub fn status(status: u16) -> Self {
+        Self {
+            status,
+            headers: Vec::new(),
+            body: "",
+        }
+    }
+}
+
+/// One request a [`ScriptedServer`] took.
+#[derive(Debug, Clone)]
+pub struct Served {
+    /// The method.
+    pub method: String,
+
+    /// The path and query.
+    pub path: String,
+
+    /// The headers, in the order they came.
+    pub headers: Vec<(String, String)>,
+
+    /// The body.
+    pub body: String,
+}
+
+/// A scripted HTTP server on `127.0.0.1`, a thread per connection.
+///
+/// The export sink's destination in a scenario: it reads one request by its
+/// `Content-Length`, answers the next scripted response (`200` once the
+/// script runs out), and keeps the request.
+pub struct ScriptedServer {
+    port: u16,
+    requests: Arc<Mutex<Vec<Served>>>,
+}
+
+impl ScriptedServer {
+    /// Start the server answering `answers` in order.
+    pub fn start(answers: Vec<Serve>) -> Self {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
+        let port = listener.local_addr().expect("bound").port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let taken = Arc::clone(&requests);
+        let mut answers: std::collections::VecDeque<Serve> = answers.into();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let answer = answers.pop_front().unwrap_or_else(|| Serve::status(200));
+                let requests = Arc::clone(&taken);
+                std::thread::spawn(move || {
+                    let mut raw = Vec::new();
+                    let mut byte = [0_u8; 1];
+                    while !raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let Ok(n) = stream.read(&mut byte) else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        raw.push(byte[0]);
+                    }
+                    let head = String::from_utf8_lossy(&raw).into_owned();
+                    let mut lines = head.lines();
+                    let request_line = lines.next().unwrap_or_default().to_owned();
+                    let mut headers = Vec::new();
+                    for line in lines {
+                        if let Some((name, value)) = line.split_once(':') {
+                            headers.push((name.trim().to_owned(), value.trim().to_owned()));
+                        }
+                    }
+                    let length: usize = headers
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, value)| value.parse().ok())
+                        .unwrap_or(0);
+                    let mut body = vec![0_u8; length];
+                    if stream.read_exact(&mut body).is_err() {
+                        return;
+                    }
+                    let mut parts = request_line.split(' ');
+                    let served = Served {
+                        method: parts.next().unwrap_or_default().to_owned(),
+                        path: parts.next().unwrap_or_default().to_owned(),
+                        headers,
+                        body: String::from_utf8_lossy(&body).into_owned(),
+                    };
+                    requests
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(served);
+                    let mut lines = vec![format!(
+                        "HTTP/1.1 {} X\r\nContent-Length: {}",
+                        answer.status,
+                        answer.body.len()
+                    )];
+                    for (name, value) in &answer.headers {
+                        lines.push(format!("{name}: {value}"));
+                    }
+                    let response = format!("{}\r\n\r\n{}", lines.join("\r\n"), answer.body);
+                    let _written = stream.write_all(response.as_bytes());
+                });
+            }
+        });
+        Self { port, requests }
+    }
+
+    /// The URL to post to.
+    pub fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/", self.port)
+    }
+
+    /// The requests taken so far.
+    pub fn requests(&self) -> Vec<Served> {
+        self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Wait until `n` requests were taken, within `timeout`.
+    pub fn wait_for_requests(&self, n: usize, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(std::time::Instant::now);
+        while std::time::Instant::now() < deadline {
+            if self.requests().len() >= n {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        self.requests().len() >= n
+    }
+}

@@ -693,7 +693,8 @@ impl MetricsStore {
     }
 
     /// The recorder's own notices: what was dropped, by reason, and the
-    /// sinks that failed or were capped, by sink.
+    /// sinks that failed, by sink — a capped session is not a failure and
+    /// is not counted here.
     ///
     /// A drop report's two named figures count under their own names, and
     /// each entry of its `drops` list under the reason the sink gave, so a

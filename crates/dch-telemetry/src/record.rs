@@ -8,6 +8,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Capture, Detail};
+use crate::redact::fnv1a64;
+use serde_json::json;
 
 /// The area of dch a record describes: the group its kind belongs to.
 ///
@@ -283,6 +285,7 @@ macro_rules! gated_fields {
 
 gated_fields! {
     SessionOpen => "env";
+    SessionResume => "title";
     TurnStart => "query";
     ModelRequestShape => "system_prompt";
     ToolCall => "input";
@@ -329,7 +332,7 @@ catalog! {
         "process and session facts at start — pid, ppid, mode, argv with the resume id redacted and the task replaced by its marker unless `prompts` is captured, version, resume origin; the `env` object only when `env` is captured", yes;
     SessionConfig => "session.config", Session, Full, Env, -,
         "the file the configuration came from, and the effective configuration with every value under a secret-naming key a fingerprint and every secret-shaped string scrubbed", yes;
-    SessionResume => "session.resume", Session, Lifecycle, -, -,
+    SessionResume => "session.resume", Session, Lifecycle, -, Prompts,
         "the session id loaded, the model it ran, the count of messages restored, whether the snapshot or the transcript seeded the history, the title and the permission mode it ran under", yes;
     SessionSwitch => "session.switch", Session, Lifecycle, -, -,
         "the previous and the next session ids when a new session starts in one process", yes;
@@ -660,11 +663,114 @@ pub enum Recorded {
     Skipped,
 }
 
+/// A copy of `record` with the content an export sink's policy does not
+/// capture removed.
+///
+/// The export gate: the kind's gated field goes unless `policy` captures
+/// its class, both read from the catalog's own accessors, and the relay's
+/// stand-in — the field's bytes and hash — takes its place, so a reader of
+/// the export tells a withheld field from one that never existed;
+/// `run.end`'s
+/// `unfinished_input` goes always, being content the catalog does not
+/// gate; `trace.event`'s `message` and `fields` and `trace.span`'s
+/// `fields` go always, being whatever the engine logged, free-form; and
+/// `session.open`'s `argv` goes always, since a task given on the command
+/// line is an argument. Everything else stays as the recorder scrubbed
+/// it, and a record with no payload object is returned as it is.
+#[must_use]
+pub fn strip_for(policy: &crate::config::ContentPolicy, record: &Record) -> Record {
+    let mut copy = record.clone();
+    let Some(data) = copy.data.as_object_mut() else {
+        return copy;
+    };
+    if let (Some(class), Some(field)) = (record.kind.field_gate(), record.kind.gated_field())
+        && !policy.captures(class)
+        && let Some(value) = data.remove(field)
+    {
+        stand_in(data, field, &value);
+    }
+    match record.kind {
+        Kind::RunEnd => {
+            data.remove("unfinished_input");
+        }
+        Kind::TraceEvent => {
+            data.remove("message");
+            data.remove("fields");
+        }
+        Kind::TraceSpan => {
+            data.remove("fields");
+        }
+        Kind::SessionOpen => {
+            data.remove("argv");
+        }
+        _ => {}
+    }
+    copy
+}
+
+/// The two figures the observer writes for a tool call it records itself,
+/// by the same names and over the same bytes, so a reader sees one shape
+/// for a withheld field whichever path the record took: a string field is
+/// taken as its own text, since a `tracing` emitter passes a tool's input
+/// as the JSON text it serialized itself, and re-encoding that text would
+/// add quotes to what the observer hashed without them.
+///
+/// A tool result's stand-in is the `fnv1a64` of its text; the observer's
+/// own record of a result carries the engine's digest under the `engine:`
+/// label instead, and the two never match.
+pub(crate) fn stand_in(
+    fields: &mut serde_json::Map<String, serde_json::Value>,
+    field: &str,
+    value: &serde_json::Value,
+) {
+    let spelled = value
+        .as_str()
+        .map_or_else(|| value.to_string(), str::to_owned);
+    fields.insert(format!("{field}_bytes"), json!(spelled.len()));
+    fields.insert(
+        format!("{field}_hash"),
+        json!(format!("fnv1a64:{:016x}", fnv1a64(spelled.as_bytes()))),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
+
+    #[test]
+    fn a_record_without_a_payload_object_is_returned_as_it_is() {
+        // The strip works on an object; a record whose payload is not one —
+        // a bare string, a number, null — has no field to remove and comes
+        // back equal to itself, under a policy that captures nothing.
+        let policy = crate::config::ContentPolicy {
+            detail: Detail::Full,
+            capture: BTreeSet::new(),
+        };
+        for data in [
+            json!("text"),
+            json!(7),
+            serde_json::Value::Null,
+            json!([1, 2]),
+        ] {
+            let record = Record::stamped(
+                Parts {
+                    kind: Kind::TurnStart,
+                    turn: None,
+                    call_id: None,
+                    span: None,
+                    data: data.clone(),
+                },
+                1,
+                chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).expect("a time"),
+                0,
+                None,
+            );
+            let stripped = strip_for(&policy, &record);
+            assert_eq!(stripped, record, "nothing to strip from {data}");
+        }
+    }
 
     #[test]
     fn every_gated_kind_names_its_field_and_no_other_does() {

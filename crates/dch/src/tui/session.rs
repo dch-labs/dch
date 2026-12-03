@@ -610,6 +610,9 @@ pub(crate) async fn run_tui_session(
         &exit_saver,
         state.todos_undone_captured(),
     );
+    tokio::task::spawn_blocking(move || drop(telemetry))
+        .await
+        .ok();
     session.map_err(|err| format!("terminal error: {err}"))
 }
 

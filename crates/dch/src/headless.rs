@@ -440,7 +440,9 @@ async fn run_headless_inner(
         result.as_ref().err(),
     ));
     save_transcript(&saver, &runner, &transcript, compactions);
-    drop(telemetry);
+    tokio::task::spawn_blocking(move || drop(telemetry))
+        .await
+        .ok();
     if result.is_ok() {
         let undone = runner.todo_undone();
         if undone > 0 {

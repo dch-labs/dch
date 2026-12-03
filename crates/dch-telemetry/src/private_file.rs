@@ -53,6 +53,34 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Create `path` new and private to the owner, for writing.
+///
+/// The creation refuses a file that already exists rather than replacing
+/// it, which is what makes a name claimable: two writers that each create
+/// the same new path see one succeed and one `AlreadyExists`. The file is
+/// written from its start and given the owner-only mode at creation.
+///
+/// # Errors
+///
+/// The OS error behind a file that cannot be created — `AlreadyExists`
+/// when the name is taken — or a mode that cannot be set.
+pub fn create_new_private(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(FILE_MODE);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(FILE_MODE))?;
+    }
+    Ok(file)
+}
+
 /// Open `path` for appending, creating it private to the owner and
 /// tightening an existing file's mode.
 ///
