@@ -610,6 +610,7 @@ pub(crate) async fn run_tui_session(
         &exit_saver,
         state.todos_undone_captured(),
     );
+    crate::telemetry::flush_exporters(&telemetry.0, std::time::Duration::from_secs(2)).await;
     tokio::task::spawn_blocking(move || drop(telemetry))
         .await
         .ok();

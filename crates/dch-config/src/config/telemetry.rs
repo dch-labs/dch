@@ -264,12 +264,12 @@ pub enum CaptureConfig {
 
 /// One `[[telemetry.sinks]]` entry: a destination, tagged by `type`.
 ///
-/// A `file` sink writes under the operator's own disk. An `http` sink is
-/// built in the binary's default build, its `telemetry-http` feature, and
-/// skipped with a notice in a build without it; the OTLP and Langfuse
-/// sinks are not built in this build: a table of one of their types is
-/// skipped at startup with a notice, and its keys are validated at load
-/// and nothing more. A key a sink table does not know is refused at load,
+/// A `file` sink writes under the operator's own disk. An `http` sink and
+/// an `otlp` sink are built in the binary's default build — its
+/// `telemetry-http` and `telemetry-otel` features — and skipped with a
+/// notice in a build without them; the Langfuse sink is not built in this
+/// build: a table of its type is skipped at startup with a notice, and its
+/// keys are validated at load and nothing more. A key a sink table does not know is refused at load,
 /// as in the section.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
@@ -365,9 +365,11 @@ pub enum SinkConfig {
 
     /// The run as a trace and as metrics over OTLP.
     ///
-    /// Not built in this build: a table of this type is skipped at startup
-    /// with a notice. Its keys are validated at load — the endpoint's
-    /// scheme, the header mapping — and nothing reads them.
+    /// Built in the binary's default build, its `telemetry-otel` feature,
+    /// and skipped with a notice in a build without it. A `grpc` transport
+    /// additionally needs the `telemetry-otel-grpc` feature. A table that
+    /// configures a header is refused until the exporter can carry one: the
+    /// notice says so at startup.
     Otlp {
         /// The collector's base URL.
         ///
@@ -378,8 +380,9 @@ pub enum SinkConfig {
 
         /// The transport to the collector.
         ///
-        /// `http` by default, `grpc` accepted at load. Neither is read in
-        /// this build, which has no OTLP sink.
+        /// `http` by default; `grpc` is accepted at load and built only in
+        /// a build with the `telemetry-otel-grpc` feature, refused with a
+        /// notice in one without.
         #[serde(default = "default_protocol")]
         protocol: ProtocolConfig,
 
@@ -403,10 +406,11 @@ pub enum SinkConfig {
         #[serde(default)]
         headers_env: BTreeMap<String, String>,
 
-        /// The content classes the table lists for the sink.
+        /// The content classes the exporter may carry.
         ///
-        /// Validated at load as every key is; nothing reads it in this
-        /// build, since the sink is skipped at startup.
+        /// Narrowing the global policy: a class leaves only when the global
+        /// `capture` lists it too and the detail is `full`. Empty is
+        /// metadata only.
         #[serde(default)]
         capture: Vec<CaptureConfig>,
     },
@@ -428,8 +432,9 @@ pub enum SinkConfig {
 
 /// The OTLP sink's transport.
 ///
-/// HTTP is the default and gRPC is accepted at load; neither is read in
-/// this build, which has no OTLP sink.
+/// HTTP is the default and gRPC is accepted at load; the binary builds the
+/// one the table names where its feature stands, and refuses `grpc` with a
+/// notice where it does not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProtocolConfig {

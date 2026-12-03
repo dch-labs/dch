@@ -1,21 +1,23 @@
-//! The tracing subscriber the binary installs, and the two slots its
+//! The tracing subscriber the binary installs, and the three slots its
 //! layers are loaded into once the configuration is known.
 //!
 //! One registry is set as the global default before the runtime exists.
-//! It carries two reload slots: the log slot, a fmt layer behind the
-//! `RUST_LOG` filter — present when the variable asks for one, empty
-//! otherwise, so a run that asked for no log prints none, the quiet
-//! contract kept with a subscriber present — and the telemetry slot,
-//! empty until the recorder starts. The configuration is read later,
-//! inside the runtime, so `configure` swaps into the slots rather than
-//! adding to a second subscriber: the log layer rebuilt for `json_logs`
-//! into its own slot, so a line is printed once, and the relay over the
-//! recorder behind it.
+//! It carries three reload slots: the exporter's, first on the bare
+//! registry since the `OpenTelemetry` layer is written for it and nothing
+//! else, empty until `configure` builds one from an `otlp` table; the log
+//! slot, a fmt layer behind the `RUST_LOG` filter — present when the
+//! variable asks for one, empty otherwise, so a run that asked for no log
+//! prints none, the quiet contract kept with a subscriber present; and the
+//! telemetry slot, empty until the recorder starts. The configuration is
+//! read later, inside the runtime, so `configure` swaps into the slots
+//! rather than adding to a second subscriber: the log layer rebuilt for
+//! `json_logs` into its own slot, so a line is printed once, and the relay
+//! over the recorder behind it.
 //!
-//! The two slots exist because a layer behind a per-layer filter has to
-//! stand in the registry as it is built — that is where it is given its
-//! filter identity — so the filter stays on the slot and only the fmt
-//! layer inside it is ever replaced.
+//! The slots exist because a layer behind a per-layer filter has to stand
+//! in the registry as it is built — that is where it is given its filter
+//! identity — so the filter stays on the slot and only the fmt layer inside
+//! it is ever replaced.
 
 use std::ffi::{OsStr, OsString};
 use std::io::{IsTerminal as _, Write};
@@ -30,38 +32,52 @@ use tracing_subscriber::layer::Layered;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::{Registry, fmt, reload};
 
-/// The log layer, boxed for its slot over the bare registry.
+use super::export::SharedOtel;
+
+/// The log layer, boxed for its slot over the registry behind the
+/// exporter's slot.
 ///
 /// Boxed because the fmt layer's type changes with `json_logs` and with
 /// the writer the sink picks, and the slot must hold either shape.
-pub(crate) type BoxedLayer = Box<dyn tracing_subscriber::Layer<Registry> + Send + Sync>;
+pub(crate) type BoxedLayer =
+    Box<dyn tracing_subscriber::Layer<Layered<OtelSlot, Registry>> + Send + Sync>;
 
 /// The log slot: the fmt layer, or nothing.
 ///
 /// Nothing when nothing asked for a log; the slot still stands in the
 /// registry, so a layer can be put in later without touching the
 /// subscriber.
-type LogSlot = reload::Layer<Option<BoxedLayer>, Registry>;
+type LogSlot = reload::Layer<Option<BoxedLayer>, Layered<OtelSlot, Registry>>;
+
+/// The OTLP exporter's slot: `OpenTelemetry`'s layer, or nothing.
+///
+/// First in the registry, since the exporter is typed on the bare registry
+/// — the `OpenTelemetry` layer is written for it and nothing else — and
+/// empty until `configure` finds an `otlp` table to build it from. The
+/// empty slot stands in every build, so the subscriber's shape does not
+/// depend on the feature.
+type OtelSlot = reload::Layer<Option<SharedOtel>, Registry>;
 
 /// The log slot as it stands in the registry: behind the directive filter.
 ///
 /// The filter is a shell built with the registry — that is where a
 /// per-layer filter is given its identity, and one swapped in later never
 /// gets one — while the directive it applies is replaced inside it.
-type FilteredLog = tracing_subscriber::filter::Filtered<LogSlot, Directive, Registry>;
+type FilteredLog =
+    tracing_subscriber::filter::Filtered<LogSlot, Directive, Layered<OtelSlot, Registry>>;
 
-/// The registry once the log slot stands in it.
+/// The registry once the exporter's and the log's slots stand in it.
 ///
 /// The subscriber the telemetry slot is written for: a layer is typed on
-/// the subscriber it is added to, and the telemetry slot is added second.
-type RegistryWithLog = Layered<FilteredLog, Registry>;
+/// the subscriber it is added to, and the telemetry slot is added last.
+type RegistryWithLog = Layered<FilteredLog, Layered<OtelSlot, Registry>>;
 
 /// The layers the telemetry slot holds: the relay over the recorder's
 /// handle.
 ///
-/// Typed on the registry as it stands behind the log slot, since a layer
-/// is written for the subscriber it is added to, and these are added
-/// second.
+/// Typed on the registry as it stands behind the exporter's and the log
+/// slots, since a layer is written for the subscriber it is added to, and
+/// these are added last.
 pub(crate) type ExportLayers =
     Vec<Box<dyn tracing_subscriber::Layer<RegistryWithLog> + Send + Sync>>;
 
@@ -124,7 +140,7 @@ const LOG_LEVELS: [&str; 5] = ["trace", "debug", "info", "warn", "error"];
 /// unset and the level at `off`, nothing is installed and nothing prints.
 const LOG_OFF: &str = "off";
 
-/// The installed subscriber's handle: the two slots, and what the log
+/// The installed subscriber's handle: the three slots, and what the log
 /// slot needs to rebuild its layer.
 ///
 /// Built once per process by [`install`], before the runtime exists, and
@@ -139,7 +155,7 @@ pub(crate) struct TracingInstall {
     /// Swapped at most once per run, by `configure`: whenever a log is asked
     /// for — the variable's or the configuration's — in the shape
     /// `json_logs` names.
-    log: reload::Handle<Option<BoxedLayer>, Registry>,
+    log: reload::Handle<Option<BoxedLayer>, Layered<OtelSlot, Registry>>,
 
     /// The directive the log slot filters by.
     ///
@@ -154,6 +170,15 @@ pub(crate) struct TracingInstall {
     /// relay over the recorder's handle, or leaves it empty when no
     /// recorder runs.
     layers: reload::Handle<Option<ExportLayers>, RegistryWithLog>,
+
+    /// The exporter's slot's handle: `OpenTelemetry`'s layer.
+    ///
+    /// Empty until `configure` finds an `otlp` table it can build the
+    /// exporter from; emptied again by the exit's flush, which consumes
+    /// the layer. Only a build that can build the exporter keeps the
+    /// handle; the slot itself stands in every build.
+    #[cfg(feature = "telemetry-otel")]
+    otel: reload::Handle<Option<SharedOtel>, Registry>,
 
     /// Whether this invocation hosts the TUI.
     ///
@@ -177,9 +202,9 @@ pub(crate) struct TracingInstall {
     /// the first one did.
     config_dir: PathBuf,
 
-    /// How many swaps the two slots have taken.
+    /// How many swaps the slots have taken.
     ///
-    /// Counted on every successful swap, of either slot; the tests read it
+    /// Counted on every successful swap, of any slot; the tests read it
     /// as `configure`'s promise when nothing was asked for — no log, no
     /// detail — which is a count of zero here.
     swaps: AtomicUsize,
@@ -192,21 +217,23 @@ pub(crate) struct TracingInstall {
     /// detached handle must keep its own or every swap reports the
     /// subscriber gone.
     #[cfg(test)]
-    slots: Option<Box<(FilteredLog, TelemetrySlot)>>,
+    slots: Option<Box<(OtelSlot, FilteredLog, TelemetrySlot)>>,
 }
 
 /// Install the subscriber and return its handle.
 ///
-/// The log slot starts with the fmt layer behind `RUST_LOG`'s filter when
-/// the variable asks for one, and empty otherwise; the telemetry slot
-/// starts empty. No layer emits for a run that asked for nothing. A
+/// The exporter's slot and the telemetry slot start empty; the log slot
+/// starts with the fmt layer behind `RUST_LOG`'s filter when the variable
+/// asks for one, and empty otherwise. No layer emits for a run that asked
+/// for nothing. A
 /// subscriber already in place is reported once and leaves handles whose
 /// slots are nobody's.
 pub(crate) fn install(tui_mode: bool) -> TracingInstall {
-    let (log_slot, telemetry_slot, installed) =
+    let (otel_slot, log_slot, telemetry_slot, installed) =
         TracingInstall::build(tui_mode, std::env::var_os("RUST_LOG"));
     try_set_global(
         tracing_subscriber::registry()
+            .with(otel_slot)
             .with(log_slot)
             .with(telemetry_slot),
     );
@@ -221,9 +248,9 @@ impl TracingInstall {
     /// process's subscriber or its environment.
     #[cfg(test)]
     pub(crate) fn detached(tui_mode: bool, rust_log: Option<&OsStr>) -> Self {
-        let (log_slot, telemetry_slot, mut installed) =
+        let (otel_slot, log_slot, telemetry_slot, mut installed) =
             Self::build(tui_mode, rust_log.map(ToOwned::to_owned));
-        installed.slots = Some(Box::new((log_slot, telemetry_slot)));
+        installed.slots = Some(Box::new((otel_slot, log_slot, telemetry_slot)));
         installed
     }
 
@@ -308,6 +335,32 @@ impl TracingInstall {
         }
     }
 
+    /// Put the exporter's layer in its slot, or take it out.
+    ///
+    /// Set once by `configure` when an `otlp` table builds an exporter, and
+    /// emptied by the exit before the flush consumes the layer.
+    #[cfg(feature = "telemetry-otel")]
+    pub(crate) fn set_otel(&self, layer: Option<SharedOtel>) {
+        match self.otel.modify(move |slot| *slot = layer) {
+            Ok(()) => {
+                self.swaps.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(err) => {
+                crate::signals::report(&format!("dch: telemetry exporter not loaded: {err}"));
+            }
+        }
+    }
+
+    /// The exporter slot's own handle, for the exit's flush.
+    ///
+    /// The flush empties the slot before it consumes the layer, since the
+    /// shutdown takes the one copy left; the handle is a clone of the
+    /// slot's, valid as long as the registry is.
+    #[cfg(feature = "telemetry-otel")]
+    pub(crate) fn otel_handle(&self) -> reload::Handle<Option<SharedOtel>, Registry> {
+        self.otel.clone()
+    }
+
     /// How many swaps the slots have taken.
     ///
     /// The tests' handle on `configure`'s one promise at `off`: that it
@@ -317,10 +370,11 @@ impl TracingInstall {
         self.swaps.load(Ordering::Relaxed)
     }
 
-    /// How many layers the two slots hold.
+    /// How many layers the slots hold.
     ///
-    /// The log slot counts as one when a layer is in it, and the telemetry
-    /// slot as many as it holds, so the tests can tell a rebuild from an
+    /// The exporter's slot and the log slot count as one when a layer is in
+    /// them, and the telemetry slot as many as it holds, so the tests can
+    /// tell a rebuild from an
     /// addition.
     #[cfg(test)]
     pub(crate) fn layer_count(&self) -> usize {
@@ -332,16 +386,26 @@ impl TracingInstall {
             .layers
             .with_current(|slot| slot.as_ref().map_or(0, Vec::len))
             .unwrap_or(0);
-        log + layers
+        #[cfg(feature = "telemetry-otel")]
+        let otel = self
+            .otel
+            .with_current(|slot| usize::from(slot.is_some()))
+            .unwrap_or(0);
+        #[cfg(not(feature = "telemetry-otel"))]
+        let otel = 0;
+        log + layers + otel
     }
 
-    /// The two slot layers — the log one behind the directive — and the
+    /// The three slot layers — the log one behind the directive — and the
     /// handle over them.
     ///
     /// Built together because the handle's weak references must have their
     /// layers to refer to: in the process the registry keeps the layers for
     /// the run, and a test that attaches none keeps its own.
-    fn build(tui_mode: bool, rust_log: Option<OsString>) -> (FilteredLog, TelemetrySlot, Self) {
+    fn build(
+        tui_mode: bool,
+        rust_log: Option<OsString>,
+    ) -> (OtelSlot, FilteredLog, TelemetrySlot, Self) {
         let config_dir = dch_config::config_dir();
         let asked = log_requested(rust_log.as_deref());
         let initial = if asked {
@@ -357,10 +421,15 @@ impl TracingInstall {
             EnvFilter::new(LOG_OFF)
         }));
         let (telemetry_slot, layers): (TelemetrySlot, _) = reload::Layer::new(None);
+        let (otel_slot, otel): (OtelSlot, _) = reload::Layer::new(None);
+        #[cfg(not(feature = "telemetry-otel"))]
+        drop(otel);
         let installed = Self {
             log,
             directive: Arc::clone(&directive),
             layers,
+            #[cfg(feature = "telemetry-otel")]
+            otel,
             tui_mode,
             rust_log,
             config_dir,
@@ -369,6 +438,7 @@ impl TracingInstall {
             slots: None,
         };
         (
+            otel_slot,
             log_slot.with_filter(Directive(directive)),
             telemetry_slot,
             installed,
@@ -386,11 +456,14 @@ impl TracingInstall {
 /// never a cached `never` or `always`, since the directive may change.
 pub(crate) struct Directive(Arc<RwLock<EnvFilter>>);
 
-impl tracing_subscriber::layer::Filter<Registry> for Directive {
+impl<S> tracing_subscriber::layer::Filter<S> for Directive
+where
+    S: tracing::Subscriber + for<'lookup> tracing_subscriber::registry::LookupSpan<'lookup>,
+{
     fn enabled(
         &self,
         metadata: &tracing::Metadata<'_>,
-        ctx: &tracing_subscriber::layer::Context<'_, Registry>,
+        ctx: &tracing_subscriber::layer::Context<'_, S>,
     ) -> bool {
         let Ok(directive) = self.0.read() else {
             return false;
@@ -481,14 +554,14 @@ where
     W: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,
 {
     if json {
-        fmt::Layer::<Registry>::default()
+        fmt::Layer::<Layered<OtelSlot, Registry>>::default()
             .json()
             .with_target(false)
             .with_ansi(ansi)
             .with_writer(writer)
             .boxed()
     } else {
-        fmt::Layer::<Registry>::default()
+        fmt::Layer::<Layered<OtelSlot, Registry>>::default()
             .with_target(false)
             .with_ansi(ansi)
             .with_writer(writer)
@@ -599,6 +672,13 @@ fn log_open_failure_notice(path: &std::path::Path, err: &std::io::Error) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A bare registry with the exporter's empty slot standing in it, the
+    /// base a log layer is typed on.
+    fn bare_registry() -> Layered<OtelSlot, Registry> {
+        let (slot, _handle): (OtelSlot, _) = reload::Layer::new(None);
+        tracing_subscriber::registry().with(slot)
+    }
 
     use crate::telemetry::test_support::{Buffer, CAPTURE_LOCK, ensure_benign_global};
 
@@ -810,7 +890,7 @@ mod tests {
     #[test]
     fn an_unasked_install_carries_no_layer() {
         // The quiet contract with a subscriber present: no RUST_LOG, no
-        // layer in either slot, and nothing a rebuild can wake while the
+        // layer in any slot, and nothing a rebuild can wake while the
         // configuration's level stays at `off`.
         let install = TracingInstall::detached(false, None);
         assert_eq!(
@@ -909,7 +989,7 @@ mod tests {
         ensure_benign_global();
         let buffer = Buffer::default();
         let layer = shaped(buffer.clone(), false, true);
-        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+        tracing::subscriber::with_default(bare_registry().with(layer), || {
             tracing::info!(target: "dch::guard", "a line");
             tracing::warn!(target: "dch::guard", count = 2, "another");
         });
@@ -943,7 +1023,7 @@ mod tests {
         let buffer = Buffer::default();
         let layer = shaped(buffer.clone(), false, false);
         tracing::subscriber::with_default(
-            tracing_subscriber::registry().with(layer),
+            bare_registry().with(layer),
             || tracing::info!(target: "dch::guard", "plain words"),
         );
         let text = buffer.text();

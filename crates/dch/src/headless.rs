@@ -440,6 +440,7 @@ async fn run_headless_inner(
         result.as_ref().err(),
     ));
     save_transcript(&saver, &runner, &transcript, compactions);
+    crate::telemetry::flush_exporters(&telemetry.0, std::time::Duration::from_secs(2)).await;
     tokio::task::spawn_blocking(move || drop(telemetry))
         .await
         .ok();

@@ -21,7 +21,7 @@
 
 mod common;
 
-#[cfg(feature = "telemetry-http")]
+#[cfg(any(feature = "telemetry-http", feature = "telemetry-otel"))]
 use common::ScriptedServer;
 use common::{CannedServer, Sandbox, sse_text_turn, sse_tool_call_turn};
 use serde_json::json;
@@ -406,6 +406,209 @@ fn a_headless_run_writes_its_story_in_order() {
     assert!(text.ends_with('\n'), "the last line is complete");
     serde_json::from_str::<serde_json::Value>(text.lines().next_back().expect("a last line"))
         .expect("the last line parses");
+}
+
+/// Whether `body` holds `marker`'s bytes, as the protobuf carries a string.
+#[cfg(feature = "telemetry-otel")]
+fn holds(body: &[u8], marker: &str) -> bool {
+    body.windows(marker.len())
+        .any(|window| window == marker.as_bytes())
+}
+
+/// The OTLP collector's requests to `/v1/traces`: path, content type and
+/// body, as the scripted server took them.
+#[cfg(feature = "telemetry-otel")]
+fn traces_at(collector: &ScriptedServer) -> Vec<(String, Vec<u8>)> {
+    collector
+        .requests()
+        .into_iter()
+        .filter(|served| served.path.ends_with("/v1/traces"))
+        .map(|served| {
+            let content_type = served
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                .map_or_else(String::new, |(_, value)| value.clone());
+            (content_type, served.body.into_bytes())
+        })
+        .collect()
+}
+
+/// A sandbox whose telemetry exports to `collector`, beside a file sink,
+/// answering `answer` to the one prompt, at `detail` and the exporter's
+/// `capture` list.
+#[cfg(feature = "telemetry-otel")]
+fn exporting(answer: &str, collector: &ScriptedServer, detail: &str, capture: &str) -> Sandbox {
+    let sandbox = Sandbox::with_server(CannedServer::sse(vec![sse_text_turn(answer)]));
+    sandbox.extend_config(&format!(
+        "[telemetry]\ndetail = \"{detail}\"\n[[telemetry.sinks]]\ntype = \"file\"\n\
+         \n[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"{}\"\ncapture = [{capture}]\n",
+        collector.url().trim_end_matches('/')
+    ));
+    sandbox
+}
+
+#[cfg(feature = "telemetry-otel")]
+#[test]
+fn otlp_spans_reach_an_in_process_collector() {
+    // A scripted run with an otlp sink: the process exits through its
+    // flush, and the collector holds a POST to `/v1/traces` with the
+    // protobuf content type whose body names the run span `invoke_agent`
+    // — the tree travelled, and the exit's flush landed it, since the
+    // process is gone before the collector is read.
+    let collector = ScriptedServer::start(Vec::new());
+    let sandbox = exporting("a plain answer", &collector, "full", "");
+    let out = sandbox.dch(&["--telemetry", "do the thing"]);
+    assert!(
+        out.status.success(),
+        "the run completes: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let traces = traces_at(&collector);
+    assert!(!traces.is_empty(), "a traces request reached the collector");
+    for (content_type, body) in &traces {
+        assert_eq!(
+            content_type, "application/x-protobuf",
+            "OTLP over HTTP, protobuf on the wire: {content_type}"
+        );
+        assert!(
+            holds(body, "invoke_agent"),
+            "the run span's name is in the body ({} bytes)",
+            body.len()
+        );
+    }
+}
+
+#[cfg(feature = "telemetry-otel")]
+#[test]
+fn no_message_content_is_on_any_exported_span_by_default() {
+    // The prompt and the answer carry unique markers and the sink captures
+    // nothing: no traces body holds either, while the span tree itself does
+    // travel. The file beside the exporter holds both, as the operator's own
+    // disk does.
+    let collector = ScriptedServer::start(Vec::new());
+    let sandbox = exporting("ANSWER-MARK-7f3a", &collector, "full", "");
+    let out = sandbox.dch(&["--telemetry", "PROMPT-MARK-91c0"]);
+    assert!(out.status.success(), "{:?}", out.status.code());
+    let traces = traces_at(&collector);
+    assert!(!traces.is_empty(), "the span tree travelled");
+    for (_, body) in &traces {
+        assert!(
+            !holds(body, "PROMPT-MARK-91c0"),
+            "the prompt left the machine: {} bytes",
+            body.len()
+        );
+        assert!(
+            !holds(body, "ANSWER-MARK-7f3a"),
+            "the answer left the machine: {} bytes",
+            body.len()
+        );
+    }
+    let files = all_session_events(&sandbox.telemetry_dir());
+    let text: String = files
+        .iter()
+        .map(|file| std::fs::read_to_string(file).expect("the file reads"))
+        .collect();
+    assert!(
+        text.contains("PROMPT-MARK-91c0") && text.contains("ANSWER-MARK-7f3a"),
+        "and both are in the operator's own file"
+    );
+}
+
+#[cfg(feature = "telemetry-otel")]
+#[test]
+fn the_prompt_is_absent_from_exported_turn_spans_unless_captured() {
+    // The turn span records its query only while the upstream switch is on,
+    // and the exporter turns it on only for a sink that captures `prompts`:
+    // with the class listed the prompt marker is in a traces body, and
+    // without it the tree travels — `invoke_agent` present — minus the
+    // prompt.
+    let collector = ScriptedServer::start(Vec::new());
+    let sandbox = exporting("fine", &collector, "full", "");
+    let out = sandbox.dch(&["--telemetry", "QUERY-MARK-5be1"]);
+    assert!(out.status.success());
+    let plain = traces_at(&collector);
+    assert!(!plain.is_empty(), "the tree travelled");
+    assert!(
+        plain
+            .iter()
+            .all(|(_, body)| !holds(body, "QUERY-MARK-5be1")),
+        "no prompt without the class"
+    );
+
+    let collector = ScriptedServer::start(Vec::new());
+    let sandbox = exporting("fine", &collector, "full", "\"prompts\"");
+    let out = sandbox.dch(&["--telemetry", "QUERY-MARK-5be1"]);
+    assert!(out.status.success());
+    let captured = traces_at(&collector);
+    assert!(
+        captured
+            .iter()
+            .any(|(_, body)| holds(body, "QUERY-MARK-5be1")),
+        "the prompt on the turn span once its class is captured: {} bodies",
+        captured.len()
+    );
+
+    // The exporter's list cannot widen past the global policy: at
+    // `lifecycle`, which withholds every class whatever a sink lists, the
+    // table's `prompts` turns nothing on, and the tree travels without
+    // the prompt.
+    let collector = ScriptedServer::start(Vec::new());
+    let sandbox = exporting("fine", &collector, "lifecycle", "\"prompts\"");
+    // The flag wins outright over the configuration, so it names the
+    // detail too: a bare `--telemetry` would be `full`.
+    let out = sandbox.dch(&["--telemetry=lifecycle", "QUERY-MARK-5be1"]);
+    assert!(out.status.success());
+    let narrowed = traces_at(&collector);
+    assert!(!narrowed.is_empty(), "the tree travelled");
+    assert!(
+        narrowed
+            .iter()
+            .all(|(_, body)| !holds(body, "QUERY-MARK-5be1")),
+        "no prompt at lifecycle, however the table lists it: {} bodies",
+        narrowed.len()
+    );
+}
+
+#[cfg(feature = "telemetry-otel")]
+#[test]
+fn an_unreachable_collector_costs_the_run_nothing() {
+    // A collector that refuses the connection: the run completes with the
+    // same answer, its file holds the run's records as the same run without
+    // the exporter would, and the exit is not held past its bounds.
+    let plain = Sandbox::with_server(CannedServer::sse(vec![sse_text_turn("unreachable fine")]));
+    plain.extend_config("[telemetry]\ndetail = \"full\"\n");
+    let without = plain.dch(&["--telemetry", "do the thing"]);
+    assert!(without.status.success());
+
+    let sandbox = Sandbox::with_server(CannedServer::sse(vec![sse_text_turn("unreachable fine")]));
+    sandbox.extend_config(
+        "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"file\"\n\
+         \n[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://127.0.0.1:1\"\n",
+    );
+    let started = std::time::Instant::now();
+    let with = sandbox.dch(&["--telemetry", "do the thing"]);
+    assert!(with.status.success(), "{:?}", with.status.code());
+    assert_eq!(
+        String::from_utf8_lossy(&with.stdout),
+        String::from_utf8_lossy(&without.stdout),
+        "the same run on the screen"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "and not held by the exporter: {:?}",
+        started.elapsed()
+    );
+    let files = all_session_events(&sandbox.telemetry_dir());
+    let kinds: Vec<String> = files
+        .iter()
+        .flat_map(|file| records_of(file))
+        .map(|record| record["kind"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert!(
+        kinds.contains(&"run.end".to_owned()) && kinds.contains(&"session.close".to_owned()),
+        "the run recorded to the end: {kinds:?}"
+    );
 }
 
 /// Every record in one events file, parsed.

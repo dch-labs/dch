@@ -2,9 +2,11 @@
 //! one call that starts the recorder and loads the layers once the
 //! configuration is known.
 //!
-//! The conversion is pure — a configuration, the flags and what the
-//! process knows about itself go in, the options come out — so every
-//! rule it applies is pinned without a recorder. The call itself builds
+//! The conversion is deterministic — a configuration, the flags, what the
+//! process knows about itself and the environment's header variables go
+//! in, the options come out — so every rule it applies is pinned without a
+//! recorder; the headers are the one reading of the environment, made
+//! once at the mapping for every export sink. The call itself builds
 //! the sinks the options name, spawns the recorder, and replaces the
 //! subscriber's slot with the log layer as `json_logs` asks for it, the
 //! relay over the recorder's handle and loopctl's metrics layer under its
@@ -14,18 +16,24 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(feature = "telemetry-otel")]
+use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
-use dch_config::{CaptureConfig, DchConfig, DetailConfig, SinkConfig};
+use dch_config::{
+    CaptureConfig, DchConfig, DetailConfig, MetricsModeConfig, ProtocolConfig, SinkConfig,
+};
 #[cfg(feature = "telemetry-http")]
 use dch_telemetry::HttpSink;
 use dch_telemetry::config::{
-    FileSinkOptions, HttpSinkOptions, LangfuseSinkOptions, OtlpSinkOptions,
+    FileSinkOptions, HttpSinkOptions, LangfuseSinkOptions, MetricsMode, OtlpSinkOptions, Protocol,
 };
 use dch_telemetry::{
     Capture, Detail, FileSink, Hooks, Recorder, Redaction, RelayLayer, Sink, SinkOptions,
     SinkReporter, TelemetryHandle, TelemetryOptions,
 };
+
+use super::export;
 use loopctl::metrics::{MetricsLayer, MetricsObserver, MetricsRegistry};
 
 use super::install::{ExportLayers, TracingInstall};
@@ -224,7 +232,21 @@ fn sink_of(sink: &SinkConfig, instance: &Instance) -> SinkOptions {
             *timeout_secs,
             capture,
         )),
-        SinkConfig::Otlp { .. } => SinkOptions::Otlp(OtlpSinkOptions::default()),
+        SinkConfig::Otlp {
+            endpoint,
+            protocol,
+            metrics,
+            service_name,
+            headers_env,
+            capture,
+        } => SinkOptions::Otlp(otlp_options(
+            endpoint,
+            *protocol,
+            *metrics,
+            service_name,
+            headers_env,
+            capture,
+        )),
         SinkConfig::Langfuse { .. } => SinkOptions::Langfuse(LangfuseSinkOptions::default()),
     }
 }
@@ -256,23 +278,77 @@ fn http_options(
         ..HttpSinkOptions::default()
     };
     options.capture = capture.iter().copied().map(capture_of).collect();
+    let (headers, unset_headers) = resolve_headers(headers_env);
+    options.headers = headers;
+    options.unset_headers = unset_headers;
+    options
+}
+
+/// The headers an export sink's table resolves to.
+///
+/// The usable ones with their values, and the ones left unread with the
+/// reason — as the builder of either sink reads them.
+type ResolvedHeaders = (Vec<(String, String)>, Vec<(String, String)>);
+
+/// Read each configured header's variable from the environment here and
+/// now, for an export sink.
+///
+/// The one resolution for the http and the otlp sinks: a variable the
+/// environment holds becomes the header's value; one it does not hold —
+/// or holds empty, or in text that is not Unicode — is kept beside the
+/// resolved headers by the header's name and the variable's with the
+/// reason, for the builder to say and to skip the sink by.
+fn resolve_headers(headers_env: &std::collections::BTreeMap<String, String>) -> ResolvedHeaders {
+    let mut headers = Vec::new();
+    let mut unset = Vec::new();
     for (name, variable) in headers_env {
-        let unset = match std::env::var(variable) {
+        let why = match std::env::var(variable) {
             Ok(value) if value.is_empty() => Some("is set but empty"),
             Ok(value) => {
-                options.headers.push((name.clone(), value));
+                headers.push((name.clone(), value));
                 None
             }
             Err(std::env::VarError::NotPresent) => Some("is not set"),
             Err(std::env::VarError::NotUnicode(_)) => Some("holds text that is not Unicode"),
         };
-        if let Some(why) = unset {
-            options
-                .unset_headers
-                .push((name.clone(), format!("{variable}, which {why}")));
+        if let Some(why) = why {
+            unset.push((name.clone(), format!("{variable}, which {why}")));
         }
     }
-    options
+    (headers, unset)
+}
+
+/// The OTLP exporter's options from its table, its headers resolved as the
+/// http sink's are.
+///
+/// The protocol and the metrics mode map class by class; a `grpc` table
+/// is carried as asked, and the builder refuses it in a build without the
+/// feature that speaks it.
+fn otlp_options(
+    endpoint: &str,
+    protocol: ProtocolConfig,
+    metrics: MetricsModeConfig,
+    service_name: &str,
+    headers_env: &std::collections::BTreeMap<String, String>,
+    capture: &[CaptureConfig],
+) -> OtlpSinkOptions {
+    let (headers, unset_headers) = resolve_headers(headers_env);
+    OtlpSinkOptions {
+        endpoint: endpoint.to_owned(),
+        protocol: match protocol {
+            ProtocolConfig::Http => Protocol::Http,
+            ProtocolConfig::Grpc => Protocol::Grpc,
+        },
+        metrics: match metrics {
+            MetricsModeConfig::Off => MetricsMode::Off,
+            MetricsModeConfig::SpanAttributes => MetricsMode::SpanAttributes,
+            MetricsModeConfig::Pipeline => MetricsMode::Pipeline,
+        },
+        service_name: service_name.to_owned(),
+        headers,
+        unset_headers,
+        capture: capture.iter().copied().map(capture_of).collect(),
+    }
 }
 
 /// Start the recorder and load the layers: the one call each mode makes
@@ -284,8 +360,9 @@ fn http_options(
 /// run at `off` builds no sink at all — no directory, no file — and gets
 /// the disabled handle back; so does a run every sink of which was left
 /// out, since a recorder over no sink would queue every admitted record
-/// for nothing and give the skips' own warning no file to land in. A sink
-/// this build cannot open is skipped with one warning naming it — said
+/// for nothing and give the skips' own warning no file to land in; so does
+/// a run whose only export table could not be built. A sink this build
+/// cannot open is skipped with one warning naming it — said
 /// once the layers stand, so a standing relay takes it into the run's own
 /// file — and reported to the operator too, since a sink that could not
 /// open is telemetry silently off for the run. The recorder's own word to
@@ -310,22 +387,56 @@ pub(crate) fn configure(
 ) -> TelemetryHandle {
     let options = options_from(config, args, instance);
     let mut said: Vec<(&'static str, String)> = Vec::new();
-    let sinks = if options.policy.detail == Detail::Off {
-        Vec::new()
+    let (sinks, exporter) = if options.policy.detail == Detail::Off {
+        (Vec::new(), None)
     } else {
         build_sinks(&options, &instance.config_dir, &mut said)
     };
     let mut registry: Option<Arc<MetricsRegistry>> = None;
-    let (handle, _join) = if sinks.is_empty() {
+    // The exporter is built before anything spawns: a table the exporter
+    // cannot be built from is said here and leaves the run to the sinks it
+    // has, so a recorder is never started over nothing for a sink that is
+    // not there. The metrics hooks are made with the exporter when one is
+    // built, so the layer and every snapshot read the one pair; a run that
+    // spawns nothing makes none.
+    #[cfg(feature = "telemetry-otel")]
+    let (exporter_layer, built_hooks) = match exporter {
+        Some(otlp) => {
+            let hooks = metrics_hooks();
+            let policy = SinkOptions::Otlp(otlp.clone()).policy(&options.policy);
+            match export::build(&otlp, &policy, Arc::clone(&hooks.0), Arc::clone(&hooks.1)) {
+                Ok(layer) => (Some(layer), Some(hooks)),
+                Err(text) => {
+                    said.push((
+                        "otlp",
+                        format!("the otlp sink could not be built and is skipped: {text}"),
+                    ));
+                    (None, None)
+                }
+            }
+        }
+        None => (None, None),
+    };
+    #[cfg(not(feature = "telemetry-otel"))]
+    let (exporter_layer, built_hooks, _) =
+        (None::<export::SharedOtel>, None::<MetricsHooks>, exporter);
+    let (handle, _join) = if sinks.is_empty() && exporter_layer.is_none() {
         (TelemetryHandle::disabled(), None)
     } else {
-        let store = Arc::new(MetricsRegistry::default());
+        let (agent, store) = built_hooks.unwrap_or_else(metrics_hooks);
         let hooks = Hooks {
-            agent: Some(Arc::new(MetricsObserver::new())),
+            agent: Some(Arc::clone(&agent)),
             registry: Some(Arc::clone(&store)),
         };
-        registry = Some(store);
-        Recorder::spawn_with_hooks(options, sinks, Some(reporter), hooks)
+        registry = Some(Arc::clone(&store));
+        let (handle, join) = Recorder::spawn_with_hooks(options, sinks, Some(reporter), hooks);
+        #[cfg(feature = "telemetry-otel")]
+        if let Some(exporter) = exporter_layer {
+            arm_exporter(install, &handle, exporter);
+        }
+        #[cfg(not(feature = "telemetry-otel"))]
+        let _ = exporter_layer;
+        (handle, join)
     };
     install.rebuild_log_layer(config.telemetry.json_logs, &config.telemetry.level);
     if handle.is_on() {
@@ -344,6 +455,45 @@ pub(crate) fn configure(
         skipped(sink, &reason);
     }
     handle
+}
+
+/// The recorder's metrics hooks.
+///
+/// One observer and one registry, made together: every snapshot and the
+/// exporter's layer must read the one pair.
+type MetricsHooks = (Arc<MetricsObserver>, Arc<MetricsRegistry>);
+
+/// Fresh metrics hooks.
+///
+/// Made together, since every snapshot and the exporter's layer must read
+/// the one pair.
+fn metrics_hooks() -> MetricsHooks {
+    (
+        Arc::new(MetricsObserver::new()),
+        Arc::new(MetricsRegistry::default()),
+    )
+}
+
+/// Put the built exporter in its slot and arm the exit's flush.
+///
+/// A clone of the layer stays with the flush, which empties the slot
+/// before it shuts the one layer left down, once — a second flush finds
+/// nothing to do.
+#[cfg(feature = "telemetry-otel")]
+fn arm_exporter(install: &TracingInstall, handle: &TelemetryHandle, exporter: export::SharedOtel) {
+    let flushed = Mutex::new(Some(exporter.clone()));
+    let slot = install.otel_handle();
+    install.set_otel(Some(exporter));
+    handle.set_export_flush(Arc::new(move |_bound| {
+        if slot.modify(|slot| *slot = None).is_err() {
+            tracing::debug!(target: "dch::telemetry", "the exporter's slot is gone before its flush");
+        }
+        let taken = flushed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        taken.map_or(Ok(()), export::SharedOtel::shut_down)
+    }));
 }
 
 /// The telemetry slot's layers over a live handle: the relay, and loopctl's
@@ -367,22 +517,30 @@ fn layers_over(handle: &TelemetryHandle, registry: Option<Arc<MetricsRegistry>>)
 }
 
 /// The sinks built and opened, in the options' order, with every sink
-/// left out said into `said`.
+/// left out said into `said`, and the OTLP table handed back for the
+/// exporter.
 ///
 /// A file sink that cannot open its file is skipped — a telemetry tree
 /// that cannot be made must not fail the run. The http sink is skipped
 /// when one of its headers names a variable the environment does not hold,
 /// saying the variable and never the header; built under the
 /// `telemetry-http` feature otherwise, and skipped as unsupported without
-/// it. The two other export sinks are skipped as unsupported in every
-/// build; each leaves its name and its reason with the caller, to be said
-/// once the layers stand.
+/// it. The otlp sink is not a sink but the exporter's own table: handed
+/// back as its options once past its refusals — a second table is ignored,
+/// an unset header skips it, `grpc` needs the feature that speaks it, and
+/// a build without `telemetry-otel` skips it as unsupported. The Langfuse
+/// sink is skipped as unsupported in every build; each left out leaves its
+/// name and its reason with the caller, to be said once the layers stand.
 fn build_sinks(
     options: &TelemetryOptions,
     config_dir: &Path,
     said: &mut Vec<(&'static str, String)>,
-) -> Vec<Box<dyn Sink>> {
+) -> (Vec<Box<dyn Sink>>, Option<OtlpSinkOptions>) {
     let mut sinks: Vec<Box<dyn Sink>> = Vec::new();
+    #[cfg(feature = "telemetry-otel")]
+    let mut exporter: Option<OtlpSinkOptions> = None;
+    #[cfg(not(feature = "telemetry-otel"))]
+    let exporter: Option<OtlpSinkOptions> = None;
     for option in &options.sinks {
         match option {
             SinkOptions::File(file) => match FileSink::new(file, config_dir) {
@@ -422,17 +580,57 @@ fn build_sinks(
                     ));
                 }
             }
-            SinkOptions::Otlp(_) => said.push((
-                "otlp",
-                "this sink is not built in this build and is skipped".to_string(),
-            )),
+            SinkOptions::Otlp(otlp) => {
+                if exporter.is_some() {
+                    said.push((
+                        "otlp",
+                        "a second otlp sink is ignored: one exporter a process".to_string(),
+                    ));
+                    continue;
+                }
+                if !otlp.headers.is_empty() || !otlp.unset_headers.is_empty() {
+                    let headers: Vec<String> = otlp
+                        .headers
+                        .iter()
+                        .map(|(name, _)| format!("header {name}"))
+                        .chain(otlp.unset_headers.iter().map(|(name, unread)| {
+                            format!("header {name} reads the variable {unread}")
+                        }))
+                        .collect();
+                    said.push((
+                        "otlp",
+                        format!(
+                            "the otlp sink is skipped: the exporter carries no header yet, and this table configures {}",
+                            headers.join("; ")
+                        ),
+                    ));
+                    continue;
+                }
+                #[cfg(not(feature = "telemetry-otel"))]
+                said.push((
+                    "otlp",
+                    "this sink is not built in this build and is skipped".to_string(),
+                ));
+                #[cfg(feature = "telemetry-otel")]
+                {
+                    if otlp.protocol == Protocol::Grpc && !cfg!(feature = "telemetry-otel-grpc") {
+                        said.push((
+                            "otlp",
+                            "protocol = \"grpc\" needs the `telemetry-otel-grpc` feature; the otlp sink is skipped"
+                                .to_string(),
+                        ));
+                        continue;
+                    }
+                    exporter = Some(otlp.clone());
+                }
+            }
             SinkOptions::Langfuse(_) => said.push((
                 "langfuse",
                 "this sink is not built in this build and is skipped".to_string(),
             )),
         }
     }
-    sinks
+    (sinks, exporter)
 }
 
 /// Say one skipped sink: a warning a standing relay lifts into the run's
@@ -1175,7 +1373,7 @@ mod tests {
             )]
         );
         let mut said = Vec::new();
-        let sinks = build_sinks(&options, dir.path(), &mut said);
+        let (sinks, _) = build_sinks(&options, dir.path(), &mut said);
         assert!(sinks.is_empty(), "no http sink is built");
         assert_eq!(said.len(), 1, "one notice: {said:?}");
         assert_eq!(said[0].0, "http");
@@ -1221,7 +1419,7 @@ mod tests {
             "{http:?}"
         );
         let mut said = Vec::new();
-        let sinks = build_sinks(&options, dir.path(), &mut said);
+        let (sinks, _) = build_sinks(&options, dir.path(), &mut said);
         assert!(sinks.is_empty(), "no http sink is built");
         assert_eq!(said.len(), 1, "one notice: {said:?}");
         assert!(
@@ -1299,10 +1497,454 @@ mod tests {
         );
         let options = options_from(&config, &flags(&[]), &instance);
         let mut said = Vec::new();
-        let sinks = build_sinks(&options, dir.path(), &mut said);
+        let (sinks, _) = build_sinks(&options, dir.path(), &mut said);
         assert_eq!(sinks.len(), 1, "one sink built: {said:?}");
         assert_eq!(sinks[0].name(), "http");
         assert!(said.is_empty(), "nothing said: {said:?}");
+    }
+
+    #[cfg(feature = "telemetry-otel")]
+    #[test]
+    fn the_otlp_filter_admits_the_span_tree_only_as_the_capture_allows() {
+        let probe = export::admission(false);
+        for (t, l) in [
+            ("dch_tools::output", tracing::Level::WARN),
+            ("dch_permissions::memory", tracing::Level::WARN),
+            ("dch_tools", tracing::Level::ERROR),
+            ("dchloop", tracing::Level::INFO),
+        ] {
+            eprintln!("PROBE {t} {l:?} -> {}", probe.would_enable(t, &l));
+        }
+        // The gate is a `Targets` read per metadata: dch's lifecycle events
+        // at `INFO` and never its debug ones, the engine's tree and the
+        // compactor's at `DEBUG` and never at `TRACE`, and the content
+        // target at no level — until the sink captures a content class,
+        // when that one target is admitted at `DEBUG` and nothing else
+        // changes.
+        let plain = export::admission(false);
+        assert!(
+            plain.would_enable("dch::signal", &tracing::Level::INFO),
+            "lifecycle events, under the dch:: prefix"
+        );
+        assert!(
+            !plain.would_enable("dch", &tracing::Level::INFO),
+            "the bare target is nobody's: the directive is dch::"
+        );
+        assert!(
+            !plain.would_enable("dch_tools::output", &tracing::Level::WARN)
+                && !plain.would_enable("dch_permissions::memory", &tracing::Level::WARN)
+                && !plain.would_enable("dchloop", &tracing::Level::INFO),
+            "a directive is a string prefix: dch bare would reach the sibling crates, whose \
+             warnings carry the operator's paths and patterns"
+        );
+        assert!(
+            plain.would_enable("dch::guard", &tracing::Level::WARN),
+            "under dch, louder"
+        );
+        assert!(
+            !plain.would_enable("dch", &tracing::Level::DEBUG),
+            "no debug of dch's own"
+        );
+        assert!(
+            plain.would_enable("loopctl::engine", &tracing::Level::DEBUG),
+            "the span tree"
+        );
+        assert!(
+            !plain.would_enable("loopctl::engine", &tracing::Level::TRACE),
+            "and no trace"
+        );
+        assert!(plain.would_enable("loopctl::compact", &tracing::Level::DEBUG));
+        assert!(plain.would_enable("loopctl::provider::forensics", &tracing::Level::DEBUG));
+        assert!(
+            !plain.would_enable("dch::content", &tracing::Level::DEBUG),
+            "no content"
+        );
+        assert!(
+            !plain.would_enable("loopctl::metrics", &tracing::Level::DEBUG),
+            "no metric events"
+        );
+        assert!(
+            !plain.would_enable("dch::telemetry", &tracing::Level::WARN),
+            "the telemetry's own warnings, with their paths, stay home"
+        );
+        assert!(
+            plain.would_enable("dch::telemetry", &tracing::Level::ERROR),
+            "its errors go"
+        );
+        let content = export::admission(true);
+        assert!(
+            content.would_enable("dch::content", &tracing::Level::DEBUG),
+            "the content spans"
+        );
+        assert!(
+            !content.would_enable("dch", &tracing::Level::DEBUG),
+            "dch's own debug still not"
+        );
+        assert!(
+            content.would_enable("loopctl::engine", &tracing::Level::DEBUG),
+            "the rest unchanged"
+        );
+    }
+
+    #[cfg(feature = "telemetry-otel")]
+    #[test]
+    fn the_prompt_switch_is_off_before_the_layer_is_built() {
+        // The switch is read from the sink's own policy once the layer
+        // stands: off for a metadata-only sink, so the tree at `DEBUG`
+        // travels without the prompt; on only when the policy — the global
+        // one narrowed to the table's list — captures `prompts`. A table
+        // the exporter cannot be built from leaves the switch where it
+        // was. The exporter is shut down after, its worker with it. The
+        // switch is the process's, so the suite's lock keeps the other
+        // tests that set it out until this one is done.
+        let _environment = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let full = ContentPolicy::with_default_capture(Detail::Full);
+        let lifecycle = ContentPolicy::with_default_capture(Detail::Lifecycle);
+        let otlp = |capture: &[Capture]| OtlpSinkOptions {
+            endpoint: "http://127.0.0.1:1".to_owned(),
+            service_name: "dch".to_owned(),
+            capture: capture.iter().copied().collect(),
+            ..OtlpSinkOptions::default()
+        };
+        let narrowed = |otlp: &OtlpSinkOptions, global: &ContentPolicy| {
+            SinkOptions::Otlp(otlp.clone()).policy(global)
+        };
+        let agent = || Arc::new(MetricsObserver::new());
+        let registry = || Arc::new(MetricsRegistry::default());
+        let exporter = export::build(
+            &otlp(&[]),
+            &narrowed(&otlp(&[]), &full),
+            agent(),
+            registry(),
+        )
+        .expect("built");
+        assert!(
+            !loopctl::tracing_spans::prompt_capture(),
+            "off for a metadata-only sink"
+        );
+        let _ = exporter.shut_down();
+        let prompts = otlp(&[Capture::Prompts]);
+        let exporter = export::build(&prompts, &narrowed(&prompts, &full), agent(), registry())
+            .expect("built");
+        assert!(
+            loopctl::tracing_spans::prompt_capture(),
+            "on when the policy captures prompts"
+        );
+        let _ = exporter.shut_down();
+        let exporter = export::build(
+            &prompts,
+            &narrowed(&prompts, &lifecycle),
+            agent(),
+            registry(),
+        )
+        .expect("built");
+        assert!(
+            !loopctl::tracing_spans::prompt_capture(),
+            "and off again when the global detail withholds the class, however the table lists it"
+        );
+        let _ = exporter.shut_down();
+        loopctl::tracing_spans::set_prompt_capture(true);
+        let mut broken = otlp(&[]);
+        broken.endpoint = "not a url".to_owned();
+        assert!(
+            export::build(&broken, &narrowed(&broken, &full), agent(), registry()).is_err(),
+            "not built"
+        );
+        assert!(
+            loopctl::tracing_spans::prompt_capture(),
+            "and the switch stays where it was: on"
+        );
+        loopctl::tracing_spans::set_prompt_capture(true);
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "telemetry-otel")]
+    async fn with_the_feature_the_otlp_table_builds_the_exporter_from_the_config() {
+        // An otlp table resolves to no sink and one exporter's options:
+        // the layer is built over the recorder's hooks when `configure`
+        // runs, lands in its slot, and arms the exit's flush.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = config_with(
+            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"file\"\n\
+             \n[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://127.0.0.1:1\"\n",
+        );
+        let options = options_from(&config, &flags(&[]), &instance);
+        let mut said = Vec::new();
+        let (sinks, exporter) = build_sinks(&options, dir.path(), &mut said);
+        assert_eq!(sinks.len(), 1, "the file sink alone: {said:?}");
+        let exporter = exporter.expect("the otlp table is the exporter's");
+        assert_eq!(exporter.endpoint, "http://127.0.0.1:1");
+        assert_eq!(exporter.protocol, Protocol::Http);
+        assert_eq!(
+            exporter.metrics,
+            MetricsMode::Pipeline,
+            "the table's default"
+        );
+        assert_eq!(exporter.service_name, "dch");
+        assert!(said.is_empty(), "nothing said: {said:?}");
+
+        let _environment = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let install = TracingInstall::detached(false, None);
+        let handle = configure(
+            &install,
+            &config,
+            &flags(&[]),
+            &instance,
+            crate::telemetry::terminal_line(),
+            &fresh(),
+        );
+        assert_eq!(
+            install.layer_count(),
+            3,
+            "the exporter, the relay and the metrics layer"
+        );
+        assert!(handle.export_flush().is_some(), "the exit's flush is armed");
+        let _report = handle.shutdown(std::time::Duration::from_secs(5));
+        let flushed = handle.export_flush().expect("still armed");
+        let started = std::time::Instant::now();
+        let _ = flushed(std::time::Duration::from_secs(5));
+        assert_eq!(
+            install.layer_count(),
+            2,
+            "the flush took the exporter out of its slot"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "a refused collector answers at once: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(feature = "telemetry-otel")]
+    #[test]
+    fn an_otlp_table_alone_keeps_a_recorder_for_the_exporter() {
+        // An otlp table and no other sink: the exporter stands, and a
+        // recorder runs over no sink for its sake — the snapshots the
+        // metrics pipeline rides are the recorder's — with the relay and
+        // the metrics layer beside the exporter in the subscriber, the
+        // metrics hooks made and the flush armed. That the layer and the
+        // recorder read the one pair of hooks shows at the collector once
+        // the pipeline exports; nothing here can see it.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = config_with(
+            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://127.0.0.1:1\"\n",
+        );
+        let _environment = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let install = TracingInstall::detached(false, None);
+        let handle = configure(
+            &install,
+            &config,
+            &flags(&[]),
+            &instance,
+            crate::telemetry::terminal_line(),
+            &fresh(),
+        );
+        assert!(handle.is_on(), "a recorder stands, over no sink");
+        assert!(
+            handle.metrics_observer().is_some() && handle.export_flush().is_some(),
+            "with the hooks the layer was built over, and the flush armed"
+        );
+        assert_eq!(
+            install.layer_count(),
+            3,
+            "the exporter, the relay and the metrics layer"
+        );
+        let report = handle.shutdown(std::time::Duration::from_secs(5));
+        assert_eq!(
+            report.written, report.queued,
+            "written in the recorder's sense — it did its part, no sink standing: {report:?}"
+        );
+        let _ = handle
+            .export_flush()
+            .map(|flush| flush(std::time::Duration::from_secs(5)));
+    }
+
+    #[cfg(feature = "telemetry-otel")]
+    #[test]
+    fn an_unbuildable_exporter_leaves_the_run_with_the_sinks_it_has() {
+        // An otlp table whose exporter cannot be built, and no other sink:
+        // nothing stands to record for — no recorder over no sink, no relay,
+        // no exporter in its slot — and the handle is the disabled one. With
+        // a file sink beside the table, the run keeps that sink alone.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = config_with(
+            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://[broken\"\n",
+        );
+        let _environment = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let install = TracingInstall::detached(false, None);
+        let handle = configure(
+            &install,
+            &config,
+            &flags(&[]),
+            &instance,
+            crate::telemetry::terminal_line(),
+            &fresh(),
+        );
+        assert!(
+            !handle.is_on(),
+            "no recorder over nothing: the disabled handle"
+        );
+        assert!(handle.export_flush().is_none(), "and no flush armed");
+        assert_eq!(install.layer_count(), 0, "no exporter, no relay");
+
+        let config = config_with(&format!(
+            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://[broken\"\n\
+             \n[[telemetry.sinks]]\ntype = \"file\"\ndir = \"{}\"\n",
+            dir.path().join("place").display()
+        ));
+        let handle = configure(
+            &install,
+            &config,
+            &flags(&[]),
+            &instance,
+            crate::telemetry::terminal_line(),
+            &fresh(),
+        );
+        assert!(
+            handle.is_on(),
+            "the file sink alone keeps the run recording"
+        );
+        assert!(handle.export_flush().is_none(), "and still no exporter");
+        assert_eq!(
+            install.layer_count(),
+            2,
+            "the relay and the metrics layer, no exporter"
+        );
+        let _report = handle.shutdown(std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    #[cfg(not(feature = "telemetry-otel"))]
+    fn without_the_feature_the_otlp_table_is_the_skipped_sink_warning() {
+        // Without the feature the table is the skip it always was: said
+        // with the build's reason, no sink and no exporter.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = config_with(
+            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://127.0.0.1:1\"\n",
+        );
+        let options = options_from(&config, &flags(&[]), &instance);
+        let mut said = Vec::new();
+        let (sinks, exporter) = build_sinks(&options, dir.path(), &mut said);
+        assert!(sinks.is_empty(), "no sink");
+        assert!(exporter.is_none(), "no exporter");
+        assert_eq!(said.len(), 1, "one line said: {said:?}");
+        assert_eq!(said[0].0, "otlp");
+        assert!(
+            said[0].1.contains("not built in this build"),
+            "{}",
+            said[0].1
+        );
+    }
+
+    #[cfg(all(feature = "telemetry-otel", not(feature = "telemetry-otel-grpc")))]
+    #[test]
+    fn a_grpc_table_without_its_feature_is_refused_at_install() {
+        // `protocol = "grpc"` in a build without `telemetry-otel-grpc`: one
+        // line naming the feature, no exporter. Runs in the default build
+        // only, where that feature is off.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = config_with(
+            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://127.0.0.1:1\"\nprotocol = \"grpc\"\n",
+        );
+        let options = options_from(&config, &flags(&[]), &instance);
+        let mut said = Vec::new();
+        let (sinks, exporter) = build_sinks(&options, dir.path(), &mut said);
+        assert!(
+            sinks.is_empty() && exporter.is_none(),
+            "nothing built: {exporter:?}"
+        );
+        assert_eq!(said.len(), 1, "one line said: {said:?}");
+        assert_eq!(said[0].0, "otlp");
+        assert!(
+            said[0].1.contains("telemetry-otel-grpc"),
+            "names the feature: {}",
+            said[0].1
+        );
+    }
+
+    #[cfg(feature = "telemetry-otel")]
+    #[test]
+    fn a_second_otlp_table_is_refused_with_a_warning() {
+        // Two otlp tables: the first is the exporter's, the second is
+        // ignored with one line — the `OpenTelemetry` providers are one a
+        // process.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = config_with(
+            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://127.0.0.1:1\"\n\
+             \n[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://127.0.0.1:2\"\n",
+        );
+        let options = options_from(&config, &flags(&[]), &instance);
+        let mut said = Vec::new();
+        let (sinks, exporter) = build_sinks(&options, dir.path(), &mut said);
+        assert!(sinks.is_empty(), "no sink");
+        assert_eq!(
+            exporter.map(|otlp| otlp.endpoint),
+            Some("http://127.0.0.1:1".to_owned()),
+            "the first table's"
+        );
+        assert_eq!(said.len(), 1, "one line said: {said:?}");
+        assert_eq!(said[0].0, "otlp");
+        assert!(said[0].1.contains("second otlp sink"), "{}", said[0].1);
+    }
+
+    #[cfg(feature = "telemetry-otel")]
+    #[test]
+    fn an_otlp_header_whose_variable_is_unset_skips_the_exporter() {
+        // The one header resolution serves both export sinks: a variable
+        // the environment does not hold skips the exporter, saying the
+        // variable and never a value.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = config_with(
+            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://127.0.0.1:1\"\n\
+             [telemetry.sinks.headers_env]\nX-Test = \"DCH_TEST_OTLP_TOKEN\"\n",
+        );
+        let _environment = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let options = options_from(&config, &flags(&[]), &instance);
+        let mut said = Vec::new();
+        let (sinks, exporter) = build_sinks(&options, dir.path(), &mut said);
+        assert!(sinks.is_empty() && exporter.is_none(), "nothing built");
+        assert_eq!(said.len(), 1, "one line said: {said:?}");
+        assert_eq!(said[0].0, "otlp");
+        assert!(
+            said[0].1.contains("DCH_TEST_OTLP_TOKEN, which is not set"),
+            "{}",
+            said[0].1
+        );
+
+        // A header the environment holds refuses the exporter all the same:
+        // the exporter carries none yet, and one resolved and never sent
+        // would be a credential the collector rejects in silence.
+        // SAFETY: the variable is this pin's alone, under the suite's lock.
+        unsafe { std::env::set_var("DCH_TEST_OTLP_TOKEN", "t0k") };
+        let options = options_from(&config, &flags(&[]), &instance);
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("DCH_TEST_OTLP_TOKEN") };
+        let mut said = Vec::new();
+        let (sinks, exporter) = build_sinks(&options, dir.path(), &mut said);
+        assert!(sinks.is_empty() && exporter.is_none(), "nothing built");
+        assert_eq!(said.len(), 1, "one line said: {said:?}");
+        assert!(
+            said[0].1.contains("carries no header yet") && said[0].1.contains("header X-Test"),
+            "the refusal names the exporter's limit and the header: {}",
+            said[0].1
+        );
     }
 
     #[test]
@@ -1317,7 +1959,7 @@ mod tests {
         );
         let options = options_from(&config, &flags(&[]), &instance);
         let mut said = Vec::new();
-        let sinks = build_sinks(&options, dir.path(), &mut said);
+        let (sinks, _) = build_sinks(&options, dir.path(), &mut said);
         assert!(sinks.is_empty(), "no sink");
         assert_eq!(said.len(), 1, "one line said: {said:?}");
         assert_eq!(said[0].0, "http");

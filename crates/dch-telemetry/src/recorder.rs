@@ -163,12 +163,15 @@ pub struct ShutdownReport {
     /// because the recorder did its part.
     pub written: u64,
 
-    /// Every record dropped: a full or closed queue's refusals, and every
-    /// record a sink gave up.
+    /// Every record dropped: a full or closed queue's refusals, every
+    /// record a sink gave up, and every record found still in the queue
+    /// after the sinks finished.
     ///
-    /// The queue's part is a gap in the sequence; the whole is the drop
-    /// reports' sum, and what a sink gives up at its finish, after the
-    /// last report.
+    /// The queue's part is a gap in the sequence; the whole is a drop
+    /// report's `queue_full` and `drops` figures summed over the run, what
+    /// a sink gives up at its finish, and the exit's own loss — the last
+    /// two after the last report. A cap's refusals are reported under
+    /// `session_cap` and counted nowhere here.
     pub dropped: u64,
 
     /// The sink errors counted during the run.
@@ -762,11 +765,15 @@ impl Runner {
     /// The queue stays open until this thread returns, and a frame lane or
     /// a late callback can land a record in the time the sinks take to
     /// finish — counted queued by its producer, never dispatched. Each is
-    /// counted dropped here, so the report's figures add up — queued is
-    /// written plus dropped — and nothing a producer paid for vanishes
-    /// unaccounted; a stop in the same window is answered with the rest
-    /// instead of waiting out its bound.
+    /// counted as the exit's own loss here, so the report's figures add up
+    /// — queued is written plus dropped — and every record in the queue at
+    /// the exit's drain is booked; the queue's own figure is left alone,
+    /// since no queue refused them. A record a producer sends after the
+    /// drain's last look is the one a run can still lose uncounted: the
+    /// window is the microseconds before the receiver's drop. A stop in the same window is answered with the
+    /// rest instead of waiting out its bound.
     fn book_the_late(&mut self) {
+        let _sending = self.shared.hold_sending();
         let mut late = 0_u64;
         while let Ok(item) = self.rx.try_recv() {
             match item {
@@ -775,7 +782,7 @@ impl Runner {
             }
         }
         for _ in 0..late {
-            self.shared.count_dropped();
+            self.shared.count_late();
         }
     }
 
@@ -1213,8 +1220,6 @@ impl Runner {
                 ),
             }
         }
-        // Outside a dispatch, the recorder's own reading is the latest
-        // session asked for.
         self.settle_keyed(self.session);
         self.distribute(&said);
     }
@@ -1243,7 +1248,9 @@ impl Runner {
     /// A notice carries the session of the file it lands in, so it is
     /// stamped again as it is delivered: the sinks may have been rekeyed
     /// between the notice's making and this write, and the key it was
-    /// queued under may be the session just left.
+    /// queued under may be the session just left. A drop report is the one
+    /// kind that keeps the id it was made under: its figures are about that
+    /// session, and a reader of whichever file it lands in must see so.
     fn deliver_pending(&mut self) {
         if self.sinks.iter().all(|state| state.pending.is_empty()) {
             return;
@@ -1257,7 +1264,9 @@ impl Runner {
             }
             let mut pending = std::mem::take(&mut state.pending);
             for record in &mut pending {
-                record.session = keyed;
+                if record.kind != Kind::TelemetryDropped {
+                    record.session = keyed;
+                }
             }
             match state.sink.write_batch(&pending) {
                 Ok(()) => {
@@ -1391,7 +1400,8 @@ impl Runner {
     /// the recorder makes, it is stamped in `distribute` with the session
     /// the sinks are keyed to rather than the one the handles publish: a
     /// report about the session being left is written into that session's
-    /// file, under its id, before the rekey moves the sinks on.
+    /// file, under its id, before the rekey moves the sinks on — and one
+    /// its sink refused then keeps that id wherever it lands.
     fn report_drops(&mut self) {
         let drops = self.shared.drops_since(&mut self.reported_drops);
         let queue_full = self
@@ -2389,6 +2399,87 @@ mod tests {
             report.queued,
             report.written.saturating_add(report.dropped),
             "the report's figures add up: {report:?}"
+        );
+        assert_eq!(
+            handle.queue_dropped(),
+            0,
+            "the exit's loss is no queue's refusal: the queue's own figure stays put"
+        );
+    }
+
+    #[test]
+    fn a_drop_report_refused_before_a_rekey_keeps_the_session_it_is_about() {
+        // A sink drops its batches under a reason, so a drop report about
+        // X is made; the sink drops the report's own delivery too, and the
+        // rekey to Y moves it before the retry. The report then lands in
+        // the sink keyed to Y, and keeps X's id: its figures are about X,
+        // and a reader of Y's records must not take them for Y's. The flush
+        // runs on the clock the test moves.
+        let (clock, control) = ManualClock::shared();
+        let sink = Arc::new(RecordingSink::with_behaviour(
+            "dropping",
+            Behaviour::Dropped("http_outbox"),
+        ));
+        let options = TelemetryOptions {
+            flush_ms: 1,
+            ..on_options()
+        };
+        let (handle, join) = Recorder::spawn_for_test(
+            &options,
+            vec![Box::new(SharedSink(Arc::clone(&sink)))],
+            clock,
+            None,
+        );
+        let _taken = handle.record(run_start_for(SESSION_X));
+        assert!(
+            wait_until(Duration::from_secs(5), || sink.rekeys() == 1),
+            "the sink keyed to X"
+        );
+        assert_eq!(handle.record(one(Kind::TurnEnd)), Recorded::Queued);
+        assert!(
+            wait_until(Duration::from_secs(5), || sink.batches() == 2),
+            "the opening batch and the lost batch, both dropped: {:?}",
+            sink.batches()
+        );
+        control.advance_nanos(2 * NANOS_PER_MILLI);
+        assert!(
+            wait_until(Duration::from_secs(5), || sink.batches() == 3),
+            "the report's first delivery, dropped too: {:?}",
+            sink.batches()
+        );
+        let _taken = handle.record(run_start_for(SESSION_Y));
+        assert!(
+            wait_until(Duration::from_secs(5), || sink.rekeys() == 2),
+            "the sink moved to Y with the report still owed"
+        );
+        sink.set_behaviour(Behaviour::Keep);
+        control.advance_nanos(2 * NANOS_PER_MILLI);
+        assert!(
+            wait_until(Duration::from_secs(5), || sink
+                .records()
+                .iter()
+                .any(|record| record.kind == Kind::TelemetryDropped)),
+            "the retry lands the report: {:?}",
+            sink.records()
+        );
+        let _report = handle.shutdown(Duration::from_secs(5));
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+        let report = sink
+            .records()
+            .into_iter()
+            .find(|record| record.kind == Kind::TelemetryDropped)
+            .expect("the report");
+        assert_eq!(
+            report.data["drops"],
+            json!([{ "reason": "http_outbox", "count": 2 }]),
+            "about the batches X lost: {report:?}"
+        );
+        assert_eq!(
+            report.session,
+            Some(SESSION_X),
+            "and under X's id, though it landed after the move to Y"
         );
     }
 

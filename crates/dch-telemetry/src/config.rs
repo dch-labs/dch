@@ -73,10 +73,11 @@ pub enum Capture {
     ///
     /// On by default at `full` for the file sink. The prompt is the
     /// operator's words to the model, and the most sensitive field on the
-    /// wire; the OTLP and Langfuse sinks keep no class at all and the http
-    /// sink only the classes its own `capture` list names
-    /// ([`SinkOptions::policy`]), so no content leaves the machine through
-    /// an export sink unless the operator listed it there.
+    /// wire; the http and otlp sinks keep only the classes their own
+    /// `capture` lists name, narrowed by the global policy
+    /// ([`SinkOptions::policy`]), and the Langfuse sink none — so no content
+    /// leaves the machine through an export sink unless the operator listed
+    /// it there and the global policy captures it.
     Prompts,
 
     /// `model.response` and the two coalesced delta kinds: the model's text
@@ -348,9 +349,9 @@ impl Default for TelemetryOptions {
 /// One variant per `type` the `[[telemetry.sinks]]` table accepts. The
 /// binary resolves a table into one of these; the file variant has a sink
 /// behind it in every build, the http variant has one under the
-/// `http-sink` feature, and every export variant narrows the policy to its
-/// own `capture` list — empty for the OTLP and Langfuse variants, which
-/// keep no class at all.
+/// `http-sink` feature, and the otlp variant narrows the policy to its own
+/// `capture` list as the http one does; the Langfuse variant, unbuilt,
+/// keeps no class.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SinkOptions {
     /// The local JSONL file, one directory per session.
@@ -367,9 +368,9 @@ pub enum SinkOptions {
 
     /// The OTLP export: the run as a trace over OTLP.
     ///
-    /// A table of type `otlp` resolves to this, and the binary reports
-    /// the sink as unsupported and skips it: nothing exports over OTLP
-    /// from this crate.
+    /// A table of type `otlp` resolves to this, and the binary builds the
+    /// exporter from it under the `telemetry-otel` feature, or skips it
+    /// with a notice in a build without: nothing of it reaches a `Sink`.
     Otlp(OtlpSinkOptions),
 
     /// The Langfuse export: LLM-native traces through Langfuse's
@@ -384,12 +385,12 @@ impl SinkOptions {
     /// The policy this sink records under.
     ///
     /// The file sink keeps the global policy as is — it is the operator's
-    /// own disk. The http sink keeps the global detail and captures the
-    /// classes its own list names, which can only narrow: the detail is the
-    /// global one's, so a class is captured from `Full` up only, and a
-    /// class the global policy does not capture never reaches the record.
-    /// The two other export sinks capture none of the classes, since their
-    /// options carry no list: no content leaves the machine through one.
+    /// own disk. The http and otlp sinks keep the global detail and capture
+    /// the classes their own lists name, which can only narrow: the detail
+    /// is the global one's, so a class is captured from `Full` up only,
+    /// and a class the global policy does not capture never reaches the
+    /// record. The Langfuse sink captures none of the classes, since its
+    /// options carry no list: no content leaves the machine through it.
     #[must_use]
     pub fn policy(&self, global: &ContentPolicy) -> ContentPolicy {
         match self {
@@ -398,7 +399,11 @@ impl SinkOptions {
                 detail: global.detail,
                 capture: http.capture.clone(),
             },
-            Self::Otlp(_) | Self::Langfuse(_) => ContentPolicy {
+            Self::Otlp(otlp) => ContentPolicy {
+                detail: global.detail,
+                capture: otlp.capture.clone(),
+            },
+            Self::Langfuse(_) => ContentPolicy {
                 detail: global.detail,
                 capture: BTreeSet::new(),
             },
@@ -541,12 +546,28 @@ impl Default for HttpSinkOptions {
     }
 }
 
+/// An endpoint as the `Debug` of an export sink's options shows it: the
+/// query and any user information masked, the rest as configured.
+///
+/// A query can carry a token and so can the `user:password@` before the
+/// host; neither belongs in a panic message or a test's assertion output.
+fn masked_endpoint(endpoint: &str) -> String {
+    let (before_query, query) = endpoint.split_once('?').unwrap_or((endpoint, ""));
+    let tail = if query.is_empty() { "" } else { "?<query>" };
+    let Some((scheme, rest)) = before_query.split_once("://") else {
+        return format!("{before_query}{tail}");
+    };
+    let end = rest.find(['/', '#']).unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(end);
+    match authority.rsplit_once('@') {
+        Some((_, host)) => format!("{scheme}://<userinfo>@{host}{path}{tail}"),
+        None => format!("{scheme}://{rest}{tail}"),
+    }
+}
+
 impl std::fmt::Debug for HttpSinkOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let url = match self.url.split_once('?') {
-            Some((before, _)) => format!("{before}?<query>"),
-            None => self.url.clone(),
-        };
+        let url = masked_endpoint(&self.url);
         let headers: Vec<String> = self
             .headers
             .iter()
@@ -566,10 +587,129 @@ impl std::fmt::Debug for HttpSinkOptions {
 
 /// The OTLP export's configuration.
 ///
-/// Empty: the binary reports a sink of this type as unsupported and skips
-/// it, so there is nothing for it to carry.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct OtlpSinkOptions {}
+/// What the binary resolves from a `[[telemetry.sinks]]` table of type
+/// `otlp`: where the collector listens, over which protocol, whether the
+/// metrics pipeline exports, the service name the resource carries, the
+/// headers with their values resolved from the environment, and the
+/// content classes the exporter may carry. The exporter is a layer on the
+/// subscriber rather than a sink, so the binary reads these when it builds
+/// the layer and nothing of them reaches a `Sink`.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct OtlpSinkOptions {
+    /// The collector's base endpoint, as configured.
+    ///
+    /// The exporter posts traces to `{endpoint}/v1/traces` and metrics to
+    /// `{endpoint}/v1/metrics`; an `https://` endpoint is carried over
+    /// rustls, the one TLS stack the binary ships.
+    pub endpoint: String,
+
+    /// The wire protocol the exporter speaks.
+    ///
+    /// `http` by default; `grpc` only in a build with the feature that
+    /// speaks it, and refused with a notice in one without.
+    pub protocol: Protocol,
+
+    /// Whether, and how, the metrics pipeline exports.
+    ///
+    /// `pipeline` by default, the table's own default; the exporter's
+    /// build maps it onto the `OpenTelemetry` layer's metrics mode.
+    pub metrics: MetricsMode,
+
+    /// The service name the resource carries.
+    ///
+    /// Every span and metric of the process is attributed to it in the
+    /// collector; `dch` unless the table names another.
+    pub service_name: String,
+
+    /// The configured headers with their values, resolved by the binary
+    /// from the environment.
+    ///
+    /// Resolved as the http sink's and never printed by the `Debug`; the
+    /// exporter cannot carry a header yet, so the binary refuses the sink
+    /// while any is configured rather than post without the credential a
+    /// collector expects.
+    pub headers: Vec<(String, String)>,
+
+    /// The configured headers whose variable the environment did not hold
+    /// in a usable form, each with the reason.
+    ///
+    /// As the http sink's, the reason said when the sink is refused.
+    pub unset_headers: Vec<(String, String)>,
+
+    /// The content classes the exporter may carry, narrowing the global
+    /// policy.
+    ///
+    /// The classes whose spans the layer admits on `dch::content`, and the
+    /// one that decides the prompt switch: a class the global policy does
+    /// not capture never reaches the exporter, however it is listed here.
+    pub capture: BTreeSet<Capture>,
+}
+
+impl std::fmt::Debug for OtlpSinkOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let headers: Vec<String> = self
+            .headers
+            .iter()
+            .map(|(name, _)| format!("{name}: <set>"))
+            .collect();
+        f.debug_struct("OtlpSinkOptions")
+            .field("endpoint", &masked_endpoint(&self.endpoint))
+            .field("protocol", &self.protocol)
+            .field("metrics", &self.metrics)
+            .field("service_name", &self.service_name)
+            .field("headers", &headers)
+            .field("unset_headers", &self.unset_headers)
+            .field("capture", &self.capture)
+            .finish()
+    }
+}
+
+/// The wire protocol the OTLP exporter speaks.
+///
+/// The table's `protocol` key, as the binary maps it; the exporter is built
+/// over it and the lock's exporter client follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Protocol {
+    /// OTLP over HTTP, protobuf bodies.
+    ///
+    /// `http` in a table, and the spelling a table gets when it names no
+    /// protocol.
+    #[default]
+    Http,
+
+    /// OTLP over gRPC.
+    ///
+    /// `grpc` in a table, and built only under the binary's
+    /// `telemetry-otel-grpc` feature; a build without it skips the sink
+    /// with a notice naming the feature.
+    Grpc,
+}
+
+/// Whether, and how, the OTLP metrics pipeline exports.
+///
+/// The table's `metrics` key, as the binary maps it onto the layer's own
+/// mode. The plain struct defaults to `Off`; the table's own default is
+/// `pipeline`, so a table that names no `metrics` key gets the pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MetricsMode {
+    /// No meter and no metrics export.
+    ///
+    /// The trace alone; the counters stay in the process.
+    #[default]
+    Off,
+
+    /// The loopctl metrics as attributes on the spans, and no pipeline.
+    ///
+    /// The numbers ride the spans the trace already carries.
+    SpanAttributes,
+
+    /// The metrics pipeline.
+    ///
+    /// A meter on the exporter's own metrics exporter, read on its clock;
+    /// loopctl's series and the recorder's own ride it through the
+    /// recorder's snapshots, each one exporting what moved since the last.
+    Pipeline,
+}
 
 /// The Langfuse export's configuration.
 ///
@@ -683,6 +823,87 @@ mod tests {
     }
 
     #[test]
+    fn a_masked_endpoint_hides_the_query_and_the_whole_userinfo() {
+        // The query goes whole; the userinfo goes whole, up to the last
+        // `@` — a password may hold an unencoded one, and a split at the
+        // first would print the rest of the credential as the host. An
+        // endpoint with neither, or with an empty query, prints as it is.
+        assert_eq!(masked_endpoint("https://h/x?t=1"), "https://h/x?<query>");
+        assert_eq!(
+            masked_endpoint("https://u:p@h/x?t=1"),
+            "https://<userinfo>@h/x?<query>"
+        );
+        assert_eq!(
+            masked_endpoint("https://admin:p@ss@collector.example/x"),
+            "https://<userinfo>@collector.example/x",
+            "the last @ separates the host"
+        );
+        assert_eq!(
+            masked_endpoint("https://h/p@x"),
+            "https://h/p@x",
+            "no userinfo, an @ in the path"
+        );
+        assert_eq!(masked_endpoint("http://h:4318"), "http://h:4318");
+        assert_eq!(
+            masked_endpoint("http://h:4318?"),
+            "http://h:4318",
+            "an empty query is no secret, and prints as none"
+        );
+        assert_eq!(
+            masked_endpoint("h:4318"),
+            "h:4318",
+            "no scheme, nothing to mask"
+        );
+    }
+
+    #[test]
+    fn the_otlp_options_debug_shows_no_value() {
+        // As the http sink's: a header by name as `<set>`, the endpoint's
+        // query and userinfo masked, and neither value anywhere.
+        let otlp = OtlpSinkOptions {
+            endpoint: "https://admin:p@ss@collector.example/x?token=q1".to_owned(),
+            headers: vec![("Authorization".to_owned(), "s3cr3t".to_owned())],
+            ..OtlpSinkOptions::default()
+        };
+        let text = format!("{otlp:?}");
+        assert!(
+            !text.contains("s3cr3t") && !text.contains("q1") && !text.contains("p@ss"),
+            "no value printed: {text}"
+        );
+        assert!(
+            text.contains("Authorization: <set>")
+                && text.contains("<userinfo>@collector.example/x?<query>"),
+            "the names and the masks: {text}"
+        );
+    }
+
+    #[test]
+    fn the_otlp_sink_narrows_the_global_policy_to_its_own_list() {
+        // The otlp arm keeps the classes its list names under the global
+        // detail, and nothing else; at `lifecycle`, which captures no
+        // class, the list captures nothing however long it is — the rule
+        // the exporter's content decisions are read through.
+        let mut otlp = OtlpSinkOptions::default();
+        otlp.capture.insert(Capture::Responses);
+        otlp.capture.insert(Capture::Env);
+        let policy = SinkOptions::Otlp(otlp.clone())
+            .policy(&ContentPolicy::with_default_capture(Detail::Full));
+        assert_eq!(policy.detail, Detail::Full, "the global detail");
+        assert!(policy.captures(Capture::Responses) && policy.captures(Capture::Env));
+        assert!(
+            !policy.captures(Capture::Prompts) && !policy.captures(Capture::ToolIo),
+            "and no class the list leaves out"
+        );
+        otlp.capture.insert(Capture::Prompts);
+        let policy =
+            SinkOptions::Otlp(otlp).policy(&ContentPolicy::with_default_capture(Detail::Lifecycle));
+        assert!(
+            !policy.captures(Capture::Prompts) && !policy.captures(Capture::Responses),
+            "nothing widens past the global detail: the exporter reads this policy"
+        );
+    }
+
+    #[test]
     fn an_export_sink_keeps_the_detail_and_only_its_own_capture_list() {
         let global = ContentPolicy::with_default_capture(Detail::Full);
         assert_eq!(
@@ -692,7 +913,7 @@ mod tests {
         );
         for sink in [
             SinkOptions::Http(HttpSinkOptions::default()),
-            SinkOptions::Otlp(OtlpSinkOptions {}),
+            SinkOptions::Otlp(OtlpSinkOptions::default()),
             SinkOptions::Langfuse(LangfuseSinkOptions {}),
         ] {
             let policy = sink.policy(&global);

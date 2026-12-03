@@ -82,7 +82,7 @@ fn is_dch_crate(dep: &str) -> bool {
 /// dependency it exists to redirect; a new foreign path dep fails the
 /// rule bridged or not.
 fn is_bridge_family(name: &str) -> bool {
-    name == "loopctl" || name == "loopctl-derive"
+    name == "loopctl" || name == "loopctl-derive" || name == "loopctl-otel"
 }
 
 /// The git URL the bridge redirects.
@@ -206,7 +206,8 @@ impl<'a> Checker<'a> {
     /// uncommitted sibling `loopctl` work through this workspace: an
     /// uncommitted `.cargo/config.toml` `[patch]` redirects the git
     /// dependency to the sibling checkout. Under that declaration rule 5
-    /// spares path-resolved `loopctl`/`loopctl-derive` — every other
+    /// spares path-resolved `loopctl`, `loopctl-derive` and `loopctl-otel` —
+    /// every other
     /// foreign path dependency still violates, so the carve-out cannot
     /// launder a new one — and `run_check` prints a notice for each
     /// spared crate so a bridged run never reads as a clean-graph pass.
@@ -471,7 +472,8 @@ impl<'a> Checker<'a> {
     /// reproducible record of what was built. The sole exception is the
     /// declared local bridge
     /// ([`check_with_local_bridge`](Checker::check_with_local_bridge)):
-    /// when one is active, path-resolved `loopctl`/`loopctl-derive`
+    /// when one is active, path-resolved `loopctl`, `loopctl-derive` and
+    /// `loopctl-otel`
     /// are the sanctioned sibling-patch workflow and pass — nothing
     /// else ever does.
     fn rule_no_foreign_path_deps(&self, local_bridge: bool) -> Vec<Violation> {
@@ -1006,6 +1008,10 @@ mod tests {
             &path_pkg("loopctl", &["serde", "tokio"]),
         );
         ws.push(path_pkg("loopctl-derive", &["syn"]));
+        ws.push(path_pkg(
+            "loopctl-otel",
+            &["loopctl", "opentelemetry", "tracing-opentelemetry"],
+        ));
         let bridged = Checker::new(&ws).check_with_local_bridge(true);
         assert!(
             bridged.is_empty(),
@@ -1015,8 +1021,9 @@ mod tests {
         let unbridged = Checker::new(&ws).check_with_local_bridge(false);
         assert!(
             has_violation(&unbridged, "loopctl", "outside the workspace")
-                && has_violation(&unbridged, "loopctl-derive", "outside the workspace"),
-            "without the declaration the same graph violates rule 5 for both: \
+                && has_violation(&unbridged, "loopctl-derive", "outside the workspace")
+                && has_violation(&unbridged, "loopctl-otel", "outside the workspace"),
+            "without the declaration the same graph violates rule 5 for all three: \
              {unbridged:?}"
         );
     }

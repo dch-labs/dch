@@ -57,6 +57,17 @@ jobs:
       - run: cargo test --no-default-features -p dch --bin dch -- telemetry
       - run: cargo test --no-default-features -p dch --test telemetry
 
+  test-default:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p dch --bin dch -- telemetry
+      - run: cargo test -p dch --test telemetry
+
   doctest:
     runs-on: ubuntu-latest
     steps:

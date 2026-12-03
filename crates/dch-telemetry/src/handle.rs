@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::Weak;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use loopctl::metrics::MetricsObserver;
@@ -106,13 +106,15 @@ pub(crate) struct Shared {
     /// The first figure of the shutdown report.
     queued: AtomicU64,
 
-    /// The records a full or closed queue turned away, and every record a
-    /// sink gave up.
+    /// The records a full or closed queue turned away, every record a
+    /// sink gave up, and every record the exit found still in an open
+    /// queue after the sinks finished.
     ///
     /// Read again at shutdown for the report and the close; the drop
     /// reports read the two halves below, each against its own last
     /// reading, so no figure of theirs is derived from two counters a
-    /// sink's thread may move between.
+    /// sink's thread may move between, and the exit's own loss is in no
+    /// report.
     dropped: AtomicU64,
 
     /// The records a full or closed queue turned away.
@@ -127,6 +129,13 @@ pub(crate) struct Shared {
     /// A fixed table, so a reason is an index and counting one needs no
     /// lock; the drop report reads the differences since its last reading.
     drops: [AtomicU64; DROP_REASONS.len()],
+    /// The exporters' flush, set by the binary once an exporter stands.
+    ///
+    /// Set once: the `OpenTelemetry` layer's shutdown consumes the layer, so
+    /// the exit sites reach it through the handle rather than through a
+    /// copy of their own. Unset, an exit flushes nothing.
+    export_flush: OnceLock<ExportFlush>,
+
     /// Stop requests that reached the queue, for the recorder's pins.
     ///
     /// A test's observable: a stop is queued before its caller blocks on the
@@ -192,6 +201,7 @@ impl Shared {
             dropped: AtomicU64::new(0),
             queue_dropped: AtomicU64::new(0),
             drops: std::array::from_fn(|_| AtomicU64::new(0)),
+            export_flush: OnceLock::new(),
             #[cfg(test)]
             stops_queued: AtomicU64::new(0),
             written: AtomicU64::new(0),
@@ -384,10 +394,24 @@ impl Shared {
         self.sink_errors.load(Ordering::Relaxed)
     }
 
-    /// Count a record the queue took, after a successful `try_send`.
+    /// Hold the sending lock, for the recorder's exit drain.
+    ///
+    /// The lock every stamp is taken under; a drain that holds it sees no
+    /// record whose producer is still inside its own send, so the drain's
+    /// figures are never behind a producer's.
+    pub(crate) fn hold_sending(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.sending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Count a record the queue took, after a successful `try_send` and
+    /// before the sending lock goes.
     ///
     /// The first figure of the shutdown report; a record dropped for a full
-    /// queue is counted elsewhere.
+    /// queue is counted elsewhere. Under the lock, so the recorder's exit
+    /// drain — which takes the same lock — never books a record as lost
+    /// before its queued figure has landed.
     fn count_queued(&self) {
         self.queued.fetch_add(1, Ordering::Relaxed);
     }
@@ -399,6 +423,15 @@ impl Shared {
     pub(crate) fn count_dropped(&self) {
         self.dropped.fetch_add(1, Ordering::Relaxed);
         self.queue_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count a record the exit lost: taken by an open queue, never
+    /// dispatched, found in it after the sinks finished.
+    ///
+    /// The total alone grows — no queue refused it, so the queue's half
+    /// stays where it is and no drop report reads it as a full queue's.
+    pub(crate) fn count_late(&self) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Count `n` records a sink gave up under `reason`, one of
@@ -456,6 +489,14 @@ impl Shared {
         }
     }
 }
+
+/// The exporters' flush: what an exit hands its bound to, run off the
+/// runtime, answering why the flush failed when it did.
+///
+/// Behind an `Arc` because the handle, the recorder's shared state and the
+/// exit's blocking task all hold it; a `String` rather than a sink error,
+/// since the exporters are no sink's.
+pub type ExportFlush = Arc<dyn Fn(Duration) -> Result<(), String> + Send + Sync>;
 
 /// A handle's bookkeeping without its sender, for a sink that keeps one.
 ///
@@ -557,7 +598,10 @@ impl Inner {
     /// A `run.start` whose `data.session` names a session publishes that
     /// session first, still under the lock, so the record itself and every
     /// record stamped after it carry the new id: producers need not wait
-    /// for the recorder to learn the switch.
+    /// for the recorder to learn the switch. A record the queue takes is
+    /// counted before the lock goes, so a count is never behind its record:
+    /// the recorder's exit drains under the same lock and finds no record
+    /// whose queued figure has not landed.
     fn stamp_and_send(&self, parts: Parts<'_>) -> Sent {
         let _sending = self
             .shared
@@ -571,7 +615,10 @@ impl Inner {
         }
         let record = self.shared.stamp_locked(parts);
         match self.tx.try_send(Item::Record(record)) {
-            Ok(()) => Sent::Queued,
+            Ok(()) => {
+                self.shared.count_queued();
+                Sent::Queued
+            }
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => Sent::Dropped,
         }
     }
@@ -642,11 +689,13 @@ pub struct Totals {
     /// `dropped`, not here.
     pub queued: u64,
 
-    /// Every record dropped: a full or closed queue's refusals, and every
-    /// record a sink gave up.
+    /// Every record dropped: a full or closed queue's refusals, every
+    /// record a sink gave up, and every record the exit found still in an
+    /// open queue after the sinks finished.
     ///
     /// The whole loss, as the shutdown report and the close carry it; the
-    /// drop reports hold the split by reason.
+    /// drop reports hold the split by reason, and the exit's own loss is
+    /// in no report, since the thread ends before the next.
     pub dropped: u64,
 
     /// The failed calls to a sink: writes, flushes, finishes and rekeys.
@@ -737,10 +786,7 @@ impl TelemetryHandle {
             return Recorded::Skipped;
         }
         match inner.stamp_and_send(parts) {
-            Sent::Queued => {
-                inner.shared.count_queued();
-                Recorded::Queued
-            }
+            Sent::Queued => Recorded::Queued,
             Sent::Dropped => {
                 inner.shared.count_dropped();
                 Recorded::Skipped
@@ -790,6 +836,29 @@ impl TelemetryHandle {
         }
     }
 
+    /// Set the exporters' flush, run by an exit within its bound.
+    ///
+    /// Set once, by the binary as it builds an exporter; a second call is
+    /// noted and ignored, and a disabled handle keeps nothing.
+    pub fn set_export_flush(&self, flush: ExportFlush) {
+        if let Some(inner) = &self.inner
+            && inner.shared.export_flush.set(flush).is_err()
+        {
+            tracing::debug!(target: "dch::telemetry", "a second exporter flush was offered and ignored");
+        }
+    }
+
+    /// The exporters' flush, when an exporter stands behind the recorder.
+    ///
+    /// The closure an exit hands its bound to; `None` when no exporter was
+    /// built, so an exit has nothing to wait for.
+    #[must_use]
+    pub fn export_flush(&self) -> Option<ExportFlush> {
+        self.inner
+            .as_ref()
+            .and_then(|inner| inner.shared.export_flush.get().cloned())
+    }
+
     /// Stop the recorder and close the session, waiting at most `bound`.
     ///
     /// As [`Self::shutdown`], and the recorder writes the `session.close`
@@ -832,6 +901,17 @@ impl TelemetryHandle {
             Ok(report) => report,
             Err(_) => inner.shared.report(false),
         }
+    }
+
+    /// The records a full or closed queue turned away.
+    ///
+    /// The queue's own figure, for the pins to tell an exit's loss from a
+    /// queue's refusal.
+    #[cfg(test)]
+    pub(crate) fn queue_dropped(&self) -> u64 {
+        self.inner
+            .as_ref()
+            .map_or(0, |inner| inner.shared.queue_dropped())
     }
 
     /// How many stop requests have reached the queue, for a pin's wait.
@@ -977,6 +1057,52 @@ mod tests {
             "in table order, the word outside it in no slot, the zero in none"
         );
         assert!(shared.drops_since(&mut seen).is_empty(), "read once");
+    }
+
+    #[test]
+    fn the_exporter_flush_is_set_once_and_the_first_stands() {
+        // The layer's shutdown consumes the one exporter, so the slot is
+        // set once: a second offer is ignored and the first closure is the
+        // one an exit is handed. A disabled handle keeps nothing.
+        let (clock, _control) = crate::test_support::ManualClock::shared();
+        let sink = std::sync::Arc::new(crate::test_support::RecordingSink::new("kept"));
+        let options = crate::config::TelemetryOptions {
+            policy: ContentPolicy::with_default_capture(crate::config::Detail::Full),
+            ..crate::config::TelemetryOptions::defaults()
+        };
+        let (handle, join) = crate::recorder::Recorder::spawn_for_test(
+            &options,
+            vec![Box::new(crate::test_support::SharedSink(
+                std::sync::Arc::clone(&sink),
+            ))],
+            clock,
+            None,
+        );
+        let first = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let seen = Arc::clone(&first);
+        handle.set_export_flush(Arc::new(move |_bound| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }));
+        handle.set_export_flush(Arc::new(move |_bound| {
+            Err("the second offer must never run".to_string())
+        }));
+        let flush = handle.export_flush().expect("armed");
+        assert!(
+            flush(Duration::from_secs(1)).is_ok(),
+            "the first closure ran and answered"
+        );
+        assert_eq!(first.load(Ordering::Relaxed), 1, "the first closure ran");
+        drop(flush);
+        let _report = handle.shutdown(Duration::from_secs(5));
+        drop(join);
+
+        let disabled = TelemetryHandle::disabled();
+        disabled.set_export_flush(Arc::new(|_bound| Ok(())));
+        assert!(
+            disabled.export_flush().is_none(),
+            "a disabled handle keeps nothing"
+        );
     }
 
     #[test]

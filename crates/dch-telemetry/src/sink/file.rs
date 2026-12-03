@@ -452,13 +452,18 @@ impl FileSink {
     /// in place, so every writer's open handle stays on the live file and
     /// nothing is renamed from under it. Whatever another process appended
     /// during the copy is kept at the head of the emptied file: a window
-    /// of milliseconds and no line lost, where a replaced part was a
-    /// window of microseconds and a whole part.
+    /// of milliseconds; the gap between the tail's read and the emptying
+    /// is the one a line can still fall in. The part is put on the disk
+    /// before the emptying begins, so a crash in between leaves the bytes
+    /// in both files — the reader, concatenating parts and then the live
+    /// file, sees that part twice; the emptying narrows the window to
+    /// itself, and cannot close it.
     ///
     /// # Errors
     ///
     /// [`SinkError::Io`] when the directory cannot be listed, the part
-    /// cannot be created or filled, or the live file cannot be emptied;
+    /// cannot be created, filled or synced, or the live file cannot be
+    /// emptied;
     /// the line that triggered the rotation is then not written.
     fn rotate(&mut self) -> Result<(), SinkError> {
         let Some(current) = self.writer.as_mut() else {
@@ -628,9 +633,10 @@ impl Sink for FileSink {
 
     /// Flush, and make everything written durable.
     ///
-    /// `sync_all` on the file is the one place the sink asks the disk for
-    /// more than a write; it runs once, at the end of the recorder thread,
-    /// when the cost no longer competes with the run. The file is left
+    /// `sync_all` on the file is the sync at the end of the recorder
+    /// thread — the sink asks the disk for more than a write here, at
+    /// switches and at each rotation besides — and it runs when the cost
+    /// no longer competes with the run. The file is left
     /// open: the sink is dropped with the recorder.
     ///
     /// # Errors
@@ -849,8 +855,8 @@ fn parts_bytes(dir: &Path) -> u64 {
 /// # Errors
 ///
 /// [`SinkError::Io`] when the live file cannot be opened or read, a part
-/// cannot be created or written, the directory cannot be listed, or every
-/// name tried was taken.
+/// cannot be created, written or synced, the directory cannot be listed, or
+/// every name tried was taken.
 fn claim_part(live: &Path, dir: &Path) -> Result<(PathBuf, u64), SinkError> {
     claim_part_with(live, dir, |_| {})
 }
@@ -878,6 +884,7 @@ fn claim_part_with(
             Err(error) => return Err(error.into()),
         };
         let copied = std::io::copy(&mut input, &mut out)?;
+        out.sync_all()?;
         return Ok((dir.join(part), copied));
     }
     Err(SinkError::Io(

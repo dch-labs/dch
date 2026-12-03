@@ -11,8 +11,10 @@ description = "A terminal-based agentic coding assistant built on loopctl"
 autotests = false
 
 [features]
-default = ["telemetry-http"]
+default = ["telemetry-http", "telemetry-otel"]
 telemetry-http = ["dch-telemetry/http-sink"]
+telemetry-otel = ["dep:loopctl-otel", "dep:opentelemetry", "dep:opentelemetry-otlp"]
+telemetry-otel-grpc = ["telemetry-otel", "loopctl-otel/grpc"]
 
 [[bin]]
 name = "dch"
@@ -77,6 +79,9 @@ dch-config = { workspace = true }
 dch-tools   = { workspace = true }
 dch-telemetry = { workspace = true }
 loopctl    = { workspace = true, features = ["metrics"] }
+loopctl-otel     = { workspace = true, optional = true }
+opentelemetry     = { workspace = true, optional = true }
+opentelemetry-otlp = { workspace = true, optional = true }
 clap       = { workspace = true }
 tokio      = { workspace = true, features = ["signal", "net", "io-util"] }
 serde       = { workspace = true }

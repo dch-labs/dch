@@ -15,6 +15,7 @@ mod attach;
 mod configure;
 #[cfg(test)]
 pub(crate) mod event_capture;
+mod export;
 mod install;
 mod session;
 pub(crate) mod show;
@@ -22,6 +23,7 @@ mod shutdown;
 
 pub(crate) use attach::attach;
 pub(crate) use configure::{Instance, configure};
+pub(crate) use export::flush_exporters;
 pub(crate) use install::TracingInstall;
 pub(crate) use install::install as install_tracing;
 pub(crate) use session::Mode;

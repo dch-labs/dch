@@ -62,13 +62,13 @@ pub(crate) fn bootstrap_marker_applies(args: &args::Args, stdin_is_terminal: boo
     prints_and_leaves(args) && selects_single_run(args.task.as_deref(), stdin_is_terminal)
 }
 
-/// Whether `args` names a verb that prints and leaves.
+/// Whether `args` names no verb that prints and leaves.
 ///
 /// The session listing and the three telemetry verbs — `--telemetry-list`,
 /// `--telemetry-show` and `--telemetry-tail` — read what the recorder wrote
 /// and exit: they host no TUI and run no single run, so both mode decisions
-/// consult this before anything else. A piped stdin beside one of them is
-/// still not a headless run.
+/// consult this before anything else, and this answers false for each. A
+/// piped stdin beside one of them is still not a headless run.
 fn prints_and_leaves(args: &args::Args) -> bool {
     args.list_sessions.is_none()
         && args.telemetry_list.is_none()
@@ -119,7 +119,7 @@ fn main() -> std::process::ExitCode {
             signals::report(&format!("dch: {message}"));
             std::process::exit(1);
         });
-    runtime.block_on(async move {
+    let code = runtime.block_on(async move {
         if let Some(limit) = args.list_sessions {
             resume::run_list_sessions(limit);
         }
@@ -160,7 +160,9 @@ fn main() -> std::process::ExitCode {
         } else {
             std::process::ExitCode::from(Box::pin(tui::run_tui(&args, control, install)).await)
         }
-    })
+    });
+    runtime.shutdown_background();
+    code
 }
 
 #[cfg(test)]

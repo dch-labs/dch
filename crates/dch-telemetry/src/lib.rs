@@ -3,8 +3,9 @@
 //! the handle producers write through, the observer that turns the
 //! engine's callbacks into records, the tool capture that hands the
 //! observer each result's text, the tracing relay that lifts the
-//! engine's spans and events into records, and the sinks that persist
-//! them.
+//! engine's spans and events into records, the sinks that persist them,
+//! the options the OTLP exporter is built from, and the flush an exit
+//! hands its bound.
 //!
 //! Producers call [`TelemetryHandle::record`] and never wait; the recorder
 //! thread owns the scrubbing, the capping and the sinks; and with the
@@ -43,8 +44,11 @@ pub mod sink;
 mod test_support;
 
 pub use capture::{CaptureMiddleware, CaptureStore, Captured};
-pub use config::{Capture, ContentPolicy, Detail, Redaction, SinkOptions, TelemetryOptions};
-pub use handle::{Closing, TelemetryHandle, Totals};
+pub use config::{
+    Capture, ContentPolicy, Detail, MetricsMode, OtlpSinkOptions, Protocol, Redaction, SinkOptions,
+    TelemetryOptions,
+};
+pub use handle::{Closing, ExportFlush, TelemetryHandle, Totals};
 pub use metrics::{MetricDescriptor, MetricKind, MetricsSnapshot, MetricsStore, Series};
 pub use observer::TelemetryObserver;
 pub use record::{Kind, Parts, Record};
