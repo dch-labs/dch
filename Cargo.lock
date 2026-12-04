@@ -1798,6 +1798,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 [[package]]
 name = "loopctl"
 version = "0.7.0"
+source = "git+https://github.com/dch-labs/loopctl.git?branch=master#4ebd9bf44f65222b5d50ea184a2f8e0a18ed356f"
 dependencies = [
  "async-stream",
  "base64 0.23.1",
@@ -1829,6 +1830,7 @@ dependencies = [
 [[package]]
 name = "loopctl-derive"
 version = "0.7.0"
+source = "git+https://github.com/dch-labs/loopctl.git?branch=master#4ebd9bf44f65222b5d50ea184a2f8e0a18ed356f"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1839,6 +1841,7 @@ dependencies = [
 [[package]]
 name = "loopctl-langfuse"
 version = "0.7.0"
+source = "git+https://github.com/dch-labs/loopctl.git?branch=master#4ebd9bf44f65222b5d50ea184a2f8e0a18ed356f"
 dependencies = [
  "base64 0.23.1",
  "httpdate",
@@ -1856,6 +1859,7 @@ dependencies = [
 [[package]]
 name = "loopctl-otel"
 version = "0.7.0"
+source = "git+https://github.com/dch-labs/loopctl.git?branch=master#4ebd9bf44f65222b5d50ea184a2f8e0a18ed356f"
 dependencies = [
  "loopctl",
  "opentelemetry",

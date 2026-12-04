@@ -2746,6 +2746,7 @@ mod closed {
     use super::*;
 
     /// Every events file under `root`, adopted or still pending.
+    #[cfg(feature = "telemetry-langfuse")]
     fn every_events_file(root: &std::path::Path) -> Vec<std::path::PathBuf> {
         fn walk(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
             for entry in std::fs::read_dir(dir)
