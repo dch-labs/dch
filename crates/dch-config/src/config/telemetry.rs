@@ -82,8 +82,8 @@ pub struct TelemetryConfig {
     /// The content classes a record or a field may carry.
     ///
     /// Defaults to prompts, responses, tool I/O and the environment; the
-    /// raw stream deltas and the keystroke class are left out until asked
-    /// for by name.
+    /// raw stream deltas, the keystroke class and the wire bodies are left
+    /// out until asked for by name.
     #[serde(default = "default_capture")]
     pub capture: Vec<CaptureConfig>,
 
@@ -260,6 +260,14 @@ pub enum CaptureConfig {
     /// an export sink's policy keeps none of the content classes unless its
     /// own `capture` lists them.
     Env,
+
+    /// The exact request and response bodies, as they left and arrived.
+    ///
+    /// Off by default at every detail, and listed by no default: a wire
+    /// body carries the prompt by definition, so the class is the
+    /// operator's explicit opt-in to full bodies — a wire session is large,
+    /// and the caps to raise are `max_field_bytes` and `max_session_mb`.
+    Wire,
 }
 
 /// One `[[telemetry.sinks]]` entry: a destination, tagged by `type`.
@@ -1076,6 +1084,25 @@ host = "https://us.cloud.langfuse.com"
         assert!(
             err.contains("everything"),
             "the refusal names the value: {err}"
+        );
+    }
+
+    #[test]
+    fn the_wire_class_parses_by_name_and_no_default_lists_it() {
+        // `wire` is a class name like the others, listed by none of the
+        // defaults: an explicit list is the only way the bodies are
+        // captured.
+        let config = load("[telemetry]\ncapture = [\"wire\"]\n").expect("the class parses");
+        assert_eq!(
+            config.telemetry.capture,
+            vec![CaptureConfig::Wire],
+            "exactly the listed class"
+        );
+        let default = load("[telemetry]\n").expect("the default parses");
+        assert!(
+            !default.telemetry.capture.contains(&CaptureConfig::Wire),
+            "and no default lists it: {:?}",
+            default.telemetry.capture
         );
     }
 

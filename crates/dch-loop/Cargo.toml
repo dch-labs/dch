@@ -14,7 +14,7 @@ testing = []
 
 [dependencies]
 dch-permissions = { workspace = true }
-loopctl = { workspace = true, features = ["ollama", "openai", "anthropic", "gemini", "redaction", "bedrock", "mcp", "self_hosted"] }
+loopctl = { workspace = true, features = ["ollama", "openai", "anthropic", "gemini", "redaction", "bedrock", "mcp", "self_hosted", "wire-tap"] }
 dch-tools = { workspace = true }
 dch-config = { workspace = true }
 futures = { workspace = true }

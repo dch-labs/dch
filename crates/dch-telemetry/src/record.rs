@@ -38,9 +38,10 @@ pub enum Area {
     /// Model interactions: request shapes, streams, failures, responses,
     /// deltas, wire forensics, and the repetition guard.
     ///
-    /// What crossed the wire to a provider and what came back, short of the
-    /// exact request and response bodies, which no record carries; the
-    /// repetition guard lives here because it reads the model's output.
+    /// What crossed the wire to a provider and what came back — its shape
+    /// always, and, at `Full` under the `wire` class, the request and
+    /// response bodies, scrubbed and cut at the field cap; the repetition
+    /// guard lives here because it reads the model's output.
     Model,
 
     /// Tool calls, results, and the calls that never ran.
@@ -387,7 +388,13 @@ catalog! {
     ModelThinkingDelta => "model.thinking_delta", Model, Full, Responses, -,
         "thinking deltas coalesced into at most one record per 250 ms or 4 KiB", yes;
     ModelWire => "model.wire", Model, Lifecycle, -, -,
-        "provider request id and rate-limit figures", yes;
+        "an exchange's shape — provider request id and rate-limit figures; the three model.wire_* kinds carry its bytes", yes;
+    ModelWireRequest => "model.wire_request", Model, Full, Wire, -,
+        "the request head and body exactly as they left the client — the method, the url, the headers by name, the body pre-scrubbed and capped", yes;
+    ModelWireResponse => "model.wire_response", Model, Full, Wire, -,
+        "the response's status, its rate-limit and request-id headers, and the time to its head", yes;
+    ModelWireChunk => "model.wire_chunk", Model, Full, Wire, -,
+        "the response's body as it arrived — streamed frames coalesced, or a whole body once", yes;
     ModelAux => "model.aux", Model, Full, -, -,
         "an out-of-loop request — its purpose (a session title or a context-window probe), the model, the duration and the outcome; a title's length, or the window a route gave and the route's name", yes;
     GuardRepetition => "guard.repetition", Model, Lifecycle, -, -,
@@ -818,7 +825,7 @@ mod tests {
 
     #[test]
     fn every_kind_has_a_unique_wire_name_and_round_trips() {
-        assert_eq!(Kind::ALL.len(), 59, "the catalog");
+        assert_eq!(Kind::ALL.len(), 62, "the catalog");
         let names: BTreeSet<&str> = Kind::ALL.iter().map(|kind| kind.name()).collect();
         assert_eq!(names.len(), Kind::ALL.len(), "every wire name is unique");
         for kind in Kind::ALL {
@@ -913,6 +920,9 @@ mod tests {
                     "model.text_delta",
                     "model.thinking_delta",
                     "model.wire",
+                    "model.wire_request",
+                    "model.wire_response",
+                    "model.wire_chunk",
                     "model.aux",
                     "guard.repetition",
                 ],

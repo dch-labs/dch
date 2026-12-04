@@ -571,6 +571,16 @@ impl InteractiveLanes {
             adoption_guard: std::sync::Arc::new(std::sync::Mutex::new(())),
         }
     }
+
+    /// The detached lanes over another recorder handle.
+    ///
+    /// A test seam for a driver pin that needs a live recorder behind the
+    /// lanes — the wire tap's gate reads the handle the lanes carry — while
+    /// every interactive path stays off as [`detached`](Self::detached) leaves it.
+    #[cfg(test)]
+    pub(crate) fn with_telemetry(self, telemetry: dch_telemetry::TelemetryHandle) -> Self {
+        Self { telemetry, ..self }
+    }
 }
 
 /// Rewrite one asking-path prompt into the app's overlay type.

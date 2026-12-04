@@ -176,6 +176,7 @@ fn capture_of(class: CaptureConfig) -> Capture {
         CaptureConfig::Deltas => Capture::Deltas,
         CaptureConfig::Input => Capture::Input,
         CaptureConfig::Env => Capture::Env,
+        CaptureConfig::Wire => Capture::Wire,
     }
 }
 
@@ -1005,6 +1006,42 @@ mod tests {
             panic!("one file sink expected: {:?}", options.sinks);
         };
         file.clone()
+    }
+
+    #[test]
+    fn every_capture_class_maps_from_its_config_name() {
+        // `capture_of`'s arms map by identity, the wire's included: each
+        // configured class lands on the crate's class of the same name. The
+        // match is total, so an arm pointing at the wrong class would compile
+        // and pass every other pin — this one reads the mapped set itself.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = config_with("[telemetry]\ndetail = \"full\"\ncapture = [\"wire\"]\n");
+        let options = options_from(&config, &flags(&[]), &instance);
+        assert_eq!(options.policy.detail, Detail::Full);
+        assert_eq!(
+            options.policy.capture.iter().copied().collect::<Vec<_>>(),
+            vec![Capture::Wire],
+            "the wire class alone, as configured"
+        );
+        assert!(options.policy.captures(Capture::Wire));
+        let config = config_with(
+            "[telemetry]\ndetail = \"full\"\ncapture = [\"prompts\", \"responses\", \"tool_io\", \"deltas\", \"input\", \"env\", \"wire\"]\n",
+        );
+        let options = options_from(&config, &flags(&[]), &instance);
+        assert_eq!(
+            options.policy.capture.iter().copied().collect::<Vec<_>>(),
+            vec![
+                Capture::Prompts,
+                Capture::Responses,
+                Capture::ToolIo,
+                Capture::Deltas,
+                Capture::Input,
+                Capture::Env,
+                Capture::Wire,
+            ],
+            "every class, each under its own name, in the set's order"
+        );
     }
 
     #[test]

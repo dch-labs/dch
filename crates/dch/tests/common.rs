@@ -29,6 +29,13 @@ use std::sync::Mutex;
 /// runs dry the server answers 500 and closes, which is how a
 /// scripted stream ends.
 struct CannedResponse {
+    /// The status code the response answers with.
+    ///
+    /// `200` for every scripted turn and plain fixture; a failure scenario
+    /// answers the provider's own error status, with the body a provider
+    /// would send beside it.
+    status: u16,
+
     /// The `Content-Type` header value the response carries.
     ///
     /// The scripted body decides it: `text/event-stream` for provider
@@ -85,6 +92,7 @@ impl CannedServer {
             bodies
                 .into_iter()
                 .map(|body| CannedResponse {
+                    status: 200,
                     content_type: "text/event-stream".to_string(),
                     body,
                     delay: std::time::Duration::ZERO,
@@ -104,6 +112,7 @@ impl CannedServer {
             bodies
                 .into_iter()
                 .map(|body| CannedResponse {
+                    status: 200,
                     content_type: "text/event-stream".to_string(),
                     body,
                     delay,
@@ -126,6 +135,7 @@ impl CannedServer {
             bodies
                 .into_iter()
                 .map(|(body, delay)| CannedResponse {
+                    status: 200,
                     content_type: "text/event-stream".to_string(),
                     body,
                     delay,
@@ -144,12 +154,49 @@ impl CannedServer {
     pub fn plain(content_type: &str, body: &str) -> Self {
         Self::start(
             vec![CannedResponse {
+                status: 200,
                 content_type: content_type.to_string(),
                 body: body.to_string(),
                 delay: std::time::Duration::ZERO,
             }],
             true,
         )
+    }
+
+    /// Start a server whose every provider-turn answer is `status` with one
+    /// fixed body.
+    ///
+    /// For a provider failure with a body to read: a provider's own error
+    /// status and its JSON, answered to every turn and non-stream request —
+    /// a session-title request is still answered from the canned title, as
+    /// every server here answers it — so a scenario reads what the client
+    /// made of the error.
+    pub fn failing(status: u16, content_type: &str, body: &str) -> Self {
+        Self::start(
+            vec![CannedResponse {
+                status,
+                content_type: content_type.to_string(),
+                body: body.to_string(),
+                delay: std::time::Duration::ZERO,
+            }],
+            true,
+        )
+    }
+
+    /// The reason phrase a canned status answers with.
+    ///
+    /// `OK` for the success every scripted turn answers, the server's own
+    /// phrase for the four failures a scenario names, and a bare word for any
+    /// other; a client reads the code.
+    fn reason_phrase(status: u16) -> &'static str {
+        match status {
+            200 => "OK",
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            429 => "Too Many Requests",
+            500 => "Internal Server Error",
+            _ => "Response",
+        }
     }
 
     /// Start an SSE server whose non-stream requests are answered with
@@ -165,12 +212,14 @@ impl CannedServer {
             bodies
                 .into_iter()
                 .map(|body| CannedResponse {
+                    status: 200,
                     content_type: "text/event-stream".to_string(),
                     body,
                     delay: std::time::Duration::ZERO,
                 })
                 .collect(),
             CannedResponse {
+                status: 200,
                 content_type: "application/json".to_string(),
                 body: nonstream,
                 delay: std::time::Duration::ZERO,
@@ -188,6 +237,7 @@ impl CannedServer {
             bodies
                 .into_iter()
                 .map(|body| CannedResponse {
+                    status: 200,
                     content_type: "text/event-stream".to_string(),
                     body,
                     delay: std::time::Duration::ZERO,
@@ -259,8 +309,10 @@ impl CannedServer {
                     && let Some(response) = nonstream.as_ref()
                 {
                     let head = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\n{extra}Content-Length: {}\r\n\
+                        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\n{extra}Content-Length: {}\r\n\
                          Connection: close\r\n\r\n",
+                        response.status,
+                        Self::reason_phrase(response.status),
                         response.content_type,
                         response.body.len(),
                         extra = head_extra
@@ -277,8 +329,10 @@ impl CannedServer {
                         std::thread::sleep(response.delay);
                     }
                     let head = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\n{extra}Content-Length: {}\r\n\
+                        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\n{extra}Content-Length: {}\r\n\
                          Connection: close\r\n\r\n",
+                        response.status,
+                        Self::reason_phrase(response.status),
                         response.content_type,
                         response.body.len(),
                         extra = head_extra
@@ -561,12 +615,14 @@ impl Sandbox {
             bodies
                 .into_iter()
                 .map(|body| CannedResponse {
+                    status: 200,
                     content_type: "text/event-stream".to_string(),
                     body,
                     delay,
                 })
                 .collect(),
             CannedResponse {
+                status: 200,
                 content_type: "application/json".to_string(),
                 body: nonstream,
                 delay,
@@ -620,12 +676,14 @@ impl Sandbox {
             bodies
                 .into_iter()
                 .map(|(body, delay)| CannedResponse {
+                    status: 200,
                     content_type: "text/event-stream".to_string(),
                     body,
                     delay,
                 })
                 .collect(),
             CannedResponse {
+                status: 200,
                 content_type: "application/json".to_string(),
                 body: nonstream,
                 delay: std::time::Duration::ZERO,
@@ -1952,6 +2010,43 @@ mod tests {
         assert!(
             !std::path::Path::new(&format!("/proc/{pid}")).exists(),
             "the dropped session reaped its child — no zombie outlives the lane"
+        );
+    }
+
+    #[test]
+    fn a_failing_server_answers_its_status_and_body_to_every_request() {
+        // `failing` answers the status it was asked for with the body beside
+        // it, to every request that reaches it: the status line carries the
+        // code and its reason phrase, and the body follows whole.
+        let server = CannedServer::failing(429, "application/json", "{\"error\":\"slow down\"}");
+        let mut first =
+            std::net::TcpStream::connect(("127.0.0.1", server.port())).expect("the server listens");
+        first
+            .write_all(b"GET /v1/x HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")
+            .expect("the request writes");
+        let mut raw = Vec::new();
+        first.read_to_end(&mut raw).expect("the answer reads");
+        let answer = String::from_utf8_lossy(&raw).into_owned();
+        assert!(
+            answer.starts_with("HTTP/1.1 429 Too Many Requests\r\n"),
+            "the status line: {answer}"
+        );
+        assert!(
+            answer.ends_with("{\"error\":\"slow down\"}"),
+            "the body: {answer}"
+        );
+        let mut second = std::net::TcpStream::connect(("127.0.0.1", server.port()))
+            .expect("the server still listens");
+        second
+            .write_all(
+                b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}",
+            )
+            .expect("the request writes");
+        let mut raw = Vec::new();
+        second.read_to_end(&mut raw).expect("the answer reads");
+        assert!(
+            String::from_utf8_lossy(&raw).starts_with("HTTP/1.1 429 Too Many Requests\r\n"),
+            "the next request too: the answer repeats"
         );
     }
 

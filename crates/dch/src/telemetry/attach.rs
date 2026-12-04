@@ -1,13 +1,18 @@
-//! The one place the observer and the tool capture join a runner builder.
+//! The one place the observer, the tool capture and the wire tap join a
+//! runner builder.
 //!
 //! Both the TUI and the headless mode build their runners through
 //! [`dch_loop::Runner::builder`], and both pass the result here: one
 //! function, so neither can attach the observer without the capture, or
-//! the capture without the observer, or drift in how either is made.
+//! the capture without the observer, or drift in how either is made — nor
+//! install the tap on the runner's clients anywhere but here.
 
 use std::sync::Arc;
 
-use dch_telemetry::{CaptureMiddleware, CaptureStore, TelemetryHandle, TelemetryObserver};
+use dch_telemetry::{
+    Capture, CaptureMiddleware, CaptureStore, TelemetryHandle, TelemetryObserver, WireRecorder,
+};
+use loopctl::provider::wire::WireTap;
 
 /// How many of the recorder's field caps a captured result may run to
 /// before the capture cuts it.
@@ -23,8 +28,12 @@ const CAPTURE_CEILING_FACTOR: usize = 4;
 /// Add the telemetry observer and the tool capture to `builder`, and
 /// loopctl's metrics observer behind the handle as a second observer.
 ///
+/// A handle whose policy captures the `wire` class also puts a
+/// [`WireRecorder`] tap on the builder's clients, through [`wire_tap`]; a
+/// handle without the class adds none.
+///
 /// With a disabled handle the builder comes back untouched: no observer,
-/// no middleware, nothing for the engine to call. Otherwise one
+/// no middleware, no tap, nothing for the engine to call. Otherwise one
 /// [`CaptureStore`] is made and shared between the two — the capture
 /// fills it around each tool call, the observer takes from it at each
 /// tool result — and the capture's ceiling is the handle's own field cap,
@@ -49,10 +58,33 @@ pub(crate) fn attach<'a>(
     let builder = builder
         .with_observer(Arc::new(observer) as Arc<dyn loopctl::observer::LoopObserver>)
         .with_middleware(Arc::new(capture) as Arc<dyn loopctl::middleware::ToolMiddleware>);
+    let builder = match wire_tap(handle) {
+        Some(tap) => builder.with_wire_tap(tap),
+        None => builder,
+    };
     match handle.metrics_observer() {
         Some(metrics) => builder.with_observer(metrics as Arc<dyn loopctl::observer::LoopObserver>),
         None => builder,
     }
+}
+
+/// The wire tap for a handle, when the policy captures the wire class.
+///
+/// The one gate: a live handle whose policy captures [`Capture::Wire`] gets
+/// a [`WireRecorder`] over it, and nothing else does — a disabled handle,
+/// or a live one at a detail or a class that withholds the bytes. Called
+/// once for the runner's clients by [`attach`] and once at each title site
+/// for the title request's client — the headless mode arms its naming call
+/// after the runner is built and before the run starts, and neither the
+/// builder nor the runner carries the tap out to that site, so the tap is
+/// made from the handle where each client is built rather than handed back
+/// from [`attach`]. Each client holds exactly one tap, and an exchange is
+/// seen by the tap of the client that made it.
+pub(crate) fn wire_tap(handle: &TelemetryHandle) -> Option<Arc<dyn WireTap>> {
+    if !handle.is_on() || !handle.policy().captures(Capture::Wire) {
+        return None;
+    }
+    Some(Arc::new(WireRecorder::new(handle.clone())))
 }
 
 #[cfg(test)]
@@ -64,6 +96,47 @@ mod tests {
         let config: &'static dch_config::DchConfig =
             Box::leak(Box::new(dch_config::DchConfig::default()));
         dch_loop::Runner::builder(config, std::path::Path::new("."))
+    }
+
+    #[test]
+    fn attach_installs_the_tap_only_with_the_wire_class() {
+        // The gate: a live handle whose policy captures the wire class at
+        // `Full` puts a tap on the builder; a live handle without the class,
+        // a handle at `Lifecycle` with it, and the disabled handle put none.
+        let live = |detail, wire: bool| {
+            let mut policy = dch_telemetry::ContentPolicy::with_default_capture(detail);
+            if wire {
+                policy.capture.insert(Capture::Wire);
+            }
+            let options = dch_telemetry::TelemetryOptions {
+                policy,
+                snapshot_secs: 0,
+                ..dch_telemetry::TelemetryOptions::defaults()
+            };
+            dch_telemetry::Recorder::spawn(options, Vec::new(), None).0
+        };
+        let full = live(dch_telemetry::Detail::Full, true);
+        let unlisted = live(dch_telemetry::Detail::Full, false);
+        let shallow = live(dch_telemetry::Detail::Lifecycle, true);
+        assert!(
+            attach(builder(), &full).has_wire_tap(),
+            "the class at full: the builder carries a tap"
+        );
+        assert!(
+            !attach(builder(), &unlisted).has_wire_tap(),
+            "without the class: none"
+        );
+        assert!(
+            !attach(builder(), &shallow).has_wire_tap(),
+            "the class below full: none"
+        );
+        assert!(
+            !attach(builder(), &TelemetryHandle::disabled()).has_wire_tap(),
+            "a disabled handle: none"
+        );
+        for handle in [&full, &unlisted, &shallow] {
+            let _report = handle.shutdown(std::time::Duration::from_secs(5));
+        }
     }
 
     #[test]

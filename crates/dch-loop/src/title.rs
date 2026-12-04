@@ -19,7 +19,7 @@ use loopctl::message::Message;
 use loopctl::message::MessagePart;
 
 use crate::model_events::AuxOutcome;
-use crate::provider::create_compactor_client;
+use crate::provider::create_compactor_client_with;
 
 /// The system prompt that frames the naming call.
 ///
@@ -55,7 +55,21 @@ const TITLE_CHAR_CAP: usize = 60;
 /// returns `None`, leaving the session untitled and the naming debt
 /// to a later claim.
 pub async fn session_title(config: &dch_config::ApiConfig, first_prompt: &str) -> Option<String> {
-    let client = match create_compactor_client(config) {
+    session_title_with(config, first_prompt, None).await
+}
+
+/// Name a session as [`session_title`] does, the client's exchanges reported
+/// to `tap`.
+///
+/// The title request is an exchange like the run's: with the tap the host
+/// installed on the runner's clients, it appears on the wire beside them;
+/// `None` builds the client untapped, as [`session_title`] does.
+pub async fn session_title_with(
+    config: &dch_config::ApiConfig,
+    first_prompt: &str,
+    tap: Option<std::sync::Arc<dyn loopctl::provider::wire::WireTap>>,
+) -> Option<String> {
+    let client = match create_compactor_client_with(config, tap) {
         Ok(client) => client,
         Err(err) => {
             tracing::debug!(error = %err, "session-title client could not be built");

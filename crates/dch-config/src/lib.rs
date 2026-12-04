@@ -360,6 +360,51 @@ mod tests {
     }
 
     #[test]
+    fn the_example_lists_every_capture_class_the_loader_accepts() {
+        // The example's "Any of" list is the value set a config author
+        // builds on: it names every class the loader accepts, and nothing
+        // the loader refuses. Read as a list and checked both ways against
+        // the type, so a class added on one side and not the other fails.
+        let sample =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../example.config"))
+                .expect("example.config is readable");
+        // The list wraps in the example: "Any" ends one comment line and
+        // "of:" opens the next, so the names are read off that second line.
+        let any_of = sample
+            .lines()
+            .find(|line| line.trim_start().starts_with("# of: \""))
+            .and_then(|line| {
+                let start = line.find('"')?;
+                let end = line.rfind('.')?;
+                Some(line[start..end].to_owned())
+            })
+            .expect("the Any of line");
+        let listed: Vec<&str> = any_of
+            .split(',')
+            .map(|name| name.trim().trim_matches('"'))
+            .collect();
+        let expected = [
+            "prompts",
+            "responses",
+            "tool_io",
+            "deltas",
+            "input",
+            "env",
+            "wire",
+        ];
+        assert_eq!(listed, expected, "the list as the example spells it");
+        for name in listed {
+            let parsed: CaptureConfig = serde_json::from_value(serde_json::json!(name))
+                .unwrap_or_else(|error| panic!("{name} parses as a class: {error}"));
+            assert_eq!(
+                serde_json::to_value(parsed).unwrap_or_default(),
+                serde_json::json!(name),
+                "{name} round-trips to its own spelling"
+            );
+        }
+    }
+
+    #[test]
     fn the_config_reference_says_one_thing_of_every_export_sink() {
         // The example's sink preamble and the config reference's own enum
         // doc both say the three export sinks are built in the default

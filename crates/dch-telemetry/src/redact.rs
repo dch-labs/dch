@@ -33,7 +33,7 @@ pub(crate) const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 /// twenty-three-character key in an array or a message matched neither.
 /// The set's own `with_pattern` adds this one, so a key is hidden wherever
 /// it stands.
-const BARE_KEY_PATTERN: &str = r"\bsk-[A-Za-z0-9_-]{16,}\b";
+pub(crate) const BARE_KEY_PATTERN: &str = r"\bsk-[A-Za-z0-9_-]{16,}\b";
 
 /// The placeholder kind the bare-key pattern redacts under.
 ///

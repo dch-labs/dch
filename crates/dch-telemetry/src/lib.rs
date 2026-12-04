@@ -3,9 +3,10 @@
 //! the handle producers write through, the observer that turns the
 //! engine's callbacks into records, the tool capture that hands the
 //! observer each result's text, the tracing relay that lifts the
-//! engine's spans and events into records, the sinks that persist them,
-//! the options the OTLP exporter is built from, and the flush an exit
-//! hands its bound.
+//! engine's spans and events into records, the wire tap that turns each
+//! provider exchange's bytes into the three wire records, the sinks that
+//! persist them, the options the OTLP exporter is built from, and the
+//! flush an exit hands its bound.
 //!
 //! Producers call [`TelemetryHandle::record`] and never wait; the recorder
 //! thread owns the scrubbing, the capping and the sinks; and with the
@@ -42,6 +43,7 @@ pub mod relay;
 pub mod sink;
 #[cfg(test)]
 mod test_support;
+pub mod wire;
 
 pub use capture::{CaptureMiddleware, CaptureStore, Captured};
 pub use config::{
@@ -58,3 +60,4 @@ pub use sink::file::FileSink;
 #[cfg(feature = "http-sink")]
 pub use sink::http::HttpSink;
 pub use sink::{Sink, SinkError};
+pub use wire::WireRecorder;

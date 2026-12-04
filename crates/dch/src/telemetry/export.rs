@@ -396,7 +396,7 @@ pub(crate) fn flush_exporters_sync(handle: &TelemetryHandle, bound: Duration) {
 }
 
 #[cfg(test)]
-mod fixtures {
+pub(crate) mod fixtures {
     //! The flush pins' recorders: a file sink the notices land in.
     use super::*;
     use dch_telemetry::config::FileSinkOptions;
@@ -404,12 +404,25 @@ mod fixtures {
 
     /// A recorder over a file sink in a fresh directory, keyed to a
     /// session, so its own notices land in a file the test can read.
-    pub(super) fn recorder_under(dir: &std::path::Path) -> (TelemetryHandle, std::path::PathBuf) {
+    pub(crate) fn recorder_under(dir: &std::path::Path) -> (TelemetryHandle, std::path::PathBuf) {
+        recorder_under_policy(
+            dir,
+            dch_telemetry::ContentPolicy::with_default_capture(Detail::Full),
+        )
+    }
+
+    /// A recorder over a file sink at `policy`, as [`recorder_under`] shapes
+    /// it otherwise: a pin that needs a class the default set withholds
+    /// builds its handle here.
+    pub(crate) fn recorder_under_policy(
+        dir: &std::path::Path,
+        policy: dch_telemetry::ContentPolicy,
+    ) -> (TelemetryHandle, std::path::PathBuf) {
         let mut file = FileSinkOptions::new("flush".to_owned());
         file.dir = Some(dir.join("telemetry"));
         let sink = dch_telemetry::FileSink::new(&file, dir).expect("the file sink opens");
         let options = TelemetryOptions {
-            policy: dch_telemetry::ContentPolicy::with_default_capture(Detail::Full),
+            policy,
             flush_ms: 1,
             ..TelemetryOptions::defaults()
         };
@@ -432,7 +445,7 @@ mod fixtures {
 
     /// The `telemetry.sink` records of `file` that name `sink`, read once
     /// the recorder has shut down and the file is whole.
-    pub(super) fn sink_records_of(
+    pub(crate) fn sink_records_of(
         handle: &TelemetryHandle,
         file: &std::path::Path,
         sink: &str,
@@ -446,12 +459,20 @@ mod fixtures {
 
     /// Every `telemetry.sink` record of `file`, the recorder already shut
     /// down.
-    pub(super) fn all_sink_records(file: &std::path::Path) -> Vec<serde_json::Value> {
-        std::fs::read_to_string(file)
-            .expect("the events file reads")
-            .lines()
-            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("a record a line"))
+    pub(crate) fn all_sink_records(file: &std::path::Path) -> Vec<serde_json::Value> {
+        every_record(file)
+            .into_iter()
             .filter(|record| record["kind"] == "telemetry.sink")
+            .collect()
+    }
+
+    /// Every record of `file`, whatever its kind, as the file holds them.
+    pub(crate) fn every_record(file: &std::path::Path) -> Vec<serde_json::Value> {
+        let Ok(text) = std::fs::read_to_string(file) else {
+            return Vec::new();
+        };
+        text.lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
             .collect()
     }
 }

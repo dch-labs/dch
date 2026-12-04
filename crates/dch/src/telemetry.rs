@@ -21,8 +21,10 @@ mod session;
 pub(crate) mod show;
 mod shutdown;
 
-pub(crate) use attach::attach;
+pub(crate) use attach::{attach, wire_tap};
 pub(crate) use configure::{Instance, configure};
+#[cfg(test)]
+pub(crate) use export::fixtures;
 pub(crate) use export::flush_exporters;
 pub(crate) use install::TracingInstall;
 pub(crate) use install::install as install_tracing;

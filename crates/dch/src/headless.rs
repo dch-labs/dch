@@ -408,10 +408,14 @@ async fn run_headless_inner(
         crate::resume::ResumeControl::Resumed(outcome) => outcome.messages.clone(),
         crate::resume::ResumeControl::Fresh { .. } => Vec::new(),
     };
-    let naming = saver
-        .title()
-        .is_none()
-        .then(|| arm_naming_task(&api, &runner.committed_history(), &prompt));
+    let naming = saver.title().is_none().then(|| {
+        arm_naming_task(
+            &api,
+            &runner.committed_history(),
+            &prompt,
+            crate::telemetry::wire_tap(&telemetry.0),
+        )
+    });
     let result = runner.run(&prompt).await;
     let turn_outputs = runner.session_turn_outputs();
     let outcome = match &result {
@@ -485,13 +489,14 @@ fn arm_naming_task(
     api: &dch_config::ApiConfig,
     history: &[loopctl::message::Message],
     prompt: &str,
+    tap: Option<std::sync::Arc<dyn loopctl::provider::wire::WireTap>>,
 ) -> tokio::task::JoinHandle<Option<String>> {
     let naming_api = api.clone();
     let naming_prompt = crate::messages::naming_subject(history, prompt);
     tokio::spawn(async move {
         tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            dch_loop::session_title(&naming_api, &naming_prompt),
+            dch_loop::session_title_with(&naming_api, &naming_prompt, tap),
         )
         .await
         .unwrap_or_default()

@@ -44,7 +44,8 @@ pub enum Detail {
     /// history and the content the captured classes allow, with loopctl's
     /// spans and the events the relay admits from `debug` up in the same
     /// file. A `full` policy with the default capture set is what the file
-    /// sink records.
+    /// sink records; the `wire` class is consulted from here up alone, and
+    /// lists the exact request and response bodies when it is listed.
     Full,
 
     /// Full, and the per-draw `tui.draw` records; nothing else is written
@@ -58,8 +59,8 @@ pub enum Detail {
 }
 
 /// A class of content a policy can capture; the default at `full` is on
-/// for prompts, responses, tool I/O and the environment, off for deltas
-/// and input.
+/// for prompts, responses, tool I/O and the environment, off for deltas,
+/// input and the wire.
 ///
 /// A class gates either a whole record ([`Kind::content_class`]) or one
 /// field of it ([`Kind::field_gate`]); an emitter asks
@@ -121,13 +122,25 @@ pub enum Capture {
     /// sink whose `capture` lists it exports the environment's records,
     /// narrowed by the global policy.
     Env,
+
+    /// The bytes: `model.wire_request`, `model.wire_response` and
+    /// `model.wire_chunk` — the request head and body as they left the
+    /// client, the response's head, and the body as it arrived.
+    ///
+    /// Off by default at every detail, and listed by no default: a wire body
+    /// carries the prompt by definition — the request is the prompt — so
+    /// the class is the operator's explicit opt-in to full bodies, whatever
+    /// else the policy withholds, and it does not require `Prompts`.
+    /// Credential headers and key-like query values are redacted upstream
+    /// before a record is built; the rest is the recorder's scrub.
+    Wire,
 }
 
 /// The classes captured at `full` by default, before a configuration
 /// narrows or widens them.
 ///
-/// Prompts, responses, tool I/O and the environment; deltas and input
-/// stay out until asked for. The set `ContentPolicy::with_default_capture`
+/// Prompts, responses, tool I/O and the environment; deltas, input and the
+/// wire stay out until asked for. The set `ContentPolicy::with_default_capture`
 /// starts from, and the one a `capture` key in the configuration edits.
 const DEFAULT_CAPTURE: [Capture; 4] = [
     Capture::Prompts,
@@ -176,8 +189,8 @@ impl ContentPolicy {
 
     /// The policy at `detail` with the default classes captured.
     ///
-    /// Prompts, responses, tool I/O and the environment on; deltas and input
-    /// off.
+    /// Prompts, responses, tool I/O and the environment on; deltas, input and
+    /// the wire off.
     #[must_use]
     pub fn with_default_capture(detail: Detail) -> Self {
         Self {
@@ -530,7 +543,9 @@ pub struct HttpSinkOptions {
     /// Narrowing the global policy's: the sink records under the global
     /// detail, and a class listed here that the global policy does not
     /// capture still never reaches the wire, since the emitters withhold
-    /// the field.
+    /// the field. `wire` is a valid name here as anywhere: a collector may
+    /// ask for the exact request and response bodies, prompts included, and
+    /// no default lists them.
     pub capture: BTreeSet<Capture>,
 }
 
@@ -556,15 +571,18 @@ impl Default for HttpSinkOptions {
 fn masked_endpoint(endpoint: &str) -> String {
     let (before_query, query) = endpoint.split_once('?').unwrap_or((endpoint, ""));
     let tail = if query.is_empty() { "" } else { "?<query>" };
-    let Some((scheme, rest)) = before_query.split_once("://") else {
-        return format!("{before_query}{tail}");
-    };
+    let (scheme, rest) = before_query
+        .split_once("://")
+        .map_or((String::new(), before_query), |(scheme, rest)| {
+            (format!("{scheme}://"), rest)
+        });
     let end = rest.find(['/', '#']).unwrap_or(rest.len());
     let (authority, path) = rest.split_at(end);
-    match authority.rsplit_once('@') {
-        Some((_, host)) => format!("{scheme}://<userinfo>@{host}{path}{tail}"),
-        None => format!("{scheme}://{rest}{tail}"),
-    }
+    let shown = match authority.rsplit_once('@') {
+        Some((_, host)) => format!("<userinfo>@{host}"),
+        None => authority.to_owned(),
+    };
+    format!("{scheme}{shown}{path}{tail}")
 }
 
 impl std::fmt::Debug for HttpSinkOptions {
@@ -777,6 +795,7 @@ mod tests {
             Capture::Deltas,
             Capture::Input,
             Capture::Env,
+            Capture::Wire,
         ] {
             let listed = ContentPolicy {
                 detail: Detail::Lifecycle,
@@ -827,6 +846,33 @@ mod tests {
             "the raw deltas are not captured by default"
         );
         assert!(!policy.captures(Capture::Input), "nor the keystrokes");
+        assert!(
+            !policy.captures(Capture::Wire),
+            "nor the wire bodies, at any detail until listed"
+        );
+    }
+
+    #[test]
+    fn the_wire_class_is_the_operators_opt_in_and_needs_no_other() {
+        // Listed at `full`, the wire bodies are captured — and the class
+        // stands alone: a policy listing only `wire` captures it while the
+        // prompt class stays withheld, since a wire body is the prompt by
+        // definition and the operator asked for it by name.
+        let wire_only = ContentPolicy {
+            detail: Detail::Full,
+            capture: [Capture::Wire].into_iter().collect(),
+        };
+        assert!(wire_only.captures(Capture::Wire), "listed, and at full");
+        assert!(
+            !wire_only.captures(Capture::Prompts),
+            "the wire class does not turn the prompt class on"
+        );
+        let mut listed = ContentPolicy::with_default_capture(Detail::Full);
+        listed.capture.insert(Capture::Wire);
+        assert!(
+            listed.captures(Capture::Wire),
+            "a default set plus the class"
+        );
     }
 
     #[test]
@@ -874,6 +920,16 @@ mod tests {
             masked_endpoint("h:4318"),
             "h:4318",
             "no scheme, nothing to mask"
+        );
+        assert_eq!(
+            masked_endpoint("u:p@h/x?t=1"),
+            "<userinfo>@h/x?<query>",
+            "a scheme-less value still carries its userinfo, and it is masked"
+        );
+        assert_eq!(
+            masked_endpoint("h/x@y"),
+            "h/x@y",
+            "an at sign past the authority is path, not userinfo"
         );
     }
 

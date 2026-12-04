@@ -168,7 +168,8 @@ pub(crate) fn timeline_lines(
             summary(record)
         ));
         if options.full {
-            for line in serde_json::to_string_pretty(&record.data)
+            let data = expanded_for_full(record);
+            for line in serde_json::to_string_pretty(&data)
                 .unwrap_or_else(|_| "{}".to_owned())
                 .lines()
             {
@@ -278,6 +279,9 @@ fn summary(record: &Record) -> String {
         | Kind::ModelTextDelta
         | Kind::ModelThinkingDelta
         | Kind::ModelWire
+        | Kind::ModelWireRequest
+        | Kind::ModelWireResponse
+        | Kind::ModelWireChunk
         | Kind::ModelAux => model_line(record.kind, data),
         Kind::GuardRepetition | Kind::ToolCall | Kind::ToolResult | Kind::ToolDenied => {
             tool_line(record.kind, data)
@@ -473,6 +477,41 @@ fn notice_line(kind: Kind, data: &Value) -> String {
     join(&parts)
 }
 
+/// The path and query of a wire URL, as a reader scans for it.
+///
+/// The host stays out of the line: the route is what tells two requests
+/// apart. A URL without a path is shown whole.
+fn path_of(url: &str) -> &str {
+    url.split_once("://")
+        .and_then(|(_, rest)| rest.find('/').map(|path| &rest[path..]))
+        .unwrap_or(url)
+}
+
+/// The record's data for `--telemetry-full`, a wire body expanded.
+///
+/// A wire request's `body` and a chunk's `data` are stored as JSON strings,
+/// which the generic printing would show escaped on one line; when the
+/// string parses as JSON it is printed in place as the JSON it is, and
+/// left raw when it does not — a frame's `data:` line, a provider's plain
+/// text. Every other record prints as it is stored.
+fn expanded_for_full(record: &Record) -> Value {
+    if !matches!(record.kind, Kind::ModelWireRequest | Kind::ModelWireChunk) {
+        return record.data.clone();
+    }
+    let mut data = record.data.clone();
+    for key in ["body", "data"] {
+        let Some(Value::String(text)) = data.get(key) else {
+            continue;
+        };
+        if let Ok(parsed) = serde_json::from_str::<Value>(text)
+            && let Some(object) = data.as_object_mut()
+        {
+            object.insert(key.to_owned(), parsed);
+        }
+    }
+    data
+}
+
 /// The model's records: names, counts and durations; every text is withheld.
 ///
 /// `model.*`: the model's name, token figures, durations and outcomes.
@@ -524,6 +563,41 @@ fn model_line(kind: Kind, data: &Value) -> String {
         Kind::ModelWire => {
             push_id(&mut parts, data, "request_id", "");
             push_text(&mut parts, data, "rate_limit_remaining");
+        }
+        Kind::ModelWireRequest => {
+            push_text(&mut parts, data, "method");
+            if let Some(url) = text_of(data, "url") {
+                parts.push(path_of(url).to_owned());
+            }
+            if let Some(bytes) = number_of(data, "body_bytes") {
+                parts.push(size(bytes));
+            }
+        }
+        Kind::ModelWireResponse => {
+            if let Some(status) = number_of(data, "status") {
+                parts.push(status.to_string());
+            }
+            if let Some(ms) = number_of(data, "ttfb_ms") {
+                parts.push(duration(ms));
+            }
+        }
+        Kind::ModelWireChunk => {
+            match text_of(data, "event") {
+                Some("") | None => parts.push("body".to_owned()),
+                Some(event) => parts.push(event.to_owned()),
+            }
+            if let Some(frames) = number_of(data, "coalesced").filter(|frames| *frames > 1) {
+                parts.push(format!("×{frames}"));
+            }
+            if let (Some(piece), Some(pieces)) =
+                (number_of(data, "piece"), number_of(data, "pieces"))
+                && pieces > 1
+            {
+                parts.push(format!("part {}/{pieces}", piece.saturating_add(1)));
+            }
+            if let Some(bytes) = number_of(data, "data_bytes") {
+                parts.push(size(bytes));
+            }
         }
         Kind::ModelAux => {
             push_text(&mut parts, data, "purpose");
@@ -2355,6 +2429,105 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
         assert!(
             out.contains("    {\n      \"chars\": 30,\n      \"index\": 2\n    }\n"),
             "indented JSON:\n{out}"
+        );
+    }
+
+    #[test]
+    fn wire_records_print_one_line_each() {
+        // The three wire kinds read one line each — the method and the
+        // route with the body's size, the status with the time to the head,
+        // the event with how many frames the record carries and their size,
+        // a split window's piece named — and never the body itself; the L2
+        // `model.wire` keeps its own line beside them.
+        let request = summary(&at(
+            1,
+            0,
+            Kind::ModelWireRequest,
+            json!({
+                "exchange": 7, "method": "POST",
+                "url": "https://api.example.com/v1/chat/completions?stream=true",
+                "headers": { "authorization": null, "content-type": "application/json" },
+                "body_bytes": 7066, "body": "{\"model\":\"x\"}", "body_truncated": false
+            }),
+        ));
+        assert_eq!(
+            request, "POST  /v1/chat/completions?stream=true  6.9 KB",
+            "the request's line"
+        );
+        let response = summary(&at(
+            2,
+            0,
+            Kind::ModelWireResponse,
+            json!({ "exchange": 7, "status": 200, "headers": { "x-request-id": "abc" }, "ttfb_ms": 412 }),
+        ));
+        assert_eq!(response, "200  412 ms", "the response's line");
+        let chunk = summary(&at(
+            3,
+            0,
+            Kind::ModelWireChunk,
+            json!({ "exchange": 7, "event": "content_block_delta", "data_bytes": 1946, "data": "MARKER-CONTENT", "coalesced": 3 }),
+        ));
+        assert_eq!(chunk, "content_block_delta  ×3  1.9 KB", "the chunk's line");
+        let whole = summary(&at(
+            4,
+            0,
+            Kind::ModelWireChunk,
+            json!({ "exchange": 9, "event": "", "data_bytes": 20, "data": "MARKER-CONTENT", "coalesced": 1, "piece": 0, "pieces": 1 }),
+        ));
+        assert_eq!(whole, "body  20 B", "a whole body, once, by its size");
+        let piece = summary(&at(
+            5,
+            0,
+            Kind::ModelWireChunk,
+            json!({ "exchange": 10, "event": "big", "data_bytes": 4096, "data": "MARKER-CONTENT", "coalesced": 1, "piece": 1, "pieces": 3 }),
+        ));
+        assert_eq!(
+            piece, "big  part 2/3  4.0 KB",
+            "a split window's piece, named"
+        );
+        let shape = summary(&at(
+            6,
+            0,
+            Kind::ModelWire,
+            json!({ "request_id": "req_1", "rate_limit_remaining": "9" }),
+        ));
+        assert!(
+            shape.contains("req_1"),
+            "the L2 line stays its own: {shape}"
+        );
+    }
+
+    #[test]
+    fn full_prints_a_wire_body_as_json() {
+        // Under `--telemetry-full` a wire body that is JSON prints as the
+        // JSON it is, indented in the data's place, and a frame that is not
+        // JSON prints raw; another record's data prints as stored.
+        let records = vec![
+            at(
+                1,
+                0,
+                Kind::ModelWireRequest,
+                json!({ "exchange": 1, "method": "POST", "url": "https://x.example/v1/chat", "body_bytes": 24, "body": "{\"model\":\"m\",\"stream\":true}", "body_truncated": false }),
+            ),
+            at(
+                2,
+                0,
+                Kind::ModelWireChunk,
+                json!({ "exchange": 1, "event": "message_start", "data_bytes": 12, "data": "event: ping", "coalesced": 1 }),
+            ),
+        ];
+        let out = render(&records, &options(None, true), &about());
+        assert!(
+            out.contains("\"body\": {\n        \"model\": \"m\",\n        \"stream\": true"),
+            "the body, as the JSON it is:\n{out}"
+        );
+        assert!(
+            out.contains("\"data\": \"event: ping\""),
+            "a frame left raw:\n{out}"
+        );
+        assert!(
+            !out.contains("\"body\": \"{"),
+            "and not escaped on one line:\n{out}"
         );
     }
 
