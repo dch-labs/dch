@@ -1820,7 +1820,7 @@ mod tests {
             "error": null,
             "duration_ms": 1_200,
             "tokens": tokens(800, 90, 100, 0, 40),
-            "stop_reason": "end_turn",
+            "stop_reason": "EndTurn",
             "context_tokens": 7_000,
             "context_window": 200_000,
         })
@@ -1978,6 +1978,52 @@ mod tests {
             json!(false),
             "the second turn failed"
         );
+    }
+
+    #[test]
+    fn unfinished_input_is_written_only_under_the_prompts_class() {
+        // `run.end`'s `unfinished_input` — the words a run never got to — is
+        // content the catalog has no field gate for, so the observer gates
+        // it itself: under the prompt class it is written, and without the
+        // class the field is absent, at `full` as at every detail.
+        for prompts in [false, true] {
+            let (clock, _control) = ManualClock::shared();
+            let sink = Arc::new(RecordingSink::new("unfinished"));
+            let mut policy = ContentPolicy {
+                detail: Detail::Full,
+                capture: std::collections::BTreeSet::new(),
+            };
+            if prompts {
+                policy.capture.insert(Capture::Prompts);
+            }
+            let options = TelemetryOptions {
+                policy,
+                snapshot_secs: 0,
+                ..TelemetryOptions::defaults()
+            };
+            let (handle, join) = Recorder::spawn_for_test(
+                &options,
+                vec![Box::new(SharedSink(Arc::clone(&sink)))],
+                Arc::clone(&clock),
+                None,
+            );
+            let observer = TelemetryObserver::new(handle.clone());
+            observer.on_run_end(
+                &RunEndContext::new(true, None, 3, 4_000)
+                    .with_unfinished_input(Some("MARKER-UNFINISHED".to_owned())),
+            );
+            let records = recorded(&handle, &sink);
+            drop(join);
+            let ends = of_kind(&records, Kind::RunEnd);
+            let [end] = ends.as_slice() else {
+                panic!("one run.end: {records:#?}")
+            };
+            assert_eq!(
+                end.data.get("unfinished_input").is_some(),
+                prompts,
+                "prompts {prompts}: {end:#?}"
+            );
+        }
     }
 
     #[test]

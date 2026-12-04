@@ -763,9 +763,16 @@ async fn construct_run(
         console_use_color(ConsoleObserver::detect_color(), &config),
     ));
 
-    let workdir = std::env::current_dir().map_err(|err| {
-        construction_failure(args, format!("cannot determine cwd: {err}"), inherited_mode)
-    })?;
+    let workdir = match std::env::current_dir() {
+        Ok(workdir) => workdir,
+        Err(err) => {
+            return Err(abandon_construction(
+                telemetry,
+                construction_failure(args, format!("cannot determine cwd: {err}"), inherited_mode),
+            )
+            .await);
+        }
+    };
 
     let resumed_compactions = match &control {
         crate::resume::ResumeControl::Resumed(outcome) => outcome.machine_compactions,
@@ -803,17 +810,28 @@ async fn construct_run(
                  run /permissions repair",
                 outcome.session_id
             );
-            return Err(construction_failure(args, message, inherited_mode));
+            return Err(abandon_construction(
+                telemetry,
+                construction_failure(args, message, inherited_mode),
+            )
+            .await);
         }
         let snapshot: dch_loop::MemorySnapshot = std::sync::Arc::new(move || memory.snapshot());
         builder = builder.with_permission_memory(snapshot);
     }
-    let runner = crate::telemetry::attach(builder, &telemetry.0)
+    let runner = match crate::telemetry::attach(builder, &telemetry.0)
         .build()
         .await
-        .map_err(|err| {
-            construction_failure(args, format!("agent construction: {err}"), inherited_mode)
-        })?;
+    {
+        Ok(runner) => runner,
+        Err(err) => {
+            return Err(abandon_construction(
+                telemetry,
+                construction_failure(args, format!("agent construction: {err}"), inherited_mode),
+            )
+            .await);
+        }
+    };
     if let crate::resume::ResumeControl::Resumed(outcome) = control {
         for path in crate::resume::resumed_read_paths_with_machine(
             &outcome.messages,
@@ -858,6 +876,23 @@ pub(crate) fn write_startup_done_file(args: &Args, inherited_mode: Option<&std::
 /// Every terminal path writes the marker when `--done-file` is supplied —
 /// including these before-the-run failures — so an orchestrator polling for
 /// the file's existence never hangs.
+/// The exit of a run that failed to construct once its recorder stood.
+///
+/// The exporters flushed and the guard dropped on the blocking pool, as the
+/// completed run's exit does them: a construction failure lands the same
+/// close in the file and gives its exporters the same flush, so no exit
+/// after [`construct_run`] drops the recorder on the runtime thread.
+async fn abandon_construction(
+    telemetry: crate::telemetry::Recorder,
+    outcome: HeadlessOutcome,
+) -> HeadlessOutcome {
+    crate::telemetry::flush_exporters(&telemetry.0, std::time::Duration::from_secs(2)).await;
+    tokio::task::spawn_blocking(move || drop(telemetry))
+        .await
+        .ok();
+    outcome
+}
+
 fn construction_failure(
     args: &Args,
     message: impl Into<String>,

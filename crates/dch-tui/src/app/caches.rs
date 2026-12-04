@@ -359,9 +359,9 @@ pub(super) struct TranscriptBake {
     /// trait the streaming freeze cache has.
     pub(super) conversation_cache: Vec<Line<'static>>,
 
-    /// The baked prefix of [`conversation_cache`], growing by append.
+    /// The baked prefix of `conversation_cache`, growing by append.
     ///
-    /// [`conversation_cache`] is this bake plus the last message's
+    /// `conversation_cache` is this bake plus the last message's
     /// fresh tail, recomposed per rebuild — the bake is the only
     /// long-lived buffer, so a graduation never re-renders the baked
     /// lines' sources, only composes them beside a fresh tail.

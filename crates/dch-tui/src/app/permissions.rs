@@ -1064,7 +1064,7 @@ pub(crate) fn bottom_sheet_rect(height: u16, area: Rect) -> Rect {
 
 /// The permission overlay's render inputs, gathered in one pass.
 ///
-/// [`TuiApp::shown_permission`] builds it off the front pending
+/// `TuiApp::shown_permission` builds it off the front pending
 /// request; [`TuiApp::render_permission_overlay`] draws it.
 pub(crate) struct PermissionSheet {
     /// The gate's question — the tool, its category, the mode.

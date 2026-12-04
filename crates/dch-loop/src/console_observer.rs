@@ -111,7 +111,8 @@ pub struct ConsoleObserver {
 
     /// Whether the current turn has streamed at least one text delta.
     ///
-    /// Set by [`on_text_delta`], reset at each turn start: `on_response`
+    /// Set by [`on_text_delta`](Self::on_text_delta), reset at each turn start:
+    /// `on_response`
     /// uses it to decide between closing the streamed line and printing
     /// the whole response as the sole delivery.
     saw_text_delta: AtomicBool,

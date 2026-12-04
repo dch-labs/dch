@@ -150,7 +150,8 @@ struct ParsedInput {
     /// The directory to search in, defaulted to `"."` when absent.
     ///
     /// May be relative; the caller resolves it against the runner cwd via
-    /// [`resolve_path`](crate::util::resolve_path) before walking, so relative
+    /// [`resolve_path`] before walking, so
+    /// relative
     /// paths reach the agent's working directory rather than the process's
     /// current directory. An absolute path is used as-is.
     base_path: String,

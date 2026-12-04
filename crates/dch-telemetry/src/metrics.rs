@@ -965,13 +965,17 @@ mod tests {
 
     #[test]
     fn a_turn_end_counts_turns_tokens_and_cost() {
+        // The label carries the engine's own spelling, as every enum the
+        // observer spells does: loopctl's `StopReason` serializes as its
+        // variant names, and a hand-written mirror would drift. A dashboard
+        // matches `EndTurn`, `ToolCall`, `MaxTokens`, `StopSequence`.
         let store = counted(
             Kind::TurnEnd,
             json!({
                 "turn": 1,
                 "success": true,
                 "duration_ms": 860,
-                "stop_reason": "end_turn",
+                "stop_reason": "EndTurn",
                 "tokens": {
                     "input": 9_773,
                     "output": 64,
@@ -987,7 +991,7 @@ mod tests {
             scalar(
                 &snapshot,
                 "dch.turns",
-                &[("outcome", "ok"), ("stop_reason", "end_turn")]
+                &[("outcome", "ok"), ("stop_reason", "EndTurn")]
             ),
             1
         );
@@ -1127,22 +1131,22 @@ mod tests {
             (
                 "dch.turns",
                 Kind::TurnEnd,
-                json!({ "stop_reason": "end_turn", "duration_ms": 9 }),
+                json!({ "stop_reason": "EndTurn", "duration_ms": 9 }),
             ),
             (
                 "dch.turn.duration_ms",
                 Kind::TurnEnd,
-                json!({ "stop_reason": "end_turn", "duration_ms": 9 }),
+                json!({ "stop_reason": "EndTurn", "duration_ms": 9 }),
             ),
             (
                 "dch.tokens",
                 Kind::TurnEnd,
-                json!({ "stop_reason": "end_turn", "tokens": { "input": 3 } }),
+                json!({ "stop_reason": "EndTurn", "tokens": { "input": 3 } }),
             ),
             (
                 "dch.cost.usd",
                 Kind::TurnEnd,
-                json!({ "stop_reason": "end_turn", "cost_usd_micro": 1250 }),
+                json!({ "stop_reason": "EndTurn", "cost_usd_micro": 1250 }),
             ),
             (
                 "dch.model.requests",

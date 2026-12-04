@@ -291,7 +291,7 @@ impl TuiApp {
     /// renders, so the rows the layout reserves are the rows the
     /// frame sees — no blank beneath the plan, no row it cannot pay
     /// for. The folded posture is one row: the marker
-    /// [`todo_view::folded_hint`] leaves, cheaper than the list and
+    /// `todo_view::folded_hint` leaves, cheaper than the list and
     /// louder than nothing.
     pub(crate) fn todo_section_height(&self, width: u16, screen: u16) -> u16 {
         if self.plan.plan_view == PlanView::Hidden {
@@ -780,7 +780,7 @@ pub(crate) enum PlanView {
 
     /// Folded away: the conversation takes the rows back, one dim
     /// marker row left standing in the section's place — see
-    /// [`folded_hint`](crate::todo_view::folded_hint).
+    /// `todo_view::folded_hint`.
     Hidden,
 }
 

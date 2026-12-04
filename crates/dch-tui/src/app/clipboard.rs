@@ -123,7 +123,8 @@ pub(crate) type SelectionCopier = Box<dyn Fn(u64, &str) -> CopyAnswer>;
 ///
 /// One value per app, built at construction with the configured copy
 /// command baked into the default copier; a host or test replaces the
-/// seam through [`TuiApp::set_selection_copier`]. Everything else the
+/// seam through [`TuiApp::set_selection_copier`](crate::app::TuiApp::set_selection_copier).
+/// Everything else the
 /// copy paths need — the monotonic attempt counter and the
 /// last-posted watermark — lives here so the funnel, the frame drain,
 /// and a reconfigured command all read one state.

@@ -1606,9 +1606,10 @@ mod tests {
 
     #[test]
     fn a_quiet_second_is_not_reported() {
-        // One draw opens the window; three seconds without a draw close
-        // nothing, since a second closes only on a draw that finds it
-        // old; the next draw closes it and the record is said once.
+        // One draw opens the window; a real second and a bit pass with no
+        // draw, and nothing closes it — no timer rolls a second over, only a
+        // draw that finds it old, which the wait proves where a clock handed
+        // in could not; the next draw closes it and the record is said once.
         let (recorder, _guard) = crate::event_capture::capture();
         let epoch = Instant::now();
         let mut stats = FrameStats::default();
@@ -1616,11 +1617,12 @@ mod tests {
             stats.note_draw(Duration::from_millis(1), epoch).is_none(),
             "the window opens"
         );
+        std::thread::sleep(super::FRAME_REPORT_SECONDS + Duration::from_millis(200));
         assert!(
             recorder.of_kind("tui.frame").is_empty(),
-            "nothing is reported while no draw comes"
+            "a whole quiet second closed nothing: no timer reports it"
         );
-        let closed = stats.note_draw(Duration::from_millis(1), epoch + Duration::from_secs(3));
+        let closed = stats.note_draw(Duration::from_millis(1), Instant::now());
         let lane = closed.expect("the next draw closes the long second");
         note_frame_lane(&lane);
         assert_eq!(

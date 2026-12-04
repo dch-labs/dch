@@ -17,7 +17,7 @@ impl TuiApp {
     ///
     /// A click on the section flips it between its standing and
     /// folded postures — the flip
-    /// [`toggle_queue_posture`](Self::toggle_queue_posture) makes —
+    /// [`toggle_queue_posture`](QueueState::toggle_queue_posture) makes —
     /// badge and body rows alike. The plain mode alone answers: the
     /// fold is a display posture the section's own modes refuse, so a
     /// press while the queue holds the keyboard changes nothing.
@@ -501,7 +501,7 @@ impl TuiApp {
         };
     }
 
-    /// Keep [`queue_view`](Self::queue_view) a live position in the queue.
+    /// Keep `QueueState::queue_view` a live position in the queue.
     ///
     /// A claim at the front and a drop anywhere pull the rows behind them
     /// up a place, and a view left past the end would show nothing rather
@@ -527,7 +527,8 @@ impl TuiApp {
     /// The mode half of the release is the frame's most consequential
     /// contribution, because the claim that empties the queue is the event
     /// that makes an open edit a correction rather than a save, and it
-    /// always lands a frame before the Enter that follows it. [`release_queue_if_empty`]
+    /// always lands a frame before the Enter that follows it.
+    /// [`release_queue_if_empty`](TuiApp::release_queue_if_empty)
     /// is why the frame stands down a focus and leaves an edit alone.
     ///
     /// A standing confirmation reconciles here too: its preview follows
@@ -718,7 +719,8 @@ impl TuiApp {
     /// Hand `text` to the run in flight, or send it as a turn —
     /// literally.
     ///
-    /// The queue-originated counterpart to [`deliver_guidance`]: when
+    /// The queue-originated counterpart to
+    /// [`deliver_guidance`](Self::deliver_guidance): when
     /// guidance is refused and the text must fall back to its own
     /// turn, a slash-prefixed prompt that the user saved as literal
     /// words is delivered as those words, not dispatched as the

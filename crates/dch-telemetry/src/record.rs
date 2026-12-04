@@ -344,11 +344,11 @@ catalog! {
     RunStart => "run.start", Run, Lifecycle, -, -,
         "the session id the run belongs to, which the recorder keys the sinks on", yes;
     RunEnd => "run.end", Run, Lifecycle, -, -,
-        "success or error, turns, duration, token totals, context figure and unfinished input", yes;
+        "success or error, turns, duration, token totals, context figure, and `unfinished_input` under the prompt class by the writer", yes;
     TurnStart => "turn.start", Run, Lifecycle, -, Prompts,
         "the turn number and the `query`, or only its length when `prompts` is not captured", yes;
     TurnEnd => "turn.end", Run, Lifecycle, -, -,
-        "turn, success, duration, usage by kind, stop reason, context tokens, window and cost", yes;
+        "turn, success, duration, usage by kind, stop reason as the engine spells it, context tokens, window and cost", yes;
     TurnHistory => "turn.history", Run, Full, Prompts, -,
         "the messages added since the previous turn end, role and parts", yes;
     CompactionPre => "compaction.pre", Run, Lifecycle, -, -,
@@ -678,8 +678,9 @@ pub enum Recorded {
 /// stand-in — the field's bytes and hash — takes its place, so a reader of
 /// the export tells a withheld field from one that never existed;
 /// `run.end`'s
-/// `unfinished_input` goes always, being content the catalog does not
-/// gate; `trace.event`'s `message` and `fields` and `trace.span`'s
+/// `unfinished_input` goes always from an export, its gate being the
+/// writer's prompt class for the file sink alone; `trace.event`'s `message`
+/// and `fields` and `trace.span`'s
 /// `fields` go always, being whatever the engine logged, free-form; and
 /// `session.open`'s `argv` goes always, since a task given on the command
 /// line is an argument. Everything else stays as the recorder scrubbed

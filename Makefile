@@ -40,7 +40,7 @@ run:
 
 ## docs: Build rustdoc, treating warnings as errors (matches CI)
 docs:
-	RUSTDOCFLAGS="-D warnings" $(CARGO) doc --no-deps $(ALL_FEATURES)
+	RUSTDOCFLAGS="-D warnings" $(CARGO) doc --no-deps --document-private-items $(ALL_FEATURES)
 
 ## boundary: Enforce the crate-boundary rules
 boundary:

@@ -569,7 +569,7 @@ pub struct TuiApp {
     ///
     /// A glance-worthy event — a cancelled run — that is not a
     /// transcript row: it shows for
-    /// [`NOTICE_HOLD`](self::NOTICE_HOLD) and leaves the reserved
+    /// [`NOTICE_HOLD`] and leaves the reserved
     /// row blank again.
     transient_notice: Option<(String, Instant)>,
 
