@@ -626,6 +626,7 @@ dependencies = [
  "dch-tui",
  "libc",
  "loopctl",
+ "loopctl-langfuse",
  "loopctl-otel",
  "opentelemetry",
  "opentelemetry-otlp",
@@ -1833,6 +1834,23 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "loopctl-langfuse"
+version = "0.7.0"
+dependencies = [
+ "base64 0.23.1",
+ "httpdate",
+ "loopctl",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

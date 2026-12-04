@@ -2035,17 +2035,24 @@ pub struct Served {
 /// A scripted HTTP server on `127.0.0.1`, a thread per connection.
 ///
 /// The export sink's destination in a scenario: it reads one request by its
-/// `Content-Length`, answers the next scripted response (`200` once the
-/// script runs out), and keeps the request.
+/// `Content-Length`, answers the next scripted response — the constructor's
+/// fallback once the script runs out — and keeps the request.
 pub struct ScriptedServer {
     port: u16,
     requests: Arc<Mutex<Vec<Served>>>,
 }
 
 impl ScriptedServer {
-    /// Start the server answering `answers` in order.
+    /// Start the server answering `answers` in order, `200` once the
+    /// script runs out.
     pub fn start(answers: Vec<Serve>) -> Self {
-        use std::io::{Read as _, Write as _};
+        Self::start_defaulting(answers, Serve::status(200))
+    }
+
+    /// Start the server answering `answers` in order, `fallback` once the
+    /// script runs out.
+    pub fn start_defaulting(answers: Vec<Serve>, fallback: Serve) -> Self {
+        use std::io::Write as _;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
         let port = listener.local_addr().expect("bound").port();
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -2056,44 +2063,11 @@ impl ScriptedServer {
                 let Ok(mut stream) = stream else {
                     break;
                 };
-                let answer = answers.pop_front().unwrap_or_else(|| Serve::status(200));
+                let answer = answers.pop_front().unwrap_or_else(|| fallback.clone());
                 let requests = Arc::clone(&taken);
                 std::thread::spawn(move || {
-                    let mut raw = Vec::new();
-                    let mut byte = [0_u8; 1];
-                    while !raw.windows(4).any(|window| window == b"\r\n\r\n") {
-                        let Ok(n) = stream.read(&mut byte) else {
-                            return;
-                        };
-                        if n == 0 {
-                            return;
-                        }
-                        raw.push(byte[0]);
-                    }
-                    let head = String::from_utf8_lossy(&raw).into_owned();
-                    let mut lines = head.lines();
-                    let request_line = lines.next().unwrap_or_default().to_owned();
-                    let mut headers = Vec::new();
-                    for line in lines {
-                        if let Some((name, value)) = line.split_once(':') {
-                            headers.push((name.trim().to_owned(), value.trim().to_owned()));
-                        }
-                    }
-                    let length: usize = headers
-                        .iter()
-                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-                        .and_then(|(_, value)| value.parse().ok())
-                        .unwrap_or(0);
-                    let mut body = vec![0_u8; length];
-                    if stream.read_exact(&mut body).is_err() {
+                    let Some(served) = read_served(&mut stream) else {
                         return;
-                    }
-                    let mut parts = request_line.split(' ');
-                    let served = Served {
-                        method: parts.next().unwrap_or_default().to_owned(),
-                        path: parts.next().unwrap_or_default().to_owned(),
-                        headers,
-                        body: String::from_utf8_lossy(&body).into_owned(),
                     };
                     requests
                         .lock()
@@ -2140,5 +2114,158 @@ impl ScriptedServer {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         self.requests().len() >= n
+    }
+}
+
+/// Read one request off `stream`: head by its blank line, then the body by
+/// its `Content-Length`; `None` when the client hung up first.
+fn read_served(stream: &mut TcpStream) -> Option<Served> {
+    use std::io::Read as _;
+    let mut raw = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !raw.windows(4).any(|window| window == b"\r\n\r\n") {
+        let Ok(n) = stream.read(&mut byte) else {
+            return None;
+        };
+        if n == 0 {
+            return None;
+        }
+        raw.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&raw).into_owned();
+    let mut lines = head.lines();
+    let request_line = lines.next().unwrap_or_default().to_owned();
+    let mut headers = Vec::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.push((name.trim().to_owned(), value.trim().to_owned()));
+        }
+    }
+    let length: usize = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.parse().ok())
+        .unwrap_or(0);
+    let mut body = vec![0_u8; length];
+    stream.read_exact(&mut body).ok()?;
+    let mut parts = request_line.split(' ');
+    Some(Served {
+        method: parts.next().unwrap_or_default().to_owned(),
+        path: parts.next().unwrap_or_default().to_owned(),
+        headers,
+        body: String::from_utf8_lossy(&body).into_owned(),
+    })
+}
+
+/// What Langfuse answers an accepted batch with.
+const INGESTED: &str = "{\"events\":{\"failures\":[]}}";
+
+/// Langfuse's batch-ingest endpoint, standing in for the instance.
+///
+/// A [`ScriptedServer`] on `127.0.0.1` that answers every ingest with the
+/// API's success body unless scripted otherwise, and hands the requests back
+/// as the pins read them: the `Authorization` header, the bodies as they
+/// came, and the envelopes of every batch. [`IngestServer::holding`] takes
+/// every request and never answers.
+pub struct IngestServer {
+    server: ScriptedServer,
+}
+
+impl IngestServer {
+    /// Start answering every ingest with the success body.
+    pub fn start() -> Self {
+        Self::answering(Vec::new())
+    }
+
+    /// Start answering `answers` in order, the success body after.
+    pub fn answering(answers: Vec<Serve>) -> Self {
+        let accepted = Serve {
+            status: 200,
+            headers: vec![("Content-Type", "application/json".to_owned())],
+            body: INGESTED,
+        };
+        Self {
+            server: ScriptedServer::start_defaulting(answers, accepted),
+        }
+    }
+
+    /// Start answering every ingest with `status` and an empty body: a 4xx
+    /// the client drops the batch on, a 5xx it retries.
+    pub fn rejecting(status: u16) -> Self {
+        Self {
+            server: ScriptedServer::start_defaulting(Vec::new(), Serve::status(status)),
+        }
+    }
+
+    /// Take every ingest and never answer it.
+    pub fn holding() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
+        let port = listener.local_addr().expect("bound").port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let taken = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let requests = Arc::clone(&taken);
+                std::thread::spawn(move || {
+                    if let Some(served) = read_served(&mut stream) {
+                        requests
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(served);
+                    }
+                    // The socket stays open, and unanswered, for 120 s —
+                    // far past any client's flush bound and the exit's; no
+                    // scenario holds one longer.
+                    std::thread::sleep(std::time::Duration::from_secs(120));
+                });
+            }
+        });
+        Self {
+            server: ScriptedServer { port, requests },
+        }
+    }
+
+    /// The host to configure the sink with: the origin, no path.
+    pub fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.server.port)
+    }
+
+    /// The ingest requests taken so far.
+    pub fn requests(&self) -> Vec<Served> {
+        self.server.requests()
+    }
+
+    /// Every body as it came, for the pins that read by substring.
+    pub fn bodies(&self) -> Vec<String> {
+        self.requests()
+            .into_iter()
+            .map(|served| served.body)
+            .collect()
+    }
+
+    /// Every envelope of every batch, in arrival order.
+    pub fn envelopes(&self) -> Vec<serde_json::Value> {
+        self.requests()
+            .into_iter()
+            .filter_map(|served| serde_json::from_str::<serde_json::Value>(&served.body).ok())
+            .flat_map(|body| {
+                body.get("batch")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    /// The envelopes of `event_type`, as upstream names it (`"trace-create"`,
+    /// `"span-create"`, `"score-create"`, ...), in arrival order.
+    pub fn envelopes_of(&self, event_type: &str) -> Vec<serde_json::Value> {
+        self.envelopes()
+            .into_iter()
+            .filter(|envelope| envelope["type"] == event_type)
+            .collect()
     }
 }

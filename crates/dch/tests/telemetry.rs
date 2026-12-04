@@ -1426,9 +1426,9 @@ fn a_mode_move_keeps_telemetry_attached() {
 
 #[test]
 fn a_normal_tui_exit_closes_the_file() {
-    // One prompt answered and a `/quit`: the session's file ends with the
-    // close, a normal one, its last line complete — the guard's drop after
-    // the terminal is back.
+    // One prompt answered and a quit — the harness's Ctrl-C at idle: the
+    // session's file ends with the close, a normal one, its last line
+    // complete — the guard's drop after the terminal is back.
     let sandbox = Sandbox::with_server(CannedServer::sse_with_rate_limits(belt_bodies()));
     sandbox.extend_config("[telemetry]\nflush_ms = 60000\n");
     let mut session = sandbox.dch_pty(&["--telemetry"]);
@@ -2725,4 +2725,417 @@ fn a_run_with_an_http_sink_capturing_responses_sends_the_text() {
         leaking.is_empty(),
         "the prompt still never leaves: {leaking:#?}"
     );
+}
+
+// The Langfuse route, end to end: the native exporter behind a fake ingest
+// endpoint, through the real binary's exits.
+#[cfg(feature = "telemetry-langfuse")]
+mod langfuse {
+    use super::*;
+    use common::IngestServer;
+
+    /// The keys one run is given, as the child's environment.
+    const KEYS: [(&str, &str); 2] = [
+        ("LANGFUSE_PUBLIC_KEY", "pk-lf-e2e-3a1f"),
+        ("LANGFUSE_SECRET_KEY", "sk-lf-e2e-9e7b"),
+    ];
+
+    /// The known keys as the Basic scheme's token: base64 of the two around
+    /// a colon, spelled out so the pin depends on no crate but std.
+    fn basic_token(user: &str, password: &str) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let bytes = format!("{user}:{password}").into_bytes();
+        let mut token = String::new();
+        for chunk in bytes.chunks(3) {
+            let triple = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            let n =
+                (u32::from(triple[0]) << 16) | (u32::from(triple[1]) << 8) | u32::from(triple[2]);
+            let six = |shift: u32| ALPHABET[(n >> shift) as usize & 63] as char;
+            token.push(six(18));
+            token.push(six(12));
+            token.push(if chunk.len() > 1 { six(6) } else { '=' });
+            token.push(if chunk.len() > 2 { six(0) } else { '=' });
+        }
+        token
+    }
+
+    /// The `[telemetry]` tables of a run that exports to `host` beside a
+    /// file sink, at `detail`.
+    fn section(host: &str, detail: &str) -> String {
+        format!(
+            "[telemetry]\ndetail = \"{detail}\"\n[[telemetry.sinks]]\ntype = \"file\"\n\
+             \n[[telemetry.sinks]]\ntype = \"langfuse\"\nhost = \"{host}\"\n"
+        )
+    }
+
+    /// A sandbox whose telemetry exports to `ingest` beside a file sink.
+    fn ingesting(bodies: Vec<String>, ingest: &IngestServer, detail: &str) -> Sandbox {
+        let sandbox = Sandbox::with_server(CannedServer::sse(bodies));
+        sandbox.extend_config(&section(&ingest.url(), detail));
+        sandbox
+    }
+
+    /// A sandbox of the same run without the exporter: the file sink alone.
+    fn plain(answer: &str) -> Sandbox {
+        let sandbox = Sandbox::with_server(CannedServer::sse(vec![sse_text_turn(answer)]));
+        sandbox.extend_config(
+            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"file\"\n",
+        );
+        sandbox
+    }
+
+    /// Every record of the sandbox's session, parsed.
+    fn records_of_session(sandbox: &Sandbox) -> Vec<serde_json::Value> {
+        all_session_events(&sandbox.telemetry_dir())
+            .iter()
+            .flat_map(|file| records_of(file))
+            .collect()
+    }
+
+    /// The run's story as the file tells it: the kinds in order, the
+    /// recorder's own notices and the close left out.
+    fn story_of(sandbox: &Sandbox) -> Vec<String> {
+        records_of_session(sandbox)
+            .into_iter()
+            .filter(|record| !SELF_KINDS.contains(&(record["kind"].as_str().unwrap_or_default())))
+            .map(|record| record["kind"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    /// The session's close record.
+    fn close_of(sandbox: &Sandbox) -> serde_json::Value {
+        records_of_session(sandbox)
+            .into_iter()
+            .find(|record| record["kind"] == "session.close")
+            .expect("the close is in the file")
+    }
+
+    /// The `telemetry.sink` records of the run that say `sink` `event`.
+    fn sink_records(sandbox: &Sandbox, sink: &str, event: &str) -> Vec<serde_json::Value> {
+        records_of_session(sandbox)
+            .into_iter()
+            .filter(|record| {
+                record["kind"] == "telemetry.sink"
+                    && record["data"]["sink"] == sink
+                    && record["data"]["event"] == event
+            })
+            .collect()
+    }
+
+    /// One run's trace as the server holds it: exactly one `trace-create`,
+    /// every span and every score hung off its id.
+    fn one_trace_with_scores(ingest: &IngestServer) -> serde_json::Value {
+        let envelopes = ingest.envelopes();
+        let traces = envelopes
+            .iter()
+            .filter(|envelope| envelope["type"] == "trace-create")
+            .collect::<Vec<_>>();
+        assert_eq!(traces.len(), 1, "one trace for the run: {envelopes:#?}");
+        let trace = traces[0];
+        let id = &trace["body"]["id"];
+        assert!(id.is_string(), "the trace's id: {trace:#?}");
+        let spans: Vec<_> = envelopes
+            .iter()
+            .filter(|envelope| {
+                matches!(
+                    envelope["type"].as_str(),
+                    Some("span-create" | "generation-create")
+                )
+            })
+            .collect();
+        assert!(
+            !spans.is_empty(),
+            "the run's spans were exported: {envelopes:#?}"
+        );
+        for span in &spans {
+            assert_eq!(
+                span["body"]["traceId"], *id,
+                "every span on the one trace: {span:#?}"
+            );
+        }
+        let scores = ingest.envelopes_of("score-create");
+        assert!(
+            !scores.is_empty(),
+            "the run's scores were exported: {envelopes:#?}"
+        );
+        for score in &scores {
+            assert_eq!(
+                score["body"]["traceId"], *id,
+                "every score on the one trace: {score:#?}"
+            );
+        }
+        let total = scores
+            .iter()
+            .find(|score| score["body"]["name"] == "token_total")
+            .expect("the token_total score");
+        assert!(
+            total["body"]["value"].is_number(),
+            "a numeric score: {total:#?}"
+        );
+        trace.clone()
+    }
+
+    /// The run: the headless one prompt, the keys in the child's
+    /// environment.
+    fn run(sandbox: &Sandbox) -> std::process::Output {
+        sandbox.dch_env(&["--telemetry", "do the thing"], &KEYS)
+    }
+
+    #[test]
+    fn the_langfuse_sink_batches_traces_with_basic_auth() {
+        // A scripted headless run with both keys set to known values: the
+        // server took at least one ingest request, every one of them a POST
+        // to the API's path carrying `Basic base64(pk:sk)` over exactly those
+        // values, and the run is one trace — one `trace-create`, its `id`
+        // the `traceId` of every span exported.
+        let ingest = IngestServer::start();
+        let sandbox = ingesting(vec![sse_text_turn("a traced answer")], &ingest, "full");
+        let out = run(&sandbox);
+        assert!(
+            out.status.success(),
+            "the run completes: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let requests = ingest.requests();
+        assert!(!requests.is_empty(), "an ingest request reached the server");
+        let expected = format!("Basic {}", basic_token("pk-lf-e2e-3a1f", "sk-lf-e2e-9e7b"));
+        assert_eq!(
+            expected, "Basic cGstbGYtZTJlLTNhMWY6c2stbGYtZTJlLTllN2I=",
+            "the token as the scheme spells it"
+        );
+        for served in &requests {
+            assert_eq!(served.method, "POST", "{served:#?}");
+            assert_eq!(served.path, "/api/public/ingestion", "{served:#?}");
+            let authorization = served
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                .map(|(_, value)| value.as_str());
+            assert_eq!(
+                authorization,
+                Some(expected.as_str()),
+                "the keys as Basic auth, over exactly the known values: {served:#?}"
+            );
+        }
+        let _trace = one_trace_with_scores(&ingest);
+    }
+
+    #[test]
+    fn the_prompt_never_reaches_the_native_sink() {
+        // The scripted prompt, the scripted answer and a scripted tool result
+        // each carry a unique marker, the sink at `detail = "full"`: no batch
+        // holds any of the three — the native route records spans only, and
+        // the one span field that could carry words is suppressed upstream —
+        // while a batch does hold the run span's name and the engine's
+        // operation name in its metadata: the tree was exported, the words
+        // were not.
+        let prompt = "MARKER-PROMPT-4f1a";
+        let answer = "MARKER-ANSWER-8c2d";
+        let tool = "MARKER-TOOL-7e3b";
+        let ingest = IngestServer::start();
+        let sandbox = ingesting(
+            vec![
+                sse_tool_call_turn("ReadFiles", &json!({"files": ["notes.txt"]})),
+                sse_text_turn(&format!("noted {answer}")),
+            ],
+            &ingest,
+            "full",
+        );
+        std::fs::write(
+            sandbox.workdir().join("notes.txt"),
+            format!("before {tool} after\n"),
+        )
+        .expect("the file is written");
+        let out = sandbox.dch_env(&["--telemetry", &format!("read the notes {prompt}")], &KEYS);
+        assert!(
+            out.status.success(),
+            "the run completes: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let bodies = ingest.bodies();
+        assert!(!bodies.is_empty(), "the tree was exported");
+        let wire = bodies.join("\n");
+        assert!(
+            !wire.contains(prompt) && !wire.contains(answer) && !wire.contains(tool),
+            "no marker reaches the native sink: {wire}"
+        );
+        assert!(
+            wire.contains(r#""name":"agent.run""#),
+            "the run span is there: {wire}"
+        );
+        assert!(
+            wire.contains(r#""gen_ai.operation.name":"invoke_agent""#),
+            "with the engine's operation name in its metadata: {wire}"
+        );
+    }
+
+    #[test]
+    fn each_run_becomes_one_trace_with_scores() {
+        // One run: exactly one `trace-create`, and after it — in the same or
+        // a later batch — `score-create` envelopes on that trace id, among
+        // them `token_total` with a numeric value: the metrics source rode
+        // the layer, and the `agent.run` close stamped the run's scores.
+        let ingest = IngestServer::start();
+        let sandbox = ingesting(vec![sse_text_turn("a scored answer")], &ingest, "full");
+        let out = run(&sandbox);
+        assert!(out.status.success());
+        one_trace_with_scores(&ingest);
+    }
+
+    #[test]
+    fn a_4xx_from_the_server_is_counted_not_fatal() {
+        // A server answering `401` to every ingest: the run's stdout, exit
+        // code and file equal the same run without the sink, the recorder's
+        // own notices aside, and the close carries dch's own count of the
+        // refused batches under `export.langfuse.batches_lost` — upstream's
+        // counter alone would read zero — with nothing evicted.
+        let without = plain("rejected fine");
+        let baseline = without.dch(&["--telemetry", "do the thing"]);
+        assert!(baseline.status.success());
+
+        let ingest = IngestServer::rejecting(401);
+        let sandbox = ingesting(vec![sse_text_turn("rejected fine")], &ingest, "full");
+        let with = run(&sandbox);
+        assert_eq!(
+            with.status.code(),
+            baseline.status.code(),
+            "the same exit: {:?}",
+            with.status
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&with.stdout),
+            String::from_utf8_lossy(&baseline.stdout),
+            "the same run on the screen"
+        );
+        assert!(
+            !ingest.requests().is_empty(),
+            "the batches were sent, and refused"
+        );
+        assert_eq!(
+            story_of(&sandbox),
+            story_of(&without),
+            "the same story in the file"
+        );
+        let close = close_of(&sandbox);
+        let export = &close["data"]["export"]["langfuse"];
+        assert!(
+            export["batches_lost"].as_u64().unwrap_or(0) >= 1,
+            "dch's count of the refused batches: {close:#?}"
+        );
+        assert_eq!(
+            export["evicted"],
+            json!(0),
+            "a refusal is not an eviction: {close:#?}"
+        );
+    }
+
+    #[test]
+    fn shutdown_awaits_the_langfuse_flush() {
+        // Three exits. After the headless end, the server holds the run's
+        // trace and its scores — every request it took arrived before the
+        // process was gone, since it is read after `dch` returned. After the
+        // quit chord in the TUI — a Ctrl-C at idle, as the harness exits it —
+        // the same. Against a server that never
+        // answers, the process still exits within each step's bound, the
+        // flush having said `false` and the guard's shutdown its overrun,
+        // each once through the handle.
+        let ingest = IngestServer::start();
+        let sandbox = ingesting(vec![sse_text_turn("a traced answer")], &ingest, "full");
+        let out = run(&sandbox);
+        assert!(out.status.success());
+        one_trace_with_scores(&ingest);
+
+        let ingest = IngestServer::start();
+        let sandbox = Sandbox::with_server(CannedServer::sse_with_rate_limits(belt_bodies()));
+        sandbox.extend_config(&section(&ingest.url(), "full"));
+        let mut session = sandbox.dch_pty_in_env(&["--telemetry"], &KEYS);
+        session.expect("test-model", Duration::from_secs(20));
+        session.send(b"do the thing");
+        session.send(b"\r");
+        session.expect("noted, but not closing it", Duration::from_secs(30));
+        let status = session.quit_and_finish(Duration::from_secs(20));
+        assert!(status.success(), "the TUI exits cleanly: {status:?}");
+        one_trace_with_scores(&ingest);
+
+        let silent = IngestServer::holding();
+        let sandbox = ingesting(vec![sse_text_turn("held fine")], &silent, "full");
+        let started = std::time::Instant::now();
+        let out = run(&sandbox);
+        assert!(
+            out.status.success(),
+            "the run completes against a silent server"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(12),
+            "the flush's bound and the drop's end the wait: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            !silent.requests().is_empty(),
+            "the batch reached the server and was held"
+        );
+        let failed = sink_records(&sandbox, "langfuse", "failed");
+        let said: Vec<&str> = failed
+            .iter()
+            .filter_map(|record| record["data"]["error"].as_str())
+            .collect();
+        assert_eq!(
+            said,
+            vec![
+                "the langfuse exporter did not flush within 2s",
+                "the langfuse exporter's shutdown did not finish within 2s",
+            ],
+            "each wait that outlived its bound, said once, under the langfuse name: {failed:#?}"
+        );
+    }
+
+    #[test]
+    fn an_unreachable_host_costs_the_run_nothing() {
+        // A host that refuses the connection: stdout, exit code and the file
+        // equal the same run without the sink, the recorder's own notices
+        // aside, and the exit is not held past its bounds; the close carries
+        // nothing evicted — a refused connection is not an eviction — and
+        // the batches the ladder dropped are dch's count.
+        let without = plain("unreachable fine");
+        let baseline = without.dch(&["--telemetry", "do the thing"]);
+        assert!(baseline.status.success());
+
+        let sandbox =
+            Sandbox::with_server(CannedServer::sse(vec![sse_text_turn("unreachable fine")]));
+        sandbox.extend_config(&section("http://127.0.0.1:1", "full"));
+        let started = std::time::Instant::now();
+        let with = run(&sandbox);
+        assert!(with.status.success(), "{:?}", with.status.code());
+        assert_eq!(
+            String::from_utf8_lossy(&with.stdout),
+            String::from_utf8_lossy(&baseline.stdout),
+            "the same run on the screen"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "and not held by the exporter: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            story_of(&sandbox),
+            story_of(&without),
+            "the same story in the file"
+        );
+        let close = close_of(&sandbox);
+        let export = &close["data"]["export"]["langfuse"];
+        assert_eq!(
+            export["evicted"],
+            json!(0),
+            "a refused connection is not an eviction: {close:#?}"
+        );
+        assert!(
+            export["batches_lost"].as_u64().unwrap_or(0) >= 1,
+            "the ladder's drop is dch's own count: {close:#?}"
+        );
+    }
 }

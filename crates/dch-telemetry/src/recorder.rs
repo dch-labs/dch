@@ -811,8 +811,11 @@ impl Runner {
     /// file; `exit` says whether the run ended on its own or was forced out;
     /// and `metrics` is the store's reading, the close itself already
     /// counted into `dch.telemetry.records` — the one figure a reader can
-    /// check against the file's last line. Distributed and delivered like
-    /// every notice, under the session the sinks are keyed to.
+    /// check against the file's last line. `export` rides when the exit
+    /// handed the exporters' figures over before the close: one object per
+    /// exporter, the losses upstream does not count. Distributed and
+    /// delivered like every notice, under the session the sinks are keyed
+    /// to.
     fn close(&mut self, exit: &'static str) {
         let totals = self.shared.totals();
         let _ = self.set_bytes();
@@ -833,6 +836,9 @@ impl Runner {
         self.metrics.count(&notice);
         if let Some(data) = notice.data.as_object_mut() {
             data.insert("metrics".to_string(), json!(self.metrics.snapshot()));
+            if let Some(export) = self.shared.export_figures() {
+                data.insert("export".to_string(), export);
+            }
         }
         self.queue_notices(std::slice::from_ref(&notice));
         self.deliver_pending();
@@ -4952,6 +4958,52 @@ mod tests {
         if let Some(join) = join {
             join.join().expect("the recorder exits");
         }
+    }
+
+    #[test]
+    fn a_close_carries_the_export_figures_an_exit_handed_over() {
+        // The exit flushes the exporters and hands their figures over before
+        // the recorder closes: the close carries them under `export`, as
+        // first given; a close nothing was handed over for carries no
+        // `export` at all.
+        let sink = Arc::new(RecordingSink::new("kept"));
+        let (handle, join) = spawn(on_options(), vec![Box::new(SharedSink(Arc::clone(&sink)))]);
+        let figures = json!({ "langfuse": { "evicted": 2, "batches_lost": 1 } });
+        handle.set_export_figures(figures.clone());
+        let report = handle.shutdown_closing(Duration::from_secs(5), Closing::Normal);
+        assert!(
+            report.flushed,
+            "the recorder confirms its figures: {report:?}"
+        );
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+        let records = sink.records();
+        let (close, _) = records.split_last().expect("the close");
+        assert_eq!(close.kind, Kind::SessionClose, "the close is last");
+        assert_eq!(
+            close.data["export"], figures,
+            "the figures as handed over: {}",
+            close.data
+        );
+
+        let sink = Arc::new(RecordingSink::new("kept"));
+        let (handle, join) = spawn(on_options(), vec![Box::new(SharedSink(Arc::clone(&sink)))]);
+        let report = handle.shutdown_closing(Duration::from_secs(5), Closing::Normal);
+        assert!(
+            report.flushed,
+            "the recorder confirms its figures: {report:?}"
+        );
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+        let records = sink.records();
+        let (close, _) = records.split_last().expect("the close");
+        assert!(
+            close.data.get("export").is_none(),
+            "no exporter stood, no figures: {}",
+            close.data
+        );
     }
 
     #[test]

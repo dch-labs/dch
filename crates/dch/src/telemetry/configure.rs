@@ -35,6 +35,10 @@ use dch_telemetry::{
 
 use super::export;
 use loopctl::metrics::{MetricsLayer, MetricsObserver, MetricsRegistry};
+#[cfg(feature = "telemetry-langfuse")]
+use loopctl_langfuse::{
+    LangfuseConfig, LangfuseConfigError, LangfuseGuard, LangfuseInstallError, LangfuseLayer,
+};
 
 use super::install::{ExportLayers, TracingInstall};
 use super::session::{self, Mode};
@@ -200,9 +204,9 @@ fn sinks_from(config: &DchConfig, detail: Detail, instance: &Instance) -> Vec<Si
 ///
 /// A file sink carries its four knobs across as they are; the http sink
 /// carries its table across through `http_options`, which reads each
-/// header's variable now; the two other export sinks convert to their
-/// default options, since the binary skips them as unsupported when the
-/// sinks are built.
+/// header's variable now; the otlp sink carries its table across as the
+/// exporter's options, for the binary to build or refuse; the langfuse sink
+/// carries its host alone, its keys being the environment's.
 fn sink_of(sink: &SinkConfig, instance: &Instance) -> SinkOptions {
     match sink {
         SinkConfig::File {
@@ -247,7 +251,9 @@ fn sink_of(sink: &SinkConfig, instance: &Instance) -> SinkOptions {
             headers_env,
             capture,
         )),
-        SinkConfig::Langfuse { .. } => SinkOptions::Langfuse(LangfuseSinkOptions::default()),
+        SinkConfig::Langfuse { host } => {
+            SinkOptions::Langfuse(LangfuseSinkOptions { host: host.clone() })
+        }
     }
 }
 
@@ -371,9 +377,11 @@ fn otlp_options(
 /// terminal's line in headless, the display's notice in the TUI, whose
 /// terminal is the drawing. A live recorder is spawned with loopctl's
 /// metrics hooked in — one observer and one registry for the process, so
-/// every snapshot carries their rollup — and the slot then holds the relay
-/// and, after it, loopctl's metrics layer, the one
-/// listener of `loopctl::metrics`. Once the recorder stands, the session's
+/// every snapshot carries their rollup — and the slot then holds the relay,
+/// loopctl's metrics layer after it — the one listener of
+/// `loopctl::metrics` — and, when an exporter was built over them, its
+/// layer too, the Langfuse route's with its loss counter beside it. Once
+/// the recorder stands, the session's
 /// three opening records are written before the call returns —
 /// `session.open`, `session.config` and, when `control` resumes a session,
 /// `session.resume`.
@@ -387,60 +395,83 @@ pub(crate) fn configure(
 ) -> TelemetryHandle {
     let options = options_from(config, args, instance);
     let mut said: Vec<(&'static str, String)> = Vec::new();
-    let (sinks, exporter) = if options.policy.detail == Detail::Off {
-        (Vec::new(), None)
+    let (sinks, exporter, langfuse) = if options.policy.detail == Detail::Off {
+        (Vec::new(), None, None)
     } else {
         build_sinks(&options, &instance.config_dir, &mut said)
     };
+    #[cfg(feature = "telemetry-langfuse")]
+    let langfuse_config = langfuse.map(|LangfuseOptions::Built(config)| *config);
     let mut registry: Option<Arc<MetricsRegistry>> = None;
-    // The exporter is built before anything spawns: a table the exporter
-    // cannot be built from is said here and leaves the run to the sinks it
-    // has, so a recorder is never started over nothing for a sink that is
-    // not there. The metrics hooks are made with the exporter when one is
-    // built, so the layer and every snapshot read the one pair; a run that
-    // spawns nothing makes none.
-    #[cfg(feature = "telemetry-otel")]
-    let (exporter_layer, built_hooks) = match exporter {
-        Some(otlp) => {
-            let hooks = metrics_hooks();
-            let policy = SinkOptions::Otlp(otlp.clone()).policy(&options.policy);
-            match export::build(&otlp, &policy, Arc::clone(&hooks.0), Arc::clone(&hooks.1)) {
-                Ok(layer) => (Some(layer), Some(hooks)),
-                Err(text) => {
-                    said.push((
-                        "otlp",
-                        format!("the otlp sink could not be built and is skipped: {text}"),
-                    ));
-                    (None, None)
-                }
-            }
-        }
-        None => (None, None),
-    };
-    #[cfg(not(feature = "telemetry-otel"))]
-    let (exporter_layer, built_hooks, _) =
-        (None::<export::SharedOtel>, None::<MetricsHooks>, exporter);
-    let (handle, _join) = if sinks.is_empty() && exporter_layer.is_none() {
+    let mut extra_layers: ExportLayers = Vec::new();
+    #[cfg(feature = "telemetry-langfuse")]
+    let anything_to_build = exporter.is_some() || langfuse_config.is_some();
+    #[cfg(not(feature = "telemetry-langfuse"))]
+    let (anything_to_build, _) = (exporter.is_some(), langfuse);
+    let (handle, _join) = if sinks.is_empty() && !anything_to_build {
         (TelemetryHandle::disabled(), None)
     } else {
-        let (agent, store) = built_hooks.unwrap_or_else(metrics_hooks);
-        let hooks = Hooks {
-            agent: Some(Arc::clone(&agent)),
-            registry: Some(Arc::clone(&store)),
-        };
-        registry = Some(Arc::clone(&store));
-        let (handle, join) = Recorder::spawn_with_hooks(options, sinks, Some(reporter), hooks);
-        #[cfg(feature = "telemetry-otel")]
-        if let Some(exporter) = exporter_layer {
-            arm_exporter(install, &handle, exporter);
-        }
+        let (agent, store) = metrics_hooks();
         #[cfg(not(feature = "telemetry-otel"))]
-        let _ = exporter_layer;
-        (handle, join)
+        let exporter_layer: Option<export::SharedOtel> = None;
+        #[cfg(feature = "telemetry-otel")]
+        let exporter_layer = match exporter {
+            Some(otlp) => {
+                let policy = SinkOptions::Otlp(otlp.clone()).policy(&options.policy);
+                match export::build(&otlp, &policy, Arc::clone(&agent), Arc::clone(&store)) {
+                    Ok(layer) => Some(layer),
+                    Err(text) => {
+                        said.push((
+                            "otlp",
+                            format!("the otlp sink could not be built and is skipped: {text}"),
+                        ));
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+        #[cfg(feature = "telemetry-langfuse")]
+        let langfuse_built = match langfuse_config {
+            Some(config) => match langfuse_layer(config, Arc::clone(&agent)) {
+                Ok(built) => Some(built),
+                Err(text) => {
+                    said.push((
+                        "langfuse",
+                        format!("the langfuse sink could not be built and is skipped: {text}"),
+                    ));
+                    None
+                }
+            },
+            None => None,
+        };
+        #[cfg(not(feature = "telemetry-langfuse"))]
+        let langfuse_built: Option<()> = None;
+        if sinks.is_empty() && exporter_layer.is_none() && langfuse_built.is_none() {
+            (TelemetryHandle::disabled(), None)
+        } else {
+            let hooks = Hooks {
+                agent: Some(Arc::clone(&agent)),
+                registry: Some(Arc::clone(&store)),
+            };
+            registry = Some(Arc::clone(&store));
+            let (handle, join) = Recorder::spawn_with_hooks(options, sinks, Some(reporter), hooks);
+            #[cfg(feature = "telemetry-otel")]
+            if let Some(exporter) = exporter_layer {
+                arm_exporter(install, &handle, exporter);
+            }
+            #[cfg(feature = "telemetry-langfuse")]
+            if let Some(built) = langfuse_built {
+                arm_langfuse(&handle, built, &mut extra_layers);
+            }
+            (handle, join)
+        }
     };
     install.rebuild_log_layer(config.telemetry.json_logs, &config.telemetry.level);
     if handle.is_on() {
-        install.set_layers(layers_over(&handle, registry));
+        let mut layers = layers_over(&handle, registry);
+        layers.append(&mut extra_layers);
+        install.set_layers(layers);
     }
     let resumed = match control {
         ResumeControl::Resumed(outcome) => Some(outcome.session_id),
@@ -496,6 +527,227 @@ fn arm_exporter(install: &TracingInstall, handle: &TelemetryHandle, exporter: ex
     }));
 }
 
+/// The Langfuse exporter as `configure` built it.
+///
+/// The layer for the subscriber's list and the guard for the handle, as
+/// the install answers them.
+#[cfg(feature = "telemetry-langfuse")]
+struct LangfuseBuilt {
+    layer: LangfuseLayer,
+    guard: LangfuseGuard,
+}
+
+/// The Langfuse exporter's configuration from the environment, with the
+/// table's host over the environment's.
+///
+/// The keys are read here and now by the exporter's own `from_env`, so they
+/// never enter dch's options; a missing one is the variable's name, never a
+/// value, and the table's `host` wins over `LANGFUSE_HOST`, the file being
+/// the operator's deliberate choice.
+///
+/// # Errors
+///
+/// A key the environment does not hold, as its variable's name.
+#[cfg(feature = "telemetry-langfuse")]
+fn langfuse_config_of(host: &str) -> Result<LangfuseConfig, String> {
+    let mut config =
+        LangfuseConfig::from_env().map_err(|LangfuseConfigError::MissingEnv(variable)| {
+            format!("{variable} is not set: the langfuse sink is off")
+        })?;
+    host.clone_into(&mut config.host);
+    Ok(config)
+}
+
+/// Build the Langfuse layer over `agent`, behind the native route's filter.
+///
+/// The layer variant of the install — the flusher spawns on the current
+/// runtime, and no global is set — with the recorder's observer as its
+/// metrics source, so the `agent.run` close stamps the run's scores. The
+/// filter admits the engine's span tree at `DEBUG` and dch's own events at
+/// `INFO` under the `dch::` prefix, and no content target: the native route
+/// records spans only, and the one span field that could carry words is
+/// suppressed upstream.
+///
+/// # Errors
+///
+/// The install's own reason, in upstream's words: no runtime on this
+/// thread for the flusher to spawn on.
+#[cfg(feature = "telemetry-langfuse")]
+fn langfuse_layer(
+    config: LangfuseConfig,
+    agent: Arc<MetricsObserver>,
+) -> Result<LangfuseBuilt, String> {
+    let (layer, guard) = loopctl_langfuse::install(config)
+        .map_err(|error: LangfuseInstallError| error.to_string())?;
+    let layer = layer.with_metrics_source(Arc::new(move || Some(agent.snapshot())));
+    Ok(LangfuseBuilt { layer, guard })
+}
+
+/// The Langfuse route's own filter.
+///
+/// The engine's span tree and dch's own lifecycle events, no content
+/// target; built from nothing but these, so no sink's capture list widens
+/// it.
+#[cfg(feature = "telemetry-langfuse")]
+fn langfuse_admission() -> tracing_subscriber::filter::Targets {
+    tracing_subscriber::filter::Targets::new()
+        .with_target("loopctl::engine", tracing::Level::DEBUG)
+        .with_target("dch::", tracing::Level::INFO)
+}
+
+/// What the Langfuse ingest drops without counting: a batch a 4xx refuses,
+/// or one whose retries run out.
+///
+/// Upstream says both on `loopctl::langfuse` at `WARN`, in words that hold
+/// "dropped", and counts only evictions; this layer counts the two, so the
+/// close can carry the figure. Its own gate, read before any field is
+/// formatted, as the relay reads its own.
+#[cfg(feature = "telemetry-langfuse")]
+struct LangfuseLosses(TelemetryHandle);
+
+#[cfg(feature = "telemetry-langfuse")]
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LangfuseLosses {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let metadata = event.metadata();
+        if metadata.target() != "loopctl::langfuse" || *metadata.level() != tracing::Level::WARN {
+            return;
+        }
+        let mut dropped = false;
+        event.record(
+            &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                if field.name() == "message" && format!("{value:?}").contains("dropped") {
+                    dropped = true;
+                }
+            },
+        );
+        if dropped {
+            self.0.note_langfuse_loss();
+        }
+    }
+}
+
+/// The Langfuse layer behind its own gate.
+///
+/// The `Targets` asked of every span and event before the layer sees it.
+/// The gate is this newtype's own and not a per-layer filter: a filtered
+/// layer in a reload slot has no identity, and panics at its first event —
+/// the `OTel` wrapper's lesson, learned twice.
+#[cfg(feature = "telemetry-langfuse")]
+struct LangfuseRoute {
+    layer: LangfuseLayer,
+    admits: tracing_subscriber::filter::Targets,
+}
+
+#[cfg(feature = "telemetry-langfuse")]
+impl LangfuseRoute {
+    /// Whether the gate admits `metadata`'s target at its level.
+    ///
+    /// The `Targets`'s own answer, asked of every span and event before the
+    /// layer sees it.
+    fn admits(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        self.admits
+            .would_enable(metadata.target(), metadata.level())
+    }
+
+    /// Whether the gate admits the span `id` names.
+    ///
+    /// Asked of the registry's own record of the span; a span it does not
+    /// know is admitted, as the `OTel` gate reads it.
+    fn admits_span<S>(
+        &self,
+        id: &tracing::span::Id,
+        ctx: &tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool
+    where
+        S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    {
+        ctx.metadata(id)
+            .is_none_or(|metadata| self.admits(metadata))
+    }
+}
+
+#[cfg(feature = "telemetry-langfuse")]
+impl<S> tracing_subscriber::Layer<S> for LangfuseRoute
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        id: &tracing::span::Id,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if self.admits(attrs.metadata()) {
+            self.layer.on_new_span(attrs, id, ctx);
+        }
+    }
+
+    fn on_record(
+        &self,
+        id: &tracing::span::Id,
+        values: &tracing::span::Record<'_>,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if self.admits_span(id, &ctx) {
+            self.layer.on_record(id, values, ctx);
+        }
+    }
+
+    fn on_event(&self, event: &tracing::Event<'_>, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        if self.admits(event.metadata()) {
+            self.layer.on_event(event, ctx);
+        }
+    }
+
+    fn on_enter(&self, id: &tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        if self.admits_span(id, &ctx) {
+            self.layer.on_enter(id, ctx);
+        }
+    }
+
+    fn on_exit(&self, id: &tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        if self.admits_span(id, &ctx) {
+            self.layer.on_exit(id, ctx);
+        }
+    }
+
+    fn on_close(&self, id: tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        if self.admits_span(&id, &ctx) {
+            self.layer.on_close(id, ctx);
+        }
+    }
+
+    fn on_follows_from(
+        &self,
+        span: &tracing::span::Id,
+        follows: &tracing::span::Id,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if self.admits_span(span, &ctx) {
+            self.layer.on_follows_from(span, follows, ctx);
+        }
+    }
+}
+
+/// Arm the Langfuse route for the run.
+///
+/// The built layer goes in the layer list behind its own gate with the loss
+/// counter beside it, and the guard on the handle for the exit.
+#[cfg(feature = "telemetry-langfuse")]
+fn arm_langfuse(handle: &TelemetryHandle, built: LangfuseBuilt, layers: &mut ExportLayers) {
+    let LangfuseBuilt { layer, guard } = built;
+    layers.push(Box::new(LangfuseRoute {
+        layer,
+        admits: langfuse_admission(),
+    }));
+    layers.push(Box::new(LangfuseLosses(handle.clone())));
+    handle.set_export_guard(Box::new(guard));
+}
+
 /// The telemetry slot's layers over a live handle: the relay, and loopctl's
 /// metrics layer when a registry stands behind it.
 ///
@@ -529,14 +781,24 @@ fn layers_over(handle: &TelemetryHandle, registry: Option<Arc<MetricsRegistry>>)
 /// back as its options once past its refusals — a second table is ignored,
 /// an unset header skips it, `grpc` needs the feature that speaks it, and
 /// a build without `telemetry-otel` skips it as unsupported. The Langfuse
-/// sink is skipped as unsupported in every build; each left out leaves its
-/// name and its reason with the caller, to be said once the layers stand.
+/// sink is built under `telemetry-langfuse` from the environment's two keys
+/// and the table's host, and skipped as unsupported without the feature;
+/// each left out leaves its name and its reason with the caller, to be said
+/// once the layers stand.
 fn build_sinks(
     options: &TelemetryOptions,
     config_dir: &Path,
     said: &mut Vec<(&'static str, String)>,
-) -> (Vec<Box<dyn Sink>>, Option<OtlpSinkOptions>) {
+) -> (
+    Vec<Box<dyn Sink>>,
+    Option<OtlpSinkOptions>,
+    Option<LangfuseOptions>,
+) {
     let mut sinks: Vec<Box<dyn Sink>> = Vec::new();
+    #[cfg(feature = "telemetry-langfuse")]
+    let mut langfuse_table: Option<LangfuseOptions> = None;
+    #[cfg(not(feature = "telemetry-langfuse"))]
+    let langfuse_table: Option<LangfuseOptions> = None;
     #[cfg(feature = "telemetry-otel")]
     let mut exporter: Option<OtlpSinkOptions> = None;
     #[cfg(not(feature = "telemetry-otel"))]
@@ -624,13 +886,57 @@ fn build_sinks(
                     exporter = Some(otlp.clone());
                 }
             }
-            SinkOptions::Langfuse(_) => said.push((
-                "langfuse",
-                "this sink is not built in this build and is skipped".to_string(),
-            )),
+            SinkOptions::Langfuse(langfuse) => {
+                if langfuse_table.is_some() {
+                    said.push((
+                        "langfuse",
+                        "a second langfuse sink is ignored: one flusher a process".to_string(),
+                    ));
+                    continue;
+                }
+                #[cfg(not(feature = "telemetry-langfuse"))]
+                {
+                    let _ = &langfuse_table;
+                    let _ = langfuse;
+                    said.push((
+                        "langfuse",
+                        "this sink is not built in this build and is skipped".to_string(),
+                    ));
+                }
+                #[cfg(feature = "telemetry-langfuse")]
+                {
+                    match langfuse_config_of(langfuse.host.as_str()) {
+                        Ok(config) => {
+                            langfuse_table = Some(LangfuseOptions::Built(Box::new(config)));
+                        }
+                        Err(text) => {
+                            said.push((
+                                "langfuse",
+                                format!("the langfuse sink is skipped: {text}"),
+                            ));
+                        }
+                    }
+                }
+            }
         }
     }
-    (sinks, exporter)
+    (sinks, exporter, langfuse_table)
+}
+
+/// The Langfuse table as [`build_sinks`] hands it back: the exporter's
+/// configuration, read from the environment.
+///
+/// A build without the `telemetry-langfuse` feature never builds the
+/// exporter, so the variant stands under the feature alone and the type is
+/// empty without it.
+enum LangfuseOptions {
+    /// The exporter's configuration, ready to build.
+    ///
+    /// The keys read from the environment and the host set from the table,
+    /// behind the box because the configuration is a wide struct the table
+    /// carries by option.
+    #[cfg(feature = "telemetry-langfuse")]
+    Built(Box<LangfuseConfig>),
 }
 
 /// Say one skipped sink: a warning a standing relay lifts into the run's
@@ -1373,7 +1679,7 @@ mod tests {
             )]
         );
         let mut said = Vec::new();
-        let (sinks, _) = build_sinks(&options, dir.path(), &mut said);
+        let (sinks, _, _) = build_sinks(&options, dir.path(), &mut said);
         assert!(sinks.is_empty(), "no http sink is built");
         assert_eq!(said.len(), 1, "one notice: {said:?}");
         assert_eq!(said[0].0, "http");
@@ -1419,7 +1725,7 @@ mod tests {
             "{http:?}"
         );
         let mut said = Vec::new();
-        let (sinks, _) = build_sinks(&options, dir.path(), &mut said);
+        let (sinks, _, _) = build_sinks(&options, dir.path(), &mut said);
         assert!(sinks.is_empty(), "no http sink is built");
         assert_eq!(said.len(), 1, "one notice: {said:?}");
         assert!(
@@ -1497,7 +1803,7 @@ mod tests {
         );
         let options = options_from(&config, &flags(&[]), &instance);
         let mut said = Vec::new();
-        let (sinks, _) = build_sinks(&options, dir.path(), &mut said);
+        let (sinks, _, _) = build_sinks(&options, dir.path(), &mut said);
         assert_eq!(sinks.len(), 1, "one sink built: {said:?}");
         assert_eq!(sinks[0].name(), "http");
         assert!(said.is_empty(), "nothing said: {said:?}");
@@ -1673,7 +1979,7 @@ mod tests {
         );
         let options = options_from(&config, &flags(&[]), &instance);
         let mut said = Vec::new();
-        let (sinks, exporter) = build_sinks(&options, dir.path(), &mut said);
+        let (sinks, exporter, _) = build_sinks(&options, dir.path(), &mut said);
         assert_eq!(sinks.len(), 1, "the file sink alone: {said:?}");
         let exporter = exporter.expect("the otlp table is the exporter's");
         assert_eq!(exporter.endpoint, "http://127.0.0.1:1");
@@ -1836,7 +2142,7 @@ mod tests {
         );
         let options = options_from(&config, &flags(&[]), &instance);
         let mut said = Vec::new();
-        let (sinks, exporter) = build_sinks(&options, dir.path(), &mut said);
+        let (sinks, exporter, _) = build_sinks(&options, dir.path(), &mut said);
         assert!(sinks.is_empty(), "no sink");
         assert!(exporter.is_none(), "no exporter");
         assert_eq!(said.len(), 1, "one line said: {said:?}");
@@ -1861,7 +2167,7 @@ mod tests {
         );
         let options = options_from(&config, &flags(&[]), &instance);
         let mut said = Vec::new();
-        let (sinks, exporter) = build_sinks(&options, dir.path(), &mut said);
+        let (sinks, exporter, _) = build_sinks(&options, dir.path(), &mut said);
         assert!(
             sinks.is_empty() && exporter.is_none(),
             "nothing built: {exporter:?}"
@@ -1889,7 +2195,7 @@ mod tests {
         );
         let options = options_from(&config, &flags(&[]), &instance);
         let mut said = Vec::new();
-        let (sinks, exporter) = build_sinks(&options, dir.path(), &mut said);
+        let (sinks, exporter, _) = build_sinks(&options, dir.path(), &mut said);
         assert!(sinks.is_empty(), "no sink");
         assert_eq!(
             exporter.map(|otlp| otlp.endpoint),
@@ -1918,7 +2224,7 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let options = options_from(&config, &flags(&[]), &instance);
         let mut said = Vec::new();
-        let (sinks, exporter) = build_sinks(&options, dir.path(), &mut said);
+        let (sinks, exporter, _) = build_sinks(&options, dir.path(), &mut said);
         assert!(sinks.is_empty() && exporter.is_none(), "nothing built");
         assert_eq!(said.len(), 1, "one line said: {said:?}");
         assert_eq!(said[0].0, "otlp");
@@ -1937,7 +2243,7 @@ mod tests {
         // SAFETY: as above.
         unsafe { std::env::remove_var("DCH_TEST_OTLP_TOKEN") };
         let mut said = Vec::new();
-        let (sinks, exporter) = build_sinks(&options, dir.path(), &mut said);
+        let (sinks, exporter, _) = build_sinks(&options, dir.path(), &mut said);
         assert!(sinks.is_empty() && exporter.is_none(), "nothing built");
         assert_eq!(said.len(), 1, "one line said: {said:?}");
         assert!(
@@ -1959,7 +2265,7 @@ mod tests {
         );
         let options = options_from(&config, &flags(&[]), &instance);
         let mut said = Vec::new();
-        let (sinks, _) = build_sinks(&options, dir.path(), &mut said);
+        let (sinks, _, _) = build_sinks(&options, dir.path(), &mut said);
         assert!(sinks.is_empty(), "no sink");
         assert_eq!(said.len(), 1, "one line said: {said:?}");
         assert_eq!(said[0].0, "http");
@@ -1967,6 +2273,397 @@ mod tests {
             said[0].1.contains("not built in this build"),
             "{}",
             said[0].1
+        );
+    }
+    /// The Langfuse keys for one test, as given: `None` removes the
+    /// variable. Both are removed again when this drops, so a test that
+    /// panics leaves none behind for the next.
+    #[cfg(feature = "telemetry-langfuse")]
+    struct LangfuseKeys;
+
+    #[cfg(feature = "telemetry-langfuse")]
+    impl LangfuseKeys {
+        fn set(public: Option<&str>, secret: Option<&str>) -> Self {
+            // SAFETY: the variables are this pin's alone, and the suite's
+            // lock — held by every caller before this guard is made — keeps
+            // every other reader of them out until the pin is done.
+            unsafe {
+                match public {
+                    Some(value) => std::env::set_var("LANGFUSE_PUBLIC_KEY", value),
+                    None => std::env::remove_var("LANGFUSE_PUBLIC_KEY"),
+                }
+                match secret {
+                    Some(value) => std::env::set_var("LANGFUSE_SECRET_KEY", value),
+                    None => std::env::remove_var("LANGFUSE_SECRET_KEY"),
+                }
+            }
+            Self
+        }
+    }
+
+    #[cfg(feature = "telemetry-langfuse")]
+    impl Drop for LangfuseKeys {
+        fn drop(&mut self) {
+            // SAFETY: as above — the lock guard is declared before this
+            // one, so it outlives the drop.
+            unsafe {
+                std::env::remove_var("LANGFUSE_PUBLIC_KEY");
+                std::env::remove_var("LANGFUSE_SECRET_KEY");
+            }
+        }
+    }
+
+    /// A configuration with one `langfuse` table at an unreachable host, so
+    /// a built exporter never leaves the machine.
+    fn a_langfuse_table() -> DchConfig {
+        config_with(
+            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"langfuse\"\nhost = \"http://127.0.0.1:1\"\n",
+        )
+    }
+
+    /// `configure` for `config` under a detached install, with the warnings
+    /// it says captured: the handle, the install, and the captured text.
+    #[cfg(feature = "telemetry-langfuse")]
+    fn configured_with_warnings(
+        config: &DchConfig,
+        instance: &Instance,
+    ) -> (TelemetryHandle, TracingInstall, String) {
+        ensure_benign_global();
+        let buffer = Buffer::default();
+        let capture = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(buffer.clone())
+            .finish();
+        let install = TracingInstall::detached(false, None);
+        let handle = tracing::subscriber::with_default(capture, || {
+            configure(
+                &install,
+                config,
+                &flags(&[]),
+                instance,
+                crate::telemetry::terminal_line(),
+                &fresh(),
+            )
+        });
+        (handle, install, buffer.text())
+    }
+
+    /// Events a recording layer saw, as target and level.
+    #[cfg(feature = "telemetry-langfuse")]
+    type Seen = Vec<(&'static str, tracing::Level)>;
+
+    /// A layer that records every event it is shown.
+    #[cfg(feature = "telemetry-langfuse")]
+    struct Show(Arc<std::sync::Mutex<Seen>>);
+
+    #[cfg(feature = "telemetry-langfuse")]
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Show {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((event.metadata().target(), *event.metadata().level()));
+        }
+    }
+
+    #[cfg(feature = "telemetry-langfuse")]
+    #[test]
+    fn an_unset_key_skips_the_langfuse_sink_and_names_the_variable() {
+        // One key set to a marker and the other unset: the sink is skipped
+        // with one notice naming the unset variable and never the marker's
+        // value, and no recorder stands over a sink that is off. The
+        // reverse with only the secret set.
+        let marker = "pk-lf-marker-7f3a";
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = a_langfuse_table();
+        let options = options_from(&config, &flags(&[]), &instance);
+        let _environment = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (public, secret, unset) in [
+            (Some(marker), None, "LANGFUSE_SECRET_KEY"),
+            (None, Some(marker), "LANGFUSE_PUBLIC_KEY"),
+        ] {
+            let _keys = LangfuseKeys::set(public, secret);
+            let mut said = Vec::new();
+            let (sinks, exporter, langfuse) = build_sinks(&options, dir.path(), &mut said);
+            assert!(
+                sinks.is_empty() && exporter.is_none() && langfuse.is_none(),
+                "nothing stands: {said:?}"
+            );
+            assert_eq!(said.len(), 1, "one notice: {said:?}");
+            assert_eq!(said[0].0, "langfuse");
+            assert!(
+                said[0].1.contains(unset) && !said[0].1.contains(marker),
+                "naming the variable left unset, never a value: {}",
+                said[0].1
+            );
+            let (handle, install, text) = configured_with_warnings(&config, &instance);
+            assert!(!handle.is_on(), "no recorder over a sink that is off");
+            assert_eq!(install.layer_count(), 0, "and no layer without the sink");
+            let warnings: Vec<&str> = text
+                .lines()
+                .filter(|line| line.contains("kind=\"telemetry.sink\""))
+                .collect();
+            assert_eq!(warnings.len(), 1, "said once: {text}");
+            assert!(
+                warnings[0].contains(unset) && !warnings[0].contains(marker),
+                "the warning names the variable, never a value: {text}"
+            );
+        }
+    }
+
+    #[cfg(feature = "telemetry-langfuse")]
+    #[test]
+    fn the_langfuse_filter_admits_the_span_tree_and_content_only_from_otlp() {
+        // The native route's admission: the engine's span tree at DEBUG and
+        // INFO, never at TRACE; dch's own events at INFO, so a content event
+        // at DEBUG is not admitted whatever an otlp sink's capture list says
+        // — the filter is built from the targets alone — and at WARN it is,
+        // by the `dch` prefix, where the layer records no event and no dch
+        // span; another crate's events not at all.
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let _capture = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure_benign_global();
+        let seen: Arc<std::sync::Mutex<Seen>> = Arc::default();
+        let capture = tracing_subscriber::registry()
+            .with(Show(Arc::clone(&seen)))
+            .with(langfuse_admission());
+        tracing::subscriber::with_default(capture, || {
+            tracing::debug!(target: "loopctl::engine", "a span tree node");
+            tracing::info!(target: "loopctl::engine", "a span tree node");
+            tracing::trace!(target: "loopctl::engine", "a span tree node");
+            tracing::debug!(target: "dch::content", "the prompt");
+            tracing::info!(target: "dch::session", "a lifecycle event");
+            tracing::warn!(target: "dch::content", "a content event at WARN");
+            tracing::info!(target: "other::crate", "someone else's event");
+        });
+        let seen = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            seen,
+            vec![
+                ("loopctl::engine", tracing::Level::DEBUG),
+                ("loopctl::engine", tracing::Level::INFO),
+                ("dch::session", tracing::Level::INFO),
+                ("dch::content", tracing::Level::WARN),
+            ],
+            "the admission as the targets say"
+        );
+    }
+
+    #[cfg(feature = "telemetry-langfuse")]
+    #[test]
+    fn a_langfuse_exporter_that_cannot_be_built_leaves_the_run_disabled() {
+        // Both keys set and no runtime current — a plain test thread, as a
+        // host without tokio would be: the install refuses, the sink is
+        // skipped with one notice in upstream's words, and no recorder
+        // stands over a sink that is not there: the disabled handle, no
+        // layer, nothing armed.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = a_langfuse_table();
+        let _environment = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _keys = LangfuseKeys::set(Some("pk-lf-noruntime"), Some("sk-lf-noruntime"));
+        let (handle, install, text) = configured_with_warnings(&config, &instance);
+        assert!(!handle.is_on(), "no recorder over a sink that is not there");
+        assert_eq!(install.layer_count(), 0, "and no layer");
+        assert!(
+            handle.export_flush().is_none() && handle.take_export_guard().is_none(),
+            "nothing armed: no flush, no guard"
+        );
+        let warnings: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("kind=\"telemetry.sink\""))
+            .collect();
+        assert_eq!(warnings.len(), 1, "said once: {text}");
+        assert!(
+            warnings[0].contains("sink=\"langfuse\"")
+                && warnings[0].contains("could not be built and is skipped")
+                && warnings[0].contains("no tokio runtime"),
+            "the install's refusal, in upstream's words: {text}"
+        );
+    }
+
+    #[cfg(feature = "telemetry-langfuse")]
+    #[tokio::test]
+    async fn a_second_langfuse_sink_is_refused_with_a_warning() {
+        // Two langfuse tables with both keys set: the first is built — one
+        // flusher a process — and the second is ignored with one notice
+        // saying so; the subscriber holds the one layer beside the relay and
+        // the metrics layer, over a recorder the exporter alone stands for.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = config_with(
+            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"langfuse\"\nhost = \"http://127.0.0.1:1\"\n\
+             \n[[telemetry.sinks]]\ntype = \"langfuse\"\nhost = \"http://127.0.0.1:2\"\n",
+        );
+        let options = options_from(&config, &flags(&[]), &instance);
+        let (handle, install) = {
+            let _environment = CAPTURE_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _keys = LangfuseKeys::set(Some("pk-lf-second"), Some("sk-lf-second"));
+            let mut said = Vec::new();
+            let (sinks, exporter, langfuse) = build_sinks(&options, dir.path(), &mut said);
+            assert!(
+                sinks.is_empty() && exporter.is_none() && langfuse.is_some(),
+                "the first table is the exporter's: {said:?}"
+            );
+            assert_eq!(said.len(), 1, "one notice: {said:?}");
+            assert_eq!(
+                said[0],
+                (
+                    "langfuse",
+                    "a second langfuse sink is ignored: one flusher a process".to_string()
+                ),
+                "the second table, said"
+            );
+            let (handle, install, text) = configured_with_warnings(&config, &instance);
+            assert!(
+                text.contains("a second langfuse sink is ignored"),
+                "said once at startup: {text}"
+            );
+            (handle, install)
+        };
+        assert!(handle.is_on(), "a recorder stands for the exporter");
+        assert_eq!(
+            install.layer_count(),
+            4,
+            "the langfuse layer, its loss counter, the relay and the metrics layer"
+        );
+        export::flush_exporters(&handle, std::time::Duration::from_secs(2)).await;
+        let _report = handle.shutdown(std::time::Duration::from_secs(5));
+    }
+
+    #[cfg(feature = "telemetry-langfuse")]
+    #[test]
+    fn the_keys_never_print() {
+        // The options carry the host alone, and the exporter's own
+        // configuration prints neither key: a `Debug` of either holds the
+        // markers nowhere. The table's host wins over the environment's.
+        let public = "pk-lf-print-marker-5d1e";
+        let secret = "sk-lf-print-marker-8b0c";
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = a_langfuse_table();
+        let options = options_from(&config, &flags(&[]), &instance);
+        let printed = format!("{options:?}");
+        assert!(
+            printed.contains("http://127.0.0.1:1"),
+            "the host prints: {printed}"
+        );
+        let _environment = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _keys = LangfuseKeys::set(Some(public), Some(secret));
+        let config = langfuse_config_of("http://127.0.0.1:1").expect("both keys set");
+        assert_eq!(
+            config.host, "http://127.0.0.1:1",
+            "the table's host, as given"
+        );
+        let printed = format!("{config:?}");
+        assert!(
+            !printed.contains(public) && !printed.contains(secret),
+            "neither key prints: {printed}"
+        );
+        let printed = format!("{:?}", loopctl_langfuse::LangfuseConfig::from_env());
+        assert!(
+            !printed.contains(public) && !printed.contains(secret),
+            "nor from the environment: {printed}"
+        );
+    }
+
+    #[cfg(feature = "telemetry-langfuse")]
+    #[tokio::test]
+    async fn with_the_feature_the_langfuse_sink_is_built_from_the_config() {
+        // Both keys set: the table builds the exporter over the recorder's
+        // hooks, nothing said; its layer rides the layer list beside the
+        // relay and the metrics layer, over a recorder the exporter alone
+        // stands for; the guard rides the handle's slot, and the exit's
+        // flush answers the close's figures — idle, nothing lost — and
+        // takes the guard out for its drop off the runtime.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = a_langfuse_table();
+        let options = options_from(&config, &flags(&[]), &instance);
+        let (handle, install) = {
+            let _environment = CAPTURE_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _keys = LangfuseKeys::set(Some("pk-lf-built"), Some("sk-lf-built"));
+            let mut said = Vec::new();
+            let (sinks, exporter, langfuse) = build_sinks(&options, dir.path(), &mut said);
+            assert!(
+                sinks.is_empty() && exporter.is_none() && langfuse.is_some() && said.is_empty(),
+                "built, nothing said: {said:?}"
+            );
+            let (handle, install, text) = configured_with_warnings(&config, &instance);
+            assert!(
+                !text.contains("telemetry.sink"),
+                "no sink is skipped, none is said: {text}"
+            );
+            (handle, install)
+        };
+        assert!(handle.is_on(), "a recorder stands for the exporter");
+        assert_eq!(
+            install.layer_count(),
+            4,
+            "the langfuse layer, its loss counter, the relay and the metrics layer"
+        );
+        assert!(
+            handle.langfuse_losses() == 0 && handle.export_figures().is_none(),
+            "nothing lost, and no figures before the flush"
+        );
+        export::flush_exporters(&handle, std::time::Duration::from_secs(2)).await;
+        assert_eq!(
+            handle.export_figures(),
+            Some(serde_json::json!({
+                "langfuse": { "evicted": 0, "batches_lost": 0 }
+            })),
+            "the figures the close will carry"
+        );
+        assert!(
+            handle.take_export_guard().is_none(),
+            "the guard left the slot for its drop off the runtime"
+        );
+        let _report = handle.shutdown(std::time::Duration::from_secs(5));
+    }
+
+    #[cfg(not(feature = "telemetry-langfuse"))]
+    #[test]
+    fn without_the_feature_the_langfuse_sink_is_the_skipped_sink_warning() {
+        // One langfuse table in a build without the feature: the table is
+        // skipped with one notice saying so, and nothing stands.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = a_langfuse_table();
+        let options = options_from(&config, &flags(&[]), &instance);
+        let mut said = Vec::new();
+        let (sinks, exporter, langfuse) = build_sinks(&options, dir.path(), &mut said);
+        assert!(
+            sinks.is_empty() && exporter.is_none() && langfuse.is_none(),
+            "nothing is built"
+        );
+        assert_eq!(
+            said,
+            vec![(
+                "langfuse",
+                "this sink is not built in this build and is skipped".to_string()
+            )],
+            "one notice, saying the build lacks it"
         );
     }
 }

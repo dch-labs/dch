@@ -129,6 +129,30 @@ pub(crate) struct Shared {
     /// A fixed table, so a reason is an index and counting one needs no
     /// lock; the drop report reads the differences since its last reading.
     drops: [AtomicU64; DROP_REASONS.len()],
+    /// The batches the Langfuse ingest dropped without counting, as dch's
+    /// own layer saw the warnings.
+    ///
+    /// Upstream counts evictions alone; a 4xx or an exhausted ladder is
+    /// lost with a warning and no counter, and dch's log is off by default,
+    /// so the binary's layer counts them here for the close.
+    langfuse_losses: AtomicU64,
+
+    /// The exporter's guard, opaque to the crate, for the exit to flush and
+    /// drop off the runtime.
+    ///
+    /// Set once by the binary as it builds an exporter whose guard must not
+    /// be dropped on the runtime thread (the Langfuse flusher would be
+    /// starved); the exit takes it, flushes it on the runtime, and drops it
+    /// in a blocking closure. Unset, an exit has none to move.
+    export_guard: Mutex<Option<Box<dyn std::any::Any + Send>>>,
+
+    /// The exporters' figures for the close, set once before the close.
+    ///
+    /// One object per exporter (`{ "langfuse": { "evicted": n, "batches_lost": m } }`),
+    /// handed over by the exit after its flush and read by the close; unset
+    /// when no exporter stood, so a close without one carries no `export`.
+    export_figures: OnceLock<serde_json::Value>,
+
     /// The exporters' flush, set by the binary once an exporter stands.
     ///
     /// Set once: the `OpenTelemetry` layer's shutdown consumes the layer, so
@@ -201,6 +225,9 @@ impl Shared {
             dropped: AtomicU64::new(0),
             queue_dropped: AtomicU64::new(0),
             drops: std::array::from_fn(|_| AtomicU64::new(0)),
+            langfuse_losses: AtomicU64::new(0),
+            export_guard: Mutex::new(None),
+            export_figures: OnceLock::new(),
             export_flush: OnceLock::new(),
             #[cfg(test)]
             stops_queued: AtomicU64::new(0),
@@ -392,6 +419,14 @@ impl Shared {
     /// For the metrics snapshot; the figure the shutdown report carries.
     pub(crate) fn sink_errors(&self) -> u64 {
         self.sink_errors.load(Ordering::Relaxed)
+    }
+
+    /// The exporters' figures for the close, when an exit handed any over.
+    ///
+    /// The recorder's read, for the close to carry under `export`; `None`
+    /// when none stood, so the close carries no `export`.
+    pub(crate) fn export_figures(&self) -> Option<serde_json::Value> {
+        self.export_figures.get().cloned()
     }
 
     /// Hold the sending lock, for the recorder's exit drain.
@@ -848,6 +883,84 @@ impl TelemetryHandle {
         }
     }
 
+    /// Count a batch the Langfuse ingest dropped.
+    ///
+    /// Seen by the binary's own layer in upstream's warning, since upstream
+    /// counts only evictions; a disabled handle counts nothing.
+    pub fn note_langfuse_loss(&self) {
+        if let Some(inner) = &self.inner {
+            inner.shared.langfuse_losses.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The batches the Langfuse ingest dropped.
+    ///
+    /// The count the exit hands the close as `batches_lost`; zero on a
+    /// disabled handle.
+    #[must_use]
+    pub fn langfuse_losses(&self) -> u64 {
+        self.inner.as_ref().map_or(0, |inner| {
+            inner.shared.langfuse_losses.load(Ordering::Relaxed)
+        })
+    }
+
+    /// Keep an exporter's guard for the exit, opaque to the crate.
+    ///
+    /// Set once, by the binary as it builds an exporter whose guard must be
+    /// flushed and dropped off the runtime; a second offer is ignored, and
+    /// a disabled handle keeps nothing.
+    pub fn set_export_guard(&self, guard: Box<dyn std::any::Any + Send>) {
+        if let Some(inner) = &self.inner {
+            let mut slot = inner
+                .shared
+                .export_guard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.is_some() {
+                tracing::debug!(target: "dch::telemetry", "a second exporter guard was offered and ignored");
+            }
+            slot.get_or_insert(guard);
+        }
+    }
+
+    /// Take the exporter's guard, for the exit.
+    ///
+    /// Taken once: the exit that takes it flushes it and drops it; a later
+    /// exit finds none.
+    #[must_use]
+    pub fn take_export_guard(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        self.inner.as_ref().and_then(|inner| {
+            inner
+                .shared
+                .export_guard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+        })
+    }
+
+    /// Hand the exporters' figures over, for the close to carry.
+    ///
+    /// Set once, by the exit after its flush; the next close writes them
+    /// under `export`. A disabled handle keeps nothing.
+    pub fn set_export_figures(&self, figures: serde_json::Value) {
+        if let Some(inner) = &self.inner
+            && inner.shared.export_figures.set(figures).is_err()
+        {
+            tracing::debug!(target: "dch::telemetry", "a second set of export figures was offered and ignored");
+        }
+    }
+
+    /// The exporters' figures, when an exit handed any over.
+    ///
+    /// Set once; `None` before the exit's flush, and on a disabled handle.
+    #[must_use]
+    pub fn export_figures(&self) -> Option<serde_json::Value> {
+        self.inner
+            .as_ref()
+            .and_then(|inner| inner.shared.export_figures.get().cloned())
+    }
+
     /// The exporters' flush, when an exporter stands behind the recorder.
     ///
     /// The closure an exit hands its bound to; `None` when no exporter was
@@ -1057,6 +1170,55 @@ mod tests {
             "in table order, the word outside it in no slot, the zero in none"
         );
         assert!(shared.drops_since(&mut seen).is_empty(), "read once");
+    }
+
+    #[test]
+    fn the_export_figures_are_set_once_and_the_first_stands() {
+        // As the flush: set once by the exit, the first standing and a
+        // second offer ignored; a disabled handle keeps nothing.
+        let options = crate::config::TelemetryOptions {
+            policy: ContentPolicy::with_default_capture(crate::config::Detail::Full),
+            ..crate::config::TelemetryOptions::defaults()
+        };
+        let (handle, _join) = crate::recorder::Recorder::spawn(options, Vec::new(), None);
+        let first = serde_json::json!({ "langfuse": { "evicted": 1, "batches_lost": 0 } });
+        handle.set_export_figures(first.clone());
+        handle.set_export_figures(serde_json::json!({}));
+        assert_eq!(
+            handle.export_figures(),
+            Some(first),
+            "the first setting stands"
+        );
+        let _report = handle.shutdown(Duration::from_secs(5));
+        let disabled = TelemetryHandle::disabled();
+        disabled.set_export_figures(serde_json::json!({}));
+        assert_eq!(
+            disabled.export_figures(),
+            None,
+            "a disabled handle keeps nothing"
+        );
+    }
+
+    #[test]
+    fn a_langfuse_loss_is_counted_on_the_handle() {
+        // Every loss the binary's layer notes is one on the handle, read
+        // for the close; a disabled handle counts nothing.
+        let options = crate::config::TelemetryOptions {
+            policy: ContentPolicy::with_default_capture(crate::config::Detail::Full),
+            ..crate::config::TelemetryOptions::defaults()
+        };
+        let (handle, _join) = crate::recorder::Recorder::spawn(options, Vec::new(), None);
+        assert_eq!(handle.langfuse_losses(), 0, "nothing lost yet");
+        handle.note_langfuse_loss();
+        handle.note_langfuse_loss();
+        assert_eq!(handle.langfuse_losses(), 2, "each loss is counted");
+        let _report = handle.shutdown(Duration::from_secs(5));
+        TelemetryHandle::disabled().note_langfuse_loss();
+        assert_eq!(
+            TelemetryHandle::disabled().langfuse_losses(),
+            0,
+            "a disabled handle counts nothing"
+        );
     }
 
     #[test]

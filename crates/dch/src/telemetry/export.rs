@@ -236,15 +236,150 @@ impl Layer<Registry> for SharedOtel {
 #[cfg(not(feature = "telemetry-otel"))]
 impl Layer<Registry> for SharedOtel {}
 
+/// Flush the Langfuse exporter and hand its figures for the close over.
+///
+/// The guard is taken off the handle's slot and typed, flushed on the
+/// runtime within `bound` — its flusher is a task on this runtime, and a
+/// blocking wrapper would starve it, as the http batcher once was — and
+/// read for the close before it goes. It comes back as the slot's own box,
+/// for the drop off the runtime after the rest: dropped on the runtime
+/// thread, it would close the sink and lose whatever still waits. A flush
+/// that outlives the bound is said once, as a flush that outlived it is.
+#[cfg(feature = "telemetry-langfuse")]
+async fn flush_langfuse(
+    handle: &TelemetryHandle,
+    bound: Duration,
+) -> Option<Box<dyn std::any::Any + Send>> {
+    let boxed = handle.take_export_guard()?;
+    let guard = match boxed.downcast::<loopctl_langfuse::LangfuseGuard>() {
+        Ok(guard) => guard,
+        Err(boxed) => return Some(boxed),
+    };
+    if !guard.flush(bound).await {
+        say_failure(
+            handle,
+            "langfuse",
+            &format!("the langfuse exporter did not flush within {bound:?}"),
+        );
+    }
+    handle.set_export_figures(langfuse_figures(handle, &guard));
+    Some(guard)
+}
+
+/// The Langfuse exporter's figures for the close.
+///
+/// Evictions are the guard's own count; the batches lost to a refusal or an
+/// exhausted ladder are dch's, counted by the binary's layer since upstream
+/// counts only evictions.
+#[cfg(feature = "telemetry-langfuse")]
+fn langfuse_figures(
+    handle: &TelemetryHandle,
+    guard: &loopctl_langfuse::LangfuseGuard,
+) -> serde_json::Value {
+    serde_json::json!({
+        "langfuse": {
+            "evicted": guard.dropped_events(),
+            "batches_lost": handle.langfuse_losses(),
+        }
+    })
+}
+
+/// Say one exporter's failure through the handle, as the sinks' own are.
+///
+/// One `telemetry.sink` record, `event: "failed"`, `sink` naming the
+/// exporter and `error` the words; taken when a sink is left to take it,
+/// nothing otherwise.
+fn say_failure(handle: &TelemetryHandle, sink: &'static str, failed: &str) {
+    let _recorded = handle.record(dch_telemetry::Parts {
+        kind: dch_telemetry::Kind::TelemetrySink,
+        turn: None,
+        call_id: None,
+        span: None,
+        data: serde_json::json!({ "sink": sink, "event": "failed", "error": failed }),
+    });
+}
+
+/// Flush the exporters a recorder stands behind, each step within `bound`.
+///
+/// Three steps, each given the bound of its own and each failure said once
+/// under the exporter's own name, so a record never blames one exporter for
+/// another's wait. The Langfuse flush goes first and on the runtime: its
+/// flusher is a task on this runtime, and a blocking wrapper would starve
+/// it, as the http batcher once was. Then the `OpenTelemetry` flush runs
+/// off the runtime, in a blocking closure of its own — alone, so a panic
+/// in it unwinds nothing of the guard's. Last, the guard — the handle's
+/// slot box — is dropped on an ordinary thread, started and joined from a
+/// second blocking closure. An ordinary thread, because `Drop` must find no
+/// runtime current: a blocking-pool thread carries the runtime's context,
+/// and the guard would take that for the runtime thread whose only worker
+/// the drop would park — the hazard it warns about — and close without
+/// draining. An instance and a collector that both hang cost two bounds,
+/// the guard's shutdown a third. A step that outlives the bound is left to
+/// finish in the background and its tail may be lost — the exit's code is
+/// never the flush's to change. A failure is one `telemetry.sink` record
+/// through the handle, `sink` naming the exporter, when a sink is left to
+/// take it. The exporters' figures for the close are handed over before
+/// anything else, so the close that follows carries them.
+pub(crate) async fn flush_exporters(handle: &TelemetryHandle, bound: Duration) {
+    #[cfg(feature = "telemetry-langfuse")]
+    let guard = flush_langfuse(handle, bound).await;
+    #[cfg(not(feature = "telemetry-langfuse"))]
+    let guard: Option<Box<dyn std::any::Any + Send>> = handle.take_export_guard();
+    if let Some(flush) = handle.export_flush() {
+        match tokio::time::timeout(bound, tokio::task::spawn_blocking(move || flush(bound))).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(error))) => say_failure(handle, "otlp", &error),
+            Ok(Err(error)) => say_failure(
+                handle,
+                "otlp",
+                &format!("the exporter's flush could not run: {error}"),
+            ),
+            Err(_) => say_failure(
+                handle,
+                "otlp",
+                &format!("the exporter did not flush within {bound:?}"),
+            ),
+        }
+    }
+    if let Some(guard) = guard {
+        let shutdown = tokio::task::spawn_blocking(move || {
+            std::thread::spawn(move || drop(guard))
+                .join()
+                .map_err(|_| "the langfuse exporter's shutdown panicked")
+        });
+        match tokio::time::timeout(bound, shutdown).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(text))) => say_failure(handle, "langfuse", text),
+            Ok(Err(error)) => say_failure(
+                handle,
+                "langfuse",
+                &format!("the langfuse exporter's shutdown could not run: {error}"),
+            ),
+            Err(_) => say_failure(
+                handle,
+                "langfuse",
+                &format!("the langfuse exporter's shutdown did not finish within {bound:?}"),
+            ),
+        }
+    }
+}
+
 /// Flush the exporters a recorder stands behind, within `bound`, from an
 /// exit that cannot await.
 ///
-/// The forced exit's: the flush runs on a thread of its own and is given
-/// the bound, and a flush still running when the bound is spent is left to
-/// finish or to end with the process — its tail may be lost, which the
-/// forced close says of everything it drains. A failure is said through
-/// the handle when a sink is left to take it, as the awaiting flush does.
+/// The forced exit's: the `OpenTelemetry` flush runs on a thread of its own
+/// and is given the bound, and a flush still running when the bound is
+/// spent is left to finish or to end with the process — its tail may be
+/// lost, which the forced close says of everything it drains. The Langfuse
+/// guard — whatever the handle's slot holds — is not flushed here, its
+/// flush needing the runtime this hook may be starving, but dropped on a
+/// thread of its own, where its bounded blocking shutdown drains what the
+/// runtime still gets to run; the exit never waits for it. A failure is
+/// said through the handle when a sink is left to take it.
 pub(crate) fn flush_exporters_sync(handle: &TelemetryHandle, bound: Duration) {
+    if let Some(guard) = handle.take_export_guard() {
+        std::thread::spawn(move || drop(guard));
+    }
     let Some(flush) = handle.export_flush() else {
         return;
     };
@@ -256,55 +391,20 @@ pub(crate) fn flush_exporters_sync(handle: &TelemetryHandle, bound: Duration) {
     if worker.is_finished()
         && let Ok(Err(failed)) = worker.join()
     {
-        let _recorded = handle.record(dch_telemetry::Parts {
-            kind: dch_telemetry::Kind::TelemetrySink,
-            turn: None,
-            call_id: None,
-            span: None,
-            data: serde_json::json!({ "sink": "otlp", "event": "failed", "error": failed }),
-        });
+        say_failure(handle, "otlp", &failed);
     }
 }
 
-/// Flush the exporters a recorder stands behind, within `bound`.
-///
-/// The flush is the exporter's own, run off the runtime so a collector that
-/// never answers holds no worker of ours; the bound is the exit's, and a
-/// flush that outlives it is left to finish in the background and its
-/// tail may be lost — the exit's code is never the flush's to change. A
-/// failure is one `telemetry.sink` record through the handle, `sink:
-/// "otlp"`, when a sink is left to take it, and nothing otherwise.
-pub(crate) async fn flush_exporters(handle: &TelemetryHandle, bound: Duration) {
-    let Some(flush) = handle.export_flush() else {
-        return;
-    };
-    let outcome =
-        tokio::time::timeout(bound, tokio::task::spawn_blocking(move || flush(bound))).await;
-    let failed = match outcome {
-        Ok(Ok(Ok(()))) => return,
-        Ok(Ok(Err(error))) => error,
-        Ok(Err(error)) => format!("the exporter's flush could not run: {error}"),
-        Err(_) => format!("the exporter did not flush within {bound:?}"),
-    };
-    let _recorded = handle.record(dch_telemetry::Parts {
-        kind: dch_telemetry::Kind::TelemetrySink,
-        turn: None,
-        call_id: None,
-        span: None,
-        data: serde_json::json!({ "sink": "otlp", "event": "failed", "error": failed }),
-    });
-}
-
-#[cfg(all(test, feature = "telemetry-otel"))]
-mod tests {
+#[cfg(test)]
+mod fixtures {
+    //! The flush pins' recorders: a file sink the notices land in.
     use super::*;
     use dch_telemetry::config::FileSinkOptions;
     use dch_telemetry::{Detail, Kind, Parts, Recorder, TelemetryOptions};
-    use std::sync::Arc;
 
     /// A recorder over a file sink in a fresh directory, keyed to a
     /// session, so its own notices land in a file the test can read.
-    fn recorder_under(dir: &std::path::Path) -> (TelemetryHandle, std::path::PathBuf) {
+    pub(super) fn recorder_under(dir: &std::path::Path) -> (TelemetryHandle, std::path::PathBuf) {
         let mut file = FileSinkOptions::new("flush".to_owned());
         file.dir = Some(dir.join("telemetry"));
         let sink = dch_telemetry::FileSink::new(&file, dir).expect("the file sink opens");
@@ -330,17 +430,37 @@ mod tests {
         )
     }
 
-    /// The `telemetry.sink` records of `file` that say `otlp` failed, read
-    /// once the recorder has shut down and the file is whole.
-    fn otlp_failures(handle: &TelemetryHandle, file: &std::path::Path) -> Vec<serde_json::Value> {
+    /// The `telemetry.sink` records of `file` that name `sink`, read once
+    /// the recorder has shut down and the file is whole.
+    pub(super) fn sink_records_of(
+        handle: &TelemetryHandle,
+        file: &std::path::Path,
+        sink: &str,
+    ) -> Vec<serde_json::Value> {
         let _report = handle.shutdown(std::time::Duration::from_secs(5));
+        all_sink_records(file)
+            .into_iter()
+            .filter(|record| record["data"]["sink"] == sink)
+            .collect()
+    }
+
+    /// Every `telemetry.sink` record of `file`, the recorder already shut
+    /// down.
+    pub(super) fn all_sink_records(file: &std::path::Path) -> Vec<serde_json::Value> {
         std::fs::read_to_string(file)
             .expect("the events file reads")
             .lines()
             .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("a record a line"))
-            .filter(|record| record["kind"] == "telemetry.sink" && record["data"]["sink"] == "otlp")
+            .filter(|record| record["kind"] == "telemetry.sink")
             .collect()
     }
+}
+
+#[cfg(all(test, feature = "telemetry-otel"))]
+mod tests {
+    use super::fixtures::{recorder_under, sink_records_of};
+    use super::*;
+    use std::sync::Arc;
 
     #[tokio::test]
     async fn a_failed_exporter_flush_is_said_once_through_the_handle() {
@@ -353,7 +473,7 @@ mod tests {
             Err("the collector refused the batch".to_owned())
         }));
         flush_exporters(&handle, std::time::Duration::from_secs(1)).await;
-        let failures = otlp_failures(&handle, &file);
+        let failures = sink_records_of(&handle, &file, "otlp");
         assert_eq!(failures.len(), 1, "one record: {failures:?}");
         assert_eq!(failures[0]["data"]["event"], "failed");
         assert_eq!(
@@ -381,7 +501,7 @@ mod tests {
             "answered within the bound, the flush left running: {:?}",
             started.elapsed()
         );
-        let failures = otlp_failures(&handle, &file);
+        let failures = sink_records_of(&handle, &file, "otlp");
         assert_eq!(failures.len(), 1, "one record: {failures:?}");
         let error = failures[0]["data"]["error"].as_str().unwrap_or_default();
         assert!(error.contains("did not flush within"), "{error}");
@@ -394,5 +514,248 @@ mod tests {
         let started = std::time::Instant::now();
         flush_exporters(&handle, std::time::Duration::from_secs(5)).await;
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    //! The guard's way out, with stand-ins in both slots: the flush, then
+    //! the drop, off the runtime — and each failure under its own name.
+    use super::fixtures::{all_sink_records, recorder_under, sink_records_of};
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// A guard that says where it was dropped — the runtime and the thread
+    /// — after `linger` if set.
+    struct StandIn {
+        log: Arc<Mutex<Vec<String>>>,
+        linger: Duration,
+    }
+
+    impl Drop for StandIn {
+        fn drop(&mut self) {
+            std::thread::sleep(self.linger);
+            let on_runtime = tokio::runtime::Handle::try_current().is_ok();
+            self.log.lock().expect("the log").push(format!(
+                "dropped on a runtime: {on_runtime} (thread {:?})",
+                std::thread::current().id()
+            ));
+        }
+    }
+
+    /// A recorder over no sink at full detail: a live handle for the slots.
+    fn live_handle() -> (TelemetryHandle, Option<std::thread::JoinHandle<()>>) {
+        let options = dch_telemetry::TelemetryOptions {
+            policy: dch_telemetry::ContentPolicy::with_default_capture(dch_telemetry::Detail::Full),
+            ..dch_telemetry::TelemetryOptions::defaults()
+        };
+        let (handle, join) = dch_telemetry::Recorder::spawn(options, Vec::new(), None);
+        (handle, join)
+    }
+
+    #[tokio::test]
+    async fn the_export_flush_awaits_the_langfuse_flush_before_the_drop() {
+        // The exit's order, with stand-ins: the Langfuse step first — a
+        // stand-in is no Langfuse guard, so it is handed straight back, the
+        // real guard's flush being the end-to-end shutdown pin's to prove —
+        // then the `OpenTelemetry` flush closure, and the guard's drop after
+        // it, on the blocking thread, where no runtime is current. The slot
+        // is spent: a second exit finds nothing.
+        let (handle, join) = live_handle();
+        let log: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = Arc::clone(&log);
+        handle.set_export_flush(Arc::new(move |_bound| {
+            seen.lock().expect("the log").push("flushed".to_string());
+            Ok(())
+        }));
+        handle.set_export_guard(Box::new(StandIn {
+            log: Arc::clone(&log),
+            linger: Duration::ZERO,
+        }));
+        flush_exporters(&handle, Duration::from_secs(1)).await;
+        let log = log.lock().expect("the log").clone();
+        assert_eq!(log.len(), 2, "the flush, then the drop: {log:?}");
+        assert_eq!(log[0], "flushed", "the flush first: {log:?}");
+        assert!(
+            log[1].starts_with("dropped on a runtime: false"),
+            "then the drop, off the runtime: {log:?}"
+        );
+        assert!(handle.take_export_guard().is_none(), "the slot is spent");
+        let _report = handle.shutdown(Duration::from_secs(5));
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_guard_shutdown_past_its_bound_is_said_as_langfuse_and_never_as_otlp() {
+        // No `OpenTelemetry` flush stands, and the guard's drop lingers past
+        // the bound: the exit moves on at the bound, the one record names
+        // `langfuse` — the step that outlived its share — and none names
+        // `otlp`, an exporter that is not there; the drop itself still lands
+        // off the runtime, late.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let (handle, file) = recorder_under(dir.path());
+        let log: Arc<Mutex<Vec<String>>> = Arc::default();
+        handle.set_export_guard(Box::new(StandIn {
+            log: Arc::clone(&log),
+            linger: Duration::from_millis(400),
+        }));
+        let started = std::time::Instant::now();
+        flush_exporters(&handle, Duration::from_millis(50)).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "the exit does not wait the drop out: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            log.lock().expect("the log").is_empty(),
+            "the drop is still running when the exit moves on"
+        );
+        let _report = handle.shutdown(Duration::from_secs(5));
+        let said = all_sink_records(&file);
+        assert_eq!(
+            said.len(),
+            1,
+            "one record, for the one step that overran: {said:#?}"
+        );
+        assert_eq!(
+            said[0]["data"]["sink"],
+            serde_json::json!("langfuse"),
+            "{said:#?}"
+        );
+        assert!(
+            said[0]["data"]["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("shutdown did not finish within 50ms"),
+            "the drop's wait, said as the langfuse exporter's: {said:#?}"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while log.lock().expect("the log").is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let log = log.lock().expect("the log").clone();
+        assert_eq!(log.len(), 1, "late, and off the runtime: {log:?}");
+        assert!(
+            log[0].starts_with("dropped on a runtime: false"),
+            "late, and off the runtime: {log:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_panicking_exporter_flush_still_drops_the_guard_off_the_runtime() {
+        // The `OpenTelemetry` flush closure panics: its failure is said once
+        // as `otlp`, and the guard — never inside that closure — still
+        // reaches its ordinary thread and drops where no runtime is current.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let (handle, file) = recorder_under(dir.path());
+        let log: Arc<Mutex<Vec<String>>> = Arc::default();
+        handle.set_export_flush(Arc::new(|_bound| {
+            panic!("the exporter's flush panicked");
+        }));
+        handle.set_export_guard(Box::new(StandIn {
+            log: Arc::clone(&log),
+            linger: Duration::ZERO,
+        }));
+        flush_exporters(&handle, Duration::from_secs(1)).await;
+        let log = log.lock().expect("the log").clone();
+        assert_eq!(log.len(), 1, "the guard's drop, off the runtime: {log:?}");
+        assert!(
+            log[0].starts_with("dropped on a runtime: false"),
+            "the guard's drop, off the runtime: {log:?}"
+        );
+        let otlp = sink_records_of(&handle, &file, "otlp");
+        assert_eq!(otlp.len(), 1, "the panic, said once: {otlp:#?}");
+        assert!(
+            otlp[0]["data"]["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("could not run"),
+            "as a flush that could not run: {otlp:#?}"
+        );
+        assert!(
+            all_sink_records(&file)
+                .iter()
+                .all(|record| record["data"]["sink"] != "langfuse"),
+            "and nothing is laid on the langfuse exporter"
+        );
+    }
+
+    #[test]
+    fn the_forced_exit_drops_the_guard_on_a_thread_of_its_own_without_waiting() {
+        // The forced exit's: the guard is taken off the slot and dropped on
+        // a thread of its own — not the exit's, which this test's thread
+        // stands for — where no runtime is current; the exit does not wait
+        // for it, and the slot is spent.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let (handle, _file) = recorder_under(dir.path());
+        let log: Arc<Mutex<Vec<String>>> = Arc::default();
+        handle.set_export_guard(Box::new(StandIn {
+            log: Arc::clone(&log),
+            linger: Duration::from_millis(300),
+        }));
+        let started = std::time::Instant::now();
+        flush_exporters_sync(&handle, Duration::from_millis(50));
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "the exit does not wait the drop out: {:?}",
+            started.elapsed()
+        );
+        assert!(handle.take_export_guard().is_none(), "the slot is spent");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while log.lock().expect("the log").is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let log = log.lock().expect("the log").clone();
+        assert_eq!(log.len(), 1, "dropped once, late: {log:?}");
+        assert!(
+            log[0].starts_with("dropped on a runtime: false"),
+            "where no runtime is current: {log:?}"
+        );
+        assert!(
+            !log[0].contains(&format!("{:?}", std::thread::current().id())),
+            "on a thread of its own, not the exit's: {log:?}"
+        );
+        let _report = handle.shutdown(Duration::from_secs(5));
+    }
+
+    #[cfg(feature = "telemetry-langfuse")]
+    #[tokio::test]
+    async fn a_langfuse_guard_in_the_slot_is_flushed_on_the_runtime_and_figured() {
+        // A real guard, idle: its flush is awaited on this runtime and
+        // answers at once, the figures for the close are the handle's —
+        // nothing evicted, nothing lost — and the guard is dropped on the
+        // blocking thread, where its shutdown finds no runtime to starve.
+        let config = loopctl_langfuse::LangfuseConfig {
+            host: "http://127.0.0.1:1".to_owned(),
+            ..loopctl_langfuse::LangfuseConfig::default()
+        };
+        let (_layer, guard) =
+            loopctl_langfuse::install(config).expect("a runtime is current in this test");
+        let (handle, join) = live_handle();
+        handle.set_export_guard(Box::new(guard));
+        let started = std::time::Instant::now();
+        flush_exporters(&handle, Duration::from_secs(2)).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "an idle flusher answers at once: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            handle.export_figures(),
+            Some(serde_json::json!({
+                "langfuse": { "evicted": 0, "batches_lost": 0 }
+            })),
+            "the figures the close will carry"
+        );
+        assert!(
+            handle.take_export_guard().is_none(),
+            "the guard left the slot for its drop off the runtime"
+        );
+        let _report = handle.shutdown(Duration::from_secs(5));
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
     }
 }

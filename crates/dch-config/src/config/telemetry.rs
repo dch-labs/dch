@@ -264,13 +264,13 @@ pub enum CaptureConfig {
 
 /// One `[[telemetry.sinks]]` entry: a destination, tagged by `type`.
 ///
-/// A `file` sink writes under the operator's own disk. An `http` sink and
-/// an `otlp` sink are built in the binary's default build — its
-/// `telemetry-http` and `telemetry-otel` features — and skipped with a
-/// notice in a build without them; the Langfuse sink is not built in this
-/// build: a table of its type is skipped at startup with a notice, and its
-/// keys are validated at load and nothing more. A key a sink table does not know is refused at load,
-/// as in the section.
+/// A `file` sink writes under the operator's own disk. An `http` sink, an
+/// `otlp` sink and a `langfuse` sink are built in the binary's default
+/// build — its `telemetry-http`, `telemetry-otel` and `telemetry-langfuse`
+/// features — and skipped with a notice in a build without them; the
+/// Langfuse sink's keys are read from the environment at startup, never
+/// from the file. A key a sink table does not know is refused at load, as
+/// in the section.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum SinkConfig {
@@ -415,11 +415,18 @@ pub enum SinkConfig {
         capture: Vec<CaptureConfig>,
     },
 
-    /// LLM-native traces through Langfuse's batch-ingest API.
+    /// The run as a Langfuse trace, with its scores, over the batch-ingest
+    /// API.
     ///
-    /// Not built in this build: a table of this type is skipped at startup
-    /// with a notice. Its one key's scheme is checked at load, and nothing
-    /// reads it.
+    /// Built in the binary's default build, its `telemetry-langfuse`
+    /// feature, and skipped with a notice in a build without it. The keys
+    /// never enter the file: `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY`
+    /// are read from the environment at startup, and a missing one skips
+    /// the sink with a notice naming the variable. The batch-ingest API is
+    /// deprecated in Langfuse's documentation in favour of OTLP; the
+    /// `otlp` sink is the forward path, and this one stays for what only
+    /// the native route gives — the session and its scores in Langfuse's
+    /// own model.
     Langfuse {
         /// The Langfuse host, with an `http://` or `https://` scheme.
         ///

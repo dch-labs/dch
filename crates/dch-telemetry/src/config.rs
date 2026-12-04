@@ -349,9 +349,9 @@ impl Default for TelemetryOptions {
 /// One variant per `type` the `[[telemetry.sinks]]` table accepts. The
 /// binary resolves a table into one of these; the file variant has a sink
 /// behind it in every build, the http variant has one under the
-/// `http-sink` feature, and the otlp variant narrows the policy to its own
-/// `capture` list as the http one does; the Langfuse variant, unbuilt,
-/// keeps no class.
+/// `http-sink` feature, the otlp variant narrows the policy to its own
+/// `capture` list as the http one does, and the Langfuse variant keeps no
+/// class: its native route is metadata only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SinkOptions {
     /// The local JSONL file, one directory per session.
@@ -376,8 +376,9 @@ pub enum SinkOptions {
     /// The Langfuse export: LLM-native traces through Langfuse's
     /// batch-ingest API.
     ///
-    /// A table of type `langfuse` resolves to this, and the binary
-    /// reports the sink as unsupported and skips it.
+    /// A table of type `langfuse` resolves to this, and the binary builds
+    /// the exporter from it under the `telemetry-langfuse` feature with both
+    /// keys in the environment, or skips it with a notice otherwise.
     Langfuse(LangfuseSinkOptions),
 }
 
@@ -390,7 +391,8 @@ impl SinkOptions {
     /// is the global one's, so a class is captured from `Full` up only,
     /// and a class the global policy does not capture never reaches the
     /// record. The Langfuse sink captures none of the classes, since its
-    /// options carry no list: no content leaves the machine through it.
+    /// route carries metadata only: no content leaves the machine through
+    /// it whatever the global policy says.
     #[must_use]
     pub fn policy(&self, global: &ContentPolicy) -> ContentPolicy {
         match self {
@@ -645,6 +647,14 @@ pub struct OtlpSinkOptions {
     pub capture: BTreeSet<Capture>,
 }
 
+impl std::fmt::Debug for LangfuseSinkOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LangfuseSinkOptions")
+            .field("host", &masked_endpoint(&self.host))
+            .finish()
+    }
+}
+
 impl std::fmt::Debug for OtlpSinkOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let headers: Vec<String> = self
@@ -713,10 +723,21 @@ pub enum MetricsMode {
 
 /// The Langfuse export's configuration.
 ///
-/// Empty: the binary reports a sink of this type as unsupported and skips
-/// it, so there is nothing for it to carry.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct LangfuseSinkOptions {}
+/// What the binary resolves from a `[[telemetry.sinks]]` table of type
+/// `langfuse`: where the instance listens. The keys are the environment's
+/// (`LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`) and are read by the
+/// exporter's own configuration at build time, so they never enter these
+/// options; the sink has no `capture` list, since the native route carries
+/// metadata only.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct LangfuseSinkOptions {
+    /// The instance's base URL, as configured.
+    ///
+    /// `https://cloud.langfuse.com` by default; the table's value wins over
+    /// the environment's `LANGFUSE_HOST`, the file being the operator's
+    /// deliberate choice.
+    pub host: String,
+}
 
 #[cfg(test)]
 mod tests {
@@ -878,6 +899,25 @@ mod tests {
     }
 
     #[test]
+    fn the_langfuse_options_debug_shows_no_value() {
+        // As the otlp sink's: the host's query and userinfo masked, and
+        // neither value anywhere — the table admits a host that carries
+        // both, so the `Debug` is where they would otherwise print.
+        let langfuse = LangfuseSinkOptions {
+            host: "https://admin:p@ss@self.example/?key=q1".to_owned(),
+        };
+        let text = format!("{langfuse:?}");
+        assert!(
+            !text.contains("q1") && !text.contains("p@ss"),
+            "no value printed: {text}"
+        );
+        assert!(
+            text.contains("host: \"https://<userinfo>@self.example/?<query>\""),
+            "the mask in the host's place: {text}"
+        );
+    }
+
+    #[test]
     fn the_otlp_sink_narrows_the_global_policy_to_its_own_list() {
         // The otlp arm keeps the classes its list names under the global
         // detail, and nothing else; at `lifecycle`, which captures no
@@ -914,7 +954,7 @@ mod tests {
         for sink in [
             SinkOptions::Http(HttpSinkOptions::default()),
             SinkOptions::Otlp(OtlpSinkOptions::default()),
-            SinkOptions::Langfuse(LangfuseSinkOptions {}),
+            SinkOptions::Langfuse(LangfuseSinkOptions::default()),
         ] {
             let policy = sink.policy(&global);
             assert_eq!(policy.detail, Detail::Full, "the detail travels");

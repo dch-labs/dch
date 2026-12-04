@@ -360,6 +360,58 @@ mod tests {
     }
 
     #[test]
+    fn the_config_reference_says_one_thing_of_every_export_sink() {
+        // The example's sink preamble and the config reference's own enum
+        // doc both say the three export sinks are built in the default
+        // build, and neither calls one unbuilt — the sentence Task 02 wrote
+        // for every export sink, which the exporters have outgrown one by
+        // one while the overview stayed behind.
+        let sample =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../example.config"))
+                .expect("example.config is readable");
+        let reference = include_str!("config/telemetry.rs");
+        // The reference is raw source: its doc lines are read without their
+        // `///` and `//!` markers, as rustdoc would render them.
+        let one_line = |text: &str| {
+            text.lines()
+                .map(|line| {
+                    line.trim_start_matches("///")
+                        .trim_start_matches("//!")
+                        .trim()
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let (sample, reference) = (one_line(&sample), one_line(reference));
+        for (name, text) in [
+            ("example.config", &sample),
+            ("config/telemetry.rs", &reference),
+        ] {
+            for stale in [
+                "not built in this build",
+                "skipped as unsupported.",
+                "accepted and not built",
+                "accepted and validated at load",
+            ] {
+                assert!(
+                    !text.contains(stale),
+                    "{name} still calls a built sink unbuilt: {stale:?}"
+                );
+            }
+        }
+        assert!(
+            sample.contains("The http, otlp and langfuse sinks below are built in this build"),
+            "the example's preamble: {sample}"
+        );
+        assert!(
+            reference.contains(
+                "an `otlp` sink and a `langfuse` sink are built in the binary's default build"
+            ),
+            "the reference's enum doc: {reference}"
+        );
+    }
+
+    #[test]
     fn the_example_config_documents_every_configured_knob() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../example.config");
         let sample = std::fs::read_to_string(path).expect("example.config is readable");
