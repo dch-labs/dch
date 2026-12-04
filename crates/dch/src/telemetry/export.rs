@@ -375,7 +375,9 @@ pub(crate) async fn flush_exporters(handle: &TelemetryHandle, bound: Duration) {
 /// flush needing the runtime this hook may be starving, but dropped on a
 /// thread of its own, where its bounded blocking shutdown drains what the
 /// runtime still gets to run; the exit never waits for it. A failure is
-/// said through the handle when a sink is left to take it.
+/// said through the handle when a sink is left to take it: the flush's own
+/// error, or a flush that panicked within the bound, said as one that could
+/// not run.
 pub(crate) fn flush_exporters_sync(handle: &TelemetryHandle, bound: Duration) {
     if let Some(guard) = handle.take_export_guard() {
         std::thread::spawn(move || drop(guard));
@@ -388,10 +390,26 @@ pub(crate) fn flush_exporters_sync(handle: &TelemetryHandle, bound: Duration) {
     while !worker.is_finished() && started.elapsed() < bound {
         std::thread::sleep(Duration::from_millis(5));
     }
-    if worker.is_finished()
-        && let Ok(Err(failed)) = worker.join()
-    {
-        say_failure(handle, "otlp", &failed);
+    if !worker.is_finished() {
+        return;
+    }
+    match worker.join() {
+        Ok(Ok(())) => {}
+        Ok(Err(failed)) => say_failure(handle, "otlp", &failed),
+        // A flush that panicked within the bound: said as one that could
+        // not run, as the awaited path says it, and not swallowed.
+        Err(panic) => say_failure(
+            handle,
+            "otlp",
+            &format!(
+                "the exporter's flush could not run: {}",
+                panic
+                    .downcast_ref::<&str>()
+                    .map(|text| (*text).to_string())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_default()
+            ),
+        ),
     }
 }
 
@@ -661,6 +679,36 @@ mod guard_tests {
         assert!(
             log[0].starts_with("dropped on a runtime: false"),
             "late, and off the runtime: {log:?}"
+        );
+    }
+
+    #[test]
+    fn a_panicking_exporter_flush_is_said_by_the_forced_exit_too() {
+        // The synchronous path, the forced exit's: the flush closure
+        // panics within the bound. Its thread's join answers with the
+        // panic, which is said once as `otlp`, a flush that could not run —
+        // the awaited path's own wording — and not swallowed as no failure.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let (handle, file) = recorder_under(dir.path());
+        handle.set_export_flush(Arc::new(|_bound| {
+            panic!("the exporter's flush panicked");
+        }));
+        flush_exporters_sync(&handle, Duration::from_secs(1));
+        let otlp = sink_records_of(&handle, &file, "otlp");
+        assert_eq!(otlp.len(), 1, "the panic, said once: {otlp:#?}");
+        assert!(
+            otlp[0]["data"]["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("could not run"),
+            "as a flush that could not run: {otlp:#?}"
+        );
+        assert!(
+            otlp[0]["data"]["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("the exporter's flush panicked"),
+            "naming the panic's words: {otlp:#?}"
         );
     }
 

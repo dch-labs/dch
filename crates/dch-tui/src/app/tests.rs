@@ -7056,6 +7056,33 @@ fn a_detached_pin_follows_its_line_across_a_zoom() {
 }
 
 #[test]
+fn a_correction_on_a_bare_app_is_delivered_with_no_refusal_recorded() {
+    // No driver stands, so the corrected wording goes into the transcript
+    // as any prompt does — a delivery that succeeded. No `queue.refused`
+    // is written for it: the refusal is a driver's going silent, and the
+    // bare app never had one to lose.
+    let (recorder, _guard) = crate::event_capture::capture();
+    let mut subject = app();
+    assert!(
+        subject.host.submit_tx.is_none(),
+        "the bare app has no driver"
+    );
+    subject.correct_claimed(7, "the fixed wording".to_string());
+    assert!(
+        recorder.of_kind("queue.refused").is_empty(),
+        "no refusal for a delivery that succeeded: {:?}",
+        recorder.events()
+    );
+    assert!(
+        subject
+            .conversation
+            .iter()
+            .any(|message| matches!(message, crate::message::TuiMessage::User { text, .. } if text == "the fixed wording")),
+        "the words landed in the transcript"
+    );
+}
+
+#[test]
 fn a_correction_is_enqueued_as_a_correction_and_a_refused_send_says_why() {
     // A correction the driver takes is one `queue.enqueue` of kind
     // `correction` with its length — never its text; a send the driver

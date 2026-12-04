@@ -2787,8 +2787,9 @@ mod tests {
 
     #[test]
     fn an_off_handle_leaves_the_clock_unread_even_for_a_delta() {
-        // `delta` is the one callback that reads the clock inside its lock
-        // statement; over an off handle it returns before both.
+        // `delta` is the one callback that reads the clock before it takes
+        // the state lock; over an off handle it returns at the `is_on`
+        // check before either, and the clock is never read.
         let (clock, control) = ManualClock::shared();
         let observer = TelemetryObserver::with_clock(TelemetryHandle::disabled(), clock);
         observer.on_text_delta(&text_delta("a"));

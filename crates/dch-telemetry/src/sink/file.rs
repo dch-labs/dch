@@ -60,8 +60,9 @@ struct SessionFile {
 
     /// The buffered appender.
     ///
-    /// Flushed on every `flush` and `finish`; a rotation closes it for a fresh
-    /// one.
+    /// Flushed on every `flush` and `finish`. A rotation keeps the handle:
+    /// the bytes are copied into a part and the live file emptied in place,
+    /// so the appender stays on the live file for the session's whole life.
     writer: BufWriter<File>,
 
     /// The bytes written to this file so far, for the rotation decision.
@@ -799,15 +800,6 @@ fn is_directory_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\'])
 }
 
-/// The next rotation part's name in `dir`: one past the highest
-/// `events.NNNN.jsonl` there.
-///
-/// Only names of exactly that shape count, so a stray file beside the
-/// parts never changes the sequence; with no part yet, the first is
-/// `0001`. The number is four digits wide and grows beyond it rather
-/// than failing, so a session that rotates ten thousand times is still
-/// ordered correctly.
-///
 /// The bytes of the rotated parts under `dir`, a resumed session's
 /// earlier writing.
 ///
@@ -914,6 +906,15 @@ fn tail_of(live: &Path, copied: u64) -> Result<Vec<u8>, SinkError> {
     Ok(tail)
 }
 
+/// The next rotation part's name in `dir`: one past the highest
+/// `events.NNNN.jsonl` there.
+///
+/// Only names of exactly that shape count, so a stray file beside the
+/// parts never changes the sequence; with no part yet, the first is
+/// `0001`. The number is four digits wide and grows beyond it rather
+/// than failing, so a session that rotates ten thousand times is still
+/// ordered correctly.
+///
 /// # Errors
 ///
 /// [`SinkError::Io`] when the directory cannot be listed.

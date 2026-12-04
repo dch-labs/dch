@@ -1285,7 +1285,9 @@ mod tests {
         // the file as a `model.wire_request` carrying the naming prompt, its
         // head and body beside it under the one exchange. With the disabled
         // handle in the lanes — the shape every other driver test builds —
-        // the same call writes nothing: the gate at this site.
+        // the same call still fires its naming request, which is all this
+        // half checks: a disabled handle records nothing whatever the site
+        // does, so the gate itself is the positive half's evidence.
         let server =
             SseServer::start_with_naming_delay(Vec::new(), std::time::Duration::ZERO).await;
         let dir = tempfile::tempdir().expect("a config dir");

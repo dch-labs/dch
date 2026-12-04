@@ -207,6 +207,21 @@ impl std::str::FromStr for DetailConfig {
     }
 }
 
+/// Every capture class the loader accepts, in the example's order.
+///
+/// The type's own list, so a test enumerating the classes need not keep a
+/// second one beside it; a class added to the enum and not here fails the
+/// pin that counts them.
+pub const CAPTURE_CONFIG_ALL: [CaptureConfig; 7] = [
+    CaptureConfig::Prompts,
+    CaptureConfig::Responses,
+    CaptureConfig::ToolIo,
+    CaptureConfig::Deltas,
+    CaptureConfig::Input,
+    CaptureConfig::Env,
+    CaptureConfig::Wire,
+];
+
 /// A class of content a policy can capture.
 ///
 /// The names are the configuration file's; the order is the type's, so a
@@ -461,7 +476,9 @@ pub enum ProtocolConfig {
 
     /// OTLP over gRPC.
     ///
-    /// Accepted at load like `http`; nothing in this build reads either.
+    /// Accepted at load like `http`; built only in a build with the
+    /// `telemetry-otel-grpc` feature, and refused with a notice in one
+    /// without it.
     Grpc,
 }
 

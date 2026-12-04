@@ -40,9 +40,9 @@ pub(crate) const OUTBOX_RECORDS: usize = 4_096;
 /// The bytes of a refused answer's body the poster reads, for the rejection
 /// text.
 ///
-/// Only the first 200 bytes are ever shown, so nothing past this is read: a
+/// The first 200 bytes are shown and the read stops at this bound, so a
 /// destination that answers a refusal with an endless body costs the batcher
-/// no memory for it.
+/// no more than a kilobyte for it.
 const BODY_CAP: usize = 1024;
 
 /// The commands the batcher takes before the outbox refuses a batch.
@@ -159,10 +159,11 @@ enum Command {
     /// Records to post, holding their outbox permits until the batch they
     /// belong to is posted or given up.
     ///
-    /// The permit rides in the command rather than beside it, so a refused
-    /// command gives it back the moment it is dropped, with no accounting
-    /// left to the sender.
-    Records(Vec<Record>, OwnedSemaphorePermit),
+    /// The permits ride in the command rather than beside it — one unit
+    /// permit per record, so a batch's worth is freed by its record count —
+    /// so a refused command gives them back the moment it is dropped, with
+    /// no accounting left to the sender.
+    Records(Vec<Record>, Vec<OwnedSemaphorePermit>),
 
     /// Post what is held, drop what is mid-ladder, and answer.
     ///
@@ -350,22 +351,29 @@ impl Sink for HttpSink {
 
     /// Offer the batch to the outbox, never blocking.
     ///
-    /// The permits are taken first, for the batch's size; without them, or
-    /// with the command channel full, the batch is given up as
-    /// `http_outbox` and the recorder books it — a full outbox is never the
-    /// session cap's word.
+    /// The permits are taken first, one per record, and a batch that
+    /// cannot take its whole worth gives back what it took and is given up
+    /// as `http_outbox`, as it is with the command channel full; the
+    /// recorder books it — a full outbox is never the session cap's word.
     fn write_batch(&mut self, records: &[Record]) -> Result<(), SinkError> {
         self.failure()?;
-        let size = u32::try_from(records.len()).unwrap_or(u32::MAX);
-        let permit = Arc::clone(&self.permits)
-            .try_acquire_many_owned(size)
-            .map_err(|_| SinkError::Dropped {
-                reason: "http_outbox",
-            })?;
-        match self.tx.try_send(Command::Records(records.to_vec(), permit)) {
+        let mut permits = Vec::with_capacity(records.len());
+        for _ in 0..records.len() {
+            let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else {
+                drop(permits);
+                return Err(SinkError::Dropped {
+                    reason: "http_outbox",
+                });
+            };
+            permits.push(permit);
+        }
+        match self
+            .tx
+            .try_send(Command::Records(records.to_vec(), permits))
+        {
             Ok(()) => Ok(()),
-            Err(TrySendError::Full(Command::Records(_, permit))) => {
-                drop(permit);
+            Err(TrySendError::Full(Command::Records(_, permits))) => {
+                drop(permits);
                 Err(SinkError::Dropped {
                     reason: "http_outbox",
                 })
@@ -589,13 +597,9 @@ struct Batcher<P: Poster + 'static> {
     /// interval ends; what piles up behind a flight waits here.
     held: Vec<Record>,
 
-    /// The outbox permits of every record in the batcher's hands, held and
-    /// in flight alike; released by the count of a batch as it is posted or
-    /// given up.
-    ///
-    /// One pool rather than a permit per record: permits are fungible, so
-    /// the pool shrinks by a batch's count when the batch leaves, and the
-    /// semaphore lets the recorder's next batch in.
+    /// The outbox permits of every record in the batcher's hands, one unit
+    /// each, held and in flight alike; released by the count of a batch as
+    /// it is posted or given up.
     permits: Vec<OwnedSemaphorePermit>,
 
     /// When the held records' interval ends, from the first of them.
@@ -656,15 +660,31 @@ struct Batcher<P: Poster + 'static> {
 impl<P: Poster + 'static> Batcher<P> {
     /// Run until the handle is dropped or a finish is answered.
     ///
-    /// One `select!` over the command channel, the held records' interval,
-    /// the request in flight and the retry timer. A finish preempts a retry
-    /// in flight; a rejection disables the sink and ends the loop; the
-    /// handle dropping is a finish nobody waits for.
+    /// One `select!` over the request in flight, the command channel, the
+    /// held records' interval and the retry timer, polled in that order:
+    /// an answer already in hand is judged before a queued command is read,
+    /// so a rejection and a finish arriving together resolve to the
+    /// rejection. A finish preempts a request still pending; a rejection
+    /// disables the sink and ends the loop, the finish queued behind it
+    /// answered with it; the handle dropping is a finish nobody waits for.
     async fn run(mut self, mut rx: mpsc::Receiver<Command>) {
         loop {
             let mut request = self.request.take();
             let mut answered = false;
             tokio::select! {
+                // Biased, the answer first: an answer already in hand is
+                // judged before a queued command is read, so a rejection
+                // and a finish arriving together resolve to the rejection.
+                biased;
+                answer = async {
+                    match request.as_mut() {
+                        Some(request) => request.await,
+                        None => std::future::pending().await,
+                    }
+                }, if request.is_some() => {
+                    answered = true;
+                    self.on_answer(answer);
+                },
                 command = rx.recv(), if self.finishing.is_none() && !self.closing => match command {
                     None => {
                         self.closing = true;
@@ -675,9 +695,9 @@ impl<P: Poster + 'static> Batcher<P> {
                         self.retry_at = None;
                         self.start_attempt();
                     }
-                    Some(Command::Records(records, permit)) => {
+                    Some(Command::Records(records, permits)) => {
                         self.held.extend(records);
-                        self.permits.push(permit);
+                        self.permits.extend(permits);
                         self.deadline.get_or_insert_with(|| later(self.batch_secs));
                         if self.held.len() >= self.batch_records {
                             self.start_attempt();
@@ -699,15 +719,6 @@ impl<P: Poster + 'static> Batcher<P> {
                     self.deadline = None;
                     self.overdue = self.flight.is_some() && !self.held.is_empty();
                     self.start_attempt();
-                },
-                answer = async {
-                    match request.as_mut() {
-                        Some(request) => request.await,
-                        None => std::future::pending().await,
-                    }
-                }, if request.is_some() => {
-                    answered = true;
-                    self.on_answer(answer);
                 },
                 () = tokio::time::sleep_until(self.retry_at.unwrap_or_else(Instant::now)), if self.retry_at.is_some() => {
                     self.retry_at = None;
@@ -883,9 +894,20 @@ impl<P: Poster + 'static> Batcher<P> {
         self.deadline = None;
         self.retry_at = None;
         self.request = None;
-        while let Ok(Command::Records(records, permit)) = rx.try_recv() {
-            self.permits.push(permit);
-            self.book(reason, &records);
+        while let Ok(command) = rx.try_recv() {
+            match command {
+                Command::Records(records, permits) => {
+                    self.permits.extend(permits);
+                    self.book(reason, &records);
+                }
+                // A finish queued behind the rejection is answered with the
+                // rejection, not left to time out as a stopped batcher.
+                Command::Finish(reply) => {
+                    if self.finishing.is_none() {
+                        self.finishing = Some(reply);
+                    }
+                }
+            }
         }
     }
 
@@ -938,8 +960,8 @@ impl<P: Poster + 'static> Batcher<P> {
 
     /// Give `count` permits back: a batch's worth, as the batch leaves.
     ///
-    /// Permits are fungible, so the pool shrinks by the count rather than
-    /// tracking which records they came with.
+    /// Every permit in the pool is one record's unit, so the pool shrinks
+    /// by exactly the records that left.
     fn release(&mut self, count: usize) {
         let kept = self.permits.len().saturating_sub(count);
         self.permits.truncate(kept);
@@ -1053,7 +1075,7 @@ mod tests {
     }
 
     /// A sink over `poster` on the current runtime.
-    fn start(poster: Arc<ScriptedPoster>, options: &HttpSinkOptions) -> HttpSink {
+    fn start<P: Poster + 'static>(poster: Arc<P>, options: &HttpSinkOptions) -> HttpSink {
         HttpSink::start(options, policy(), poster, &Handle::current())
     }
 
@@ -1496,7 +1518,10 @@ mod tests {
         let all = records(u64::try_from(OUTBOX_RECORDS).unwrap_or(u64::MAX));
         sink.write_batch(&all).expect("every permit taken");
         match sink.write_batch(&records(4)) {
-            Err(SinkError::Dropped { reason }) => assert_eq!(reason, "http_outbox"),
+            Err(SinkError::Dropped { reason }) => assert_eq!(
+                reason, "http_outbox",
+                "the full outbox drops the batch under its own reason"
+            ),
             other => panic!("dropped as `http_outbox`, not {other:?}"),
         }
         assert!(
@@ -1983,5 +2008,97 @@ mod tests {
             SinkError::Disabled(text) => assert_eq!(text, "no tokio runtime for the http sink"),
             other => panic!("disabled, not {other:?}"),
         }
+    }
+
+    /// A poster that answers with `status` and `body` once the test
+    /// releases it, and never before.
+    struct Gated {
+        release: tokio::sync::Notify,
+        status: u16,
+        body: &'static str,
+    }
+
+    impl Poster for Gated {
+        fn post<'a>(
+            &'a self,
+            _headers: &'a [(String, String)],
+            _body: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<Answer, String>> + Send + 'a>> {
+            Box::pin(async move {
+                self.release.notified().await;
+                Ok(Answer {
+                    status: self.status,
+                    retry_after: None,
+                    body: self.body.to_owned(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rejection_while_a_finish_waits_answers_disabled() {
+        // A batch in flight, a finish queued behind it, and then the
+        // destination's rejection: the answer in hand is judged before the
+        // queued command is read, the rejection disables the sink, and the
+        // finish is answered with that rejection — not dropped by the
+        // giving-up batcher's drain as a command it does not read, which
+        // would leave the caller to time out as a batcher that stopped
+        // before answering.
+        let poster = Arc::new(Gated {
+            release: tokio::sync::Notify::new(),
+            status: 403,
+            body: "forbidden: the token was rejected",
+        });
+        let mut sink = start(Arc::clone(&poster), &options("http://127.0.0.1:1/", 1, 60));
+        sink.write_batch(&records(1))
+            .expect("taken into the outbox");
+        let caller = std::thread::spawn(move || sink.finish_within(Duration::from_secs(1)));
+        // The runtime's thread sleeps here, so the batcher polls nothing:
+        // the finish is queued before the answer is released, and both are
+        // ready at the batcher's next poll.
+        std::thread::sleep(Duration::from_millis(50));
+        poster.release.notify_one();
+        settle().await;
+        let finished = join_after(caller).await;
+        match finished {
+            Err(SinkError::Disabled(text)) => {
+                assert!(text.starts_with("403"), "the rejection's text: {text}");
+            }
+            other => panic!("the finish answers the rejection, not {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn permits_are_freed_by_record_count_not_by_permit_object() {
+        // One command of 4,096 records, batches of ten: the first flight
+        // posts and frees exactly its ten units, and the second flight
+        // holds the next ten against a destination that does not answer.
+        // A further 4,086 records find the outbox full; ten more go in.
+        // Were the units freed by permit object, the one object the command
+        // carried would free all 4,096 at the first flight's end.
+        let poster = ScriptedPoster::new(vec![
+            Scripted::status(200),
+            Scripted::after(200, Duration::from_secs(60)),
+        ]);
+        let mut sink = start(Arc::clone(&poster), &options("http://127.0.0.1:1/", 10, 60));
+        sink.write_batch(&records(u64::try_from(OUTBOX_RECORDS).unwrap_or(u64::MAX)))
+            .expect("every permit taken");
+        settle().await;
+        assert_eq!(
+            bodies(&poster).len(),
+            2,
+            "the first posted, the second in flight"
+        );
+        match sink.write_batch(&records(
+            u64::try_from(OUTBOX_RECORDS - 10).unwrap_or(u64::MAX),
+        )) {
+            Err(SinkError::Dropped { reason }) => assert_eq!(
+                reason, "http_outbox",
+                "the full outbox drops the batch under its own reason"
+            ),
+            other => panic!("ten units free, not 4,086: {other:?}"),
+        }
+        sink.write_batch(&records(10))
+            .expect("exactly ten units are free");
     }
 }

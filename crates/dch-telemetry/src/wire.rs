@@ -36,12 +36,15 @@ const CHUNK_WINDOW: Duration = Duration::from_millis(250);
 /// In bytes of frame text; a frame past it is written in pieces.
 const CHUNK_BYTES: usize = 4096;
 
-/// How far back a mid-stream flush looks for a credential prefix to hold.
+/// Whether `byte` can be part of a credential after its prefix.
 ///
-/// The tail from the last `sk-` or `Bearer ` within it stays pending for the
-/// next window, so a key split across two frames is scrubbed whole; at the
-/// exchange's end nothing is held.
-const CHUNK_TAIL: usize = 128;
+/// The word characters both patterns admit; anything else — a quote, a
+/// space, a newline — ends the credential, so a prefix whose run reaches
+/// the buffer's end may continue in the next frame, and one followed by
+/// such a byte is complete here.
+fn credential_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+}
 
 /// A `Bearer` token's shape.
 ///
@@ -258,21 +261,33 @@ impl WireRecorder {
 
 /// Where a flush's held tail starts in `buffer`.
 ///
-/// At the last `sk-` or `Bearer ` prefix within the final [`CHUNK_TAIL`]
-/// bytes, so the prefix and whatever follows it in the next frame are
-/// scrubbed together; at the end when none stands there — nothing held.
+/// At the last `sk-` or `Bearer ` prefix in the whole buffer whose run of
+/// credential bytes reaches the buffer's end — the prefix and whatever
+/// follows it in the next frame are scrubbed together, however long the
+/// credential already is: a token of several hundred characters is cut
+/// hundreds of bytes after its prefix, and a hold that looked only a short
+/// way back would scrub the head of it in one window and write its tail
+/// verbatim in the next. A prefix followed by a byte that ends a
+/// credential is complete here and flushed, scrubbed by the patterns; at
+/// the end when no prefix dangles — nothing held.
 fn hold_from(buffer: &[u8]) -> usize {
-    let start = buffer.len().saturating_sub(CHUNK_TAIL);
-    let Some(tail) = buffer.get(start..) else {
-        return buffer.len();
+    let dangling = |prefix: &[u8]| {
+        let mut from = None;
+        for at in 0..=buffer.len().saturating_sub(prefix.len()) {
+            let tail_starts = at.saturating_add(prefix.len());
+            let dangles = buffer.get(at..tail_starts) == Some(prefix)
+                && buffer
+                    .get(tail_starts..)
+                    .is_some_and(|tail| tail.iter().all(|&byte| credential_byte(byte)));
+            if dangles {
+                from = Some(at);
+            }
+        }
+        from
     };
-    let last = |needle: &[u8]| {
-        tail.windows(needle.len())
-            .rposition(|window| window == needle)
-            .map_or(start, |at| start.saturating_add(at))
-    };
-    let from = last(b"sk-").max(last(b"Bearer "));
-    if from == start { buffer.len() } else { from }
+    dangling(b"sk-")
+        .max(dangling(b"Bearer "))
+        .unwrap_or(buffer.len())
 }
 
 /// `text` in pieces of at most [`CHUNK_BYTES`].
@@ -888,5 +903,98 @@ mod tests {
             .filter(|record| record.kind == Kind::ModelWireChunk)
             .filter_map(|record| record.data["data"].as_str())
             .collect()
+    }
+
+    #[test]
+    fn a_credential_prefix_is_held_whole_however_long_the_token() {
+        // The hold reaches the whole buffer: a prefix hundreds of bytes
+        // before the cut is held for the next window, so a long token is
+        // scrubbed whole; a prefix at the very end waits for its token; a
+        // complete credential, ended by a quote or a newline, is flushed
+        // now and scrubbed by the patterns; a buffer with no dangling
+        // prefix holds nothing.
+        let token = "a".repeat(300);
+        let head = "{\"authorization\": \"";
+        let window = format!("{head}Bearer {token}");
+        assert_eq!(
+            hold_from(window.as_bytes()),
+            head.len(),
+            "the prefix 300 bytes before the cut: the token is held whole"
+        );
+        let bare = format!("key=sk-{}", "b".repeat(300));
+        assert_eq!(hold_from(bare.as_bytes()), 4, "a bare key likewise");
+        assert_eq!(hold_from(b"Bearer "), 0, "a prefix at the very end waits");
+        assert_eq!(hold_from(b"sk-"), 0, "a prefix alone holds nothing yet");
+        let complete = format!("{head}Bearer {token}\", \"x\": 1}}");
+        assert_eq!(
+            hold_from(complete.as_bytes()),
+            complete.len(),
+            "a credential ended by a quote is complete here"
+        );
+        let ended_by_newline = format!("x: Bearer {token}\ny: z");
+        assert_eq!(
+            hold_from(ended_by_newline.as_bytes()),
+            ended_by_newline.len(),
+            "a credential ended by a newline is complete here"
+        );
+        assert_eq!(
+            hold_from(b"nothing to hold"),
+            b"nothing to hold".len(),
+            "text with no credential in it is complete as it stands"
+        );
+    }
+
+    #[test]
+    fn a_long_bearer_token_split_far_past_its_prefix_is_scrubbed_whole() {
+        // A response frame of nine KiB whose `Bearer ` token of three
+        // hundred characters starts 3,900 bytes in: the first window's cut
+        // at 4,096 falls 189 bytes into the token, far past any short
+        // look-back. The head of the token is not scrubbed alone in one
+        // window with its tail written verbatim in the next — the prefix
+        // is held and the whole token scrubbed as one, in every piece.
+        let (tap, handle, sink) = tap_over(wire_policy(Detail::Full));
+        let token = "a".repeat(300);
+        let mut frame: Vec<u8> = std::iter::repeat_n(b'p', 3_900).collect();
+        frame.extend_from_slice(format!("Bearer {token}").as_bytes());
+        frame.extend(std::iter::repeat_n(b'p', 9 * 1024 - frame.len()));
+        tap.on_response(
+            exchange(1),
+            WireResponseHead {
+                status: 200,
+                headers: vec![],
+                latency: Duration::from_millis(5),
+            },
+        );
+        tap.on_chunk(
+            exchange(1),
+            WireChunk {
+                event: "delta",
+                data: &frame,
+            },
+        );
+        tap.on_exchange_end(exchange(1), ended());
+        let records = records_of(&handle, &sink);
+        let pieces: Vec<&str> = records
+            .iter()
+            .filter(|record| record.kind == Kind::ModelWireChunk)
+            .filter_map(|record| record.data["data"].as_str())
+            .collect();
+        assert!(
+            pieces.len() >= 2,
+            "the frame was cut into pieces: {pieces:?}"
+        );
+        let leak = "a".repeat(24);
+        for piece in &pieces {
+            assert!(
+                !piece.contains(leak.as_str()),
+                "no run of the token rides a piece verbatim: {piece}"
+            );
+        }
+        assert!(
+            pieces
+                .iter()
+                .any(|piece| piece.contains("Bearer [redacted]")),
+            "the whole token scrubbed as one: {pieces:?}"
+        );
     }
 }

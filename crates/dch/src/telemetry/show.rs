@@ -1180,7 +1180,10 @@ fn millis(nanos: u64) -> u64 {
 
 /// The telemetry's own: drops by reason, sink errors, and the close's totals.
 ///
-/// `telemetry.dropped` by reason, the sink notices, and `session.close`'s totals.
+/// `telemetry.dropped` by reason, the sink notices that are failures — a
+/// sink's `failed` or `disabled` event, never its `capped` one, which is
+/// the session cap's drop and already among the reasons — and
+/// `session.close`'s totals.
 fn telemetry_block(records: &[Record]) -> Vec<String> {
     let mut drops = std::collections::BTreeMap::<&str, u64>::new();
     for record in records.iter().filter(|r| r.kind == Kind::TelemetryDropped) {
@@ -1196,7 +1199,10 @@ fn telemetry_block(records: &[Record]) -> Vec<String> {
     let sink_errors = u64::try_from(
         records
             .iter()
-            .filter(|r| r.kind == Kind::TelemetrySink)
+            .filter(|r| {
+                r.kind == Kind::TelemetrySink
+                    && matches!(text_of(&r.data, "event"), Some("failed" | "disabled"))
+            })
             .count(),
     )
     .unwrap_or(u64::MAX);
@@ -1460,6 +1466,21 @@ fn fresh(seen: usize, text: &str) -> (&str, usize) {
     }
 }
 
+/// The complete lines of a file read as bytes: through its last newline,
+/// as text.
+///
+/// The tail after the last newline is left out — a line the writer may not
+/// have finished, possibly cut inside a character — so a tick never fails
+/// on it; a complete line that is not UTF-8 is read with replacement
+/// characters and judged by the reader as not JSON, counted torn.
+fn complete_text(bytes: &[u8]) -> String {
+    let end = bytes
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |at| at.saturating_add(1));
+    String::from_utf8_lossy(bytes.get(..end).unwrap_or_default()).into_owned()
+}
+
 /// The telemetry root: the flag's, else the `telemetry` directory under the
 /// configuration directory — the default file sink's root.
 ///
@@ -1496,6 +1517,18 @@ fn local_offset() -> FixedOffset {
     *chrono::Local::now().offset()
 }
 
+/// How many of `total` sessions the list shows, and how many it hides.
+///
+/// `All` shows every one; a count shows that many, and hides the rest —
+/// none, when fewer than the count exist.
+fn list_window(total: usize, limit: ListCount) -> (usize, usize) {
+    let keep = match limit {
+        ListCount::All => total,
+        ListCount::Count(count) => count.min(total),
+    };
+    (keep, total.saturating_sub(keep))
+}
+
 /// `--telemetry-list`: one line per session, newest first, the pending ones
 /// after them; exit 0 even when nothing has recorded.
 ///
@@ -1516,11 +1549,7 @@ pub(crate) fn run_list(root: &Path, limit: ListCount) -> ! {
             root.display()
         )),
     };
-    let keep = match limit {
-        ListCount::All => entries.len(),
-        ListCount::Count(count) => count,
-    };
-    let hidden = entries.len().saturating_sub(keep);
+    let (keep, hidden) = list_window(entries.len(), limit);
     let mut lines = Vec::new();
     for entry in entries.iter().take(keep) {
         lines.push(entry_line(
@@ -1628,8 +1657,14 @@ fn find(root: &Path, reference: &SessionRef) -> Located {
     };
     match read::read_session(&dir) {
         Ok(outcome) => Located::Found(dir, title, outcome),
-        Err(_) if events_paths(&dir).is_empty() => Located::Missing,
-        Err(error) => Located::Unreadable(error),
+        Err(error) => match events_paths_checked(&dir) {
+            Ok(files) if files.is_empty() => Located::Missing,
+            Ok(_) => Located::Unreadable(error),
+            Err(listing) if listing.kind() == std::io::ErrorKind::NotFound => Located::Missing,
+            Err(listing) => {
+                Located::Unreadable(read::ReadError::Io(format!("{}: {listing}", dir.display())))
+            }
+        },
     }
 }
 
@@ -1689,12 +1724,28 @@ fn bytes_of(dir: &Path) -> u64 {
 
 /// The events files of `dir` by the sink's spelling, the live file last.
 ///
-/// The reader's rule, spelled again for the bytes and the tail.
+/// The reader's rule, spelled again for the bytes and the tail. A directory
+/// that cannot be listed holds nothing, as far as this spelling is
+/// concerned; the listing's own error is [`events_paths_checked`]'s to
+/// answer.
 fn events_paths(dir: &Path) -> Vec<PathBuf> {
+    events_paths_checked(dir).unwrap_or_default()
+}
+
+/// The events files of `dir` by the sink's spelling, the live file last, or
+/// the listing's error.
+///
+/// The distinction `find` needs: a session whose directory stands but
+/// cannot be listed is unreadable, not missing.
+///
+/// # Errors
+///
+/// The OS's reason when `dir` cannot be read as a directory.
+fn events_paths_checked(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut parts: Vec<(u64, PathBuf)> = Vec::new();
     let mut live = None;
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
+    {
+        for entry in std::fs::read_dir(dir)?.flatten() {
             let path = entry.path();
             let name = path.file_name().and_then(|name| name.to_str());
             match name {
@@ -1711,7 +1762,7 @@ fn events_paths(dir: &Path) -> Vec<PathBuf> {
     parts.sort_by_key(|(number, _)| *number);
     let mut files: Vec<PathBuf> = parts.into_iter().map(|(_, path)| path).collect();
     files.extend(live);
-    files
+    Ok(files)
 }
 
 /// A rotated part's number, when `name` spells one: `events.<digits>.jsonl`.
@@ -1819,9 +1870,10 @@ enum Tick {
     /// A `session.close` record was read.
     Closed,
 
-    /// A pending session's directory went and no adoption was found.
+    /// The session's directory went and is not coming back.
     ///
-    /// The reference names the pending session, for the message.
+    /// A pending session's, after the patience with no adoption found, or a
+    /// session by id's, reclaimed; the reference names it, for the message.
     Lost(SessionRef),
 
     /// The live file cannot be read.
@@ -1835,17 +1887,21 @@ impl Follow {
     /// Read what is new and print it; say how the session stands.
     ///
     /// Each tick reads the live file — `events.jsonl`, the one the sink
-    /// writes now — from where the last tick stopped: a line the writer has
-    /// not finished is left for the next tick, and the new records' lines
+    /// writes now — as bytes, through its last newline, from where the last
+    /// tick stopped: a line the writer has not finished is left for the
+    /// next tick, cut inside a character or not, and the new records' lines
     /// are printed with the clock of the whole session. A different first
-    /// line means a new live file: the one it replaced is the newest part
-    /// now, and what was written to it after the last tick is read first, so
-    /// a rotation loses no record. A tick that catches the rotation between
-    /// the rename and the recreate sees no live file and waits for the next
-    /// one. A pending session's directory that went is looked for among the
-    /// adopted sessions by the staged file's first record, and the follow
-    /// re-attaches there; a session by id whose directory went is given the
-    /// same patience, and then each is lost, naming its reference.
+    /// line means a new live file: the directory is listed again, and every
+    /// part is read in turn — the one whose first line is the head the
+    /// follow took, from the offset it had on the live file, and any
+    /// written since, from their start — so two rotations between ticks
+    /// lose no record either. A part or the live file the reader refuses
+    /// fails the tick, naming the file. A tick that catches the rotation
+    /// between the rename and the recreate sees no live file and waits for
+    /// the next one. A pending session's directory that went is looked for
+    /// among the adopted sessions by the staged file's first record, and the
+    /// follow re-attaches there; a session by id whose directory went is
+    /// given the same patience, and then each is lost, naming its reference.
     fn tick(&mut self, options: &ShowOptions, out: &mut Vec<String>) -> Tick {
         let files = events_paths(&self.dir);
         let Some(live) = files
@@ -1854,8 +1910,8 @@ impl Follow {
         else {
             return self.gone(options, out);
         };
-        let text = match std::fs::read_to_string(live) {
-            Ok(text) => text,
+        let bytes = match std::fs::read(live) {
+            Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return self.stand();
             }
@@ -1863,11 +1919,17 @@ impl Follow {
                 return Tick::Unreadable(format!("{}: {error}", live.display()));
             }
         };
+        let text = complete_text(&bytes);
         self.gone_for = 0;
         let head = text.lines().next().unwrap_or_default().to_owned();
         if self.head.as_deref() != Some(head.as_str()) {
-            if let Some(part) = files.iter().rev().find(|path| path.as_path() != live) {
-                self.read_part(part, options, out);
+            for part in events_paths(&self.dir)
+                .iter()
+                .filter(|path| path.as_path() != live)
+            {
+                if let Err(error) = self.read_part(part, options, out) {
+                    return Tick::Unreadable(format!("{}: {error}", part.display()));
+                }
             }
             self.shown_bytes = 0;
             self.head = Some(head);
@@ -1901,27 +1963,39 @@ impl Follow {
         Ok(())
     }
 
-    /// Read the part the last live file became, from the offset taken on it.
+    /// Read one part of a rotation, and print what it holds.
     ///
-    /// Only when its first line is the one the follow took as the live
-    /// file's head: a part of some other file is not the one whose bytes
-    /// were counted. Its records print, and the offset moves with them.
-    fn read_part(&mut self, part: &Path, options: &ShowOptions, out: &mut Vec<String>) {
-        let Ok(text) = std::fs::read_to_string(part) else {
-            return;
+    /// The part whose first line is the head the follow took is the file
+    /// that was live: it is read from the offset the follow had on it, so
+    /// what was written after the last tick prints once. Any other part was
+    /// written entirely between ticks and is read from its start. The offset
+    /// moves with the part, for the part after it; the live file starts
+    /// over at zero.
+    ///
+    /// # Errors
+    ///
+    /// The reader's reason for a line it refuses: a part is a finished file,
+    /// and its bad line is not a torn one; the OS's, when it cannot be read.
+    fn read_part(
+        &mut self,
+        part: &Path,
+        options: &ShowOptions,
+        out: &mut Vec<String>,
+    ) -> Result<(), read::ReadError> {
+        let bytes = std::fs::read(part)
+            .map_err(|error| read::ReadError::Io(format!("{}: {error}", part.display())))?;
+        let text = complete_text(&bytes);
+        let from = match self.head.as_deref() {
+            Some(head) if text.lines().next() == Some(head) => self.shown_bytes,
+            _ => 0,
         };
-        let head = text.lines().next().unwrap_or_default();
-        if self.head.as_deref() != Some(head) {
-            return;
-        }
-        let (complete, next_seen) = fresh(self.shown_bytes, &text);
-        let Ok(parsed) = dch_telemetry::read::parse_part(part, complete) else {
-            return;
-        };
+        let (complete, next_seen) = fresh(from, &text);
+        let parsed = dch_telemetry::read::parse_part(part, complete)?;
         self.shown_bytes = next_seen;
         if !parsed.records.is_empty() {
             self.print_new(parsed.records, options, out);
         }
+        Ok(())
     }
 
     /// No live file: look for an adoption, or count the absence.
@@ -1997,7 +2071,7 @@ impl Follow {
         self.reference = SessionRef::Session(id);
         self.gone_for = 0;
         self.records = records;
-        self.closed = self.records.iter().any(|r| r.kind == Kind::SessionClose);
+        self.closed = ends_closed(&self.records);
         self.shown_bytes = self.bytes_through(self.records.len());
         self.head = events_paths(&self.dir)
             .pop()
@@ -2054,8 +2128,27 @@ impl Follow {
         let before = self.records.len();
         self.records.extend(records);
         self.print_from(before, options, out);
-        self.closed = self.records.iter().any(|r| r.kind == Kind::SessionClose);
+        self.closed = ends_closed(&self.records);
     }
+}
+
+/// Whether the records end closed: the last of the session's opens and
+/// closes is a close.
+///
+/// A resumed file holds two processes' records in one sequence — a close
+/// from the first, then the second's `session.open` — and the reader's
+/// clock restarts there; the follow does too, ending only on a close that
+/// nothing has reopened.
+fn ends_closed(records: &[Record]) -> bool {
+    let mut closed = false;
+    for record in records {
+        match record.kind {
+            Kind::SessionOpen => closed = false,
+            Kind::SessionClose => closed = true,
+            _ => {}
+        }
+    }
+    closed
 }
 
 /// The bytes of `text` through its `count`-th record.
@@ -2085,10 +2178,55 @@ fn bytes_through_records(path: &Path, text: &str, count: usize) -> usize {
 /// reclamation never writes again.
 const ADOPTION_PATIENCE: usize = 25;
 
+/// The follow a tail starts from: the page's records, and the offset and
+/// head a live file read after the page gives.
+///
+/// The offset is taken through the page's last record rather than the live
+/// file's end, so a line the writer completes between the page's read and
+/// this one is read by the first tick, not skipped as already shown; the
+/// head is the live file's first line, the rotation marker the ticks
+/// compare against. A rotation landing in that same window is the one
+/// residual: its old live file's tail is read by the ticks only if the
+/// head still differs, which it then does not, and that tail is lost.
+fn follow_from_page(
+    dir: PathBuf,
+    records: Vec<Record>,
+    reference: SessionRef,
+    root: &Path,
+) -> Follow {
+    let live = events_paths(&dir).pop();
+    let head = live
+        .as_deref()
+        .and_then(|path| std::fs::read(path).ok())
+        .map(|bytes| complete_text(&bytes))
+        .and_then(|text| text.lines().next().map(str::to_owned));
+    let pending = match &reference {
+        SessionRef::Pending(name) => Some(name.clone()),
+        SessionRef::Session(_) => None,
+    };
+    let mut follow = Follow {
+        dir,
+        records,
+        shown_bytes: 0,
+        closed: false,
+        root: root.to_path_buf(),
+        pending,
+        gone_for: 0,
+        reference,
+        head,
+    };
+    follow.shown_bytes = follow.bytes_through(follow.records.len());
+    follow
+}
+
 /// `--telemetry-tail`: the timeline as it stands, then each new record as
 /// its line completes, every 200 ms, until the session closes or Ctrl+C.
 ///
-/// A pending session is followed through its adoption; the tick that sees the close ends the follow.
+/// A pending session is followed through its adoption; the tick that sees
+/// the session end closed — a close with no later open, so a resumed file
+/// is followed through its second process — ends the follow. The Ctrl+C
+/// listener is built once and pinned across the ticks, so an interrupt that
+/// lands while a tick runs is not lost to a re-registration.
 pub(crate) async fn run_tail(root: &Path, reference: &SessionRef, options: &ShowOptions) -> ! {
     let (dir, title, outcome) = locate(root, reference);
     let about = About {
@@ -2098,37 +2236,17 @@ pub(crate) async fn run_tail(root: &Path, reference: &SessionRef, options: &Show
         offset: local_offset(),
     };
     print(&render(&outcome.records, options, &about));
-    let live = events_paths(&dir)
-        .last()
-        .and_then(|path| std::fs::read_to_string(path).ok());
-    let shown_bytes = live.as_deref().map_or(0, |text| fresh(0, text).1);
-    let head = live
-        .as_deref()
-        .and_then(|text| text.lines().next())
-        .map(str::to_owned);
-    let pending = match reference {
-        SessionRef::Pending(name) => Some(name.clone()),
-        SessionRef::Session(_) => None,
-    };
-    let mut follow = Follow {
-        dir,
-        records: outcome.records,
-        shown_bytes,
-        closed: false,
-        root: root.to_path_buf(),
-        pending,
-        gone_for: 0,
-        reference: reference.clone(),
-        head,
-    };
-    if follow.records.iter().any(|r| r.kind == Kind::SessionClose) {
+    let mut follow = follow_from_page(dir, outcome.records, reference.clone(), root);
+    if ends_closed(&follow.records) {
         std::process::exit(0);
     }
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
     let mut ticker = tokio::time::interval(Duration::from_millis(200));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => std::process::exit(0),
+            _ = &mut ctrl_c => std::process::exit(0),
             _ = ticker.tick() => {
                 let mut out = Vec::new();
                 let tick = follow.tick(options, &mut out);
@@ -3909,5 +4027,315 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             ],
             "no input clause when no record carries one, and the second between two frames"
         );
+    }
+
+    #[test]
+    fn a_capped_notice_is_no_sink_error_in_the_totals() {
+        // The recorder's distinction kept in the one line an operator reads
+        // for sink health: a session that hit its byte cap is not a broken
+        // sink, so its `capped` notice leaves `sink errors` at zero while
+        // the cap counts among the drops; a `failed` or `disabled` notice
+        // is an error, each counted once.
+        let capped = at(
+            1,
+            0,
+            Kind::TelemetrySink,
+            json!({ "sink": "file", "event": "capped", "error": "cap" }),
+        );
+        let line = &stats_lines(std::slice::from_ref(&capped))
+            .into_iter()
+            .find(|line| line.starts_with("telemetry  "))
+            .expect("the telemetry line");
+        assert!(
+            line.contains("sink errors 0"),
+            "a capped session is no sink error: {line}"
+        );
+        let failed = at(
+            2,
+            0,
+            Kind::TelemetrySink,
+            json!({ "sink": "http", "event": "failed", "error": "disk" }),
+        );
+        let disabled = at(
+            3,
+            0,
+            Kind::TelemetrySink,
+            json!({ "sink": "otlp", "event": "disabled", "error": "403" }),
+        );
+        let line = &stats_lines(&[capped, failed, disabled])
+            .into_iter()
+            .find(|line| line.starts_with("telemetry  "))
+            .expect("the telemetry line");
+        assert!(
+            line.contains("sink errors 2"),
+            "the failures alone are counted: {line}"
+        );
+    }
+
+    #[test]
+    fn two_rotations_between_ticks_lose_no_record() {
+        // Between two ticks the writer appends to the live file, rotates it
+        // into a part, fills a second live file, rotates that too, and goes
+        // on in a third: the tick reads every part — the first from the
+        // offset the follow had on it, the second from its start — and then
+        // the new live file, so each record prints once. Reading the newest
+        // part alone lost the first part's gain, silently.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let records: Vec<Record> = (1..=6)
+            .map(|seq| {
+                let kind = match seq {
+                    1 => Kind::RunStart,
+                    6 => Kind::RunEnd,
+                    _ if seq % 2 == 0 => Kind::TurnStart,
+                    _ => Kind::TurnEnd,
+                };
+                at(seq, seq * 3, kind, json!({}))
+            })
+            .collect();
+        let mut follow = follow_over(
+            dir.path(),
+            &records[..2],
+            SessionRef::Session(uuid::Uuid::from_u128(5)),
+        );
+        let live = dir.path().join("events.jsonl");
+        let rendered = |record: &Record| format!("{}\n", serde_json::to_string(record).unwrap());
+        let mut text = rendered(&records[0]);
+        text.push_str(&rendered(&records[1]));
+        text.push_str(&rendered(&records[2]));
+        std::fs::write(&live, &text).expect("one more in the first file");
+        std::fs::rename(&live, dir.path().join("events.0001.jsonl")).expect("rotated once");
+        std::fs::write(
+            &live,
+            format!("{}{}", rendered(&records[3]), rendered(&records[4])),
+        )
+        .expect("the second file");
+        std::fs::rename(&live, dir.path().join("events.0002.jsonl")).expect("rotated twice");
+        std::fs::write(&live, rendered(&records[5])).expect("the third file");
+        let options = options(None, false);
+        let mut out = Vec::new();
+        assert_eq!(
+            follow.tick(&options, &mut out),
+            Tick::Open,
+            "the session is open across two rotations: {out:?}"
+        );
+        assert_eq!(
+            out,
+            timeline_lines(&records, &options, 2),
+            "the first part's gain, the second part whole, the third file's record"
+        );
+        assert_eq!(follow.records.len(), 6, "every record arrived");
+    }
+
+    #[test]
+    fn a_bad_line_in_a_rotated_part_fails_the_tick_naming_the_part() {
+        // A part with a line the reader refuses — a record that will not
+        // deserialize — fails the tick naming the part, as the same line in
+        // the live file does; read silently, the tick went on and the
+        // records after the bad line in that part were never shown.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let first = at(1, 0, Kind::RunStart, json!({}));
+        let second = at(2, 5, Kind::TurnEnd, json!({}));
+        let mut follow = follow_over(
+            dir.path(),
+            &[first, second],
+            SessionRef::Session(uuid::Uuid::from_u128(6)),
+        );
+        let live = dir.path().join("events.jsonl");
+        let part = dir.path().join("events.0001.jsonl");
+        let mut text = std::fs::read_to_string(&live).expect("the live file");
+        text.push_str("{\"kind\":\"run.start\",\"seq\":\"two\"}\n");
+        text.push_str(&serde_json::to_string(&at(3, 9, Kind::TurnEnd, json!({}))).unwrap());
+        text.push('\n');
+        std::fs::write(&live, &text).expect("a bad line, then a record");
+        std::fs::rename(&live, &part).expect("rotated");
+        std::fs::write(&live, "").expect("an empty new live file");
+        let options = options(None, false);
+        let mut out = Vec::new();
+        match follow.tick(&options, &mut out) {
+            Tick::Unreadable(cause) => {
+                assert!(
+                    cause.contains("events.0001.jsonl"),
+                    "names the part: {cause}"
+                );
+            }
+            other => panic!("the part's bad line fails the tick, not {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_torn_multibyte_tail_does_not_fail_the_tick() {
+        // The writer is caught mid-character: the live file ends inside a
+        // multibyte sequence. Read as text, the whole read failed and the
+        // follow ended unreadable; read as bytes through the last newline,
+        // the complete records print and the fragment waits for the rest.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let first = at(1, 0, Kind::RunStart, json!({}));
+        let mut follow = follow_over(
+            dir.path(),
+            &[first],
+            SessionRef::Session(uuid::Uuid::from_u128(7)),
+        );
+        let live = dir.path().join("events.jsonl");
+        let mut bytes = std::fs::read(&live).expect("the live file");
+        bytes.extend_from_slice(
+            format!(
+                "{}\n",
+                serde_json::to_string(&at(2, 5, Kind::TurnEnd, json!({}))).unwrap()
+            )
+            .as_bytes(),
+        );
+        bytes.extend_from_slice(b"{\"kind\":\"turn.start\",\"turn\":\"\xe2\x9c");
+        std::fs::write(&live, &bytes).expect("a record, then a cut character");
+        let options = options(None, false);
+        let mut out = Vec::new();
+        assert_eq!(follow.tick(&options, &mut out), Tick::Open, "{out:?}");
+        assert_eq!(
+            out.len(),
+            1,
+            "the complete record, not the fragment: {out:?}"
+        );
+        assert!(
+            out[0].contains("turn.end"),
+            "the completed record is the turn's end: {out:?}"
+        );
+        assert_eq!(
+            follow.records.len(),
+            2,
+            "the fragment is not counted as a record"
+        );
+    }
+
+    #[test]
+    fn a_resumed_session_is_followed_past_its_first_process_close() {
+        // A resumed file: the first process closed, the second opened and
+        // writes on. Any close at all ended the follow, one tick into the
+        // second process; a close nothing has reopened is the only one that
+        // does.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let open = at(1, 0, Kind::SessionOpen, json!({ "mode": "headless" }));
+        let close = at(2, 4, Kind::SessionClose, json!({ "exit": "normal" }));
+        let reopened = at(
+            1,
+            0,
+            Kind::SessionOpen,
+            json!({ "mode": "headless", "resumed": "x" }),
+        );
+        let turn = at(2, 6, Kind::TurnEnd, json!({}));
+        let mut follow = follow_over(
+            dir.path(),
+            &[open, close, reopened],
+            SessionRef::Session(uuid::Uuid::from_u128(8)),
+        );
+        follow.closed = ends_closed(&follow.records);
+        assert!(!follow.closed, "the reopen stands over the close");
+        let live = dir.path().join("events.jsonl");
+        let mut text = std::fs::read_to_string(&live).expect("the live file");
+        text.push_str(&serde_json::to_string(&turn).unwrap());
+        text.push('\n');
+        std::fs::write(&live, &text).expect("the second process writes on");
+        let options = options(None, false);
+        let mut out = Vec::new();
+        assert_eq!(follow.tick(&options, &mut out), Tick::Open, "{out:?}");
+        assert_eq!(out.len(), 1, "the second process's record prints: {out:?}");
+        let final_close = at(3, 9, Kind::SessionClose, json!({ "exit": "normal" }));
+        text.push_str(&serde_json::to_string(&final_close).unwrap());
+        text.push('\n');
+        std::fs::write(&live, &text).expect("closed for good");
+        out.clear();
+        assert_eq!(
+            follow.tick(&options, &mut out),
+            Tick::Closed,
+            "the last close ends the follow"
+        );
+        assert_eq!(out.len(), 1, "{out:?}");
+    }
+
+    #[test]
+    fn the_tail_starts_through_the_pages_last_record() {
+        // The page shows two records; a third completes before the follow's
+        // first read. The offset runs through the page's last record, not to
+        // the live file's end, so the first tick prints the third — read to
+        // the end, it was never shown.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let records = [
+            at(1, 0, Kind::RunStart, json!({})),
+            at(2, 3, Kind::TurnEnd, json!({})),
+            at(3, 6, Kind::RunEnd, json!({})),
+        ];
+        let live = dir.path().join("events.jsonl");
+        let mut text = String::new();
+        for record in &records {
+            text.push_str(&serde_json::to_string(record).unwrap());
+            text.push('\n');
+        }
+        std::fs::write(&live, &text).expect("three records on disk");
+        let mut follow = follow_from_page(
+            dir.path().to_path_buf(),
+            records[..2].to_vec(),
+            SessionRef::Session(uuid::Uuid::from_u128(9)),
+            dir.path(),
+        );
+        assert_eq!(
+            follow.shown_bytes,
+            text.find(&serde_json::to_string(&records[2]).unwrap())
+                .unwrap(),
+            "the offset stands after the page's last record"
+        );
+        let options = options(None, false);
+        let mut out = Vec::new();
+        assert_eq!(
+            follow.tick(&options, &mut out),
+            Tick::Open,
+            "the session is open across the rotations: {out:?}"
+        );
+        assert_eq!(out.len(), 1, "the record completed after the page: {out:?}");
+        assert!(
+            out[0].contains("run.end"),
+            "the completed record is the run's end: {out:?}"
+        );
+    }
+
+    #[test]
+    fn a_session_directory_that_cannot_be_listed_is_unreadable_not_missing() {
+        // The session's directory stands but cannot be listed — here a
+        // regular file where the directory should be, which no privilege
+        // reads as one. The operator is told it cannot be read, not sent
+        // looking for a session that does not exist; a directory that is
+        // not there at all is still missing.
+        let root = tempfile::tempdir().expect("a tempdir");
+        let id = uuid::Uuid::from_u128(11);
+        std::fs::write(root.path().join(id.to_string()), b"not a directory")
+            .expect("a file where the directory should be");
+        match find(root.path(), &SessionRef::Session(id)) {
+            Located::Unreadable(reason) => {
+                let spelled = reason.to_string();
+                assert!(!spelled.is_empty(), "the listing's reason: {spelled}");
+            }
+            other => panic!("unreadable, not {other:?}"),
+        }
+        let absent = uuid::Uuid::from_u128(12);
+        assert!(
+            matches!(
+                find(root.path(), &SessionRef::Session(absent)),
+                Located::Missing
+            ),
+            "a directory that is not there is missing"
+        );
+    }
+
+    #[test]
+    fn the_list_shows_its_count_and_hides_the_rest() {
+        assert_eq!(list_window(5, ListCount::All), (5, 0), "all of them");
+        assert_eq!(
+            list_window(5, ListCount::Count(3)),
+            (3, 2),
+            "three shown, two hidden"
+        );
+        assert_eq!(
+            list_window(2, ListCount::Count(10)),
+            (2, 0),
+            "a count past the end hides nothing"
+        );
+        assert_eq!(list_window(0, ListCount::Count(3)), (0, 0), "an empty root");
     }
 }

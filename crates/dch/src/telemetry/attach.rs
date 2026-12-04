@@ -1,11 +1,13 @@
-//! The one place the observer, the tool capture and the wire tap join a
-//! runner builder.
+//! The one place the observer and the tool capture join a runner builder,
+//! and the gate every wire tap passes through.
 //!
 //! Both the TUI and the headless mode build their runners through
 //! [`dch_loop::Runner::builder`], and both pass the result here: one
 //! function, so neither can attach the observer without the capture, or
 //! the capture without the observer, or drift in how either is made — nor
-//! install the tap on the runner's clients anywhere but here.
+//! install the tap on the runner's clients anywhere but here. The title
+//! sites' tap is built from the handle through [`wire_tap`] below, the
+//! same gate deciding both.
 
 use std::sync::Arc;
 

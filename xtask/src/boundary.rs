@@ -393,7 +393,7 @@ impl<'a> Checker<'a> {
             // whatever its source. Absence is a separate problem.
             return vec![Violation {
                 crate_name: "loopctl".into(),
-                detail: "package not present in cargo metadata (one-way rule P1 unverifiable)"
+                detail: "package not present in cargo metadata (the framework-never-depends-on-the-product rule is unverifiable)"
                     .into(),
             }];
         };
@@ -404,7 +404,7 @@ impl<'a> Checker<'a> {
         vec![Violation {
             crate_name: "loopctl".into(),
             detail: format!(
-                "must depend on no dch-* crate (one-way P1), but declares: {}",
+                "must depend on no dch-* crate (the framework never depends on the product), but declares: {}",
                 dch_deps.join(", ")
             ),
         }]
@@ -1188,8 +1188,8 @@ mod tests {
         let ws = with_pkg(&good_workspace(), "loopctl", &bad);
         let v = Checker::new(&ws).check();
         assert!(
-            has_violation(&v, "loopctl", "one-way"),
-            "the checker names the loopctl → one-way edge"
+            has_violation(&v, "loopctl", "never depends on the product"),
+            "the checker names the loopctl → dch-tools edge"
         );
     }
 

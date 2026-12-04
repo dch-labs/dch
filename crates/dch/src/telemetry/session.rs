@@ -5,7 +5,8 @@
 //! recorder. `session.open` names the mode, the process, the arguments with
 //! the task and the resume id redacted, and the host facts under the `env`
 //! gate. `session.config` carries the effective configuration with every
-//! secret fingerprinted before the record is offered. `session.resume` names
+//! secret fingerprinted before the record is offered, and every URL reduced
+//! to its scheme and authority. `session.resume` names
 //! the session a `--resume` continued, when one did. The run's own records
 //! follow them; `session.switch` and `session.close` are the recorder's own.
 
@@ -115,9 +116,11 @@ fn ppid() -> Option<u32> {
 
 /// The process arguments with the task text and the resume id replaced.
 ///
-/// Each exact occurrence is replaced wherever it appears among `argv`: the
-/// task by a marker naming its length — or by the text itself when `prompts`
-/// is captured — and the resume id by its marker. A flag value identical to
+/// Each occurrence is replaced wherever it appears among `argv`: the task
+/// by a marker naming its length — or by the text itself when `prompts` is
+/// captured — and the resume id by its marker, in every spelling the process
+/// might carry it: alone, glued to its flag as `--resume=<id>`, upper-cased
+/// or without hyphens. A flag value identical to
 /// the task text is replaced too; clap does not hand back which argument was
 /// which, and a marker standing for too much is the cheaper error. An
 /// argument that is not Unicode — a path, through clap's `PathBuf` parsers
@@ -130,6 +133,16 @@ fn argv_redacted(
 ) -> Vec<Value> {
     let task = args.task.as_deref();
     let resume = args.resume.map(|id| id.to_string());
+    let same_resume = |argument: &str| {
+        let Some(resume) = resume.as_deref() else {
+            return false;
+        };
+        let given = argument
+            .rsplit_once('=')
+            .map_or(argument, |(_, value)| value);
+        let fold = |text: &str| text.to_ascii_lowercase().replace('-', "");
+        fold(given) == fold(resume)
+    };
     arguments
         .into_iter()
         .map(|argument| {
@@ -141,7 +154,7 @@ fn argv_redacted(
                     Value::String(format!("<task: {} chars>", argument.chars().count()))
                 };
             }
-            if resume.as_deref() == Some(argument.as_ref()) {
+            if same_resume(argument.as_ref()) {
                 return Value::String("<resume id>".to_string());
             }
             Value::String(argument.into_owned())
@@ -264,7 +277,8 @@ pub(crate) fn config(
 /// The configuration as the crate's scrubber leaves it under the common
 /// redaction, whatever the recorder runs: every string under a
 /// secret-naming key a fingerprint, every bare provider key one too, every
-/// over-long field capped.
+/// over-long field capped — and every URL-shaped string, `base_url`
+/// included, reduced to its scheme and authority, its path and query gone.
 ///
 /// `None` when the configuration does not serialize, said on the debug log
 /// and written nowhere.
@@ -573,6 +587,39 @@ mod tests {
             redacted,
             vec![json!("dch"), json!("do the thing")],
             "the text itself stands in its marker"
+        );
+    }
+
+    #[test]
+    fn the_resume_id_is_redacted_in_every_spelling_it_was_given() {
+        // clap takes the id glued to its flag, and the parser accepts it in
+        // any case and without hyphens: each lands in `argv` as given, and
+        // the canonical `to_string` compared against it missed every one.
+        // The redaction strips a flag prefix, drops the separators and folds
+        // the case; an argument that only resembles the id is left alone.
+        let args = flags(&["--resume=00000000-0000-0000-0000-000000000001"]);
+        for given in [
+            "--resume=00000000-0000-0000-0000-000000000001",
+            "00000000000000000000000000000001",
+            "00000000-0000-0000-0000-000000000001",
+        ] {
+            let redacted =
+                argv_redacted(&args, ["dch", given].map(std::ffi::OsString::from), false);
+            assert_eq!(
+                redacted,
+                vec![json!("dch"), json!("<resume id>")],
+                "as given: {given}"
+            );
+        }
+        let resembling = argv_redacted(
+            &args,
+            ["dch", "00000000-0000-0000-0000-000000000002"].map(std::ffi::OsString::from),
+            false,
+        );
+        assert_eq!(
+            resembling,
+            vec![json!("dch"), json!("00000000-0000-0000-0000-000000000002")],
+            "another id is not this one"
         );
     }
 

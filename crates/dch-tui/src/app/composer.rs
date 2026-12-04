@@ -126,6 +126,7 @@ impl TuiApp {
     /// spending its run on wording the user has already replaced — the
     /// driver clears the signal before the corrected turn starts.
     pub(crate) fn correct_claimed(&mut self, id: u64, text: String) {
+        let had_driver = self.host.submit_tx.is_some();
         let taken = self.host.submit_tx.as_ref().is_some_and(|tx| {
             tx.send(Submission::Correct {
                 id,
@@ -150,11 +151,13 @@ impl TuiApp {
                 }
             }
         } else {
-            tracing::debug!(
-                target: "dch::queue",
-                kind = "queue.refused",
-                reason = "the driver has gone",
-            );
+            if had_driver {
+                tracing::debug!(
+                    target: "dch::queue",
+                    kind = "queue.refused",
+                    reason = "the driver has gone",
+                );
+            }
             self.submit_literal(text);
         }
     }

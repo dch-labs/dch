@@ -66,6 +66,11 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bound);
             Ok(())
         }));
+        assert_eq!(
+            EXPORTER_BOUND,
+            FORCED_BOUND / 2,
+            "the share is half the bound, as the worst case the docs compute from it"
+        );
         forced(&handle);
         assert_eq!(
             *seen

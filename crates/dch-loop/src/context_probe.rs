@@ -898,6 +898,7 @@ mod tests {
                 .to_string(),
         ]);
         let config = probe_config(ApiType::Ollama);
+        let (recorder, _guard) = crate::event_capture::capture();
         assert_eq!(
             probe_context_window(
                 &config,
@@ -908,6 +909,12 @@ mod tests {
             Some(262_144),
             "the listing answers where the capability document does not"
         );
+        let events = recorder.of_kind("model.aux");
+        let sources: Vec<&str> = events
+            .iter()
+            .filter_map(|event| event.field("source"))
+            .collect();
+        assert_eq!(sources, ["listing"], "the route that answered, by name");
     }
 
     #[tokio::test]
@@ -1088,6 +1095,7 @@ mod tests {
                 .to_string(),
         ]);
         let config = probe_config(ApiType::OpenAi);
+        let (recorder, _guard) = crate::event_capture::capture();
         assert_eq!(
             probe_context_window(
                 &config,
@@ -1098,6 +1106,12 @@ mod tests {
             Some(32_768),
             "the model's own num_ctx is the context every request of this session is served"
         );
+        let events = recorder.of_kind("model.aux");
+        let sources: Vec<&str> = events
+            .iter()
+            .filter_map(|event| event.field("source"))
+            .collect();
+        assert_eq!(sources, ["pinned"], "the route that answered, by name");
         let requests = seen.lock().expect("capture lock").clone();
         assert!(
             requests.iter().any(|line| line.contains("POST /api/show")),
@@ -1121,6 +1135,7 @@ mod tests {
                 .to_string(),
         ]);
         let config = probe_config(ApiType::Ollama);
+        let (recorder, _guard) = crate::event_capture::capture();
         assert_eq!(
             probe_context_window(
                 &config,
@@ -1131,6 +1146,12 @@ mod tests {
             Some(4_096),
             "the loaded session model's served context answers, not its neighbour's"
         );
+        let events = recorder.of_kind("model.aux");
+        let sources: Vec<&str> = events
+            .iter()
+            .filter_map(|event| event.field("source"))
+            .collect();
+        assert_eq!(sources, ["served"], "the route that answered, by name");
         let requests = seen.lock().expect("capture lock").clone();
         assert!(
             requests.iter().any(|line| line.contains("GET /api/ps")),
@@ -1169,11 +1190,22 @@ mod tests {
                 format!(r#"{{"models":[{{"name":"{loaded}","context_length":32768}}]}}"#),
             ]);
             let config = probe_config(ApiType::Ollama);
+            let (recorder, _guard) = crate::event_capture::capture();
             assert_eq!(
                 probe_context_window(&config, &format!("http://127.0.0.1:{port}/v1"), configured)
                     .await,
                 Some(32_768),
                 "a configured {configured:?} meets the loaded {loaded:?}"
+            );
+            let events = recorder.of_kind("model.aux");
+            let sources: Vec<&str> = events
+                .iter()
+                .filter_map(|event| event.field("source"))
+                .collect();
+            assert_eq!(
+                sources,
+                ["served"],
+                "the running models answer for a configured {configured:?}: the route, by name"
             );
         }
     }
@@ -1276,10 +1308,10 @@ mod tests {
         // ceiling below the caller's assumption narrows it; one at or
         // above it is no answer — the caller's own window stands, and
         // no discovery is logged for a number the probe did not find.
-        for (ceiling, stated, expected) in [
-            (8_192_u64, None, Some(8_192_u64)),
-            (262_144, None, None),
-            (262_144, Some(50_000), None),
+        for (ceiling, stated, expected, route) in [
+            (8_192_u64, None, Some(8_192_u64), Some("ceiling")),
+            (262_144, None, None, None),
+            (262_144, Some(50_000), None, None),
         ] {
             let shown = format!(
                 r#"{{"parameters":"repeat_penalty 1","model_info":{{"qwen35.context_length":{ceiling}}}}}"#
@@ -1292,6 +1324,7 @@ mod tests {
             ]);
             let mut config = probe_config(ApiType::Ollama);
             config.context_window = stated;
+            let (recorder, _guard) = crate::event_capture::capture();
             assert_eq!(
                 probe_context_window(
                     &config,
@@ -1301,6 +1334,25 @@ mod tests {
                 .await,
                 expected,
                 "the ceiling bounds the assumed window from above, or is no answer: ceiling {ceiling}, stated {stated:?}"
+            );
+            let events = recorder.of_kind("model.aux");
+            let sources: Vec<&str> = events
+                .iter()
+                .filter_map(|event| event.field("source"))
+                .collect();
+            assert_eq!(
+                sources,
+                route.iter().copied().collect::<Vec<_>>(),
+                "the ceiling is the route only when it narrows the assumed window: ceiling {ceiling}, stated {stated:?}"
+            );
+            let outcomes: Vec<&str> = events
+                .iter()
+                .filter_map(|event| event.field("outcome"))
+                .collect();
+            assert_eq!(
+                outcomes,
+                [if route.is_some() { "ok" } else { "none" }],
+                "an answer is a discovery; a ceiling that bounds nothing is none: ceiling {ceiling}, stated {stated:?}"
             );
         }
     }

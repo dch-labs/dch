@@ -57,12 +57,9 @@ fn masked(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
     let mut out = String::with_capacity(text.len());
     for line in text.lines() {
-        let line = mask_timestamp(line);
-        let mut words = line.split(' ').map(mask_uuid).collect::<Vec<_>>().join(" ");
-        if line.ends_with(' ') {
-            words.push(' ');
-        }
-        out.push_str(&words);
+        let mut line = mask_timestamp(line);
+        line = line.split(' ').map(mask_uuid).collect::<Vec<_>>().join(" ");
+        out.push_str(&line);
         out.push('\n');
     }
     out
@@ -415,8 +412,8 @@ fn holds(body: &[u8], marker: &str) -> bool {
         .any(|window| window == marker.as_bytes())
 }
 
-/// The OTLP collector's requests to `/v1/traces`: path, content type and
-/// body, as the scripted server took them.
+/// The OTLP collector's requests to `/v1/traces`: content type and body,
+/// as the scripted server took them; the path only selects them.
 #[cfg(feature = "telemetry-otel")]
 fn traces_at(collector: &ScriptedServer) -> Vec<(String, Vec<u8>)> {
     collector
@@ -2298,6 +2295,54 @@ fn tail_follows_a_session_until_it_closes() {
 }
 
 #[test]
+fn a_ctrl_c_ends_the_tail_with_a_clean_exit() {
+    // The tail's other exit: the interrupt. The session stays open, so no
+    // close can end the follow, and the tail has printed its first lines
+    // and is ticking by the time the SIGINTs arrive — a burst across a
+    // tick period, since a tick that is reading the file is exactly where
+    // a listener re-registered per loop would miss one. The first the
+    // pinned listener hears ends the tail with exit 0.
+    let sandbox = Sandbox::with_server(CannedServer::sse_delayed(
+        vec![sse_text_turn("done")],
+        Duration::from_secs(8),
+    ));
+    let mut session = sandbox.dch_pty(&["--telemetry"]);
+    session.expect("test-model", Duration::from_secs(20));
+    session.send(b"do the thing\r");
+    let id = wait_for_session_dir(&sandbox, Duration::from_secs(20));
+    let root = sandbox.telemetry_dir().display().to_string();
+    let mut tail = Follower::spawn(
+        &sandbox,
+        &["--telemetry-tail", &id, "--telemetry-dir", &root],
+    );
+    let deadline = std::time::Instant::now()
+        .checked_add(Duration::from_secs(20))
+        .expect("deadline computable");
+    while !tail.snapshot().contains("run.start") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the tail prints the run's first lines while the TUI runs:\n{}",
+            tail.snapshot()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_millis(400));
+    let pid = tail.child.id().cast_signed();
+    for _ in 0..60 {
+        // SAFETY: the pid names this test's follower, reaped by `wait_exit`.
+        unsafe {
+            libc::kill(pid, libc::SIGINT);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let exit = tail
+        .wait_exit(Duration::from_secs(5))
+        .expect("the tail exits on Ctrl+C");
+    assert!(exit.success(), "exit 0 on Ctrl+C: {exit:?}");
+    let _ = session.quit_and_finish(Duration::from_secs(30));
+}
+
+#[test]
 fn show_refuses_two_verbs_at_once() {
     // Two verbs together are clap's usage error: exit 2, the message on
     // stderr, nothing on stdout and no file read.
@@ -2547,11 +2592,11 @@ fn turning_telemetry_on_costs_a_run_a_bounded_fixed_cost() {
     // on, interleaved so a drift of the machine lands on both alike: the
     // wall time around each run, both medians printed with their ratio.
     // The recorder's cost is fixed per process — the thread, the file, the
-    // close — so on a run this short the ratio says nothing (Task 09
+    // close — so on a run this short the ratio says nothing (a hand run
     // measured 1.5x on 72 ms, some 37 ms of fixed cost), and the pin
     // bounds that fixed cost instead; the ratio bound applies to a run
-    // long enough to carry it, five hundred milliseconds and up. Run by
-    // hand; the figures go in the findings.
+    // long enough to carry it, five hundred milliseconds and up; it is run
+    // by hand.
     const RUNS: usize = 10;
     const FIXED_COST_BOUND: Duration = Duration::from_millis(60);
     const RATIO_BOUND: f64 = 1.05;

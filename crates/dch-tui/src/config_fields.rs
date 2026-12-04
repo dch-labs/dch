@@ -245,16 +245,17 @@ pub fn get(config: &DchConfig, key: &str) -> Option<String> {
 /// the reason, leaving `config` untouched. The bounds split by who else
 /// enforces them: the loader-refused ones — the `turn_timeout_secs` floor,
 /// the `read_max_bytes` / `max_tool_output_chars` relation, the
-/// reasoning-effort ladder — are enforced identically here because a value
-/// the next load would reject may never be written (persisting it would
-/// brick the next start until a hand edit undid the write), while the ones
-/// the loader would only quietly rewrite — an out-of-range
-/// `compact_threshold` clamps, an unresolvable theme spelling falls back —
-/// are refused here so a write cannot land a value the next start would
-/// silently substitute away. The optional string keys refuse the literal
-/// word `unset`: it is [`get`]'s display spelling for absence, and storing
-/// it would both render identically to absence and shadow whatever the
-/// absence stood for; `/unset` is the command that clears.
+/// reasoning-effort ladder and the `log_level` vocabulary — are enforced
+/// identically here because a value the next load would reject may never
+/// be written (persisting it would brick the next start until a hand edit
+/// undid the write), while the ones the loader would only quietly
+/// rewrite — an out-of-range `compact_threshold` clamps, an unresolvable
+/// theme spelling falls back — are refused here so a write cannot land a
+/// value the next start would silently substitute away. The optional
+/// string keys refuse the literal word `unset`: it is [`get`]'s display
+/// spelling for absence, and storing it would both render identically to
+/// absence and shadow whatever the absence stood for; `/unset` is the
+/// command that clears.
 ///
 /// # Errors
 ///

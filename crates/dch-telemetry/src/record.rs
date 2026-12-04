@@ -39,9 +39,10 @@ pub enum Area {
     /// deltas, wire forensics, and the repetition guard.
     ///
     /// What crossed the wire to a provider and what came back — its shape
-    /// always, and, at `Full` under the `wire` class, the request and
-    /// response bodies, scrubbed and cut at the field cap; the repetition
-    /// guard lives here because it reads the model's output.
+    /// always, and, at `Full` under the `wire` class, the request body
+    /// scrubbed and cut at the field cap, and the response body in coalesced
+    /// pieces of four `KiB`, unbounded in total; the repetition guard lives
+    /// here because it reads the model's output.
     Model,
 
     /// Tool calls, results, and the calls that never ran.
@@ -390,7 +391,7 @@ catalog! {
     ModelWire => "model.wire", Model, Lifecycle, -, -,
         "an exchange's shape — provider request id and rate-limit figures; the three model.wire_* kinds carry its bytes", yes;
     ModelWireRequest => "model.wire_request", Model, Full, Wire, -,
-        "the request head and body exactly as they left the client — the method, the url, the headers by name, the body pre-scrubbed and capped", yes;
+        "the request head and body as the tap saw them — the method, the url with key-like query values redacted, the headers by name with credentials null, the body scrubbed of credentials and cut at the field cap", yes;
     ModelWireResponse => "model.wire_response", Model, Full, Wire, -,
         "the response's status, its rate-limit and request-id headers, and the time to its head", yes;
     ModelWireChunk => "model.wire_chunk", Model, Full, Wire, -,

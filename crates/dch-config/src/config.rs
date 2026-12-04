@@ -322,7 +322,7 @@ impl DchConfig {
     /// ladder, when a model entry names no model or repeats a name
     /// ([`validate_models`](Self::validate_models)), when a permission
     /// rule is malformed ([`validate_permissions`](Self::validate_permissions)),
-    /// or when a telemetry buffer, timer or sink is refused
+    /// or when a telemetry level, buffer, timer or sink is refused
     /// ([`TelemetryConfig::validate`]).
     fn validate(&self) -> Result<(), DchConfigError> {
         if self.runner.turn_timeout_secs < TURN_TIMEOUT_FLOOR_SECS {

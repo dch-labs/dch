@@ -478,12 +478,17 @@ mod tests {
             );
         }
         assert_eq!(events[0].field("answered"), Some("2"), "{events:?}");
-        assert!(
-            events
-                .iter()
-                .all(|event| event.values().all(|value| !value.contains("shade"))),
-            "no field carries a question's words: {events:?}"
-        );
+        // The fixture's own words: a question, an answer and the option
+        // label appear in no field — a canary the fixture never carried
+        // could not fail here.
+        for words in ["Deploy now?", "Tag it?", "yes"] {
+            assert!(
+                events
+                    .iter()
+                    .all(|event| event.values().all(|value| !value.contains(words))),
+                "no field carries the question's or the answer's words ({words}): {events:?}"
+            );
+        }
         assert_eq!(
             events[0].field("cut_short"),
             Some("false"),

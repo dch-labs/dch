@@ -1849,15 +1849,6 @@ mod tests {
     #[cfg(feature = "telemetry-otel")]
     #[test]
     fn the_otlp_filter_admits_the_span_tree_only_as_the_capture_allows() {
-        let probe = export::admission(false);
-        for (t, l) in [
-            ("dch_tools::output", tracing::Level::WARN),
-            ("dch_permissions::memory", tracing::Level::WARN),
-            ("dch_tools", tracing::Level::ERROR),
-            ("dchloop", tracing::Level::INFO),
-        ] {
-            eprintln!("PROBE {t} {l:?} -> {}", probe.would_enable(t, &l));
-        }
         // The gate is a `Targets` read per metadata: dch's lifecycle events
         // at `INFO` and never its debug ones, the engine's tree and the
         // compactor's at `DEBUG` and never at `TRACE`, and the content

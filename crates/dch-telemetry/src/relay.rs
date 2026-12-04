@@ -420,7 +420,7 @@ fn is_prompt_field(name: &str) -> bool {
 ///
 /// Both from the catalog: the gate's class and the field's name are one
 /// table there, so every gated kind a `tracing` emitter can name meets its
-/// gate here — five of them, not the tool pair alone — and the observer,
+/// gate here — all six, not the tool pair alone — and the observer,
 /// which gates the records it writes itself, withholds the same field by
 /// the same name.
 fn gated_field(kind: Kind) -> Option<(&'static str, Capture)> {

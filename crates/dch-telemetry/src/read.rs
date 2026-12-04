@@ -117,7 +117,10 @@ pub enum ReadError {
 
     /// A line that is neither a record, an unknown kind nor a torn line.
     ///
-    /// A complete line that is neither JSON, an object, a known kind nor a record.
+    /// A complete line of JSON that is not a record: not an object, or one
+    /// that will not deserialize as the envelope. A complete line that is
+    /// not JSON at all — a cut inside a character that a resume finished
+    /// included — is counted torn, not raised.
     #[error("{}: {line}: {reason}", path.display())]
     BadLine {
         /// The file the line is in.
@@ -132,9 +135,10 @@ pub enum ReadError {
 
         /// Why it is not a record.
         ///
-        /// One of five spellings: `no kind`, `not a JSON object`, `not a
-        /// record` (one that will not deserialize), `not UTF-8` (a complete
-        /// part of the file), or `an incomplete line before the file's end`.
+        /// One of four spellings: `no kind`, `not a JSON object`, `not a
+        /// record` (one that will not deserialize), or `an incomplete line
+        /// before the file's end`. A complete line that is not UTF-8 is no
+        /// longer among them: it is not JSON, and counted torn.
         /// A complete line that does not parse as JSON at all is none of
         /// these — it is counted torn.
         reason: String,
@@ -238,8 +242,8 @@ pub fn sessions(root: &Path) -> Result<Vec<SessionEntry>, ReadError> {
 /// the last file's last newline is a torn line, counted, while the same text
 /// in any other file is a [`ReadError::BadLine`], since only the last file is
 /// still being written. A directory whose live file is missing but whose
-/// parts exist reads as its parts — a crash between a rotation's rename and
-/// its reopen leaves exactly that.
+/// parts exist reads as its parts — what a live file removed by hand, or
+/// not yet recreated after its removal, leaves.
 ///
 /// # Errors
 ///
@@ -274,20 +278,8 @@ pub fn read_session(dir: &Path) -> Result<ReadOutcome, ReadError> {
                 }
             };
             let (complete, rest) = split_last_newline(&bytes);
-            let text = std::str::from_utf8(complete).map_err(|error| {
-                let line = complete
-                    .iter()
-                    .take(error.valid_up_to())
-                    .fold(0_usize, |lines, &byte| {
-                        lines.saturating_add(usize::from(byte == b'\n'))
-                    })
-                    .saturating_add(1);
-                ReadError::BadLine {
-                    path: path.clone(),
-                    line,
-                    reason: format!("not UTF-8: {error}"),
-                }
-            })?;
+            let text = String::from_utf8_lossy(complete);
+            let text: &str = &text;
             let newlines = text.matches('\n').count();
             let mut parsed = parse_part(path, text)?;
             let rest = String::from_utf8_lossy(rest);
@@ -711,23 +703,34 @@ mod tests {
     }
 
     #[test]
-    fn a_complete_part_that_is_not_utf8_is_an_error_naming_its_line() {
+    fn a_complete_line_cut_inside_a_character_is_counted_torn_not_raised() {
+        // A writer cut inside a multibyte character and a resume finished
+        // the line with its bare newline: the complete line is not UTF-8,
+        // so not JSON — counted torn, as the same cut on a boundary is,
+        // and the records around it read on. Raised, it would make a
+        // healthy session unreadable over one completed fragment.
         let dir = tempfile::tempdir().expect("a tempdir");
         let session = dir.path().join("98276523-dbf9-4f9a-be98-4a8e9b8b75c0");
         fs::create_dir_all(&session).expect("the session directory");
         let file = session.join(EVENTS_FILE);
         let mut bytes = line_of(&record(1, Kind::RunStart)).into_bytes();
+        bytes.extend_from_slice(b"{\"kind\":\"run.start\",\"seq\":\"\xe2\x9c");
         bytes.extend_from_slice(&[0xFF, 0xFE, b'\n']);
         bytes.extend_from_slice(line_of(&record(2, Kind::TurnEnd)).as_bytes());
-        fs::write(&file, &bytes).expect("an invalid complete line");
-        match read_session(&session).expect_err("a complete line that is not UTF-8 is raised") {
-            ReadError::BadLine { path, line, reason } => {
-                assert_eq!(path, file, "names the file");
-                assert_eq!(line, 2, "and the line");
-                assert!(reason.starts_with("not UTF-8"), "{reason}");
-            }
-            ReadError::Io(reason) => panic!("a BadLine, not Io({reason})"),
-        }
+        fs::write(&file, &bytes).expect("a fragment cut inside a character");
+        let outcome = read_session(&session).expect("the part reads on");
+        assert_eq!(outcome.torn_lines, 1, "the fragment counted torn");
+        assert_eq!(
+            outcome.records.len(),
+            2,
+            "both records: {:?}",
+            outcome.records
+        );
+        assert_eq!(
+            outcome.records[0].seq, 1,
+            "the first record keeps its sequence"
+        );
+        assert_eq!(outcome.records[1].seq, 2, "the second keeps the next");
     }
 
     #[test]

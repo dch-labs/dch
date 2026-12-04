@@ -886,14 +886,19 @@ impl PermissionState {
     /// production keeps its receiver in a local and lands bursts
     /// through [`land_permission_requests`](Self::land_permission_requests)
     /// instead — once `run` claims the channel, this slot is empty and
-    /// the method is a no-op.
+    /// the method is a no-op. An ask it lands alone is stamped as asked
+    /// now, as the run loop's arm stamps it, so an answer's latency counts
+    /// from the landing on either path and never from the resolver's send.
     pub(crate) fn poll_permission_requests(&mut self) {
-        while let Some(request) = self
+        while let Some(mut request) = self
             .permission_rx
             .as_mut()
             .and_then(|rx| rx.try_recv().ok())
         {
             self.spend_unrendered_front();
+            if self.pending_permissions.is_empty() {
+                request.asked_at = std::time::Instant::now();
+            }
             self.pending_permissions.push_back(request);
         }
     }
@@ -1064,7 +1069,7 @@ pub(crate) fn bottom_sheet_rect(height: u16, area: Rect) -> Rect {
 
 /// The permission overlay's render inputs, gathered in one pass.
 ///
-/// `TuiApp::shown_permission` builds it off the front pending
+/// [`PermissionState::shown_permission`] builds it off the front pending
 /// request; [`TuiApp::render_permission_overlay`] draws it.
 pub(crate) struct PermissionSheet {
     /// The gate's question — the tool, its category, the mode.
@@ -1935,6 +1940,43 @@ mod tests {
     }
 
     #[test]
+    fn an_ask_the_poll_seam_lands_alone_is_stamped_at_its_landing() {
+        // The seam stages asks without the run loop, and a lone ask it
+        // lands is the one on screen: stamped as asked now, as the run
+        // loop's arm stamps it, so an answer's latency counts from the
+        // landing — never from the resolver's send a minute ago.
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        let sent = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(60))
+            .expect("a minute ago");
+        let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
+        let ask = crate::permission::PermissionRequest {
+            tool_name: "Bash".to_string(),
+            prompt: "Allow 'Bash' (ShellExecute) in Interactive mode?".to_string(),
+            input: serde_json::json!({ "command": "cargo build" }),
+            always: Vec::new(),
+            never: Vec::new(),
+            reply: reply_tx,
+            asked_at: sent,
+        };
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(ask).expect("the ask is queued");
+        app.permission.permission_rx = Some(rx);
+        app.permission.poll_permission_requests();
+        let front = app
+            .permission
+            .pending_permissions
+            .front()
+            .expect("the ask landed");
+        assert!(
+            front.asked_at > sent + std::time::Duration::from_secs(30),
+            "the front is stamped at landing, not at its send: {:?} vs {:?}",
+            front.asked_at,
+            sent
+        );
+    }
+
+    #[test]
     fn the_answer_records_its_resolution_latency_and_remembered_rules() {
         // One `permission.answer` per answered ask: the resolution as
         // loopctl names it and the time the user took, always; how many
@@ -2025,5 +2067,90 @@ mod tests {
             Some("0"),
             "a press that kept nothing says so: {events:?}"
         );
+    }
+
+    #[test]
+    fn every_answer_spelling_is_recorded_with_its_remembered_count() {
+        // `d`, `n` and a reason line's Enter each land one
+        // `permission.answer` with their own resolution: `d` keeps the ask's
+        // never rules and says how many, `n` keeps nothing so no count
+        // rides, and a reason's Enter is `deny_with_feedback` — the reason's
+        // words themselves never in the fields. A misspelt resolution or a
+        // wrong count on any of the three would pass every other pin.
+        let (recorder, _guard) = crate::event_capture::capture();
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_permission_memory(crate::queue::PermissionMemory::default());
+        let ask = |app: &mut TuiApp, never: Vec<PermissionRule>| {
+            let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
+            app.permission
+                .pending_permissions
+                .push_back(crate::permission::PermissionRequest {
+                    tool_name: "Bash".to_string(),
+                    prompt: "Allow 'Bash' (ShellExecute) in Interactive mode?".to_string(),
+                    input: serde_json::json!({ "command": "cargo test" }),
+                    always: Vec::new(),
+                    never,
+                    reply: reply_tx,
+                    asked_at: std::time::Instant::now(),
+                });
+            let _ = app.permission.shown_permission();
+        };
+        let press = |app: &mut TuiApp, key: KeyCode| {
+            let _ = app
+                .permission
+                .permission_key(KeyEvent::new(key, KeyModifiers::NONE));
+        };
+        ask(
+            &mut app,
+            vec![PermissionRule::ShellPrefix {
+                prefix: "cargo test".to_string(),
+            }],
+        );
+        press(&mut app, KeyCode::Char('d'));
+        ask(&mut app, Vec::new());
+        press(&mut app, KeyCode::Char('n'));
+        ask(&mut app, Vec::new());
+        press(&mut app, KeyCode::Char('r'));
+        for key in ['n', 'o', 't', ' ', 't', 'o', 'd', 'a', 'y'] {
+            let _ = app
+                .permission
+                .permission_reason_key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
+        }
+        let _ = app
+            .permission
+            .permission_reason_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let events = recorder.of_kind("permission.answer");
+        assert_eq!(events.len(), 3, "one per answer: {events:?}");
+        assert_eq!(
+            events[0].field("resolution"),
+            Some("deny_once"),
+            "{events:?}"
+        );
+        assert_eq!(
+            events[0].field("remembered"),
+            Some("1"),
+            "the never rule kept"
+        );
+        assert_eq!(
+            events[1].field("resolution"),
+            Some("deny_once"),
+            "{events:?}"
+        );
+        assert!(
+            events[1].field("remembered").is_none(),
+            "a plain n keeps nothing, and no count rides: {events:?}"
+        );
+        assert_eq!(
+            events[2].field("resolution"),
+            Some("deny_with_feedback"),
+            "{events:?}"
+        );
+        assert!(events[2].field("remembered").is_none(), "{events:?}");
+        for event in &events {
+            assert!(
+                event.values().all(|value| !value.contains("not today")),
+                "the reason's words stay out of the record: {events:?}"
+            );
+        }
     }
 }

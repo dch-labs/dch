@@ -876,6 +876,16 @@ pub(crate) fn write_startup_done_file(args: &Args, inherited_mode: Option<&std::
 /// Every terminal path writes the marker when `--done-file` is supplied —
 /// including these before-the-run failures — so an orchestrator polling for
 /// the file's existence never hangs.
+fn construction_failure(
+    args: &Args,
+    message: impl Into<String>,
+    inherited_mode: Option<&std::fs::Permissions>,
+) -> HeadlessOutcome {
+    let outcome = HeadlessOutcome::failure(1, message);
+    write_done_file_if_requested(args, None, &outcome, inherited_mode);
+    outcome
+}
+
 /// The exit of a run that failed to construct once its recorder stood.
 ///
 /// The exporters flushed and the guard dropped on the blocking pool, as the
@@ -890,16 +900,6 @@ async fn abandon_construction(
     tokio::task::spawn_blocking(move || drop(telemetry))
         .await
         .ok();
-    outcome
-}
-
-fn construction_failure(
-    args: &Args,
-    message: impl Into<String>,
-    inherited_mode: Option<&std::fs::Permissions>,
-) -> HeadlessOutcome {
-    let outcome = HeadlessOutcome::failure(1, message);
-    write_done_file_if_requested(args, None, &outcome, inherited_mode);
     outcome
 }
 
@@ -1842,6 +1842,88 @@ mod tests {
             memory.allow_rules().is_empty() && memory.deny_rules().is_empty(),
             "the damaged restore adopts no lists"
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_construction_failure_with_a_live_recorder_closes_the_file() {
+        // The same refusal with telemetry on and a file sink listed: the
+        // recorder stands when the damage is read, and the exit through
+        // `abandon_construction` lands a `session.close` with a normal exit
+        // in the file, as the completed run's exit would — the guard is not
+        // dropped on the runtime thread, where it would starve.
+        let _signal_lock = SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let telemetry = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[api]\nmodel = \"test-model\"\n\n[telemetry]\ndetail = \"lifecycle\"\n\n\
+                 [[telemetry.sinks]]\ntype = \"file\"\ndir = \"{}\"\n",
+                telemetry.path().display()
+            ),
+        )
+        .unwrap();
+        let sessions = tempfile::tempdir().unwrap();
+        let id = uuid::Uuid::new_v4();
+        crate::session::SessionSaver::with_base_dir(
+            id,
+            "test-model".to_string(),
+            sessions.path().to_path_buf(),
+        )
+        .save_permissions(&[], &[], true)
+        .expect("the damaged marker saves");
+        let args = parse(&[
+            "continue the work",
+            "--config",
+            config_path.to_str().unwrap(),
+        ]);
+        let control = crate::resume::ResumeControl::Resumed(crate::resume::ResumeOutcome {
+            session_id: id,
+            model: "test-model".to_string(),
+            permission_mode: None,
+            messages: Vec::new(),
+            tokens: crate::session::SessionTokens::default(),
+            machine: None,
+            machine_compactions: 0,
+            title: None,
+        });
+        let code = run_headless_rooted(
+            &args,
+            crate::signals::install_construction_handler(|| {}),
+            sessions.path().to_path_buf(),
+            control,
+        )
+        .await;
+        assert_eq!(code, 1, "the refusal stands with telemetry on");
+        let mut files = Vec::new();
+        collect_events(telemetry.path(), &mut files);
+        let mut closes = Vec::new();
+        for file in &files {
+            for line in std::fs::read_to_string(file).unwrap_or_default().lines() {
+                if let Ok(record) = serde_json::from_str::<serde_json::Value>(line)
+                    && record["kind"] == "session.close"
+                {
+                    closes.push(record);
+                }
+            }
+        }
+        assert_eq!(closes.len(), 1, "one close in the file: {closes:?}");
+        assert_eq!(closes[0]["data"]["exit"], "normal", "{closes:?}");
+    }
+
+    /// Every events file under `dir`, at any depth.
+    fn collect_events(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+        if dir.is_dir() {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                collect_events(&entry.path(), found);
+            }
+        } else if dir.file_name().is_some_and(|name| name == "events.jsonl") {
+            found.push(dir.to_path_buf());
+        }
     }
 
     #[tokio::test]

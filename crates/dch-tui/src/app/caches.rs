@@ -267,20 +267,22 @@ pub(super) struct LaneCaches {
     pub(super) live_tools_cache: Vec<Line<'static>>,
 }
 
-/// Why a transcript bake ran whole, as the site that invalidated it
-/// knows.
+/// Why the transcript was laid out again, as the site that invalidated
+/// it knows — or the transcript's own growth, when no site did.
 ///
 /// Noted at the invalidation and reported by the pass that bakes: the
 /// site knows the reason and the pass the duration, and no frame sits
-/// between the two to carry it. The wire spelling is the `tui.bake`
-/// record's `cause`.
+/// between the two to carry it. A pass that finds nothing noted baked
+/// because the transcript grew, and reports [`BakeCause::Stream`]. The
+/// wire spelling is the `tui.bake` record's `cause`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BakeCause {
-    /// The run's own change: a retry-lines rewrite, a compaction summary
-    /// landing.
+    /// The engine's own change: the transcript growing by a stream's
+    /// deltas, a retry-lines rewrite, a compaction summary landing.
     ///
-    /// The transcript moved under the view from the engine's side, so what
-    /// was laid out from it no longer stands.
+    /// The cause of a pass that nothing invalidated, which extends the
+    /// cache over the new content; and of a whole re-bake when the engine
+    /// moved what was laid out, so no earlier row stands.
     Stream,
 
     /// A block folded or expanded, or a selection's shape changed.
@@ -1634,6 +1636,61 @@ mod tests {
             baked[3].field("cause"),
             Some("resume"),
             "a replaced transcript names the resume"
+        );
+    }
+
+    #[test]
+    fn a_cause_noted_over_nothing_baked_is_not_spent_by_the_first_content() {
+        // A theme switch while the transcript holds only the prompt, so
+        // nothing is baked and nothing can be: the cause has no rows it
+        // could describe, and a frame bakes nothing. It is dropped there —
+        // kept, it would be spent by the answer's bake, labelling a bake
+        // the stream caused `theme`. The answer's bake reports `stream`, as
+        // an uninvalidated pass does. The pane's width is taken by a frame
+        // before the switch, so the first width is not the cause either.
+        let (recorder, _guard) = crate::event_capture::capture();
+        let mut subject = TuiApp::new(dch_config::DchConfig::default());
+        let now = chrono::Utc::now();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("a terminal");
+        subject.push_message(TuiMessage::User {
+            text: "the first prompt".to_string(),
+            timestamp: now,
+            steered: false,
+            unsent: false,
+        });
+        terminal
+            .draw(|frame| subject.render(frame))
+            .expect("a frame over the prompt alone");
+        assert!(
+            recorder.of_kind("tui.bake").is_empty(),
+            "nothing to bake over one message"
+        );
+        subject.set_theme(crate::theme::Theme::default());
+        terminal
+            .draw(|frame| subject.render(frame))
+            .expect("a frame after the switch");
+        assert!(
+            recorder.of_kind("tui.bake").is_empty(),
+            "and still nothing to bake: {:?}",
+            recorder.events()
+        );
+        subject.push_message(TuiMessage::Assistant {
+            blocks: vec![ContentBlock::Text {
+                text: "## the first answer\n\nwith a line".to_string(),
+            }],
+            timestamp: now,
+            duration_ms: Some(1),
+        });
+        terminal
+            .draw(|frame| subject.render(frame))
+            .expect("a frame over the answer");
+        let baked = recorder.of_kind("tui.bake");
+        assert_eq!(baked.len(), 1, "the answer's bake is the first: {baked:?}");
+        assert_eq!(
+            baked[0].field("cause"),
+            Some("stream"),
+            "not the theme set over nothing baked"
         );
     }
 

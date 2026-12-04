@@ -531,7 +531,7 @@ impl MetricsStore {
     ///
     /// A stream is a request that succeeded and a failure one that did not,
     /// each under the model's name; the time to the first delta is sampled
-    /// when the record carries either of its two spellings. An attempt
+    /// when the record carries any of its three spellings. An attempt
     /// reset is a retry, the three fallback kinds count under their own
     /// names, and an auxiliary request counts by its purpose and outcome.
     fn count_model(&mut self, record: &Record) {
@@ -693,12 +693,16 @@ impl MetricsStore {
     }
 
     /// The recorder's own notices: what was dropped, by reason, and the
-    /// sinks that failed, by sink — a capped session is not a failure and
-    /// is not counted here.
+    /// sinks that failed or were taken out, by sink — a capped session is
+    /// not a failure and is not counted here, nor is a sink skipped at
+    /// configure.
     ///
     /// A drop report's two named figures count under their own names, and
     /// each entry of its `drops` list under the reason the sink gave, so a
-    /// sink's outbox and its exhausted retries are series of their own.
+    /// sink's outbox and its exhausted retries are series of their own. A
+    /// `telemetry.sink` notice counts into `sink_errors` when its event is
+    /// `failed` or `disabled`, both failures the recorder counted on the
+    /// handle.
     fn count_telemetry(&mut self, record: &Record) {
         let data = &record.data;
         if record.kind == Kind::TelemetryDropped {
@@ -719,7 +723,11 @@ impl MetricsStore {
                     }
                 }
             }
-        } else if data.get("event").and_then(Value::as_str) == Some("failed") {
+        } else if data
+            .get("event")
+            .and_then(Value::as_str)
+            .is_some_and(|event| event == "failed" || event == "disabled")
+        {
             self.add(
                 "dch.telemetry.sink_errors",
                 &[("sink", text(data, "sink"))],
@@ -1113,15 +1121,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn every_catalog_row_is_reachable_by_a_record_with_its_labels() {
-        // The catalog is a promise: each row names a series some record
-        // fills, under exactly the labels the descriptor lists. One
-        // representative record per row, counted into a fresh store, and
-        // the snapshot must hold that series with those label keys — so a
-        // counting site that drifts from its descriptor, or a descriptor
-        // no site fills, fails here by name.
-        let cases: Vec<(&str, Kind, Value)> = vec![
+    /// One record per catalog row, in its producer's own shape.
+    fn catalog_cases() -> Vec<(&'static str, Kind, Value)> {
+        vec![
             (
                 "dch.session.opens",
                 Kind::SessionOpen,
@@ -1172,12 +1174,12 @@ mod tests {
             (
                 "dch.tool.calls",
                 Kind::ToolResult,
-                json!({ "tool": "Bash", "outcome": "ok", "duration_ms": 4 }),
+                json!({ "tool": "Bash", "is_error": false, "duration_ms": 4 }),
             ),
             (
                 "dch.tool.duration_ms",
                 Kind::ToolResult,
-                json!({ "tool": "Bash", "outcome": "ok", "duration_ms": 4 }),
+                json!({ "tool": "Bash", "is_error": false, "duration_ms": 4 }),
             ),
             (
                 "dch.permission.decisions",
@@ -1236,7 +1238,21 @@ mod tests {
                 Kind::TelemetrySink,
                 json!({ "sink": "file", "event": "failed" }),
             ),
-        ];
+        ]
+    }
+
+    #[test]
+    fn every_catalog_row_is_reachable_by_a_record_with_its_labels() {
+        // The catalog is a promise: each row names a series some record
+        // fills, under exactly the labels the descriptor lists. One
+        // representative record per row in its producer's own shape, counted
+        // into a fresh store, and the snapshot must hold that series with
+        // those label keys — so a counting site that drifts from its
+        // descriptor, or a descriptor no site fills, fails here by name.
+        // The tool rows go further and assert the label's value, since
+        // their fixture once spelled a field the counter never read and
+        // filed every call under `unknown` while the keys still matched.
+        let cases = catalog_cases();
         for (name, kind, data) in &cases {
             let descriptor = METRICS
                 .iter()
@@ -1259,6 +1275,32 @@ mod tests {
             wanted.sort_unstable();
             assert_eq!(keys, wanted, "{name}: the labels are the descriptor's");
         }
+        assert_eq!(
+            scalar(
+                &counted(
+                    Kind::ToolResult,
+                    json!({ "tool": "Bash", "is_error": false, "duration_ms": 4 }),
+                )
+                .snapshot(),
+                "dch.tool.calls",
+                &[("tool", "Bash"), ("outcome", "ok")],
+            ),
+            1,
+            "the fixture exercises the ok arm, by the field the observer writes"
+        );
+        let errored = counted(
+            Kind::ToolResult,
+            json!({ "tool": "Bash", "is_error": true, "duration_ms": 4 }),
+        );
+        assert_eq!(
+            scalar(
+                &errored.snapshot(),
+                "dch.tool.calls",
+                &[("tool", "Bash"), ("outcome", "error")]
+            ),
+            1,
+            "a failed call files under error"
+        );
         let mut store = MetricsStore::default();
         store.set_bytes("file", 4096);
         let snapshot = store.snapshot();
@@ -1300,6 +1342,32 @@ mod tests {
             ),
             1,
             "a failed batch is"
+        );
+        let disabled = counted(
+            Kind::TelemetrySink,
+            json!({ "sink": "http", "event": "disabled", "error": "403 no" }),
+        );
+        assert_eq!(
+            scalar(
+                &disabled.snapshot(),
+                "dch.telemetry.sink_errors",
+                &[("sink", "http")]
+            ),
+            1,
+            "a sink taken out of the run is a failure too: {:?}",
+            disabled.snapshot().series
+        );
+        let skipped = counted(
+            Kind::TelemetrySink,
+            json!({ "sink": "otlp", "event": "skipped" }),
+        );
+        assert!(
+            skipped
+                .snapshot()
+                .series
+                .iter()
+                .all(|series| series.name != "dch.telemetry.sink_errors"),
+            "a sink skipped at configure is no failure"
         );
     }
 

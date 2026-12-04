@@ -2223,6 +2223,8 @@ impl TuiApp {
                 noted.unwrap_or(BakeCause::Stream)
             };
             Self::note_bake(started.elapsed(), rows, cause);
+        } else if self.conversation.len() <= 1 {
+            self.bake.pending_cause = None;
         }
         let mut tail = BakeOutputs::default();
         let mut tail_prev = self.bake.conversation_baked_prev_user;

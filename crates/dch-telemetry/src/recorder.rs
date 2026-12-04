@@ -644,6 +644,15 @@ struct Runner {
     /// retry after that, whatever arrives in between.
     next_rekey_try: u64,
 
+    /// The sequence numbers of the notices already counted into the
+    /// by-kind totals, whichever sink took them.
+    ///
+    /// A sink that refuses a delivery keeps its list and is asked again on
+    /// a later one; without this set the second delivery would count the
+    /// batch a second time. Cleared when the session is rekeyed, since no
+    /// notice queued before a switch is delivered after it.
+    counted_notices: std::collections::HashSet<u64>,
+
     /// Where the recorder says what it cannot do: a sink that cannot be
     /// keyed to its session, once, and a sink taken out of the run, once.
     ///
@@ -689,6 +698,7 @@ impl Runner {
             session: None,
             reported_queue_dropped: 0,
             reported_drops: [0; DROP_REASONS.len()],
+            counted_notices: std::collections::HashSet::new(),
             stop: None,
             surplus_stops: Vec::new(),
             dispatching: false,
@@ -741,6 +751,7 @@ impl Runner {
             self.close("normal");
         }
         self.flush_all();
+        self.deliver_pending();
         let bound = self
             .stop
             .as_ref()
@@ -1151,6 +1162,9 @@ impl Runner {
             }
         }
         self.settle_keyed(Some(session));
+        // No notice queued before the switch is delivered after it, so the
+        // counted ones need no longer be remembered.
+        self.counted_notices.clear();
         // The notices of this pass are stamped as the queued ones are, with
         // the session the sinks are keyed to once the pass is done: a sink
         // that left on its rekey takes nothing with it, and the notice of
@@ -1169,9 +1183,11 @@ impl Runner {
     /// so the rest having switched is the whole set switching — and a debt
     /// cleared because its sink left is a switch too. Until then the
     /// notices keep the session the sinks are keyed to, so they land in that
-    /// session's file. The session is the caller's to name — the one the
-    /// sinks were just asked for — never the recorder's own reading, which
-    /// a dispatch's scan may already have moved past the switch at hand.
+    /// session's file. `rekey_sinks` names the session it just asked the
+    /// sinks for; `retry_rekeys` names the recorder's current reading,
+    /// which is safe because every debt still owed is to that session, or
+    /// belongs to a sink already gone — never a reading a dispatch's scan
+    /// moved past the switch at hand while a sink still owed it.
     fn settle_keyed(&mut self, session: Option<Uuid>) {
         if let Some(session) = session
             && self
@@ -1247,9 +1263,11 @@ impl Runner {
     /// the notice was the failure, and every delivery of it is a retry.
     ///
     /// A batch a sink took is counted in the by-kind totals, once whatever
-    /// the number of sinks, the self records excepted by the count itself:
-    /// a `session.switch`, which reaches the sinks only this way, is in
-    /// `by_kind` beside the records the dispatch wrote.
+    /// the number of sinks and once across deliveries — a sink that refused
+    /// the batch and takes it on a later delivery does not count it again,
+    /// each notice being known by its sequence number: a `session.switch`,
+    /// which reaches the sinks only this way, is in `by_kind` beside the
+    /// records the dispatch wrote, once.
     ///
     /// A notice carries the session of the file it lands in, so it is
     /// stamped again as it is delivered: the sinks may have been rekeyed
@@ -1263,7 +1281,6 @@ impl Runner {
         }
         let keyed = self.keyed;
         let mut said: Vec<Record> = Vec::new();
-        let mut counted = false;
         for state in &mut self.sinks {
             if !state.active || state.pending.is_empty() {
                 continue;
@@ -1276,9 +1293,13 @@ impl Runner {
             }
             match state.sink.write_batch(&pending) {
                 Ok(()) => {
-                    if !counted {
-                        self.shared.count_kinds(&pending);
-                        counted = true;
+                    let fresh: Vec<Record> = pending
+                        .iter()
+                        .filter(|record| self.counted_notices.insert(record.seq))
+                        .cloned()
+                        .collect();
+                    if !fresh.is_empty() {
+                        self.shared.count_kinds(&fresh);
                     }
                 }
                 Err(error) if matches!(error, SinkError::Disabled(_)) => {
@@ -5407,5 +5428,197 @@ mod tests {
             json!(3),
             "the close counts it: {close:?}"
         );
+    }
+
+    #[test]
+    fn a_failed_final_flush_is_delivered_before_the_finish() {
+        // A sink whose flush fails at the exit: the failure is counted and
+        // said once, and the notice — queued by the last `flush_all`, after
+        // every other delivery — reaches the other sinks before they are
+        // finished. Without the final delivery the notice would sit on the
+        // pending lists until the recorder dropped them, written nowhere.
+        // No flush comes before the exit: a model record forces none, and
+        // the clock never ticks, so the exit's is the first flush to fail —
+        // its notice the only one, and nothing else could have delivered it.
+        let (clock, _control) = ManualClock::shared();
+        let local = Arc::new(RecordingSink::new("local"));
+        let flaky = Arc::new(RecordingSink::with_behaviour(
+            "flaky",
+            Behaviour::FailFlush("disk gone at flush"),
+        ));
+        let (handle, join) = Recorder::spawn_for_test(
+            &on_options(),
+            vec![
+                Box::new(SharedSink(Arc::clone(&local))),
+                Box::new(SharedSink(Arc::clone(&flaky))),
+            ],
+            clock,
+            None,
+        );
+        let _taken = handle.record(one(Kind::ModelStream));
+        let report = handle.shutdown_closing(Duration::from_secs(5), Closing::Normal);
+        assert!(report.flushed, "{report:?}");
+        assert_eq!(
+            report.sink_errors, 1,
+            "the exit's flush is the one that fails"
+        );
+        let said: Vec<Record> = local
+            .records()
+            .into_iter()
+            .filter(|record| {
+                record.kind == Kind::TelemetrySink
+                    && record.data["sink"] == json!("flaky")
+                    && record.data["event"] == json!("failed")
+            })
+            .collect();
+        assert_eq!(
+            said.len(),
+            1,
+            "said once, and delivered: {:?}",
+            local.records()
+        );
+        assert!(
+            said[0].data["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("disk gone at flush"),
+            "{said:?}"
+        );
+        drop(join);
+    }
+
+    #[test]
+    fn a_failed_finish_is_counted_and_said_nowhere() {
+        // A sink whose `finish` fails: the failure is counted, and its
+        // notice travels nowhere — no batch is left for it and no sink to
+        // take it. The pin holds the contract: a delivery added after
+        // `finish_all` would make the notice appear in the other sink.
+        let (clock, _control) = ManualClock::shared();
+        let local = Arc::new(RecordingSink::new("local"));
+        let flaky = Arc::new(RecordingSink::with_behaviour(
+            "flaky",
+            Behaviour::FailFinish("disk gone at finish"),
+        ));
+        let (handle, join) = Recorder::spawn_for_test(
+            &on_options(),
+            vec![
+                Box::new(SharedSink(Arc::clone(&local))),
+                Box::new(SharedSink(Arc::clone(&flaky))),
+            ],
+            clock,
+            None,
+        );
+        let _taken = handle.record(one(Kind::TurnEnd));
+        let report = handle.shutdown_closing(Duration::from_secs(5), Closing::Normal);
+        assert!(report.flushed, "{report:?}");
+        assert_eq!(report.sink_errors, 1, "the finish's failure is counted");
+        assert!(
+            local.records().iter().all(|record| {
+                !serde_json::to_string(record)
+                    .unwrap_or_default()
+                    .contains("disk gone at finish")
+            }),
+            "said nowhere: {:?}",
+            local.records()
+        );
+        drop(join);
+    }
+
+    #[test]
+    fn a_sink_disabled_at_finish_is_said_to_the_operator_once() {
+        // `finish` answering `Disabled`: the recorder takes the sink out
+        // and says the loss through the reporter exactly once, as for any
+        // other disabling.
+        let (clock, _control) = ManualClock::shared();
+        let (lines, reporter) = operator_line();
+        let flaky = Arc::new(RecordingSink::with_behaviour(
+            "flaky",
+            Behaviour::DisableFinish("bad configuration at finish"),
+        ));
+        let (handle, join) = Recorder::spawn_for_test(
+            &on_options(),
+            vec![Box::new(SharedSink(Arc::clone(&flaky)))],
+            clock,
+            reporter,
+        );
+        let _taken = handle.record(one(Kind::TurnEnd));
+        let report = handle.shutdown_closing(Duration::from_secs(5), Closing::Normal);
+        assert!(report.flushed, "{report:?}");
+        assert_eq!(report.sink_errors, 1, "{report:?}");
+        drop(join);
+        let lines = lines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let said: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.contains("taken out of the run"))
+            .collect();
+        assert_eq!(said.len(), 1, "said once: {lines:?}");
+        assert!(
+            said[0].contains("flaky") && said[0].contains("bad configuration at finish"),
+            "{said:?}"
+        );
+    }
+
+    #[test]
+    fn a_notice_a_sink_takes_on_a_retry_is_counted_once() {
+        // Two sinks and a session switch: the switch's `session.switch`
+        // reaches the sinks only as a notice. The first sink refuses one
+        // delivery and takes the next, so the notice is written by the
+        // second sink at once and by the first on the retry: the by-kind
+        // totals count it once, not once per delivery, and the close's
+        // figure matches the one switch line each file holds.
+        let (clock, _control) = ManualClock::shared();
+        let flaky = Arc::new(RecordingSink::with_behaviour(
+            "flaky",
+            Behaviour::FailTimes(1, "disk gone"),
+        ));
+        let steady = Arc::new(RecordingSink::new("steady"));
+        let (handle, join) = Recorder::spawn_for_test(
+            &on_options(),
+            vec![
+                Box::new(SharedSink(Arc::clone(&flaky))),
+                Box::new(SharedSink(Arc::clone(&steady))),
+            ],
+            clock,
+            None,
+        );
+        for session in [SESSION_X, SESSION_Y] {
+            let _taken = handle.record(Parts {
+                kind: Kind::RunStart,
+                turn: None,
+                call_id: None,
+                span: None,
+                data: json!({ "session": session.to_string() }),
+            });
+        }
+        let report = handle.shutdown_closing(Duration::from_secs(5), Closing::Normal);
+        assert!(report.flushed, "{report:?}");
+        drop(join);
+        let close = |sink: &RecordingSink| {
+            sink.records()
+                .into_iter()
+                .find(|record| record.kind == Kind::SessionClose)
+                .expect("the close")
+        };
+        let by_kind = close(&flaky).data["by_kind"].clone();
+        assert_eq!(
+            by_kind["session.switch"],
+            json!(1),
+            "the switch counted once across both deliveries: {by_kind}"
+        );
+        assert_eq!(close(&steady).data["by_kind"], by_kind, "the same totals");
+        for sink in [&flaky, &steady] {
+            assert_eq!(
+                sink.records()
+                    .iter()
+                    .filter(|record| record.kind == Kind::SessionSwitch)
+                    .count(),
+                1,
+                "one switch line in each file: {:?}",
+                sink.records()
+            );
+        }
     }
 }

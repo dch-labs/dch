@@ -227,11 +227,12 @@ impl CannedServer {
         )
     }
 
-    /// An SSE server whose every response carries the three rate-limit
-    /// headers the provider's forensics read, so each response emits one
-    /// forensics event with the figures sent here: limit 100, remaining
-    /// 50, reset 7 — above the provider's low-water mark, so no warning
-    /// event joins them.
+    /// An SSE server whose every scripted response carries the three
+    /// rate-limit headers the provider's forensics read, so each response
+    /// emits one forensics event with the figures sent here: limit 100,
+    /// remaining 50, reset 7 — above the provider's low-water mark, so no
+    /// warning event joins them. The no-canned-response 500 the server
+    /// writes on its own carries none.
     pub fn sse_with_rate_limits(bodies: Vec<String>) -> Self {
         Self::start_split(
             bodies
@@ -1989,6 +1990,39 @@ pub fn sse_thinking_tool_turn(thinking: &str, tool: &str, args: &serde_json::Val
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_connection_that_leaves_without_asking_costs_no_scripted_answer() {
+        // An answer is spent by the request that takes it: a probe that
+        // connects and closes before asking is not served and takes no
+        // answer off the script, so the first real request still gets the
+        // first answer, not the one behind it.
+        use std::io::Read as _;
+        let server = ScriptedServer::start_defaulting(
+            vec![Serve::status(201), Serve::status(202)],
+            Serve::status(200),
+        );
+        for _ in 0..3 {
+            drop(
+                std::net::TcpStream::connect(("127.0.0.1", server.port))
+                    .expect("the probe connects"),
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let mut stream =
+            std::net::TcpStream::connect(("127.0.0.1", server.port)).expect("the request connects");
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
+            .expect("the request is written");
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .expect("the answer is read");
+        assert!(
+            response.starts_with("HTTP/1.1 201"),
+            "the first answer is still the first request's: {response}"
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn dropping_a_live_session_reaps_its_child() {
@@ -2145,21 +2179,25 @@ impl ScriptedServer {
     }
 
     /// Start the server answering `answers` in order, `fallback` once the
-    /// script runs out.
+    /// script runs out. An answer is spent by the request that takes it,
+    /// never by a connection that closes before asking: a probe that
+    /// connects and leaves costs the script nothing.
     pub fn start_defaulting(answers: Vec<Serve>, fallback: Serve) -> Self {
         use std::io::Write as _;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
         let port = listener.local_addr().expect("bound").port();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let taken = Arc::clone(&requests);
-        let mut answers: std::collections::VecDeque<Serve> = answers.into();
+        let answers: std::collections::VecDeque<Serve> = answers.into();
+        let answers = Arc::new(Mutex::new(answers));
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else {
                     break;
                 };
-                let answer = answers.pop_front().unwrap_or_else(|| fallback.clone());
                 let requests = Arc::clone(&taken);
+                let answers = Arc::clone(&answers);
+                let fallback = fallback.clone();
                 std::thread::spawn(move || {
                     let Some(served) = read_served(&mut stream) else {
                         return;
@@ -2168,6 +2206,11 @@ impl ScriptedServer {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .push(served);
+                    let answer = answers
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .pop_front()
+                        .unwrap_or(fallback);
                     let mut lines = vec![format!(
                         "HTTP/1.1 {} X\r\nContent-Length: {}",
                         answer.status,

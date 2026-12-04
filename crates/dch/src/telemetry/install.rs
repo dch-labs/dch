@@ -105,9 +105,11 @@ enum LogSink {
 
     /// A file the run appends to, beside the sessions it describes.
     ///
-    /// The channel a TUI attached to a terminal has to use, because
-    /// its own drawing shares stderr's descriptor. The path is the
-    /// config directory's, made when the log opens.
+    /// The channel a TUI attached to a terminal has to use, because its
+    /// own drawing goes to stdout, which on a terminal ordinarily names
+    /// the same device as stderr: a line written to stderr lands inside
+    /// the drawing. The path is the config directory's, made when the log
+    /// opens.
     File(PathBuf),
 }
 
@@ -124,15 +126,6 @@ const LOG_FILE_NAME: &str = "dch.log";
 /// `info`: enough to show the run's own warnings and the events it names
 /// by level, little enough not to flood a redirected stderr.
 const LOG_FALLBACK: &str = "info";
-
-/// The levels the configuration's `level` may name, as the filter spells
-/// them.
-///
-/// The same five the loader validates; kept here too because the settings
-/// screen and a hand-edited file reach the rebuild without the loader,
-/// and a word the filter would otherwise take for a target name must not
-/// open a log.
-const LOG_LEVELS: [&str; 5] = ["trace", "debug", "info", "warn", "error"];
 
 /// The configuration's level that asks for no log.
 ///
@@ -273,7 +266,7 @@ impl TracingInstall {
     pub(crate) fn rebuild_log_layer(&self, json: bool, level: &str) {
         let filter = if log_requested(self.rust_log.as_deref()) {
             log_filter(self.rust_log.as_deref())
-        } else if LOG_LEVELS.contains(&level) {
+        } else if dch_config::is_log_level(level) && level != LOG_OFF {
             EnvFilter::new(level)
         } else {
             if level != LOG_OFF {
@@ -483,12 +476,15 @@ fn try_set_global(subscriber: impl tracing::Subscriber + Send + Sync + 'static) 
     }
 }
 
-/// The log layer for a run, or `None` when `RUST_LOG` asks for none.
+/// The log layer for a run over `sink`, or `None` when its file cannot be
+/// opened.
 ///
-/// The same layer the binary always built from `RUST_LOG`: the sink the
-/// mode decided, colours only on a terminal stderr, and the variable's
-/// filter on the slot rather than here. `json` switches the shape of every
-/// line. A TUI on a terminal whose log file cannot be opened gets no layer
+/// The layer the binary builds for the sink the mode decided — stderr, or
+/// the file a TUI on a terminal picks — with colours only on a terminal
+/// stderr and the filter set on the slot by the callers, since whether
+/// `RUST_LOG` or the configuration's level asks for a log is decided
+/// before this. `json` switches the shape of every line. A TUI on a
+/// terminal whose log file cannot be opened gets no layer
 /// at all: stderr is the screen there, and a line written into the
 /// drawing is the one thing the file sink exists to prevent, so the run
 /// loses its log and keeps its frame. A headless run cannot meet the case
@@ -572,8 +568,8 @@ where
 /// Choose where the traces go, from the mode this invocation runs.
 ///
 /// The TUI owns the terminal: it draws on the alternate screen over
-/// the same descriptor stderr shares, so a frame-lane line written
-/// there lands inside the drawing and corrupts it. A TUI attached to
+/// the same device stderr names when both are the terminal, so a
+/// frame-lane line written there lands inside the drawing and corrupts it. A TUI attached to
 /// a terminal therefore sends its traces to `dch.log` in the config
 /// directory, beside `sessions/`. Every other case keeps stderr,
 /// which is the honest channel: a headless run has no screen to
@@ -931,6 +927,29 @@ mod tests {
             1,
             "the variable's filter stands; the shape is rebuilt"
         );
+    }
+
+    #[test]
+    fn the_rebuild_takes_exactly_the_loader_s_level_vocabulary() {
+        // One list for the key: every name the loader accepts opens a log at
+        // the rebuild, `off` alone installs nothing and says nothing, and a
+        // spelling the loader refuses is refused here too — a second list
+        // kept beside the loader's could drift from it one day.
+        let _capture = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for level in dch_config::LOG_LEVEL_NAMES {
+            let install = TracingInstall::detached(false, None);
+            install.rebuild_log_layer(false, level);
+            if level == LOG_OFF {
+                assert_eq!(install.swaps(), 0, "`off` installs nothing");
+            } else {
+                assert_eq!(install.swaps(), 1, "a log at {level}");
+            }
+        }
+        let install = TracingInstall::detached(false, None);
+        install.rebuild_log_layer(false, "verbose");
+        assert_eq!(install.swaps(), 0, "not a level the loader knows");
     }
 
     #[test]

@@ -163,6 +163,25 @@ pub enum Behaviour {
     /// recorder is still finishing.
     SlowFinish(Duration),
 
+    /// Fail every `flush` with an I/O error carrying this text.
+    ///
+    /// Batches run normally; the flush's failure is counted and said once,
+    /// and the sink stays in the run — the exit's final flush is the case
+    /// the pins read it for.
+    FailFlush(&'static str),
+
+    /// Fail `finish` with an I/O error carrying this text.
+    ///
+    /// The last call's failure is counted; no notice can travel after it,
+    /// which is what the pin holds.
+    FailFinish(&'static str),
+
+    /// Take the sink out of the run at `finish`, with this text.
+    ///
+    /// The recorder says the loss through the reporter once, as it does for
+    /// any `Disabled`, and writes no more to the sink.
+    DisableFinish(&'static str),
+
     /// Take the first `usize` writes, then fail every one with `Io` and
     /// this text.
     ///
@@ -475,6 +494,9 @@ impl RecordingSink {
                 }
                 Behaviour::Keep
                 | Behaviour::SlowFinish(_)
+                | Behaviour::FailFlush(_)
+                | Behaviour::FailFinish(_)
+                | Behaviour::DisableFinish(_)
                 | Behaviour::FailFrom(..)
                 | Behaviour::FailTimes(..) => Action::Take,
                 Behaviour::Dropped(reason) => Action::Dropped(reason),
@@ -497,31 +519,56 @@ impl RecordingSink {
         Ok(())
     }
 
-    /// Count one flush.
+    /// Count one flush, and answer under the current behaviour.
     ///
-    /// Shared by the two `Sink` implementations, which both answer `Ok`.
-    fn flush_once(&self) {
+    /// Shared by the two `Sink` implementations. Nothing is buffered here,
+    /// so there is nothing to push; `FailFlush` is the one behaviour that
+    /// refuses.
+    ///
+    /// # Errors
+    ///
+    /// [`SinkError::Io`] under `FailFlush`, with its text.
+    fn flush_once(&self) -> Result<(), SinkError> {
         let seen = self.flushes().saturating_add(1);
         *self
             .flushes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = seen;
+        match &*self
+            .behaviour
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            Behaviour::FailFlush(text) => Err(SinkError::Io((*text).to_string())),
+            _ => Ok(()),
+        }
     }
 
     /// The last call, under the current behaviour.
     ///
     /// Only `SlowFinish` does anything here: it sleeps, which is the stuck
-    /// sink a shutdown test needs. Every behaviour otherwise returns at
-    /// once, and nothing is flushed — the sink keeps its records in
-    /// memory.
-    fn finish_once(&self) {
+    /// sink a shutdown test needs. `FailFinish` and `DisableFinish` refuse
+    /// the call; every other behaviour returns at once, and nothing is
+    /// flushed — the sink keeps its records in memory.
+    ///
+    /// # Errors
+    ///
+    /// [`SinkError::Io`] under `FailFinish` and [`SinkError::Disabled`]
+    /// under `DisableFinish`, each with its text.
+    fn finish_once(&self) -> Result<(), SinkError> {
         let behaviour = self
             .behaviour
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        if let Behaviour::SlowFinish(delay) = behaviour {
-            std::thread::sleep(delay);
+        match behaviour {
+            Behaviour::SlowFinish(delay) => {
+                std::thread::sleep(delay);
+                Ok(())
+            }
+            Behaviour::FailFinish(text) => Err(SinkError::Io(text.to_string())),
+            Behaviour::DisableFinish(text) => Err(SinkError::Disabled(text.to_string())),
+            _ => Ok(()),
         }
     }
 
@@ -594,10 +641,10 @@ impl Sink for RecordingSink {
 
     /// Count the flush and answer `Ok`.
     ///
-    /// Nothing is buffered here, so there is nothing to push.
+    /// Nothing is buffered here, so there is nothing to push; the
+    /// behaviour's refusal is the answer.
     fn flush(&mut self) -> Result<(), SinkError> {
-        self.flush_once();
-        Ok(())
+        self.flush_once()
     }
 
     /// Accept any session; the queued failures answer first, and the
@@ -611,10 +658,9 @@ impl Sink for RecordingSink {
 
     /// Run the last call under the current behaviour and answer `Ok`.
     ///
-    /// `SlowFinish` sleeps here; nothing else happens.
+    /// `SlowFinish` sleeps here; a refusal is the behaviour's.
     fn finish(&mut self) -> Result<(), SinkError> {
-        self.finish_once();
-        Ok(())
+        self.finish_once()
     }
 }
 
@@ -667,10 +713,9 @@ impl Sink for SharedSink {
     /// Count the flush on the shared recording sink.
     ///
     /// Nothing is buffered, so there is nothing to push; the count is what
-    /// the test reads.
+    /// the test reads, and the behaviour's refusal is the answer.
     fn flush(&mut self) -> Result<(), SinkError> {
-        self.0.flush_once();
-        Ok(())
+        self.0.flush_once()
     }
 
     /// Accept any session, answering from the recording sink's queue of
@@ -687,10 +732,10 @@ impl Sink for SharedSink {
     /// Run the last call on the shared recording sink, under its behaviour.
     ///
     /// `SlowFinish` sleeps here on the recorder thread, which is how the
-    /// shutdown bound is measured from the test thread.
+    /// shutdown bound is measured from the test thread; a refusal is the
+    /// behaviour's.
     fn finish(&mut self) -> Result<(), SinkError> {
-        self.0.finish_once();
-        Ok(())
+        self.0.finish_once()
     }
 }
 
@@ -994,13 +1039,19 @@ impl ScriptedPoster {
             .collect()
     }
 
-    /// When each post was asked for, on the runtime's clock.
-    /// How many posts ran to their answer: a request the batcher cancelled
+    /// How many posts ran to their answer.
+    ///
+    /// Counted after the scripted wait, so a request the batcher cancelled
     /// on the way is asked for and never answered.
     pub fn answered(&self) -> u64 {
         self.answered.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// When each post was asked for, on the runtime's clock.
+    ///
+    /// One instant per post, in order, taken as the poster was asked —
+    /// before any wait — so the differences between them are the ladder's
+    /// or the interval's.
     pub fn stamps(&self) -> Vec<tokio::time::Instant> {
         self.stamps
             .lock()

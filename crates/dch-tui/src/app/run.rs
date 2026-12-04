@@ -727,18 +727,25 @@ pub(crate) struct Wake {
     /// cause by the loop's own record.
     pub(crate) cause: RedrawCause,
 
-    /// The instant the select returned, before anything was handled.
+    /// The instant the wake was stamped.
     ///
-    /// The end of the cycle this wake closes and the start of the next,
-    /// and the instant an input's sample is taken from.
+    /// For the events arm, the instant the select returned, before
+    /// anything was handled — the instant an input's sample is taken from.
+    /// Every other arm stamps its wake through [`Wake::now`] once its own
+    /// work is done, so the cycle such a wake closes spans the wait and not
+    /// that arm's handling. Either way it is the end of the cycle this wake
+    /// closes and the start of the next.
     pub(crate) at: Instant,
 }
 
 impl Wake {
-    /// A wake at the instant it is made.
+    /// A wake stamped once its arm's work is done.
     ///
-    /// The instant is read here, once, so the cycle and the cause share
-    /// one reading.
+    /// The instant is read here, once, for the arms that handle their wake
+    /// inline — the notify, the two clocks, the landed-work channels — so
+    /// the cycle this wake closes spans the wait and not the handling. The
+    /// events arm builds its own wake, stamped before it handles anything,
+    /// since an input's latency is measured from there.
     fn now(redraw: bool, cause: RedrawCause) -> Self {
         Self {
             redraw,

@@ -18,9 +18,9 @@ use serde_json::Value;
 
 /// The most calls the store holds at once; the oldest leaves first.
 ///
-/// A call whose result never arrives — denied above the capture, or
-/// abandoned with the run — would otherwise hold its entry for the run's
-/// length. The bound keeps a long session's worth of them to a fixed cost,
+/// A call whose result never arrives — abandoned with the run, or never
+/// dispatched by a middleware above the capture that refused it — would
+/// otherwise hold its entry for the run's length. The bound keeps a long session's worth of them to a fixed cost,
 /// and a result the observer comes for too late finds nothing and says so
 /// by its hash alone.
 pub const STORE_BOUND: usize = 256;

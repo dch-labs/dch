@@ -5,8 +5,10 @@
 //! observer each result's text, the tracing relay that lifts the
 //! engine's spans and events into records, the wire tap that turns each
 //! provider exchange's bytes into the three wire records, the sinks that
-//! persist them, the options the OTLP exporter is built from, and the
-//! flush an exit hands its bound.
+//! persist them, the metrics store that counts the records by kind, the
+//! reader that reads a session back for the show and the tail, the
+//! private-file rules every telemetry file is created under, the options
+//! the OTLP exporter is built from, and the flush an exit hands its bound.
 //!
 //! Producers call [`TelemetryHandle::record`] and never wait; the recorder
 //! thread owns the scrubbing, the capping and the sinks; and with the
@@ -53,7 +55,7 @@ pub use config::{
 pub use handle::{Closing, ExportFlush, TelemetryHandle, Totals};
 pub use metrics::{MetricDescriptor, MetricKind, MetricsSnapshot, MetricsStore, Series};
 pub use observer::TelemetryObserver;
-pub use record::{Kind, Parts, Record};
+pub use record::{Kind, Parts, Record, Recorded};
 pub use recorder::{Hooks, Recorder, ShutdownReport, SinkReporter};
 pub use relay::RelayLayer;
 pub use sink::file::FileSink;

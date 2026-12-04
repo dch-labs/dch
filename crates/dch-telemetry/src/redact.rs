@@ -202,10 +202,10 @@ impl Redactor {
     /// and the cap.
     ///
     /// An object's keys route their values: a string under a key that
-    /// names a secret goes down `by_position` when redaction is on, and
-    /// everything else — a container under such a key included — is walked
-    /// on, so `credentials`, `secrets` and the like are opened rather than
-    /// trusted. A key is external input the same as a value, so it is
+    /// names a secret goes down `by_position` when redaction is on, each
+    /// string of a list under such a key likewise, and everything else — a
+    /// map under such a key included — is walked on, so `credentials`,
+    /// `secrets` and the like are opened rather than trusted. A key is external input the same as a value, so it is
     /// scrubbed by pattern and held to the cap too — a tool-emitted map
     /// keyed by a token would otherwise carry the token to every sink. Arrays
     /// are walked in order and objects in their map's key order, so the
@@ -224,11 +224,20 @@ impl Redactor {
                 let entries = std::mem::take(map);
                 let mut scrubbed = serde_json::Map::with_capacity(entries.len());
                 for (mut key, mut item) in entries {
-                    if is_secret_key(&key)
-                        && matches!(item, Value::String(_))
-                        && self.patterns.is_some()
-                    {
-                        self.by_position(&mut item, stats);
+                    if is_secret_key(&key) && self.patterns.is_some() {
+                        match &mut item {
+                            Value::String(_) => self.by_position(&mut item, stats),
+                            Value::Array(items) => {
+                                for element in items {
+                                    if matches!(element, Value::String(_)) {
+                                        self.by_position(element, stats);
+                                    } else {
+                                        self.walk(element, stats);
+                                    }
+                                }
+                            }
+                            _ => self.walk(&mut item, stats),
+                        }
                     } else {
                         self.walk(&mut item, stats);
                     }
@@ -533,6 +542,44 @@ mod tests {
         assert!(
             off.to_string().contains("sk-live-0123456789abcdef"),
             "off means off, for keys as for values"
+        );
+    }
+
+    #[test]
+    fn a_secret_in_a_list_under_a_secret_named_key_is_scrubbed_by_position() {
+        // `api_keys: ["hunter2", "x"]`: the key names a secret, so each of
+        // the list's strings is scrubbed by position like a single
+        // `api_key: "hunter2"` would be — a value that matches no pattern
+        // would otherwise ride every sink verbatim. A list under an
+        // ordinary key is left to the patterns, as before.
+        let mut data = serde_json::json!({
+            "api_keys": ["hunter2", "x", {"note": "hunter2"}],
+            "tags": ["hunter2"]
+        });
+        let stats = Redactor::new(Redaction::Common, 4_096).scrub_and_cap(&mut data);
+        assert_eq!(
+            data["api_keys"][0],
+            Value::String(fingerprint("hunter2")),
+            "the list's first string, by position: {data}"
+        );
+        assert_eq!(
+            data["api_keys"][1],
+            Value::String(fingerprint("x")),
+            "the list's second string too"
+        );
+        assert_eq!(
+            data["api_keys"][2]["note"],
+            serde_json::json!("hunter2"),
+            "a map inside the list is walked, not routed by position"
+        );
+        assert_eq!(
+            data["tags"][0],
+            serde_json::json!("hunter2"),
+            "an ordinary key's list is left to the patterns"
+        );
+        assert_eq!(
+            stats.scrubbed_fields, 2,
+            "two strings by position: {stats:?}"
         );
     }
 

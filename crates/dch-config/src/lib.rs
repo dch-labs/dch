@@ -45,8 +45,8 @@ pub use self::config::runner::{
 };
 pub use self::config::security::SecurityConfig;
 pub use self::config::telemetry::{
-    CaptureConfig, DetailConfig, LOG_LEVEL_NAMES, MetricsModeConfig, ProtocolConfig, SinkConfig,
-    TelemetryConfig, is_log_level,
+    CAPTURE_CONFIG_ALL, CaptureConfig, DetailConfig, LOG_LEVEL_NAMES, MetricsModeConfig,
+    ProtocolConfig, SinkConfig, TelemetryConfig, is_log_level,
 };
 pub use self::config::{DchConfig, DchConfigError, config_dir};
 
@@ -393,6 +393,20 @@ mod tests {
             "wire",
         ];
         assert_eq!(listed, expected, "the list as the example spells it");
+        let every: Vec<String> = CAPTURE_CONFIG_ALL
+            .iter()
+            .map(|class| {
+                serde_json::to_value(class)
+                    .unwrap_or_default()
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            every, listed,
+            "the enum's own classes, spelled as the example lists them"
+        );
         for name in listed {
             let parsed: CaptureConfig = serde_json::from_value(serde_json::json!(name))
                 .unwrap_or_else(|error| panic!("{name} parses as a class: {error}"));
@@ -408,9 +422,9 @@ mod tests {
     fn the_config_reference_says_one_thing_of_every_export_sink() {
         // The example's sink preamble and the config reference's own enum
         // doc both say the three export sinks are built in the default
-        // build, and neither calls one unbuilt — the sentence Task 02 wrote
-        // for every export sink, which the exporters have outgrown one by
-        // one while the overview stayed behind.
+        // build, and neither calls one unbuilt — one sentence written for
+        // every export sink at the start, which the exporters have outgrown
+        // one by one while the overview stayed behind.
         let sample =
             std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../example.config"))
                 .expect("example.config is readable");
