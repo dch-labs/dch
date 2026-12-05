@@ -677,7 +677,10 @@ pub struct OtlpSinkOptions {
 impl std::fmt::Debug for LangfuseSinkOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LangfuseSinkOptions")
-            .field("host", &masked_endpoint(&self.host))
+            .field(
+                "host",
+                &self.host.as_deref().map_or(String::new(), masked_endpoint),
+            )
             .finish()
     }
 }
@@ -758,12 +761,12 @@ pub enum MetricsMode {
 /// metadata only.
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct LangfuseSinkOptions {
-    /// The instance's base URL, as configured.
+    /// The instance's base URL as the table gives it.
     ///
-    /// `https://cloud.langfuse.com` by default; the table's value wins over
-    /// the environment's `LANGFUSE_HOST`, the file being the operator's
-    /// deliberate choice.
-    pub host: String,
+    /// `None` when the table omitted it: the exporter then takes
+    /// `LANGFUSE_HOST` from the environment and then its own default. The
+    /// options print the table's word alone, never a key.
+    pub host: Option<String>,
 }
 
 #[cfg(test)]
@@ -974,7 +977,7 @@ mod tests {
         // neither value anywhere — the table admits a host that carries
         // both, so the `Debug` is where they would otherwise print.
         let langfuse = LangfuseSinkOptions {
-            host: "https://admin:p@ss@self.example/?key=q1".to_owned(),
+            host: Some("https://admin:p@ss@self.example/?key=q1".to_owned()),
         };
         let text = format!("{langfuse:?}");
         assert!(
@@ -984,6 +987,12 @@ mod tests {
         assert!(
             text.contains("host: \"https://<userinfo>@self.example/?<query>\""),
             "the mask in the host's place: {text}"
+        );
+        let omitted = LangfuseSinkOptions { host: None };
+        let text = format!("{omitted:?}");
+        assert!(
+            text.contains("host: \"\""),
+            "an omitted host prints empty: {text}"
         );
     }
 

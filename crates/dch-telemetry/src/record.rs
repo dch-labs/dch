@@ -679,7 +679,10 @@ pub enum Recorded {
 /// the field's byte count alone takes its place, so a reader of the export
 /// tells a withheld field from one that never existed — no digest rides
 /// with it, an unkeyed hash of a short answer being the answer by another
-/// name. A payload that is not an object is withheld whole the same way
+/// name. A stand-in already in the record, written by the relay or the
+/// observer for a class the session does not capture, keeps its byte
+/// count and loses its digest. A payload that is not an object is withheld
+/// whole the same way
 /// when its kind is gated and the class is not captured: a bare string is
 /// the text itself. `run.end`'s `unfinished_input` goes always from an
 /// export, its gate being the writer's prompt class for the file sink
@@ -706,11 +709,11 @@ pub fn strip_for(policy: &crate::config::ContentPolicy, record: &Record) -> Reco
         }
         return copy;
     };
-    if withheld
-        && let Some(field) = record.kind.gated_field()
-        && let Some(value) = data.remove(field)
-    {
-        export_stand_in(data, field, &value);
+    if withheld && let Some(field) = record.kind.gated_field() {
+        if let Some(value) = data.remove(field) {
+            export_stand_in(data, field, &value);
+        }
+        data.remove(format!("{field}_hash").as_str());
     }
     match record.kind {
         Kind::RunEnd => {
@@ -826,11 +829,31 @@ mod tests {
                 json!({ "turn": 1, "query": "a short answer" }),
             ),
         );
-        assert_eq!(stripped.data["query_bytes"], json!(14), "{stripped:#?}");
-        assert!(stripped.data.get("query").is_none(), "{stripped:#?}");
-        assert!(
-            stripped.data.get("query_hash").is_none(),
-            "no digest of a withheld answer rides the export: {stripped:#?}"
+        assert_eq!(
+            stripped.data,
+            json!({ "turn": 1, "query_bytes": 14 }),
+            "the byte count alone rides the export, under no other name: {stripped:#?}"
+        );
+        // The shape the relay and the observer write when the session's own
+        // policy withheld the field: the count is theirs, the digest must
+        // not ride.
+        let relayed = strip_for(
+            &policy,
+            &stamped(
+                Kind::ToolCall,
+                json!({ "tool": "Bash", "input_bytes": 21, "input_hash": "fnv1a64:0000000000000001" }),
+            ),
+        );
+        assert_eq!(
+            relayed.data,
+            json!({ "tool": "Bash", "input_bytes": 21 }),
+            "a stand-in's digest leaves with the field it stands for: {relayed:#?}"
+        );
+        let bare = strip_for(&policy, &stamped(Kind::TurnStart, json!({ "turn": 2 })));
+        assert_eq!(
+            bare.data,
+            json!({ "turn": 2 }),
+            "nothing withheld, nothing invented: {bare:#?}"
         );
     }
 
@@ -849,6 +872,63 @@ mod tests {
             0,
             None,
         )
+    }
+
+    #[test]
+    fn every_gated_kind_leaves_bytes_alone_on_an_export_whatever_wrote_its_stand_in() {
+        // Three paths put a withheld field's stand-in on a record: the
+        // relay's (`{field}_bytes` beside a `{field}_hash`), a producer's
+        // raw field, and both at once. The export gate must end at one
+        // shape whatever came in — the byte count alone — for every gated
+        // kind in the catalog, not only the kinds a pin happened to reach:
+        // the export's own stand-in was closed by one review and the
+        // relay's by the next.
+        let policy = crate::config::ContentPolicy {
+            detail: Detail::Full,
+            capture: std::collections::BTreeSet::new(),
+        };
+        let gated: Vec<Kind> = Kind::ALL
+            .iter()
+            .copied()
+            .filter(|kind| kind.gated_field().is_some() && kind.field_gate().is_some())
+            .collect();
+        assert!(
+            gated.len() >= 6,
+            "the catalog's gated kinds, six today: {gated:?}"
+        );
+        for kind in gated {
+            let field = kind.gated_field().expect("a gated kind names its field");
+            let bytes = format!("{field}_bytes");
+            let hash = format!("{field}_hash");
+            let shapes = [
+                ("raw", json!({ "turn": 1, field: "R-MARK" })),
+                (
+                    "relay",
+                    json!({ "turn": 1, bytes.as_str(): 6, hash.as_str(): "fnv1a64:0000000000000001" }),
+                ),
+                (
+                    "both",
+                    json!({ "turn": 1, field: "R-MARK", bytes.as_str(): 6, hash.as_str(): "fnv1a64:0000000000000001" }),
+                ),
+            ];
+            for (shape, data) in shapes {
+                let stripped = strip_for(&policy, &stamped(kind, data));
+                let object = stripped.data.as_object().expect("an object");
+                assert!(
+                    object.get(field).is_none(),
+                    "{kind:?}/{shape}: the field is gone: {stripped:#?}"
+                );
+                assert!(
+                    object.keys().all(|key| !key.ends_with("_hash")),
+                    "{kind:?}/{shape}: no digest under any name: {stripped:#?}"
+                );
+                assert_eq!(
+                    object.get(&bytes),
+                    Some(&json!(6)),
+                    "{kind:?}/{shape}: the byte count alone: {stripped:#?}"
+                );
+            }
+        }
     }
 
     #[test]

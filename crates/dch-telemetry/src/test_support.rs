@@ -170,6 +170,23 @@ pub enum Behaviour {
     /// the pins read it for.
     FailFlush(&'static str),
 
+    /// Fail the first `flush` with the first text and every flush after it
+    /// with the second.
+    ///
+    /// Batches run normally. Two texts are what tells a notice deduplicated
+    /// on its wording from one queued afresh.
+    FailFlushTwice(&'static str, &'static str),
+
+    /// Take the first `written` records of a batch, keep them, and answer
+    /// [`SinkError::Partial`] naming that count; the rest is the recorder's
+    /// to retry.
+    ///
+    /// A batch no longer than `written` is taken whole and still answered
+    /// `Partial`, the way a sink that wrote its lines and failed its sync
+    /// answers: the records are on disk, the recorder is told the batch
+    /// failed, and nothing is left to retry.
+    Partial(usize),
+
     /// Fail `finish` with an I/O error carrying this text.
     ///
     /// The last call's failure is counted; no notice can travel after it,
@@ -221,6 +238,12 @@ enum Action {
     /// The batch is held until the gate opens, so a test can queue a
     /// second batch behind a busy sink.
     Wait(Arc<Gate>),
+
+    /// Take the batch's head and answer `Partial` over it.
+    ///
+    /// The taken records are kept, as written, and the answer names how
+    /// many were.
+    Partial(usize),
 
     /// Refuse the batch with an I/O error carrying the text.
     ///
@@ -546,9 +569,11 @@ impl RecordingSink {
                     *owed = None;
                     Action::Fail(text)
                 }
+                Behaviour::Partial(written) => Action::Partial(*written),
                 Behaviour::Keep
                 | Behaviour::SlowFinish(_)
                 | Behaviour::FailFlush(_)
+                | Behaviour::FailFlushTwice(..)
                 | Behaviour::FailFinish(_)
                 | Behaviour::DisableFinish(_)
                 | Behaviour::FailFrom(..)
@@ -562,6 +587,17 @@ impl RecordingSink {
         };
         match action {
             Action::Take => {}
+            Action::Partial(written) => {
+                let taken = records.len().min(written);
+                self.records
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend_from_slice(&records[..taken]);
+                return Err(SinkError::Partial {
+                    written: taken,
+                    error: "the sync failed after the write".to_string(),
+                });
+            }
             Action::Wait(gate) => gate.wait(Duration::from_secs(10)),
             Action::Fail(text) => {
                 self.note_refused(records.len());
@@ -586,12 +622,13 @@ impl RecordingSink {
     /// Count one flush, and answer under the current behaviour.
     ///
     /// Shared by the two `Sink` implementations. Nothing is buffered here,
-    /// so there is nothing to push; `FailFlush` is the one behaviour that
-    /// refuses.
+    /// so there is nothing to push; `FailFlush` and `FailFlushTwice` are
+    /// the behaviours that refuse.
     ///
     /// # Errors
     ///
-    /// [`SinkError::Io`] under `FailFlush`, with its text.
+    /// [`SinkError::Io`] under `FailFlush`, with its text, or under
+    /// `FailFlushTwice`, with its first text once and its second after.
     fn flush_once(&self) -> Result<(), SinkError> {
         let seen = self.flushes().saturating_add(1);
         *self
@@ -604,6 +641,9 @@ impl RecordingSink {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
         {
             Behaviour::FailFlush(text) => Err(SinkError::Io((*text).to_string())),
+            Behaviour::FailFlushTwice(first, then) => Err(SinkError::Io(
+                (if seen == 1 { *first } else { *then }).to_string(),
+            )),
             _ => Ok(()),
         }
     }
@@ -946,6 +986,55 @@ impl Clock for ManualClock {
     }
 }
 
+/// Whether this process is held to permission bits: `false` under root.
+///
+/// A directory made read-only for its owner still takes root's writes, so
+/// a pin that expects a mode to refuse one would fail for a reason the
+/// code under test never caused; such a pin asks this first and skips.
+/// The probe makes a directory, removes its write bit and asks to create
+/// a file in it, in a temporary of its own that goes with the answer. An
+/// ordinary user is refused, and the bits are enforced.
+#[cfg(unix)]
+pub fn permission_bits_enforced() -> bool {
+    let Ok(dir) = tempfile::tempdir() else {
+        return true;
+    };
+    permission_bits_enforced_in(dir.path())
+}
+/// The probe over `base`: makes `base/locked`, removes its write
+/// bit and asks to create a file in it, leaving nothing behind.
+///
+/// An ordinary user is refused, and the bits are enforced; root is not.
+/// The locked directory is opened again before it goes, since root's
+/// probe file was created inside it.
+///
+/// # Panics
+///
+/// Never; a step that cannot be made answers `true`, the cautious way.
+pub fn permission_bits_enforced_in(base: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    let locked = base.join("locked");
+    if std::fs::create_dir(&locked).is_err()
+        || std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).is_err()
+    {
+        return true;
+    }
+    let refused = std::fs::File::create(locked.join("probe")).is_err();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).ok();
+    std::fs::remove_dir_all(&locked).ok();
+    refused
+}
+
+/// Whether this process is held to permission bits: always, where there
+/// are none to hold to.
+///
+/// The Windows answer, so a guarded pin runs there as it does for an
+/// ordinary user.
+#[cfg(not(unix))]
+pub fn permission_bits_enforced() -> bool {
+    true
+}
+
 /// Block until `condition` holds or `limit` passes; return whether it
 /// held.
 ///
@@ -1093,18 +1182,23 @@ type Post = (Vec<(String, String)>, String);
 /// Each post takes the next answer; a script that ran out answers `200`.
 ///
 /// The pins' stand-in for the wire: no socket, every wait on the runtime's
-/// clock, so the pins run under `tokio::time::pause`. A script that runs
-/// out answers `200`.
+/// clock, so the pins run under `tokio::time::pause`.
 #[cfg(feature = "http-sink")]
 pub struct ScriptedPoster {
     script: Mutex<std::collections::VecDeque<Scripted>>,
     posts: Mutex<Vec<Post>>,
-    stamps: Mutex<Vec<tokio::time::Instant>>,
     /// How many posts ran to their answer.
     ///
     /// Counted after the scripted wait, so a request the batcher cancelled
     /// on the way is asked for and never answered.
     answered: Arc<std::sync::atomic::AtomicU64>,
+
+    /// When each post was asked for, on the runtime's clock.
+    ///
+    /// One instant per post, in order, taken as the poster was asked —
+    /// before any wait — so the differences between them are the ladder's
+    /// or the interval's.
+    stamps: Mutex<Vec<tokio::time::Instant>>,
 }
 
 #[cfg(feature = "http-sink")]
@@ -1145,17 +1239,14 @@ impl ScriptedPoster {
 
     /// How many posts ran to their answer.
     ///
-    /// Counted after the scripted wait, so a request the batcher cancelled
-    /// on the way is asked for and never answered.
+    /// The field's own count, under the rule its doc gives.
     pub fn answered(&self) -> u64 {
         self.answered.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// When each post was asked for, on the runtime's clock.
     ///
-    /// One instant per post, in order, taken as the poster was asked —
-    /// before any wait — so the differences between them are the ladder's
-    /// or the interval's.
+    /// The field's own instants, in order.
     pub fn stamps(&self) -> Vec<tokio::time::Instant> {
         self.stamps
             .lock()
@@ -1459,5 +1550,31 @@ impl Drop for ScriptedServer {
         {
             tracing::debug!(target: "dch::telemetry", "the scripted server's thread panicked");
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod probe_tests {
+    use super::{permission_bits_enforced, permission_bits_enforced_in};
+
+    #[test]
+    fn the_permission_probe_answers_alike_and_leaves_nothing_behind() {
+        // Asked twice, the same answer; and pointed at a base of the pin's
+        // own, the probe leaves nothing in it — read off that one path, not
+        // a scan of the temporary directory, where a sibling's probe may be
+        // in flight on another thread.
+        let first = permission_bits_enforced();
+        assert_eq!(first, permission_bits_enforced(), "the same answer twice");
+        let base = tempfile::tempdir().expect("a base of the pin's own");
+        assert_eq!(
+            permission_bits_enforced_in(base.path()),
+            first,
+            "the same answer over a given base"
+        );
+        assert!(
+            !base.path().join("locked").exists(),
+            "the locked directory goes with the answer: {:?}",
+            std::fs::read_dir(base.path()).map(|entries| entries.flatten().collect::<Vec<_>>())
+        );
     }
 }

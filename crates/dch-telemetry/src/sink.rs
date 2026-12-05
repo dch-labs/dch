@@ -196,9 +196,11 @@ pub enum SinkError {
     Full(Vec<usize>),
 
     /// The destination failed partway through a batch: the first
-    /// `written` records of it are on the destination, the rest are not.
+    /// `written` records it was asked for are on the destination, the rest
+    /// are not.
     ///
-    /// The recorder counts the written ones and retries only the tail — a
+    /// Counted over the records the sink accepts, as the sink saw them. The
+    /// recorder counts the written ones and retries only the tail — a
     /// notice batch keeps its unwritten records pending, and none lands
     /// twice. The words are the destination's own.
     #[error("{error} (the first {written} records were written)")]

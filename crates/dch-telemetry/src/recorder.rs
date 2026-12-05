@@ -666,6 +666,13 @@ struct Runner {
     /// notice queued before a switch is delivered after it.
     counted_notices: std::collections::HashSet<u64>,
 
+    /// Whether the session's close was written.
+    ///
+    /// Set by [`Runner::close`]: after it, a sink's failure is counted and
+    /// said to the reporter, and queues no notice — the close is the last
+    /// record, whatever a sink's wording after it.
+    closed: bool,
+
     /// Where the recorder says what it cannot do: a sink that cannot be
     /// keyed to its session, once, and a sink taken out of the run, once.
     ///
@@ -712,6 +719,7 @@ impl Runner {
             reported_queue_dropped: 0,
             reported_drops: [0; DROP_REASONS.len()],
             counted_notices: std::collections::HashSet::new(),
+            closed: false,
             stop: None,
             surplus_stops: Vec::new(),
             dispatching: false,
@@ -871,6 +879,7 @@ impl Runner {
                 data.insert("export".to_string(), export);
             }
         }
+        self.closed = true;
         self.queue_notices(std::slice::from_ref(&notice));
         self.deliver_pending();
     }
@@ -1088,7 +1097,8 @@ impl Runner {
     ///
     /// The by-kind totals count each record some active sink wrote: a
     /// whole batch on `Ok`, the batch less the positions a
-    /// [`SinkError::Full`] names, nothing on any other answer — so a capped
+    /// [`SinkError::Full`] names, the head a [`SinkError::Partial`] says it
+    /// took before failing, nothing on any other answer — so a capped
     /// session's figures still equal its file's own counts — and the
     /// metrics store counts the same records, after the scrubbing, so
     /// their labels are the scrubber's.
@@ -1148,6 +1158,7 @@ impl Runner {
                             &error,
                             self.reporter.as_ref(),
                             &self.redactor,
+                            self.closed,
                         );
                         let mut left = *written;
                         accepts
@@ -1166,6 +1177,7 @@ impl Runner {
                             &error,
                             self.reporter.as_ref(),
                             &self.redactor,
+                            self.closed,
                         );
                         vec![false; records.len()]
                     }
@@ -1222,6 +1234,7 @@ impl Runner {
                         &error,
                         self.reporter.as_ref(),
                         &self.redactor,
+                        self.closed,
                     );
                     let said_text = state
                         .last_error
@@ -1232,10 +1245,6 @@ impl Runner {
             }
         }
         self.settle_keyed(Some(session));
-        // The notices of this pass are stamped as the queued ones are, with
-        // the session the sinks are keyed to once the pass is done: a sink
-        // that left on its rekey takes nothing with it, and the notice of
-        // its leaving lands in the file the rest are writing under.
         for record in &mut said {
             record.session = self.keyed;
         }
@@ -1306,6 +1315,7 @@ impl Runner {
                     &error,
                     self.reporter.as_ref(),
                     &self.redactor,
+                    self.closed,
                 ),
             }
         }
@@ -1361,14 +1371,7 @@ impl Runner {
             }
             match state.sink.write_batch(&pending) {
                 Ok(()) => {
-                    let fresh: Vec<Record> = pending
-                        .iter()
-                        .filter(|record| self.counted_notices.insert(record.seq))
-                        .cloned()
-                        .collect();
-                    if !fresh.is_empty() {
-                        self.shared.count_kinds(&fresh);
-                    }
+                    count_delivered(&self.shared, &mut self.counted_notices, &pending);
                 }
                 Err(error) if matches!(error, SinkError::Disabled(_)) => {
                     sink_failed(
@@ -1378,6 +1381,7 @@ impl Runner {
                         &error,
                         self.reporter.as_ref(),
                         &self.redactor,
+                        self.closed,
                     );
                 }
                 Err(error) => {
@@ -1390,14 +1394,15 @@ impl Runner {
                             &error,
                             self.reporter.as_ref(),
                             &self.redactor,
+                            self.closed,
                         );
                     }
-                    // A batch that failed partway: the records the sink
-                    // took stay taken, and only the tail is retried, so
-                    // no notice lands twice.
                     let unwritten = match &error {
                         SinkError::Partial { written, .. } => {
-                            pending.split_off((*written).min(pending.len()))
+                            let at = (*written).min(pending.len());
+                            let (taken, _) = pending.split_at(at);
+                            count_delivered(&self.shared, &mut self.counted_notices, taken);
+                            pending.split_off(at)
                         }
                         _ => pending,
                     };
@@ -1408,6 +1413,7 @@ impl Runner {
         self.forget_settled_notices();
         self.distribute(&said);
     }
+
     /// Forget every notice no sink holds pending.
     ///
     /// Run before and after a delivery: a notice no sink can retry any more
@@ -1655,6 +1661,7 @@ impl Runner {
                     &error,
                     self.reporter.as_ref(),
                     &self.redactor,
+                    self.closed,
                 );
             }
         }
@@ -1689,6 +1696,7 @@ impl Runner {
                     &error,
                     self.reporter.as_ref(),
                     &self.redactor,
+                    self.closed,
                 );
             }
         }
@@ -1803,6 +1811,7 @@ fn sink_failed(
     error: &SinkError,
     reporter: Option<&SinkReporter>,
     redactor: &Redactor,
+    closed: bool,
 ) {
     let disabling = matches!(error, SinkError::Disabled(_));
     let taken_out = disabling && state.active;
@@ -1824,6 +1833,17 @@ fn sink_failed(
             redactor.scrub_text(&text)
         ));
     }
+    if closed {
+        if state.active
+            && let Some(report) = reporter
+        {
+            report(&format!(
+                "dch: the {name} sink failed after the session closed, and no record says so: {}",
+                redactor.scrub_text(&text)
+            ));
+        }
+        return;
+    }
     let data = json!({ "sink": name, "event": if state.active { "failed" } else { "disabled" }, "error": text });
     notices.push(shared.stamp(Parts {
         kind: Kind::TelemetrySink,
@@ -1832,6 +1852,27 @@ fn sink_failed(
         span: None,
         data,
     }));
+}
+
+/// Count the records of a delivered batch some sink wrote, once.
+///
+/// The by-kind totals take each record at its first writing, whichever
+/// sink wrote it and whichever delivery carried it: a notice a sink
+/// took before answering `Partial` is counted here as on `Ok`, so the
+/// close's figures hold every record in the file.
+fn count_delivered(
+    shared: &Shared,
+    counted: &mut std::collections::HashSet<u64>,
+    records: &[Record],
+) {
+    let fresh: Vec<Record> = records
+        .iter()
+        .filter(|record| counted.insert(record.seq))
+        .cloned()
+        .collect();
+    if !fresh.is_empty() {
+        shared.count_kinds(&fresh);
+    }
 }
 
 /// The sinks' bytes summed per name, for the metrics store.
@@ -1864,7 +1905,8 @@ mod tests {
     use crate::record::{Parts, Recorded};
     use crate::sink::file::FileSink;
     use crate::test_support::{
-        Behaviour, Gate, ManualClock, RecordingSink, SESSION_X, SESSION_Y, SharedSink, wait_until,
+        Behaviour, Gate, ManualClock, RecordingSink, SESSION_X, SESSION_Y, SharedSink,
+        permission_bits_enforced, wait_until,
     };
 
     fn on_options() -> TelemetryOptions {
@@ -4466,6 +4508,10 @@ mod tests {
         // rebuilds the cap: the six refusals reach X's file in two reports
         // before that, or the last three are lost with the reset.
         use std::os::unix::fs::PermissionsExt as _;
+        if !permission_bits_enforced() {
+            eprintln!("skipped: permission bits are not enforced for this user (root)");
+            return;
+        }
         let dir = tempfile::tempdir().expect("a tempdir");
         let root = dir.path().join("telemetry");
         let file = FileSinkOptions {
@@ -5508,6 +5554,81 @@ mod tests {
         );
     }
 
+    /// A sink that reports a fixed byte count under a fixed name.
+    struct Counted(&'static str, u64);
+
+    impl Sink for Counted {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+        fn accepts(&self, _kind: Kind) -> bool {
+            true
+        }
+        fn write_batch(&mut self, _records: &[Record]) -> Result<(), SinkError> {
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+        fn rekey(&mut self, _session: Option<Uuid>) -> Result<(), SinkError> {
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+        fn bytes_written(&self) -> u64 {
+            self.1
+        }
+    }
+
+    #[test]
+    fn the_store_carries_the_sum_of_the_sinks_that_share_a_name() {
+        // Through the runner's own reading: two sinks named `http`, ten
+        // and seven bytes written, and the series for `http` carries their
+        // sum — where a store keyed by name alone took the last sink
+        // visited and lost the other's — and a third, taken out of the
+        // run, adds nothing.
+        let shared = Arc::new(Shared::new(
+            ContentPolicy::with_default_capture(Detail::Full),
+            Arc::new(SystemClock::default()),
+            65_536,
+        ));
+        let (_tx, rx) = mpsc::sync_channel(8);
+        let settings = RunnerSettings {
+            redactor: Redactor::new(crate::config::Redaction::Common, 65_536),
+            flush_every: u64::MAX,
+            snapshot_every: 0,
+            reporter: None,
+        };
+        let mut runner = Runner::new(
+            Arc::clone(&shared),
+            rx,
+            vec![
+                Box::new(Counted("http", 10)),
+                Box::new(Counted("http", 7)),
+                Box::new(Counted("http", 5)),
+            ],
+            settings,
+            Hooks::none(),
+        );
+        runner.sinks[2].active = false;
+        runner.set_bytes();
+        let snapshot = runner.metrics.snapshot();
+        let series = snapshot
+            .series
+            .iter()
+            .find(|series| {
+                series.name == "dch.telemetry.bytes"
+                    && series.labels.get("sink").is_some_and(|sink| sink == "http")
+            })
+            .expect("the http sink's series");
+        assert_eq!(
+            series.value,
+            json!(17),
+            "the active sinks' bytes, summed; the taken-out one's not counted: {snapshot:?}"
+        );
+    }
+
     #[test]
     fn the_bytes_series_sums_the_sinks_that_share_a_name() {
         // Two sinks may share a name — two `http` sinks, each with its own
@@ -5614,7 +5735,7 @@ mod tests {
         assert_eq!(close_counted["value"], json!(1));
     }
 
-    /// The ten records of the export pin, each carrying a mark: the gated
+    /// The records of the export pin, each carrying a mark: the gated
     /// kinds with their gated field, the record-level kinds with their
     /// text, and the kinds with free-form content the export strips always.
     fn records_with_marks() -> Vec<(Kind, Value)> {
@@ -5652,7 +5773,8 @@ mod tests {
 
     /// What the export pin reads off the wire for one capture list: every
     /// always-stripped mark gone, every gated mark gone or kept by
-    /// `keeps_gated`, the model's text by `keeps_text`, the trace's text
+    /// `keeps_gated`, the model's `R-MARK` off the wire and its record gone
+    /// unless `keeps_text`, and kept whole when it is, the trace's text
     /// gone with its record kept, and the gated fields' stand-ins in place
     /// where they were withheld.
     fn assert_export_shape(exported: &[Record], wire: &str, keeps_text: bool, keeps_gated: bool) {
@@ -5672,6 +5794,21 @@ mod tests {
             usize::from(keeps_text),
             "a `model.response` line only when `responses` is listed: {wire}"
         );
+        assert_eq!(
+            wire.contains("R-MARK"),
+            keeps_text,
+            "the model's text leaves the machine only when `responses` is listed: {wire}"
+        );
+        if let Some(response) = exported
+            .iter()
+            .find(|record| record.kind == Kind::ModelResponse)
+        {
+            assert_eq!(
+                response.data["text"],
+                json!("R-MARK"),
+                "kept whole, as the recorder scrubbed it: {response:?}"
+            );
+        }
         for mark in ["U-MARK", "M-MARK", "S-MARK", "A-MARK"] {
             assert!(!wire.contains(mark), "{mark} left the machine: {wire}");
         }
@@ -5734,16 +5871,18 @@ mod tests {
         // A recorder at `full` capturing every class writes to a sink on the
         // machine and to one that exports with nothing listed: the first
         // holds the ten records as the recorder scrubbed them, the second
-        // holds none of the texts — no `query` or `title`, each in its
-        // stand-in of bytes and hash, no `turn.history` or `model.response`
-        // line at all, no `input`, no `result`, no unfinished input, no
-        // command line, no environment — and a `trace.event` with its level
-        // and target but neither its message nor its fields, a `trace.span`
-        // with its name but not its fields. Exporting with `responses`
-        // listed keeps the model's text and nothing else; listing the three
-        // gated classes keeps every gated field and the history line, and
-        // still neither the unfinished input nor the trace's text.
-        let seven = records_with_marks();
+        // holds the records with none of the texts — no `query` or
+        // `title`, each in its stand-in of bytes alone, no digest, no
+        // `turn.history` or `model.response` line at all, no `input`, no
+        // `result`, no unfinished input, no command line, and no
+        // environment unless `env` is listed — and a `trace.event` with
+        // its level and target but neither its message nor its fields, a
+        // `trace.span` with its name but not its fields. Exporting with
+        // `responses` listed keeps the model's text and nothing else;
+        // listing the three gated classes keeps every gated field and the
+        // history line, and still neither the unfinished input nor the
+        // trace's text.
+        let records = records_with_marks();
         let gated = vec![Capture::Prompts, Capture::ToolIo, Capture::Env];
         for (capture, keeps_text, keeps_gated) in [
             (Vec::new(), false, false),
@@ -5766,7 +5905,7 @@ mod tests {
                 clock,
                 None,
             );
-            for (kind, data) in &seven {
+            for (kind, data) in &records {
                 let parts = Parts {
                     kind: *kind,
                     turn: None,
@@ -5792,10 +5931,10 @@ mod tests {
                 .collect();
             assert_eq!(
                 kept.len(),
-                seven.len(),
-                "the machine's sink has all seven: {kept:?}"
+                records.len(),
+                "the machine's sink has them all: {kept:?}"
             );
-            for (kind, data) in &seven {
+            for (kind, data) in &records {
                 let record = kept
                     .iter()
                     .find(|record| record.kind == *kind)
@@ -5953,17 +6092,114 @@ mod tests {
     }
 
     #[test]
+    fn a_notice_a_sink_took_before_answering_partial_is_counted_in_the_close() {
+        // One sink, taking each batch's head and answering `Partial` over
+        // it, and a session switch: the switch's `session.switch` reaches
+        // the sink only as a notice, and that delivery is taken the same
+        // way. The close's by-kind figures count it — before, the taken
+        // head was dropped uncounted, and the figure lacked the one
+        // switch line the file holds.
+        let (clock, _control) = ManualClock::shared();
+        let flaky = Arc::new(RecordingSink::with_behaviour(
+            "flaky",
+            Behaviour::Partial(1),
+        ));
+        let (handle, join) = Recorder::spawn_for_test(
+            &on_options(),
+            vec![Box::new(SharedSink(Arc::clone(&flaky)))],
+            clock,
+            None,
+        );
+        for session in [SESSION_X, SESSION_Y] {
+            let _taken = handle.record(Parts {
+                kind: Kind::RunStart,
+                turn: None,
+                call_id: None,
+                span: None,
+                data: json!({ "session": session.to_string() }),
+            });
+        }
+        let report = handle.shutdown_closing(Duration::from_secs(5), Closing::Normal);
+        assert!(report.flushed, "{report:?}");
+        drop(join);
+        let records = flaky.records();
+        let close = records
+            .iter()
+            .rev()
+            .find(|record| record.kind == Kind::SessionClose)
+            .expect("the close");
+        assert_eq!(
+            close.data["by_kind"]["session.switch"],
+            json!(1),
+            "a record taken under `Partial` counts as written: {close:#?}"
+        );
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| record.kind == Kind::SessionSwitch)
+                .count(),
+            1,
+            "one switch line in the file: {records:?}"
+        );
+    }
+
+    #[test]
+    fn a_flush_failing_afresh_after_the_close_leaves_the_close_last() {
+        // A sink whose flush fails before the close with one text and
+        // after it with another: the first notice is delivered ahead of
+        // the close, and the second is the reporter's to say and no sink's
+        // to write — before, only the wording deduplicated it, and a new
+        // text queued a `telemetry.sink` record behind the close.
+        let (clock, _control) = ManualClock::shared();
+        let (lines, reporter) = operator_line();
+        let flaky = Arc::new(RecordingSink::with_behaviour(
+            "flaky",
+            Behaviour::FailFlushTwice("disk gone at flush", "input/output error"),
+        ));
+        let (handle, join) = Recorder::spawn_for_test(
+            &on_options(),
+            vec![Box::new(SharedSink(Arc::clone(&flaky)))],
+            clock,
+            reporter,
+        );
+        let _taken = handle.record(one(Kind::ModelStream));
+        let report = handle.shutdown_closing(Duration::from_secs(5), Closing::Normal);
+        assert!(report.flushed, "{report:?}");
+        assert_eq!(
+            report.sink_errors, 2,
+            "both flushes fail and both count: {report:?}"
+        );
+        drop(join);
+        let records = flaky.records();
+        let (close, _) = records.split_last().expect("the file holds records");
+        assert_eq!(
+            close.kind,
+            Kind::SessionClose,
+            "the close is last whatever the later failure says: {records:?}"
+        );
+        let lines = lines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            lines.iter().any(|line| {
+                line.contains("after the session closed") && line.contains("input/output error")
+            }),
+            "the later failure is said to the operator: {lines:?}"
+        );
+    }
+
+    #[test]
     fn a_failed_final_flush_is_delivered_before_the_close() {
         // A sink whose flush fails at the exit: the flush before the close
         // fails, is counted and said once, and its notice is delivered
         // before the close is taken — so the close counts that failure and
         // is the last record in a healthy file. The flush after the close,
-        // which persists it, fails the same way and is counted, its notice
-        // deduplicated on the text. Before, the only exit flush came after
-        // the close: the notice landed behind it, and the close's figure
-        // omitted the failure. Without the final delivery the notice would
-        // sit on the pending lists until the recorder dropped them, written
-        // nowhere.
+        // which persists it, fails the same way and is counted, and is said
+        // to the reporter rather than queued — the close is last whatever
+        // its wording. Before, the only exit flush came after the close:
+        // the notice landed behind it, and the close's figure omitted the
+        // failure. Without the final delivery the notice would sit on the
+        // pending lists until the recorder dropped them, written nowhere.
         let (clock, _control) = ManualClock::shared();
         let local = Arc::new(RecordingSink::new("local"));
         let flaky = Arc::new(RecordingSink::with_behaviour(

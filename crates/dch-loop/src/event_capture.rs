@@ -158,6 +158,13 @@ impl tracing::Subscriber for Anchor {
 /// registry plural and every later interest decision reads the list; the
 /// recorder registered, the callsites' interest is rebuilt once more so a
 /// callsite first hit while nothing was alive is answered again.
+///
+/// A current-thread tool: the default is the thread's own, so a task
+/// `tokio::spawn`ed under the guard records only on a `new_current_thread`
+/// runtime — the shape `#[tokio::test]` builds, and the only one the pins
+/// here run on — where the task runs on the capturing thread. A
+/// multi-thread runtime's workers carry no default, and an event first
+/// emitted there reaches no recorder.
 pub(crate) fn capture() -> (Arc<Recorder>, tracing::subscriber::DefaultGuard) {
     ANCHOR.get_or_init(|| tracing::Dispatch::new(Anchor));
     let recorder = Arc::new(Recorder::default());
@@ -268,6 +275,31 @@ mod tests {
             kept.len(),
             1,
             "the live capture's own emission at a callsite first hit elsewhere: {kept:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_event_inside_a_spawned_task_is_recorded_while_the_capture_stands() {
+        // `#[tokio::test]` is a current-thread runtime: the task runs on
+        // the thread whose default is the recorder, so the event it emits
+        // is kept — the shape every pin that captures through a spawn
+        // relies on, and the limit the helper's doc names: on a
+        // multi-thread runtime the worker threads carry no default.
+        let (recorder, _guard) = capture();
+        tokio::spawn(async {
+            tracing::debug!(
+                target: "dch::event_capture",
+                kind = "pin.spawned",
+                "from a task"
+            );
+        })
+        .await
+        .expect("the task ends");
+        assert_eq!(
+            recorder.of_kind("pin.spawned").len(),
+            1,
+            "recorded on the capturing thread: {:?}",
+            recorder.events()
         );
     }
 }

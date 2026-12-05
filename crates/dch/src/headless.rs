@@ -430,8 +430,8 @@ async fn run_headless_inner(
         Err(err) => HeadlessOutcome::from_loop_error(err),
     };
     write_done_file_if_requested(args, Some(session_id), &outcome, inherited_mode.as_ref());
-    outcome_recorded.store(true, Ordering::SeqCst);
     bridge.begin_finalization();
+    outcome_recorded.store(true, Ordering::SeqCst);
     let saver = match naming {
         Some(task) => saver.with_title(settle_naming(task, NAMING_SETTLE_BUDGET).await),
         None => saver,
@@ -622,11 +622,12 @@ fn write_force_marker_unless_recorded(
 /// No guard drops on a forced exit — the process leaves through
 /// `process::exit` — so the close is the hook's to write, and it goes after
 /// the marker: the durable state first, as on every terminal path. Once
-/// the run's outcome is recorded the bridge defers a repeat's exit until the
+/// finalization begins the bridge defers an interrupt's exit until the
 /// transcript is saved, and the run goes on to its guard's drop, which
 /// closes the session normally after its last records; the hook reads the
-/// bridge's own `finalizing` flag and, finding it set, leaves the recorder
-/// to the guard.
+/// bridge's own `finalizing` flag and, finding it set, writes neither the
+/// marker nor the close — the outcome is the run's own, its done-file
+/// already written or about to be, and the recorder is the guard's.
 fn forced_exit_hook(
     args: Args,
     session_id: uuid::Uuid,
@@ -636,10 +637,11 @@ fn forced_exit_hook(
     finalizing: Arc<AtomicBool>,
 ) -> impl Fn() + Send + 'static {
     move || {
-        write_force_marker_unless_recorded(&args, session_id, &recorded, inherited_mode.as_ref());
-        if !finalizing.load(Ordering::SeqCst) {
-            crate::telemetry::forced(&telemetry);
+        if finalizing.load(Ordering::SeqCst) {
+            return;
         }
+        write_force_marker_unless_recorded(&args, session_id, &recorded, inherited_mode.as_ref());
+        crate::telemetry::forced(&telemetry);
     }
 }
 
@@ -1429,12 +1431,12 @@ mod tests {
 
     #[test]
     fn the_force_hook_leaves_the_recorder_to_the_guard_once_finalization_began() {
-        // Once the run's outcome is recorded the bridge defers a repeat
-        // interrupt's exit until the transcript is saved, and the run goes
-        // on to its guard's drop; the hook still writes the marker but
-        // leaves the recorder running, so the session closes normally after
-        // the run's last records rather than as forced in the middle of
-        // them.
+        // Once finalization begins the bridge defers an interrupt's exit
+        // until the transcript is saved, and the run goes on to its guard's
+        // drop; the hook writes neither the marker nor the close — the
+        // outcome is the run's own — and leaves the recorder running, so
+        // the session closes normally after the run's last records rather
+        // than as forced in the middle of them.
         let dir = tempfile::tempdir().expect("a temp home");
         let done = dir.path().join("done.json");
         let args = Args::try_parse_from(["dch", "--done-file", done.to_str().expect("a path")])
@@ -1459,10 +1461,10 @@ mod tests {
             Arc::new(AtomicBool::new(true)),
         );
         hook();
-        let marker = std::fs::read_to_string(&done).expect("the hook left the marker");
         assert!(
-            serde_json::from_str::<serde_json::Value>(&marker).is_ok(),
-            "the marker is JSON: {marker}"
+            !done.exists(),
+            "no marker over the run's own outcome: {:?}",
+            std::fs::read_to_string(&done)
         );
         let staged = events_text_under(dir.path());
         assert!(
@@ -1482,67 +1484,19 @@ mod tests {
         );
     }
 
-    /// Point the process's real stderr at `/dev/null` for a scope.
+    /// Silence the process's stderr for as long as the guard stands.
     ///
-    /// The failure-path pins below exercise the product's own stderr
-    /// reporting — a refused delivery, an unwritable done-file — and
-    /// their assertions pin the outcome, not the emission; without the
-    /// hush the suite's own report lines leak into `make test`'s
-    /// output and read as trouble they are not. The guard holds a
-    /// dedicated lock for its whole lifetime — create to restore — so
-    /// two overlapping guards cannot capture each other's redirect
-    /// and restore `/dev/null` over the real stderr; the signal-test
-    /// lock is deliberately not relied on, because callers acquire it
-    /// only after the guard already stands.
+    /// The headless paths say their own words to the terminal line —
+    /// degradation warnings, the forced-exit reporting, a refused delivery
+    /// or an unwritable done-file — and their assertions pin the outcome,
+    /// not the emission; without the hush the suite's own report lines
+    /// leak into `make test`'s output and read as trouble they are not.
+    /// One redirect under the shared lock, so two guards never capture
+    /// each other; the signal-test lock is deliberately not relied on,
+    /// because callers acquire it only after the guard already stands.
     #[cfg(unix)]
-    struct HushedStderr {
-        _serializes: std::sync::MutexGuard<'static, ()>,
-        saved: i32,
-    }
-
-    #[cfg(unix)]
-    impl Drop for HushedStderr {
-        fn drop(&mut self) {
-            // SAFETY: dup2 on the process's own stderr descriptor is the
-            // documented restore path; a failure leaves the sink in place,
-            // which costs test-output tidiness, never correctness.
-            unsafe {
-                if libc::dup2(self.saved, libc::STDERR_FILENO) == -1 {
-                    std::fs::write("/dev/null", []).ok();
-                }
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    fn hush_stderr() -> HushedStderr {
-        use std::os::fd::AsRawFd as _;
-        static STDERR_HUSH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        // The guard is stored under its underscore-free name inside
-        // the struct; the shorthand-field syntax would bind it under
-        // an underscore-prefixed name here, which the used-underscore
-        // lint refuses.
-        let serializes = STDERR_HUSH_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let sink = std::fs::OpenOptions::new()
-            .write(true)
-            .open("/dev/null")
-            .expect("/dev/null opens");
-        // SAFETY: dup/dup2 on this process's own descriptors; both fds are
-        // valid for the whole call and the save happens before the redirect,
-        // under the lock every other guard also takes.
-        let (saved, redirected) = unsafe {
-            (libc::dup(libc::STDERR_FILENO), {
-                libc::dup2(sink.as_raw_fd(), libc::STDERR_FILENO)
-            })
-        };
-        assert!(saved != -1, "stderr duplicates for the restore");
-        assert!(redirected != -1, "stderr redirects to the sink");
-        HushedStderr {
-            _serializes: serializes,
-            saved,
-        }
+    fn hush_stderr() -> crate::telemetry::test_support::StderrTo {
+        crate::telemetry::test_support::stderr_to(std::path::Path::new("/dev/null"))
     }
 
     /// Parse a flag list into [`Args`], prefixing the program name.

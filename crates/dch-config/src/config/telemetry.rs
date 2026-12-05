@@ -451,12 +451,14 @@ pub enum SinkConfig {
     /// the native route gives — the session and its scores in Langfuse's
     /// own model.
     Langfuse {
-        /// The Langfuse host, with an `http://` or `https://` scheme.
+        /// The Langfuse host, with an `http://` or `https://` scheme, when
+        /// the table names one.
         ///
-        /// The public cloud host by default; a self-hosted deployment names
-        /// its own.
-        #[serde(default = "default_langfuse_host")]
-        host: String,
+        /// A host named here wins over everything. Omitted, the sink takes
+        /// `LANGFUSE_HOST` from the environment, and then the public cloud
+        /// host — the order Langfuse's own SDK reads them in.
+        #[serde(default)]
+        host: Option<String>,
     },
 }
 
@@ -578,10 +580,6 @@ fn default_metrics_mode() -> MetricsModeConfig {
 
 fn default_service_name() -> String {
     "dch".to_string()
-}
-
-fn default_langfuse_host() -> String {
-    "https://cloud.langfuse.com".to_string()
 }
 
 impl Default for TelemetryConfig {
@@ -743,7 +741,9 @@ impl TelemetryConfig {
                     validate_headers_env(headers_env)?;
                 }
                 SinkConfig::Langfuse { host } => {
-                    require_url_scheme(host, "the langfuse sink's host")?;
+                    if let Some(host) = host {
+                        require_url_scheme(host, "the langfuse sink's host")?;
+                    }
                 }
             }
         }
@@ -1010,7 +1010,26 @@ host = "https://us.cloud.langfuse.com"
         let SinkConfig::Langfuse { host } = &telemetry.sinks[3] else {
             panic!("the fourth sink is the langfuse sink");
         };
-        assert_eq!(host, "https://us.cloud.langfuse.com", "the host as given");
+        assert_eq!(
+            host.as_deref(),
+            Some("https://us.cloud.langfuse.com"),
+            "the host as given"
+        );
+    }
+
+    #[test]
+    fn a_langfuse_sink_may_omit_its_host() {
+        // The host is the table's when it names one; omitted, the binary
+        // takes LANGFUSE_HOST and then the exporter's own default, so a
+        // table without a host is a valid table.
+        let config =
+            load("[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"langfuse\"\n")
+                .expect("a langfuse table without a host parses");
+        let SinkConfig::Langfuse { host } = &config.telemetry.sinks[0] else {
+            panic!("the first sink is the langfuse sink");
+        };
+        assert_eq!(host.as_deref(), None, "no host in the table, none here");
+        config.validate().expect("a table without a host validates");
     }
 
     #[test]

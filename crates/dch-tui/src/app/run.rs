@@ -12,7 +12,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ratatui::backend::CrosstermBackend;
+use ratatui::backend::Backend;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::events::TerminalEvents;
@@ -48,25 +48,16 @@ impl TuiApp {
     /// # Errors
     /// Propagates terminal draw failures; the caller's guard still
     /// restores the terminal.
-    pub async fn run(
+    pub async fn run<B: Backend>(
         &mut self,
-        terminal: &mut ratatui::Terminal<CrosstermBackend<std::io::Stdout>>,
+        terminal: &mut ratatui::Terminal<B>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         self.quit = QuitState::default();
         self.pacing.full_repaint_due = Some(Instant::now());
         let notify = Arc::clone(&self.state.render_notify);
         let mut sources = WakeSources::spawn(self, &notify);
         self.input_quiesce = Some(sources.events.quiesce_handle());
-
-        let started = Instant::now();
-        terminal.draw(|frame| self.render(frame))?;
-        self.note_frame(started.elapsed(), RedrawCause::Repaint);
-        if self.retry_the_startup_background_ask() {
-            terminal.clear()?;
-            let started = Instant::now();
-            terminal.draw(|frame| self.render(frame))?;
-            self.note_frame(started.elapsed(), RedrawCause::Repaint);
-        }
+        self.draw_startup(terminal)?;
 
         while !self.quit.requested {
             let Some(wake) = self.await_wake(&mut sources, &notify).await? else {
@@ -90,6 +81,33 @@ impl TuiApp {
                 let took = self.draw_frame(terminal, theme_burst)?;
                 self.note_frame(took, cause);
             }
+        }
+        Ok(())
+    }
+
+    /// Draw the frames the session opens on, each counted as a loop draw.
+    ///
+    /// The first frame, and the second when a startup background query
+    /// answered and the frame is drawn again over a cleared screen: both
+    /// through [`Self::note_frame`] with the `Repaint` cause, as every
+    /// loop draw is, so each painted startup frame is a `tui.draw` record
+    /// and the frame window's count holds it.
+    ///
+    /// # Errors
+    ///
+    /// The terminal's draw or clear error.
+    fn draw_startup<B: Backend>(
+        &mut self,
+        terminal: &mut ratatui::Terminal<B>,
+    ) -> std::io::Result<()> {
+        let started = Instant::now();
+        terminal.draw(|frame| self.render(frame))?;
+        self.note_frame(started.elapsed(), RedrawCause::Repaint);
+        if self.retry_the_startup_background_ask() {
+            terminal.clear()?;
+            let started = Instant::now();
+            terminal.draw(|frame| self.render(frame))?;
+            self.note_frame(started.elapsed(), RedrawCause::Repaint);
         }
         Ok(())
     }
@@ -129,40 +147,22 @@ impl TuiApp {
             maybe_event = events.recv() => {
                 return self.wake_on_event(maybe_event, events);
             }
-            () = &mut *listener => {
-                let at = Instant::now();
-                let redraw = self.notify_wake(notify, listener);
-                Some(Wake::at(at, redraw, RedrawCause::Stream))
-            }
-            maybe_question = next(question_rx) => {
-                let at = Instant::now();
-                let redraw = self.wake_on_question(maybe_question, question_rx, question_closed);
-                Some(Wake::at(at, redraw, RedrawCause::Stream))
-            }
-            _instant = tick.tick() => {
-                let at = Instant::now();
-                let redraw = self.tick_wake(at);
-                Some(Wake::at(at, redraw, RedrawCause::Stream))
-            }
-            _anim = animation.tick() => {
-                let at = Instant::now();
-                let redraw = self.wake_on_animation();
-                Some(Wake::at(at, redraw, RedrawCause::Animation))
-            }
-            maybe_request = next(permission_rx) => {
-                let at = Instant::now();
-                let redraw =
-                    self.wake_on_permission(maybe_request, permission_rx, permission_closed);
-                Some(Wake::at(at, redraw, RedrawCause::Stream))
-            }
-            maybe_update = next(session_rx) => {
-                // Stamped before the update is applied: the time that takes
-                // belongs to the cycle the update woke, not pushed into the
-                // next wake's.
-                let at = Instant::now();
-                let redraw = self.wake_on_update(maybe_update, session_closed);
-                Some(Wake::at(at, redraw, RedrawCause::Stream))
-            }
+            () = &mut *listener => Some(stamped(RedrawCause::Stream, |_| {
+                self.notify_wake(notify, listener)
+            })),
+            maybe_question = next(question_rx) => Some(stamped(RedrawCause::Stream, |_| {
+                self.wake_on_question(maybe_question, question_rx, question_closed)
+            })),
+            _instant = tick.tick() => Some(stamped(RedrawCause::Stream, |at| self.tick_wake(at))),
+            _anim = animation.tick() => Some(stamped(RedrawCause::Animation, |_| {
+                self.wake_on_animation()
+            })),
+            maybe_request = next(permission_rx) => Some(stamped(RedrawCause::Stream, |_| {
+                self.wake_on_permission(maybe_request, permission_rx, permission_closed)
+            })),
+            maybe_update = next(session_rx) => Some(stamped(RedrawCause::Stream, |_| {
+                self.wake_on_update(maybe_update, session_closed)
+            })),
         };
         sources.settle();
         Ok(woken)
@@ -807,13 +807,22 @@ pub(crate) struct Wake {
 impl Wake {
     /// A wake at `at`, the instant its arm was taken.
     ///
-    /// Before the arm's work, so the cycle this wake closes spans the wait
-    /// and the handling alike. Every arm stamps first: an update that takes
-    /// long to apply is charged to the cycle it woke, not pushed into the
-    /// next wake's.
+    /// Made by [`stamped`] for every arm but the events one.
     fn at(at: Instant, redraw: bool, cause: RedrawCause) -> Self {
         Self { redraw, cause, at }
     }
+}
+
+/// Run an arm's work under the wake it answers, stamped before the work.
+///
+/// The instant is taken here, once, ahead of `work` and handed to it: the
+/// cycle this wake closes spans the wait and the handling alike, so an
+/// update that takes long to apply is charged to the cycle it woke, not
+/// pushed into the next wake's. Every arm but the events one goes through
+/// here; that one builds its own wake over the same rule.
+fn stamped(cause: RedrawCause, work: impl FnOnce(Instant) -> bool) -> Wake {
+    let at = Instant::now();
+    Wake::at(at, work(at), cause)
 }
 
 /// What a drained burst of events did.
@@ -1025,8 +1034,9 @@ pub(crate) struct CycleStats {
     /// The second's input samples, channel to frame; boxed like the
     /// cycles.
     ///
-    /// One sample per input that ended in a frame, from the select's return
-    /// to the draw's end; boxed so the two rings cost the app two pointers.
+    /// One sample per input that ended in a frame, from the event's
+    /// arrival at the channel to the draw's end; boxed so the two rings
+    /// cost the app two pointers.
     inputs: Box<[Duration; CYCLE_RING]>,
 
     /// How many of them the ring holds.
@@ -1092,19 +1102,20 @@ impl CycleStats {
         self.last_wake = Some(now);
     }
 
-    /// Note an input's arrival, owed the frame it caused.
+    /// Drop the cycle samples and the wake the next cycle is measured from.
     ///
-    /// Only the last arrival before a frame is kept: an input that comes
-    /// while one is owed replaces it.
-    /// Drop the cycle samples counted so far and the wake the next cycle
-    /// would be measured from, keeping the input samples: the first wake
-    /// after this seeds no cycle, as the first of all does.
+    /// The input samples stay. The first wake after this seeds no cycle, as
+    /// the first of all does.
     pub(crate) fn forget_wakes(&mut self) {
         self.cycle_len = 0;
         self.cycle_at = 0;
         self.last_wake = None;
     }
 
+    /// Note an input's arrival, owed the frame it caused.
+    ///
+    /// Only the last arrival before a frame is kept: an input that comes
+    /// while one is owed replaces it.
     pub(crate) fn note_input(&mut self, taken: Instant) {
         self.input_owed = Some(taken);
     }
@@ -1293,6 +1304,7 @@ mod tests {
 
     use super::{
         CycleStats, FrameLane, FrameStats, Noted, RedrawCause, SecondSamples, note_frame_lane,
+        stamped,
     };
     use crate::app::TuiApp;
     use crate::app::test_support::*;
@@ -1836,6 +1848,56 @@ mod tests {
             Some("10"),
             "and no cycle measured back into the wait: {frames:?}"
         );
+    }
+
+    #[test]
+    fn the_startup_frames_are_counted_as_loop_draws() {
+        // The frame the session opens on is drawn through `note_frame` with
+        // the repaint cause, as every loop draw is: one `tui.draw` record
+        // for it, naming the cause — before, the startup draws bypassed the
+        // count, and a session whose input closed at once painted a frame
+        // no record told of.
+        let (recorder, _guard) = crate::event_capture::capture();
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("a terminal");
+        app.draw_startup(&mut terminal)
+            .expect("the startup frames draw");
+        let draws = recorder.of_kind("tui.draw");
+        assert!(
+            !draws.is_empty(),
+            "a record per startup frame: {:?}",
+            recorder.events()
+        );
+        assert!(
+            draws
+                .iter()
+                .all(|draw| draw.field("cause") == Some("repaint")),
+            "each names the repaint: {draws:?}"
+        );
+    }
+
+    #[test]
+    fn a_wake_is_stamped_before_its_arms_work_begins() {
+        // The arm's work is run under the instant it was woken at, taken
+        // ahead of the work: a handler that takes its own time is charged
+        // to the cycle its wake closed, and the wake's instant precedes the
+        // handler's own first reading of the clock.
+        let (saw, saws) = std::sync::mpsc::channel();
+        let wake = stamped(RedrawCause::Stream, move |_| {
+            std::thread::sleep(Duration::from_millis(20));
+            let _sent = saw.send(Instant::now());
+            true
+        });
+        let inside = saws.recv().expect("the work ran");
+        assert!(
+            wake.at < inside,
+            "the stamp precedes the work's own clock: {:?} then {:?}",
+            wake.at,
+            inside
+        );
+        assert!(wake.redraw);
+        assert_eq!(wake.cause, RedrawCause::Stream);
     }
 
     #[test]

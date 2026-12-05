@@ -36,9 +36,7 @@ use dch_telemetry::{
 use super::export;
 use loopctl::metrics::{MetricsLayer, MetricsObserver, MetricsRegistry};
 #[cfg(feature = "telemetry-langfuse")]
-use loopctl_langfuse::{
-    LangfuseConfig, LangfuseConfigError, LangfuseGuard, LangfuseInstallError, LangfuseLayer,
-};
+use loopctl_langfuse::{LangfuseConfig, LangfuseGuard, LangfuseInstallError, LangfuseLayer};
 
 use super::install::{ExportLayers, TracingInstall};
 use super::session::{self, Mode};
@@ -104,6 +102,7 @@ impl Instance {
     }
 }
 
+#[cfg(test)]
 /// Build the recorder's options from the configuration and the flags.
 ///
 /// The one place `[telemetry]` becomes [`TelemetryOptions`]: the detail
@@ -135,7 +134,7 @@ fn process_env(variable: &str) -> Result<String, std::env::VarError> {
     std::env::var(variable)
 }
 
-/// [`options_from`] over `lookup` for the header variables.
+/// The options over `lookup` for the header variables.
 ///
 /// A run reads the process environment; a pin hands a table of its own, so
 /// no two tests write and read the same variable on parallel threads.
@@ -300,7 +299,7 @@ fn sink_of(sink: &SinkConfig, instance: &Instance, lookup: EnvLookup<'_>) -> Sin
 /// any later code reads the environment for it. A variable the environment
 /// does not hold — or holds empty, or in text that is not Unicode — is
 /// kept beside the resolved headers, by the header's name and the
-/// variable's with the reason, for [`build_sinks`] to say and to skip the
+/// variable's with the reason, for `build_sinks_with` to say and to skip the
 /// sink by: a header sent empty would be a credential the collector
 /// rejects. The capture list maps class by class, as [`capture_of`] spells
 /// them.
@@ -434,12 +433,38 @@ pub(crate) fn configure(
     reporter: SinkReporter,
     control: &ResumeControl,
 ) -> TelemetryHandle {
-    let options = options_from(config, args, instance);
+    configure_with(
+        install,
+        config,
+        args,
+        instance,
+        reporter,
+        control,
+        &process_env,
+    )
+}
+
+/// [`configure`] over `lookup` for every variable the sinks read.
+///
+/// The one entrance for a run, which reads the process environment, and
+/// for a pin, which hands a table of its own: the headers' variables and
+/// the Langfuse keys all come through it, so no test writes the
+/// environment its siblings read on parallel threads.
+pub(crate) fn configure_with(
+    install: &TracingInstall,
+    config: &DchConfig,
+    args: &Args,
+    instance: &Instance,
+    reporter: SinkReporter,
+    control: &ResumeControl,
+    lookup: EnvLookup<'_>,
+) -> TelemetryHandle {
+    let options = options_from_with(config, args, instance, lookup);
     let mut said: Vec<(&'static str, String)> = Vec::new();
     let (sinks, exporter, langfuse) = if options.policy.detail == Detail::Off {
         (Vec::new(), None, None)
     } else {
-        build_sinks(&options, &instance.config_dir, &mut said)
+        build_sinks_with(&options, &instance.config_dir, &mut said, lookup)
     };
     #[cfg(feature = "telemetry-langfuse")]
     let langfuse_config = langfuse.map(|LangfuseOptions::Built(config)| *config);
@@ -632,24 +657,38 @@ struct LangfuseBuilt {
     guard: LangfuseGuard,
 }
 
-/// The Langfuse exporter's configuration from the environment, with the
-/// table's host over the environment's.
+/// The Langfuse exporter's configuration from `lookup` and the table's
+/// `host`.
 ///
-/// The keys are read here and now by the exporter's own `from_env`, so they
-/// never enter dch's options; a missing one is the variable's name, never a
-/// value, and the table's `host` wins over `LANGFUSE_HOST`, the file being
-/// the operator's deliberate choice.
+/// The keys are read here and now, as the exporter's own `from_env` would
+/// read them — non-empty or missing — so they never enter dch's options,
+/// and a missing one is the variable's name, never a value. The host is the
+/// table's when it names one; omitted, `LANGFUSE_HOST` from the environment;
+/// neither, the exporter's own default — the order Langfuse's SDK reads
+/// them in, the file the operator's deliberate choice when it speaks. Read
+/// through the lookup rather than `from_env` itself so a pin hands a table of its own
+/// and no test writes the process environment its siblings read.
 ///
 /// # Errors
 ///
-/// A key the environment does not hold, as its variable's name.
+/// A key the lookup does not hold, as its variable's name.
 #[cfg(feature = "telemetry-langfuse")]
-fn langfuse_config_of(host: &str) -> Result<LangfuseConfig, String> {
-    let mut config =
-        LangfuseConfig::from_env().map_err(|LangfuseConfigError::MissingEnv(variable)| {
-            format!("{variable} is not set: the langfuse sink is off")
-        })?;
-    host.clone_into(&mut config.host);
+fn langfuse_config_of(host: Option<&str>, lookup: EnvLookup<'_>) -> Result<LangfuseConfig, String> {
+    let mut config = LangfuseConfig::default();
+    let key = |variable: &str| {
+        lookup(variable)
+            .ok()
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| format!("{variable} is not set: the langfuse sink is off"))
+    };
+    config.public_key = key("LANGFUSE_PUBLIC_KEY")?;
+    config.secret_key = key("LANGFUSE_SECRET_KEY")?;
+    let host = host
+        .map(str::to_owned)
+        .or_else(|| lookup("LANGFUSE_HOST").ok().filter(|host| !host.is_empty()));
+    if let Some(host) = host {
+        host.clone_into(&mut config.host);
+    }
     Ok(config)
 }
 
@@ -880,6 +919,7 @@ fn layers_over(handle: &TelemetryHandle, registry: Option<Arc<MetricsRegistry>>)
 /// and the table's host, and skipped as unsupported without the feature;
 /// each left out leaves its name and its reason with the caller, to be said
 /// once the layers stand.
+#[cfg(test)]
 fn build_sinks(
     options: &TelemetryOptions,
     config_dir: &Path,
@@ -889,6 +929,27 @@ fn build_sinks(
     Option<OtlpSinkOptions>,
     Option<LangfuseOptions>,
 ) {
+    build_sinks_with(options, config_dir, said, &process_env)
+}
+
+/// Build the configuration's sinks with every variable read through
+/// `lookup`.
+///
+/// As a run builds them, except that the header variables and the Langfuse
+/// keys come from `lookup` instead of the process environment — the shape
+/// `configure_with` hands a pin.
+fn build_sinks_with(
+    options: &TelemetryOptions,
+    config_dir: &Path,
+    said: &mut Vec<(&'static str, String)>,
+    lookup: EnvLookup<'_>,
+) -> (
+    Vec<Box<dyn Sink>>,
+    Option<OtlpSinkOptions>,
+    Option<LangfuseOptions>,
+) {
+    #[cfg(not(feature = "telemetry-langfuse"))]
+    let _ = lookup;
     let mut sinks: Vec<Box<dyn Sink>> = Vec::new();
     #[cfg(feature = "telemetry-langfuse")]
     let mut langfuse_table: Option<LangfuseOptions> = None;
@@ -1000,7 +1061,7 @@ fn build_sinks(
                 }
                 #[cfg(feature = "telemetry-langfuse")]
                 {
-                    match langfuse_config_of(langfuse.host.as_str()) {
+                    match langfuse_config_of(langfuse.host.as_deref(), lookup) {
                         Ok(config) => {
                             langfuse_table = Some(LangfuseOptions::Built(Box::new(config)));
                         }
@@ -1018,7 +1079,7 @@ fn build_sinks(
     (sinks, exporter, langfuse_table)
 }
 
-/// The Langfuse table as [`build_sinks`] hands it back: the exporter's
+/// The Langfuse table as `build_sinks_with` hands it back: the exporter's
 /// configuration, read from the environment.
 ///
 /// A build without the `telemetry-langfuse` feature never builds the
@@ -1062,7 +1123,9 @@ mod tests {
     use clap::Parser as _;
     use dch_telemetry::{ContentPolicy, Kind};
 
-    use crate::telemetry::test_support::{Buffer, CAPTURE_LOCK, ensure_benign_global};
+    use crate::telemetry::test_support::{
+        Buffer, CAPTURE_LOCK, ensure_benign_global, permission_bits_enforced,
+    };
 
     /// A configuration with the given `[telemetry]` tables appended.
     fn config_with(section: &str) -> DchConfig {
@@ -1362,6 +1425,10 @@ mod tests {
         // read-only so the first rekey fails.
         use std::os::unix::fs::PermissionsExt;
         use std::time::{Duration, Instant};
+        if !permission_bits_enforced() {
+            eprintln!("skipped: permission bits are not enforced for this user (root)");
+            return;
+        }
 
         let dir = tempfile::tempdir().expect("a config dir");
         let instance = instance_under(dir.path());
@@ -2441,41 +2508,22 @@ mod tests {
             said[0].1
         );
     }
-    /// The Langfuse keys for one test, as given: `None` removes the
-    /// variable. Both are removed again when this drops, so a test that
-    /// panics leaves none behind for the next.
+    /// A lookup over a table of the pin's own: the two key variables, with
+    /// `None` for one left unset — the shape of a key exported empty, or
+    /// never exported at all.
     #[cfg(feature = "telemetry-langfuse")]
-    struct LangfuseKeys;
-
-    #[cfg(feature = "telemetry-langfuse")]
-    impl LangfuseKeys {
-        fn set(public: Option<&str>, secret: Option<&str>) -> Self {
-            // SAFETY: the variables are this pin's alone, and the suite's
-            // lock — held by every caller before this guard is made — keeps
-            // every other reader of them out until the pin is done.
-            unsafe {
-                match public {
-                    Some(value) => std::env::set_var("LANGFUSE_PUBLIC_KEY", value),
-                    None => std::env::remove_var("LANGFUSE_PUBLIC_KEY"),
-                }
-                match secret {
-                    Some(value) => std::env::set_var("LANGFUSE_SECRET_KEY", value),
-                    None => std::env::remove_var("LANGFUSE_SECRET_KEY"),
-                }
+    fn keys(
+        public: Option<&str>,
+        secret: Option<&str>,
+    ) -> impl Fn(&str) -> Result<String, std::env::VarError> {
+        move |variable| {
+            match variable {
+                "LANGFUSE_PUBLIC_KEY" => public,
+                "LANGFUSE_SECRET_KEY" => secret,
+                _ => None,
             }
-            Self
-        }
-    }
-
-    #[cfg(feature = "telemetry-langfuse")]
-    impl Drop for LangfuseKeys {
-        fn drop(&mut self) {
-            // SAFETY: as above — the lock guard is declared before this
-            // one, so it outlives the drop.
-            unsafe {
-                std::env::remove_var("LANGFUSE_PUBLIC_KEY");
-                std::env::remove_var("LANGFUSE_SECRET_KEY");
-            }
+            .map(str::to_owned)
+            .ok_or(std::env::VarError::NotPresent)
         }
     }
 
@@ -2493,6 +2541,7 @@ mod tests {
     fn configured_with_warnings(
         config: &DchConfig,
         instance: &Instance,
+        lookup: EnvLookup<'_>,
     ) -> (TelemetryHandle, TracingInstall, String) {
         ensure_benign_global();
         let buffer = Buffer::default();
@@ -2503,13 +2552,14 @@ mod tests {
             .finish();
         let install = TracingInstall::detached(false, None);
         let handle = tracing::subscriber::with_default(capture, || {
-            configure(
+            configure_with(
                 &install,
                 config,
                 &flags(&[]),
                 instance,
                 crate::telemetry::terminal_line(),
                 &fresh(),
+                lookup,
             )
         });
         (handle, install, buffer.text())
@@ -2549,16 +2599,17 @@ mod tests {
         let instance = instance_under(dir.path());
         let config = a_langfuse_table();
         let options = options_from(&config, &flags(&[]), &instance);
-        let _environment = CAPTURE_LOCK
+        let _capture = CAPTURE_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (public, secret, unset) in [
             (Some(marker), None, "LANGFUSE_SECRET_KEY"),
             (None, Some(marker), "LANGFUSE_PUBLIC_KEY"),
         ] {
-            let _keys = LangfuseKeys::set(public, secret);
+            let lookup = keys(public, secret);
             let mut said = Vec::new();
-            let (sinks, exporter, langfuse) = build_sinks(&options, dir.path(), &mut said);
+            let (sinks, exporter, langfuse) =
+                build_sinks_with(&options, dir.path(), &mut said, &lookup);
             assert!(
                 sinks.is_empty() && exporter.is_none() && langfuse.is_none(),
                 "nothing stands: {said:?}"
@@ -2570,7 +2621,7 @@ mod tests {
                 "naming the variable left unset, never a value: {}",
                 said[0].1
             );
-            let (handle, install, text) = configured_with_warnings(&config, &instance);
+            let (handle, install, text) = configured_with_warnings(&config, &instance, &lookup);
             assert!(!handle.is_on(), "no recorder over a sink that is off");
             assert_eq!(install.layer_count(), 0, "and no layer without the sink");
             let warnings: Vec<&str> = text
@@ -2639,11 +2690,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("a config dir");
         let instance = instance_under(dir.path());
         let config = a_langfuse_table();
-        let _environment = CAPTURE_LOCK
+        let _capture = CAPTURE_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _keys = LangfuseKeys::set(Some("pk-lf-noruntime"), Some("sk-lf-noruntime"));
-        let (handle, install, text) = configured_with_warnings(&config, &instance);
+        let lookup = keys(Some("pk-lf-noruntime"), Some("sk-lf-noruntime"));
+        let (handle, install, text) = configured_with_warnings(&config, &instance, &lookup);
         assert!(!handle.is_on(), "no recorder over a sink that is not there");
         assert_eq!(install.layer_count(), 0, "and no layer");
         assert!(
@@ -2678,12 +2729,13 @@ mod tests {
         );
         let options = options_from(&config, &flags(&[]), &instance);
         let (handle, install) = {
-            let _environment = CAPTURE_LOCK
+            let _capture = CAPTURE_LOCK
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _keys = LangfuseKeys::set(Some("pk-lf-second"), Some("sk-lf-second"));
+            let lookup = keys(Some("pk-lf-second"), Some("sk-lf-second"));
             let mut said = Vec::new();
-            let (sinks, exporter, langfuse) = build_sinks(&options, dir.path(), &mut said);
+            let (sinks, exporter, langfuse) =
+                build_sinks_with(&options, dir.path(), &mut said, &lookup);
             assert!(
                 sinks.is_empty() && exporter.is_none() && langfuse.is_some(),
                 "the first table is the exporter's: {said:?}"
@@ -2697,7 +2749,7 @@ mod tests {
                 ),
                 "the second table, said"
             );
-            let (handle, install, text) = configured_with_warnings(&config, &instance);
+            let (handle, install, text) = configured_with_warnings(&config, &instance, &lookup);
             assert!(
                 text.contains("a second langfuse sink is ignored"),
                 "said once at startup: {text}"
@@ -2716,10 +2768,46 @@ mod tests {
 
     #[cfg(feature = "telemetry-langfuse")]
     #[test]
+    fn an_omitted_langfuse_host_takes_the_environment_s_then_the_exporter_s_default() {
+        // The order Langfuse's own SDK reads them in: the table's host when
+        // it names one, else LANGFUSE_HOST, else the exporter's default.
+        // Before, the read was dead — the table's defaulted host always won —
+        // and the reference promised the opposite.
+        let lookup = keys(Some("pk-lf-host-marker"), Some("sk-lf-host-marker"));
+        let with_host = |variable: &str| match variable {
+            "LANGFUSE_HOST" => Ok("http://127.0.0.1:9".to_string()),
+            other => lookup(other),
+        };
+        let from_environment = langfuse_config_of(None, &with_host).expect("both keys set");
+        assert_eq!(
+            from_environment.host, "http://127.0.0.1:9",
+            "an omitted host takes LANGFUSE_HOST"
+        );
+        let blank = |variable: &str| match variable {
+            "LANGFUSE_HOST" => Ok(String::new()),
+            other => lookup(other),
+        };
+        let neither = langfuse_config_of(None, &lookup).expect("both keys set");
+        assert_eq!(
+            neither.host,
+            LangfuseConfig::default().host,
+            "with neither, the exporter's own default"
+        );
+        let empty = langfuse_config_of(None, &blank).expect("both keys set");
+        assert_eq!(
+            empty.host,
+            LangfuseConfig::default().host,
+            "an empty LANGFUSE_HOST is no host"
+        );
+    }
+
+    #[cfg(feature = "telemetry-langfuse")]
+    #[test]
     fn the_keys_never_print() {
         // The options carry the host alone, and the exporter's own
         // configuration prints neither key: a `Debug` of either holds the
-        // markers nowhere. The table's host wins over the environment's.
+        // markers nowhere. The host is the table's when it names one,
+        // whatever the lookup says for `LANGFUSE_HOST`.
         let public = "pk-lf-print-marker-5d1e";
         let secret = "sk-lf-print-marker-8b0c";
         let dir = tempfile::tempdir().expect("a config dir");
@@ -2731,14 +2819,16 @@ mod tests {
             printed.contains("http://127.0.0.1:1"),
             "the host prints: {printed}"
         );
-        let _environment = CAPTURE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _keys = LangfuseKeys::set(Some(public), Some(secret));
-        let config = langfuse_config_of("http://127.0.0.1:1").expect("both keys set");
+        let lookup = keys(Some(public), Some(secret));
+        let with_host = move |variable: &str| match variable {
+            "LANGFUSE_HOST" => Ok("http://127.0.0.1:9".to_string()),
+            other => lookup(other),
+        };
+        let config =
+            langfuse_config_of(Some("http://127.0.0.1:1"), &with_host).expect("both keys set");
         assert_eq!(
             config.host, "http://127.0.0.1:1",
-            "the table's host, as given"
+            "the table's host, as given, over `LANGFUSE_HOST`"
         );
         let printed = format!("{config:?}");
         assert!(
@@ -2766,17 +2856,18 @@ mod tests {
         let config = a_langfuse_table();
         let options = options_from(&config, &flags(&[]), &instance);
         let (handle, install) = {
-            let _environment = CAPTURE_LOCK
+            let _capture = CAPTURE_LOCK
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _keys = LangfuseKeys::set(Some("pk-lf-built"), Some("sk-lf-built"));
+            let lookup = keys(Some("pk-lf-built"), Some("sk-lf-built"));
             let mut said = Vec::new();
-            let (sinks, exporter, langfuse) = build_sinks(&options, dir.path(), &mut said);
+            let (sinks, exporter, langfuse) =
+                build_sinks_with(&options, dir.path(), &mut said, &lookup);
             assert!(
                 sinks.is_empty() && exporter.is_none() && langfuse.is_some() && said.is_empty(),
                 "built, nothing said: {said:?}"
             );
-            let (handle, install, text) = configured_with_warnings(&config, &instance);
+            let (handle, install, text) = configured_with_warnings(&config, &instance, &lookup);
             assert!(
                 !text.contains("telemetry.sink"),
                 "no sink is skipped, none is said: {text}"

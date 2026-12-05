@@ -259,7 +259,7 @@ mod tests {
                 capture: Vec::new(),
             },
             SinkConfig::Langfuse {
-                host: "https://cloud.langfuse.com".to_string(),
+                host: Some("https://cloud.langfuse.com".to_string()),
             },
         ];
         config

@@ -263,6 +263,135 @@ pub(crate) mod test_support {
         fn exit(&self, _id: &tracing::span::Id) {}
     }
 
+    /// Stderr redirected to a file of the pin's choosing, for as long as
+    /// the guard stands.
+    ///
+    /// The terminal line is a bare write to the process's stderr, so a
+    /// pin that reads what an exit said, or wants none of it in the suite's
+    /// output, redirects the descriptor itself. The guard holds the one
+    /// lock every redirect takes for its whole lifetime — create to
+    /// restore — so two overlapping guards cannot capture each other's
+    /// redirect and restore one over the real stderr.
+    #[cfg(unix)]
+    pub(crate) struct StderrTo {
+        /// The lock every redirect holds.
+        ///
+        /// Never read, only held: the guard's drop releases it, which is
+        /// what keeps two redirects from capturing each other. The
+        /// underscore says so where the used-underscore lint would refuse
+        /// the shorthand that binds the field under a prefixed name.
+        _serializes: std::sync::MutexGuard<'static, ()>,
+
+        /// The descriptor stderr had before the redirect.
+        ///
+        /// Restored by the guard's drop and closed with it; `-1` never reaches
+        /// it, since the constructor panics on a failed duplicate before the
+        /// guard exists.
+        saved: i32,
+    }
+
+    #[cfg(unix)]
+    impl Drop for StderrTo {
+        fn drop(&mut self) {
+            // SAFETY: dup2 on the process's own stderr descriptor is the
+            // documented restore path; a failure leaves the file in place,
+            // which costs test-output tidiness, never correctness.
+            unsafe {
+                if libc::dup2(self.saved, libc::STDERR_FILENO) == -1 {
+                    std::fs::write("/dev/null", []).ok();
+                }
+                libc::close(self.saved);
+            }
+        }
+    }
+
+    /// Redirect the process's stderr into `path` until the guard drops.
+    ///
+    /// # Panics
+    ///
+    /// When the sink cannot open, or the descriptor cannot be duplicated or
+    /// redirected; the guard is built before the second step, so a failed
+    /// redirect unwinds through its drop, which restores the real stderr
+    /// and closes what the first saved.
+    #[cfg(unix)]
+    pub(crate) fn stderr_to(path: &std::path::Path) -> StderrTo {
+        use std::os::fd::AsRawFd as _;
+        static STDERR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let serializes = STDERR_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sink = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            .expect("the stderr sink opens");
+        // SAFETY: dup on this process's own stderr descriptor; the saved
+        // descriptor is valid from here to the guard's drop.
+        let saved = unsafe { libc::dup(libc::STDERR_FILENO) };
+        assert!(saved != -1, "stderr duplicates for the restore");
+        let guard = StderrTo {
+            _serializes: serializes,
+            saved,
+        };
+        // SAFETY: dup2 on this process's own descriptors, both valid, under
+        // the lock every other guard also takes; the save is behind the
+        // guard, so a failed redirect restores the real stderr on unwind.
+        let redirected = unsafe { libc::dup2(sink.as_raw_fd(), libc::STDERR_FILENO) };
+        assert!(redirected != -1, "stderr redirects to the sink");
+        guard
+    }
+
+    /// Whether this process is held to permission bits: `false` under root.
+    ///
+    /// A directory made read-only for its owner still takes root's writes, so
+    /// a pin that expects a mode to refuse one would fail for a reason the
+    /// code under test never caused; such a pin asks this first and skips.
+    /// The probe makes a directory, removes its write bit and asks to create
+    /// a file in it, in a temporary of its own that goes with the answer. An
+    /// ordinary user is refused, and the bits are enforced.
+    #[cfg(unix)]
+    pub(crate) fn permission_bits_enforced() -> bool {
+        let Ok(dir) = tempfile::tempdir() else {
+            return true;
+        };
+        permission_bits_enforced_in(dir.path())
+    }
+
+    /// The probe over `base`: makes `base/locked`, removes its write
+    /// bit and asks to create a file in it, leaving nothing behind.
+    ///
+    /// An ordinary user is refused, and the bits are enforced; root is not.
+    /// The locked directory is opened again before it goes, since root's
+    /// probe file was created inside it.
+    ///
+    /// # Panics
+    ///
+    /// Never; a step that cannot be made answers `true`, the cautious way.
+    pub(crate) fn permission_bits_enforced_in(base: &std::path::Path) -> bool {
+        use std::os::unix::fs::PermissionsExt as _;
+        let locked = base.join("locked");
+        if std::fs::create_dir(&locked).is_err()
+            || std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).is_err()
+        {
+            return true;
+        }
+        let refused = std::fs::File::create(locked.join("probe")).is_err();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).ok();
+        std::fs::remove_dir_all(&locked).ok();
+        refused
+    }
+
+    /// Whether this process is held to permission bits: always, where there
+    /// are none to hold to.
+    ///
+    /// The Windows answer, so a guarded pin runs there as it does for an
+    /// ordinary user.
+    #[cfg(not(unix))]
+    pub(crate) fn permission_bits_enforced() -> bool {
+        true
+    }
+
     /// Installs [`BenignGlobal`] as the process's global default, once.
     ///
     /// A test that captures through a thread-local default calls this under
@@ -334,6 +463,107 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::Recorder;
+    use std::time::Duration;
+
+    /// A sink whose finish outlasts any bound it is given.
+    struct SlowFinish(Duration);
+
+    impl dch_telemetry::sink::Sink for SlowFinish {
+        fn name(&self) -> &'static str {
+            "slow"
+        }
+
+        fn accepts(&self, _kind: dch_telemetry::Kind) -> bool {
+            true
+        }
+
+        fn write_batch(
+            &mut self,
+            _records: &[dch_telemetry::Record],
+        ) -> Result<(), dch_telemetry::sink::SinkError> {
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), dch_telemetry::sink::SinkError> {
+            Ok(())
+        }
+
+        fn rekey(
+            &mut self,
+            _session: Option<uuid::Uuid>,
+        ) -> Result<(), dch_telemetry::sink::SinkError> {
+            Ok(())
+        }
+
+        fn finish(&mut self) -> Result<(), dch_telemetry::sink::SinkError> {
+            Ok(())
+        }
+
+        fn finish_within(
+            &mut self,
+            _bound: Duration,
+        ) -> Result<(), dch_telemetry::sink::SinkError> {
+            std::thread::sleep(self.0);
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_permission_probe_leaves_nothing_in_the_base_it_is_given() {
+        // Pointed at a base of the pin's own, the probe leaves nothing in
+        // it — read off that one path, not a scan of the temporary
+        // directory, where a sibling's probe may be in flight.
+        let base = tempfile::tempdir().expect("a base of the pin's own");
+        let first = crate::telemetry::test_support::permission_bits_enforced_in(base.path());
+        assert_eq!(
+            crate::telemetry::test_support::permission_bits_enforced_in(base.path()),
+            first,
+            "the same answer twice"
+        );
+        assert!(
+            !base.path().join("locked").exists(),
+            "the locked directory goes with the answer"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_guard_dropped_over_a_recorder_that_missed_its_bound_says_so_on_the_terminal_line() {
+        // A sink whose finish outlasts the guard's two seconds: the shutdown
+        // times out with the close unwritten, and the drop says so on the
+        // terminal line — the guard drops after the terminal is restored, on
+        // every path — where a discarded report would have ended the exit in
+        // silence with records unwritten. The wait is the guard's bound,
+        // never the sink's.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let said = dir.path().join("stderr");
+        let options = dch_telemetry::TelemetryOptions {
+            policy: dch_telemetry::ContentPolicy::with_default_capture(dch_telemetry::Detail::Full),
+            flush_ms: 60_000,
+            snapshot_secs: 0,
+            ..dch_telemetry::TelemetryOptions::defaults()
+        };
+        let (handle, _join) = dch_telemetry::Recorder::spawn(
+            options,
+            vec![Box::new(SlowFinish(Duration::from_secs(6)))],
+            None,
+        );
+        let stderr = crate::telemetry::test_support::stderr_to(&said);
+        let started = std::time::Instant::now();
+        drop(Recorder(handle));
+        drop(stderr);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the guard's bound ends the wait, not the sink's: {:?}",
+            started.elapsed()
+        );
+        let text = std::fs::read_to_string(&said).expect("the terminal line's file");
+        assert!(
+            text.contains("telemetry did not finish within its bound"),
+            "said on the terminal line: {text}"
+        );
+    }
 
     #[test]
     fn dropping_the_guard_drains_what_was_queued_behind_a_long_flush() {

@@ -2885,6 +2885,47 @@ mod closed {
         );
     }
 
+    #[cfg(feature = "telemetry-http")]
+    #[test]
+    fn a_construction_failure_after_the_recorder_stood_gives_its_http_batch_its_attempt() {
+        // A run that fails to construct its runner once the recorder stands,
+        // an http sink beside the file with a batch no interval would
+        // close: the records written before the failure, and the close only
+        // the exit writes, sit in the batcher when the exit comes, and the
+        // exit's finish gives them their one attempt — the server takes
+        // them before the process ends — as the completed run's exit would.
+        // The guard dropped on the runtime thread instead would starve the
+        // batcher for its whole bound and lose them all.
+        let server = ScriptedServer::start(vec![common::Serve::status(200)]);
+        let sandbox = Sandbox::with_server(CannedServer::sse(vec![sse_text_turn("never reached")]));
+        sandbox.extend_config(&format!(
+            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"file\"\n\
+             \n[[telemetry.sinks]]\ntype = \"http\"\nurl = \"{}\"\nbatch_records = 500\nbatch_secs = 60\n\
+             \n[[mcp.servers]]\nname = \"nowhere\"\ncommand = \"/nonexistent/mcp-server\"\n",
+            server.url()
+        ));
+        let out = sandbox.dch(&["--telemetry", "do the thing"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "a construction failure exits 1: {stderr}"
+        );
+        let requests = server.requests();
+        assert!(
+            requests
+                .iter()
+                .any(|served| served.body.contains("\"kind\":\"session.close\"")),
+            "the exit's finish carried the close to the http sink: {requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|served| served.body.contains("\"kind\":\"session.open\"")),
+            "and the opening records with it: {requests:?}"
+        );
+    }
+
     #[cfg(feature = "telemetry-langfuse")]
     #[test]
     fn a_construction_failure_after_the_recorder_stood_closes_the_file() {

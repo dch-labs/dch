@@ -42,10 +42,10 @@ pub(crate) const PENDING_DIR: &str = "pending";
 
 /// A file's advisory lock, held for the guard's life.
 ///
-/// Every writer of one file takes it around each batch, around an
-/// adoption and around the flush: the length a rollback restores, the
-/// bytes a rotation's tail reads, and the emptying that follows are then
-/// the lock holder's alone, and a line another writer appends waits for
+/// Every writer of one file takes it around each batch and around an
+/// adoption: the length a rollback restores, the bytes a rotation's tail
+/// reads, and the emptying that follows are then the lock holder's alone,
+/// and a line another writer appends waits for
 /// the lock instead of falling into the gap. Advisory, so a writer that
 /// does not take it is not stopped — the rollback still refuses to cut
 /// past what it did not write, and the rotation's tail keeps what was
@@ -585,7 +585,7 @@ impl FileSink {
 
     /// Rename the live file to the next part and start a fresh one.
     ///
-    /// Called from `write_one` just before a line would carry the file
+    /// Called from `write_batch` just before a line would carry the file
     /// past `rotate_mb`; a size of zero never rotates, and neither does a
     /// staging file. The part is
     /// `events.NNNN.jsonl`, one past the highest number already in the
@@ -800,12 +800,10 @@ impl Sink for FileSink {
     ///
     /// [`SinkError::Full`] when the session cap refused at least one
     /// record of the batch — naming their positions — everything else
-    /// written; [`SinkError::Io`] as `write_one` gives it, with the lines
-    /// before the failure already in the file.
+    /// written; [`SinkError::Partial`] when a write failed partway, naming
+    /// the records before the failure, which are in the file, the rest left
+    /// to the recorder's retry.
     fn write_batch(&mut self, records: &[Record]) -> Result<(), SinkError> {
-        // The file's lock for the batch: the rotation's gap and the
-        // rollback's length are this batch's alone to a writer that takes
-        // it.
         let lock = self
             .writer
             .as_ref()
@@ -1527,7 +1525,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::test_support::{SESSION_X, SESSION_Y, record};
+    use crate::test_support::{SESSION_X, SESSION_Y, permission_bits_enforced, record};
 
     const INSTANCE: &str = "inst-1";
 
@@ -2153,6 +2151,10 @@ mod tests {
         // Y's records land in the staging file; Z then starts: Z's records
         // go to a staging file of Z's own, never into Y's, and a later rekey
         // for Y adopts Y's staging file with Y's records and only those.
+        if !permission_bits_enforced() {
+            eprintln!("skipped: permission bits are not enforced for this user (root)");
+            return;
+        }
         let dir = tempfile::tempdir().expect("a tempdir");
         let root = dir.path().join("telemetry");
         let mut sink = FileSink::new(&options(&root), dir.path()).expect("the sink opens");
@@ -2357,6 +2359,10 @@ mod tests {
 
     #[test]
     fn a_failed_append_leaves_the_file_whole_and_the_retry_appends_once() {
+        if !permission_bits_enforced() {
+            eprintln!("skipped: permission bits are not enforced for this user (root)");
+            return;
+        }
         let dir = tempfile::tempdir().expect("a tempdir");
         let root = dir.path().join("telemetry");
         let session_dir = root.join(SESSION_X.to_string());
@@ -2596,6 +2602,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_read_only_staging_directory_still_adopts_once() {
+        if !permission_bits_enforced() {
+            eprintln!("skipped: permission bits are not enforced for this user (root)");
+            return;
+        }
         let dir = tempfile::tempdir().expect("a tempdir");
         let root = dir.path().join("telemetry");
         let session_dir = root.join(SESSION_X.to_string());
@@ -2797,6 +2807,10 @@ mod tests {
         // stays the old session's — file, session and cap — so the old
         // session's records keep landing in the old session's file, and
         // the next rekey retries the switch instead of adopting a limbo.
+        if !permission_bits_enforced() {
+            eprintln!("skipped: permission bits are not enforced for this user (root)");
+            return;
+        }
         let dir = tempfile::tempdir().expect("a tempdir");
         let root = dir.path().join("telemetry");
         let mut sink = FileSink::new(&options(&root), dir.path()).expect("the sink opens");
