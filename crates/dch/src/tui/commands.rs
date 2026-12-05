@@ -175,10 +175,13 @@ pub(crate) async fn apply_session_command(
 ///
 /// The notice lane's single throat: every refusal, failure, and result
 /// the driver owes the user reads the same way, and a display that has
-/// already left is a warn rather than an error.
+/// already left is a warn rather than an error — carrying the notice's
+/// text, so the log at least holds what the operator did not see.
 pub(crate) fn post_session_notice(session_tx: &mpsc::UnboundedSender<SessionUpdate>, text: String) {
-    if session_tx.send(SessionUpdate::Notice { text }).is_err() {
-        tracing::warn!("a session notice was lost with the display gone");
+    if let Err(mpsc::error::SendError(SessionUpdate::Notice { text })) =
+        session_tx.send(SessionUpdate::Notice { text })
+    {
+        tracing::warn!(notice = %text, "a session notice was lost with the display gone");
     }
 }
 

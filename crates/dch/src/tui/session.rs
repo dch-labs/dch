@@ -525,6 +525,43 @@ pub(crate) async fn run_tui_session(
         notices.reporter(),
         &control,
     ));
+    let outcome = Box::pin(session_under_recorder(
+        args,
+        control,
+        config,
+        config_base,
+        config_file,
+        &notices,
+        &telemetry,
+    ))
+    .await;
+    crate::telemetry::flush_exporters(&telemetry.0, std::time::Duration::from_secs(2)).await;
+    tokio::task::spawn_blocking(move || drop(telemetry))
+        .await
+        .ok();
+    outcome
+}
+
+/// The session, under a recorder that stands.
+///
+/// Everything from the cwd on: the display state, the runner, the signal
+/// bridge, the driver and the terminal, to the exit lines. The recorder's
+/// flush and drop are the caller's, [`run_tui_session`]'s, so an error
+/// here is reported as soon as it is known.
+///
+/// # Errors
+///
+/// A human-readable message when the cwd cannot be read, the session's
+/// runner cannot be constructed, or the terminal fails.
+async fn session_under_recorder(
+    args: &Args,
+    control: ResumeControl,
+    config: dch_config::DchConfig,
+    config_base: dch_config::DchConfig,
+    config_file: dch_config::DchConfig,
+    notices: &crate::telemetry::OperatorNotices,
+    telemetry: &crate::telemetry::Recorder,
+) -> Result<(), String> {
     let flag_mode = config.runner.permission_mode;
     let workdir = std::env::current_dir().map_err(|err| format!("cannot determine cwd: {err}"))?;
     let state = new_display_state(config.security.redact_secrets);
@@ -610,10 +647,6 @@ pub(crate) async fn run_tui_session(
         &exit_saver,
         state.todos_undone_captured(),
     );
-    crate::telemetry::flush_exporters(&telemetry.0, std::time::Duration::from_secs(2)).await;
-    tokio::task::spawn_blocking(move || drop(telemetry))
-        .await
-        .ok();
     session.map_err(|err| format!("terminal error: {err}"))
 }
 

@@ -253,40 +253,51 @@ impl WireRecorder {
                 );
             }
             state.buffer.drain(..cut);
+            state.frames = 0;
         }
-        state.frames = 0;
         state.opened = None;
     }
 }
 
 /// Where a flush's held tail starts in `buffer`.
 ///
-/// At the last `sk-` or `Bearer ` prefix in the whole buffer whose run of
-/// credential bytes reaches the buffer's end — the prefix and whatever
+/// At the earliest `sk-` or `Bearer ` prefix in the whole buffer whose run
+/// of credential bytes reaches the buffer's end — the prefix and whatever
 /// follows it in the next frame are scrubbed together, however long the
 /// credential already is: a token of several hundred characters is cut
 /// hundreds of bytes after its prefix, and a hold that looked only a short
 /// way back would scrub the head of it in one window and write its tail
-/// verbatim in the next. A prefix followed by a byte that ends a
-/// credential is complete here and flushed, scrubbed by the patterns; at
-/// the end when no prefix dangles — nothing held.
+/// verbatim in the next. The earliest of the two, so a credential that
+/// carries a second prefix (`Bearer sk-…`) is held from its own start and
+/// the scrubber sees it whole — never the fragment before the later prefix
+/// sent on its own, too short for its pattern. A prefix followed by a byte
+/// that ends a credential is complete here and flushed, scrubbed by the
+/// patterns; at the end when no prefix dangles — nothing held.
+///
+/// One pass: the trailing run of credential bytes is found from the end,
+/// and a prefix dangles exactly when it ends at or inside that run — every
+/// byte after it is then a credential byte, by the run's own definition —
+/// so each prefix is sought once over the range where it could end there,
+/// and no suffix is walked again for each match.
 fn hold_from(buffer: &[u8]) -> usize {
-    let dangling = |prefix: &[u8]| {
-        let mut from = None;
-        for at in 0..=buffer.len().saturating_sub(prefix.len()) {
-            let tail_starts = at.saturating_add(prefix.len());
-            let dangles = buffer.get(at..tail_starts) == Some(prefix)
-                && buffer
-                    .get(tail_starts..)
-                    .is_some_and(|tail| tail.iter().all(|&byte| credential_byte(byte)));
-            if dangles {
-                from = Some(at);
-            }
-        }
-        from
-    };
-    dangling(b"sk-")
-        .max(dangling(b"Bearer "))
+    const PREFIXES: [&[u8]; 2] = [b"sk-", b"Bearer "];
+    let mut run_start = buffer.len();
+    while run_start > 0
+        && buffer
+            .get(run_start.saturating_sub(1))
+            .is_some_and(|&byte| credential_byte(byte))
+    {
+        run_start = run_start.saturating_sub(1);
+    }
+    PREFIXES
+        .into_iter()
+        .filter_map(|prefix| {
+            let first = run_start.saturating_sub(prefix.len());
+            let last = buffer.len().saturating_sub(prefix.len());
+            (first..=last)
+                .find(|&at| buffer.get(at..at.saturating_add(prefix.len())) == Some(prefix))
+        })
+        .min()
         .unwrap_or(buffer.len())
 }
 
@@ -852,6 +863,87 @@ mod tests {
             joined,
             format!("{}[redacted]\n\n", "a".repeat(4090)),
             "the frame, then the whole key gone: {records:#?}"
+        );
+    }
+
+    #[test]
+    fn a_credential_holding_a_second_prefix_is_held_from_its_own_start() {
+        // `Bearer sk-…` carries two prefixes and both dangle; the hold is
+        // from the earlier one, so a mid-stream flush queues only what
+        // precedes the whole credential and the scrubber sees it in one
+        // piece — never the fragment before the later prefix sent on its
+        // own, too short for its pattern.
+        let (tap, handle, sink) = tap_over(wire_policy(Detail::Full));
+        tap.on_chunk(
+            exchange(1),
+            WireChunk {
+                event: "delta",
+                data: b"data: Bearer sk-live-0123456789abcd",
+            },
+        );
+        std::thread::sleep(CHUNK_WINDOW + Duration::from_millis(20));
+        tap.on_chunk(
+            exchange(1),
+            WireChunk {
+                event: "delta",
+                data: b"\n\n",
+            },
+        );
+        tap.on_exchange_end(exchange(1), ended());
+        let records = records_of(&handle, &sink);
+        let chunks: Vec<&crate::record::Record> = records
+            .iter()
+            .filter(|record| record.kind == Kind::ModelWireChunk)
+            .collect();
+        assert_eq!(
+            chunks[0].data["data"],
+            json!("data: "),
+            "the mid-stream flush queued only what precedes the credential: {records:#?}"
+        );
+        assert_eq!(
+            of_text(&records),
+            "data: Bearer [redacted]\n\n",
+            "the credential whole in one window, and gone: {records:#?}"
+        );
+    }
+
+    #[test]
+    fn a_flush_that_holds_everything_keeps_the_frame_count() {
+        // A window that ends in a dangling prefix is held whole by a time
+        // flush — nothing is queued — and the frames it held stay counted
+        // for the flush that does report them.
+        let (tap, handle, sink) = tap_over(wire_policy(Detail::Full));
+        let held = format!("sk-{}", "a".repeat(60));
+        tap.on_chunk(
+            exchange(1),
+            WireChunk {
+                event: "delta",
+                data: held.as_bytes(),
+            },
+        );
+        std::thread::sleep(CHUNK_WINDOW + Duration::from_millis(20));
+        tap.on_chunk(
+            exchange(1),
+            WireChunk {
+                event: "delta",
+                data: b"\n\n",
+            },
+        );
+        tap.on_exchange_end(exchange(1), ended());
+        let records = records_of(&handle, &sink);
+        let chunks: Vec<&crate::record::Record> = records
+            .iter()
+            .filter(|record| record.kind == Kind::ModelWireChunk)
+            .collect();
+        assert_eq!(
+            chunks.len(),
+            1,
+            "the held-only flush queued nothing: {records:#?}"
+        );
+        assert_eq!(
+            chunks[0].data["coalesced"],
+            json!(2),
+            "both frames counted on the one record: {records:#?}"
         );
     }
 

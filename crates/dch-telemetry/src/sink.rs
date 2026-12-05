@@ -34,6 +34,25 @@ pub trait Sink: Send {
     /// answers a constant.
     fn accepts(&self, kind: Kind) -> bool;
 
+    /// Whether the sink refuses `record` for more than its kind.
+    ///
+    /// Asked before a record is written to a sink and before a notice is
+    /// queued on one; a sink that judges by the kind alone answers `false`,
+    /// and the http sink — which refuses the telemetry's own reports of
+    /// its losses — is the one that does not. A refused record is never
+    /// stripped, sent or counted for that sink.
+    fn refuses(&self, _record: &Record) -> bool {
+        false
+    }
+
+    /// Whether the sink takes `record`: its kind accepted, and nothing
+    /// else refusing it.
+    ///
+    /// What the recorder asks of every record in every batch.
+    fn takes(&self, record: &Record) -> bool {
+        self.accepts(record.kind) && !self.refuses(record)
+    }
+
     /// Write a batch, in `seq` order.
     ///
     /// Called once per batch per sink, records in `seq` order, never with an
@@ -175,6 +194,15 @@ pub enum SinkError {
     /// written everything else.
     #[error("the session reached its byte cap")]
     Full(Vec<usize>),
+
+    /// The destination failed partway through a batch: the first
+    /// `written` records of it are on the destination, the rest are not.
+    ///
+    /// The recorder counts the written ones and retries only the tail — a
+    /// notice batch keeps its unwritten records pending, and none lands
+    /// twice. The words are the destination's own.
+    #[error("{error} (the first {written} records were written)")]
+    Partial { written: usize, error: String },
 
     /// The sink took itself out of the run — a configuration the
     /// destination rejected, or a failure it will not recover from. The

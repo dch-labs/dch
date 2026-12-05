@@ -313,9 +313,39 @@ impl Redactor {
         }
         let removed = text.len();
         let replacement = fingerprint(text);
-        *value = Value::String(replacement);
+        if replacement.len() > self.max_field_bytes {
+            *value = self.cap_text(&replacement);
+        } else {
+            *value = Value::String(replacement);
+        }
         stats.scrubbed_fields = stats.scrubbed_fields.saturating_add(1);
         stats.scrubbed_bytes = stats.scrubbed_bytes.saturating_add(removed);
+    }
+
+    /// Scrub one identifier, keeping its identity: an envelope's `call_id`.
+    ///
+    /// A model-chosen call id is how a reader matches a result to its call,
+    /// and two ids that happen to match one secret pattern would scrub to
+    /// the one placeholder and merge. A safe id passes as it is; one that
+    /// matches a pattern becomes a placeholder keyed to its own text, so
+    /// the same id reads alike in the call and the result and two ids never
+    /// share a placeholder. The cap holds either way.
+    #[must_use]
+    pub fn scrub_identifier(&self, id: &str) -> String {
+        let mut matched = id.to_owned();
+        let sensitive = self
+            .patterns
+            .as_ref()
+            .is_some_and(|patterns| patterns.scrub(&mut matched) > 0);
+        let shown = if sensitive {
+            format!("[REDACTED:id:{}]", fingerprint(id))
+        } else {
+            id.to_owned()
+        };
+        if shown.len() > self.max_field_bytes {
+            return serde_json::to_string(&self.cap_text(&shown)).unwrap_or_default();
+        }
+        shown
     }
 
     /// Scrub one string value by pattern, then cap it if it runs long.
@@ -737,6 +767,55 @@ mod tests {
         assert!(
             kept.len() <= 4_096 && "é".repeat(kept.chars().count()) == kept,
             "cut on a character boundary"
+        );
+    }
+
+    #[test]
+    fn a_sensitive_call_id_keeps_its_identity_apart_from_other_ids() {
+        // A call id is how a reader matches a result to its call: a safe one
+        // passes as it is, and two ids that match one secret pattern — which
+        // the text scrub would merge into one placeholder — become two
+        // placeholders keyed to their own text, the same id reading alike
+        // twice; the cap holds either way.
+        let redactor = Redactor::new(Redaction::Common, 65_536);
+        let one = redactor.scrub_identifier("sk-live-0123456789abcdef");
+        let two = redactor.scrub_identifier("sk-live-fedcba9876543210");
+        assert!(one.starts_with("[REDACTED:id:"), "{one}");
+        assert_ne!(one, two, "two ids never share a placeholder");
+        assert_eq!(
+            one,
+            redactor.scrub_identifier("sk-live-0123456789abcdef"),
+            "the same id reads alike in the call and the result"
+        );
+        assert_eq!(
+            redactor.scrub_identifier("call_abc123"),
+            "call_abc123",
+            "a safe id passes as it is"
+        );
+        let capped =
+            Redactor::new(Redaction::Common, 4).scrub_identifier("sk-live-0123456789abcdef");
+        assert!(
+            capped.starts_with('{') && capped.contains("\"truncated\":true"),
+            "a cap below the placeholder cuts the marker: {capped}"
+        );
+    }
+
+    #[test]
+    fn a_positional_fingerprint_is_held_to_the_cap() {
+        // The fingerprint stands in for a positional secret and is what the
+        // cap holds: a cap that keeps the field's name but not the
+        // fingerprint's eight digits cuts the marker, never the secret, and
+        // nothing of the secret leads the output.
+        let mut data = serde_json::json!({ "api_key": "s3cret-that-runs-long" });
+        let _stats = Redactor::new(Redaction::Common, 7).scrub_and_cap(&mut data);
+        assert_eq!(
+            data["api_key"]["truncated"],
+            serde_json::json!(true),
+            "the capped marker: {data}"
+        );
+        assert!(
+            !data.to_string().contains("s3cret"),
+            "and no secret: {data}"
         );
     }
 

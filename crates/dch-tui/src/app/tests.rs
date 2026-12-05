@@ -44,12 +44,12 @@ fn the_worst_draw_survives_the_second() {
         Duration::from_millis(120),
         epoch + Duration::from_millis(200),
     );
-    let lane = stats
-        .note_draw(
-            Duration::from_millis(4),
-            epoch + Duration::from_millis(1_000),
-        )
-        .expect("the second closes");
+    let crate::app::run::Noted::Lane(lane) = stats.note_draw(
+        Duration::from_millis(4),
+        epoch + Duration::from_millis(1_000),
+    ) else {
+        panic!("the second closes");
+    };
     assert_eq!(
         lane.worst_draw_ms, 120,
         "the window's maximum, not its last draw"
@@ -3849,22 +3849,26 @@ fn the_frame_window_opens_on_the_first_draw() {
         ..FrameStats::default()
     };
     assert!(
-        stats.note_draw(Duration::from_millis(5), epoch).is_none(),
+        matches!(
+            stats.note_draw(Duration::from_millis(5), epoch),
+            crate::app::run::Noted::Opened
+        ),
         "the opening draw seeds the window and reports nothing"
     );
     assert_eq!(stats.draws, 1, "and is counted itself");
     assert!(
-        stats
-            .note_draw(Duration::from_millis(5), epoch + Duration::from_millis(900))
-            .is_none(),
+        matches!(
+            stats.note_draw(Duration::from_millis(5), epoch + Duration::from_millis(900)),
+            crate::app::run::Noted::Open
+        ),
         "a draw inside the second leaves it standing"
     );
-    let lane = stats
-        .note_draw(
-            Duration::from_millis(5),
-            epoch + Duration::from_millis(1_100),
-        )
-        .expect("a draw past the second closes the window");
+    let crate::app::run::Noted::Lane(lane) = stats.note_draw(
+        Duration::from_millis(5),
+        epoch + Duration::from_millis(1_100),
+    ) else {
+        panic!("a draw past the second closes the window");
+    };
     assert_eq!(
         (lane.anim_wakes, lane.draws),
         (4, 3),
@@ -6229,7 +6233,7 @@ fn a_replaced_transcript_takes_the_scroll_s_layout_bound_state_with_it() {
         "the click left a standing note"
     );
 
-    app.replace_conversation_with(Vec::new());
+    app.replace_conversation_with(Vec::new(), BakeCause::Resume);
     assert!(
         app.scroll.reshaped_blocks.is_empty(),
         "a note names rows of the transcript that stood: {:?}",

@@ -21,9 +21,10 @@ use loopctl::cancel::CancelSignal;
 #[cfg(any(unix, windows))]
 use tokio::signal;
 
-/// Serializes tests that deliver real process signals: every installed
-/// handler hears every signal, so concurrent signal tests would cancel
-/// each other's runs.
+/// Serializes tests that deliver real process signals.
+///
+/// Every installed handler hears every signal, so concurrent signal tests
+/// would cancel each other's runs.
 #[cfg(test)]
 pub(crate) static SIGNAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -390,9 +391,14 @@ async fn bridge_loop(
             }
         };
         let now = Instant::now();
+        let phase = if finalizing.load(Ordering::SeqCst) {
+            "finalize"
+        } else {
+            "run"
+        };
         match classify_interrupt(previous, now) {
             InterruptDecision::Cancel => {
-                signal_arrived(name, "run", false);
+                signal_arrived(name, phase, false);
                 fire();
                 report(
                     "dch: interrupt received — cancelling the current turn \
@@ -401,11 +407,6 @@ async fn bridge_loop(
                 previous = Some(now);
             }
             InterruptDecision::Force => {
-                let phase = if finalizing.load(Ordering::SeqCst) {
-                    "finalize"
-                } else {
-                    "run"
-                };
                 signal_arrived(name, phase, true);
                 run_hook_guarded(on_force);
                 if finalizing.load(Ordering::SeqCst) {
@@ -1214,9 +1215,9 @@ mod tests {
         // Every interrupt the bridge classifies is one `process.signal`
         // naming the signal, the phase it arrived in, and whether it is the
         // forcing one: the first press cancels in the run, the repeat forces
-        // in the run, a repeat under finalization is recorded as the
-        // deferred force, and the construction loop's one interrupt forces
-        // during construction.
+        // in the run, under a finalization both the cancel and the deferred
+        // force are recorded in the finalization, and the construction
+        // loop's one interrupt forces during construction.
         let (recorder, _guard) = crate::telemetry::event_capture::capture();
         let harness = spawn_bridge_loop();
         let _sent = harness.interrupts.send("SIGINT");
@@ -1254,7 +1255,11 @@ mod tests {
             "the cancel, then the deferred force: {events:?}"
         );
         assert_eq!(events[0].field("signal"), Some("SIGTERM"), "{events:?}");
-        assert_eq!(events[0].field("phase"), Some("run"), "{events:?}");
+        assert_eq!(
+            events[0].field("phase"),
+            Some("finalize"),
+            "the cooperative interrupt arrived under finalization too: {events:?}"
+        );
         assert_eq!(events[0].field("forced"), Some("false"), "{events:?}");
         assert_eq!(events[1].field("phase"), Some("finalize"), "{events:?}");
         assert_eq!(events[1].field("forced"), Some("true"), "{events:?}");

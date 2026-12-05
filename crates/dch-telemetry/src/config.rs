@@ -400,23 +400,32 @@ impl SinkOptions {
     ///
     /// The file sink keeps the global policy as is — it is the operator's
     /// own disk. The http and otlp sinks keep the global detail and capture
-    /// the classes their own lists name, which can only narrow: the detail
-    /// is the global one's, so a class is captured from `Full` up only,
-    /// and a class the global policy does not capture never reaches the
-    /// record. The Langfuse sink captures none of the classes, since its
-    /// route carries metadata only: no content leaves the machine through
-    /// it whatever the global policy says.
+    /// the classes their own lists name, intersected with the global set —
+    /// which can only narrow: the detail is the global one's, so a class is
+    /// captured from `Full` up only, and a class the global policy does not
+    /// capture never reaches the record, however the sink's list names it.
+    /// The Langfuse sink captures none of the classes, since its route
+    /// carries metadata only: no content leaves the machine through it
+    /// whatever the global policy says.
     #[must_use]
     pub fn policy(&self, global: &ContentPolicy) -> ContentPolicy {
         match self {
             Self::File(_) => global.clone(),
             Self::Http(http) => ContentPolicy {
                 detail: global.detail,
-                capture: http.capture.clone(),
+                capture: http
+                    .capture
+                    .intersection(&global.capture)
+                    .copied()
+                    .collect(),
             },
             Self::Otlp(otlp) => ContentPolicy {
                 detail: global.detail,
-                capture: otlp.capture.clone(),
+                capture: otlp
+                    .capture
+                    .intersection(&global.capture)
+                    .copied()
+                    .collect(),
             },
             Self::Langfuse(_) => ContentPolicy {
                 detail: global.detail,
@@ -574,7 +583,7 @@ fn masked_endpoint(endpoint: &str) -> String {
     let (scheme, rest) = before_query
         .split_once("://")
         .map_or((String::new(), before_query), |(scheme, rest)| {
-            (format!("{scheme}://"), rest)
+            (format!("{scheme}://"), rest.trim_start_matches('/'))
         });
     let end = rest.find(['/', '#']).unwrap_or(rest.len());
     let (authority, path) = rest.split_at(end);
@@ -931,6 +940,11 @@ mod tests {
             "h/x@y",
             "an at sign past the authority is path, not userinfo"
         );
+        assert_eq!(
+            masked_endpoint("https:///u:p@h/x?t=1"),
+            "https://<userinfo>@h/x?<query>",
+            "extra slashes before the authority hide nothing"
+        );
     }
 
     #[test]
@@ -970,6 +984,43 @@ mod tests {
         assert!(
             text.contains("host: \"https://<userinfo>@self.example/?<query>\""),
             "the mask in the host's place: {text}"
+        );
+    }
+
+    #[test]
+    fn a_sink_capture_list_never_widens_the_global_policy() {
+        // The narrowing rule, enforced: a class the global policy withholds
+        // stays withheld for an http or otlp sink that lists it, whatever
+        // the detail — the sink's list is intersected with the global set,
+        // so the sink cannot turn on prompt capture the operator turned
+        // off (the OTLP list feeds the process-wide prompt switch). A class
+        // both lists name still passes.
+        let mut global = ContentPolicy::with_default_capture(Detail::Full);
+        global.capture.remove(&Capture::Prompts);
+        let mut listed = HttpSinkOptions::default();
+        listed.capture.insert(Capture::Prompts);
+        listed.capture.insert(Capture::Responses);
+        let http = SinkOptions::Http(listed).policy(&global);
+        assert_eq!(http.detail, Detail::Full, "the detail is the global one's");
+        assert!(
+            !http.captures(Capture::Prompts),
+            "the sink lists prompts; the global policy withholds them: they stay withheld"
+        );
+        assert!(
+            http.captures(Capture::Responses),
+            "a class both lists name passes"
+        );
+        let mut listed = OtlpSinkOptions::default();
+        listed.capture.insert(Capture::Prompts);
+        let otlp = SinkOptions::Otlp(listed).policy(&global);
+        assert!(
+            !otlp.captures(Capture::Prompts),
+            "the otlp list, which feeds the prompt switch, cannot widen the global policy either"
+        );
+        assert!(
+            otlp.capture.is_empty(),
+            "and holds only what the global set admits: {:?}",
+            otlp.capture
         );
     }
 

@@ -73,9 +73,14 @@ pub(crate) struct Recorder(
 
 impl Drop for Recorder {
     fn drop(&mut self) {
-        let _report = self
+        let report = self
             .0
             .shutdown_closing(std::time::Duration::from_secs(2), Closing::Normal);
+        if self.0.is_on() && !report.flushed {
+            crate::signals::report(
+                "dch: telemetry did not finish within its bound; records or the close may be unwritten",
+            );
+        }
     }
 }
 

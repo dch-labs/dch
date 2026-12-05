@@ -68,10 +68,14 @@ pub struct PendingEntry {
     /// What the retention judges a staging directory stale by.
     pub modified: SystemTime,
 
-    /// The staged records, read as any session's are.
+    /// The staged records, read as any session's are, or why they cannot
+    /// be.
     ///
     /// The same parser and the same torn-line rule as an adopted session's.
-    pub outcome: ReadOutcome,
+    /// A file the reader refuses is kept as its error, so a listing says
+    /// that one entry unreadable and goes on with the rest, as it does for
+    /// an adopted session's.
+    pub outcome: Result<ReadOutcome, ReadError>,
 }
 
 /// One session's records, read whole.
@@ -80,6 +84,32 @@ pub struct PendingEntry {
 /// file, line by line — and nothing is sorted: a gap in `seq` is the
 /// renderer's to mark, and a resumed file's two processes are told apart by
 /// their `session.open` records, not by ordering.
+/// Where the live file's reading stopped, for a tail to start from.
+///
+/// The page's own view, taken from the very read that made the page: the
+/// live file's path, its first line and the bytes of it the page judged —
+/// through its last newline. A tail that starts here reads only what was
+/// appended after the page, and a rotation landing between the page and the
+/// tail's first tick is still found: the old live file keeps its first line
+/// as a part.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageTail {
+    /// The live file the page read.
+    ///
+    /// `events.jsonl`, in the session's directory.
+    pub path: PathBuf,
+
+    /// Its first line, the marker a rotation changes.
+    ///
+    /// Without the newline, as text.
+    pub head: String,
+
+    /// The bytes of it the page judged: through its last newline.
+    ///
+    /// Where a tail resumes: only what was appended after is new.
+    pub offset: usize,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ReadOutcome {
     /// The records that parsed, in file order.
@@ -100,6 +130,12 @@ pub struct ReadOutcome {
     ///
     /// A newer writer's kinds, skipped one by one; the file is still read.
     pub unknown_kinds: usize,
+
+    /// Where the live file's reading stopped, for a tail to start from.
+    ///
+    /// `None` when the session has no live file — only parts — or the read
+    /// could not see one whole.
+    pub tail: Option<PageTail>,
 }
 
 /// Why a session could not be read.
@@ -107,7 +143,7 @@ pub struct ReadOutcome {
 /// The reader's only failure modes: a file the operating system would not
 /// hand over, and a line that is not a record. A torn line is not a failure
 /// — it is counted.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, thiserror::Error, Clone, PartialEq)]
 pub enum ReadError {
     /// A file could not be read, named with the system's reason.
     ///
@@ -249,7 +285,7 @@ pub fn sessions(root: &Path) -> Result<Vec<SessionEntry>, ReadError> {
 ///
 /// [`ReadError::Io`] when the directory cannot be listed, holds no events
 /// file, or a file cannot be read; [`ReadError::BadLine`] for a JSON line
-/// that is not a record, a complete part that is not UTF-8, or an incomplete
+/// that is not a record or an incomplete
 /// line anywhere but the last file's end. A complete line that is not JSON
 /// at all is counted torn, wherever it sits.
 pub fn read_session(dir: &Path) -> Result<ReadOutcome, ReadError> {
@@ -259,10 +295,21 @@ pub fn read_session(dir: &Path) -> Result<ReadOutcome, ReadError> {
     }
     let mut outcome;
     let mut retried = false;
+    let mut rotations = 0_u8;
     'files: loop {
         let last = files.len().saturating_sub(1);
         outcome = ReadOutcome::default();
+        let mut page_tail = None;
+        let mut live_before = None;
         for (index, path) in files.iter().enumerate() {
+            #[cfg(test)]
+            if is_live(path) {
+                // Once: a pin's replacement is an event, not a habit, and
+                // the read it provokes starts over on its own.
+                if let Some(mut hook) = ON_LIVE_READ.with_borrow_mut(Option::take) {
+                    hook(path);
+                }
+            }
             let bytes = match std::fs::read(path) {
                 Ok(bytes) => bytes,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound && !retried => {
@@ -278,10 +325,8 @@ pub fn read_session(dir: &Path) -> Result<ReadOutcome, ReadError> {
                 }
             };
             let (complete, rest) = split_last_newline(&bytes);
-            let text = String::from_utf8_lossy(complete);
-            let text: &str = &text;
-            let newlines = text.matches('\n').count();
-            let mut parsed = parse_part(path, text)?;
+            let newlines = complete.split_inclusive(|&byte| byte == b'\n').count();
+            let mut parsed = parse_bytes(path, complete)?;
             let rest = String::from_utf8_lossy(rest);
             if !rest.trim().is_empty() {
                 parsed.trailing = Some(rest.into_owned());
@@ -300,10 +345,155 @@ pub fn read_session(dir: &Path) -> Result<ReadOutcome, ReadError> {
             outcome.records.append(&mut parsed.records);
             outcome.unknown_kinds = outcome.unknown_kinds.saturating_add(parsed.unknown_kinds);
             outcome.torn_lines = outcome.torn_lines.saturating_add(parsed.torn_lines);
+            if index == last && is_live(path) {
+                live_before = identity(path).ok();
+                page_tail = Some(PageTail {
+                    path: path.clone(),
+                    head: first_line(&bytes),
+                    offset: complete.len(),
+                });
+            }
         }
+        // The listing and the live file's identity are taken again once every
+        // file is read. A writer that rotated in the meantime — a new part in
+        // the listing, or a live file replaced under its name — left this
+        // read straddling two states, its old live file a part the listing
+        // never named; the read starts over, a few times at most. An append
+        // to the same live file changes neither, and is no reason to retry.
+        if let Some(tail) = &page_tail {
+            let listed_again = events_files(dir)?;
+            let stands = listed_again == files && identity(&tail.path).ok() == live_before;
+            if !stands {
+                if rotations < ROTATION_RETRIES {
+                    rotations = rotations.saturating_add(1);
+                    files = listed_again;
+                    if files.is_empty() {
+                        return Err(ReadError::Io(format!("{}: no events file", dir.display())));
+                    }
+                    continue 'files;
+                }
+                return Err(ReadError::Io(format!(
+                    "{}: the live file kept rotating under the read",
+                    dir.display()
+                )));
+            }
+        }
+        outcome.tail = page_tail;
         break;
     }
     Ok(outcome)
+}
+
+/// How many times a read straddling a rotation starts over.
+///
+/// A writer rotating faster than that is reported, not chased.
+const ROTATION_RETRIES: u8 = 3;
+
+/// Whether `path` is the live events file by its name.
+///
+/// `events.jsonl`, the sink's spelling.
+fn is_live(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == EVENTS_FILE)
+}
+
+/// The first line of `bytes`, without its newline, as text.
+///
+/// Lossy over bytes that are not UTF-8: a head is compared, never parsed.
+fn first_line(bytes: &[u8]) -> String {
+    let end = bytes
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .unwrap_or(bytes.len());
+    String::from_utf8_lossy(bytes.get(..end).unwrap_or_default()).into_owned()
+}
+
+/// A file's identity across a read.
+///
+/// What a rename replaces and an append leaves alone: the device and the
+/// inode on unix, the creation time elsewhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileId {
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    #[cfg(not(unix))]
+    created: Option<SystemTime>,
+}
+
+/// The file's identity.
+///
+/// # Errors
+///
+/// The OS's reason when the file cannot be stat'd.
+fn identity(path: &Path) -> std::io::Result<FileId> {
+    let meta = std::fs::metadata(path)?;
+    Ok(FileId {
+        #[cfg(unix)]
+        device: {
+            use std::os::unix::fs::MetadataExt as _;
+            meta.dev()
+        },
+        #[cfg(unix)]
+        inode: {
+            use std::os::unix::fs::MetadataExt as _;
+            meta.ino()
+        },
+        #[cfg(not(unix))]
+        created: meta.created().ok(),
+    })
+}
+
+/// What a pin runs on the live file just before it is read.
+///
+/// Set with [`on_live_read`], and run once.
+#[cfg(test)]
+type LiveReadHook = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    static ON_LIVE_READ: std::cell::RefCell<Option<LiveReadHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `hook` on the live file just before [`read_session`] reads it.
+#[cfg(test)]
+pub(crate) fn on_live_read(hook: impl FnMut(&Path) + 'static) {
+    ON_LIVE_READ.with_borrow_mut(|slot| *slot = Some(Box::new(hook)));
+}
+
+/// The complete lines of a file's bytes, judged one by one.
+///
+/// Each complete line is judged on its own bytes. One that is not UTF-8 — a
+/// crash's partial record completed by the next run's newline, cut inside a
+/// character — is torn: counted and read past, never a record carrying
+/// replacement characters. A line's number in a [`ReadError::BadLine`] is
+/// its number in the file.
+///
+/// # Errors
+///
+/// [`ReadError::BadLine`] for a complete line that parses as JSON and is not
+/// a record, naming its line.
+pub fn parse_bytes(path: &Path, complete: &[u8]) -> Result<Parsed, ReadError> {
+    let mut parsed = Parsed::default();
+    for (index, line) in complete.split_inclusive(|&byte| byte == b'\n').enumerate() {
+        let Ok(text) = std::str::from_utf8(line) else {
+            parsed.torn_lines = parsed.torn_lines.saturating_add(1);
+            continue;
+        };
+        let one = parse_part(path, text).map_err(|error| match error {
+            ReadError::BadLine { path, reason, .. } => ReadError::BadLine {
+                path,
+                line: index.saturating_add(1),
+                reason,
+            },
+            other @ ReadError::Io(_) => other,
+        })?;
+        parsed.records.extend(one.records);
+        parsed.unknown_kinds = parsed.unknown_kinds.saturating_add(one.unknown_kinds);
+        parsed.torn_lines = parsed.torn_lines.saturating_add(one.torn_lines);
+    }
+    Ok(parsed)
 }
 
 /// The file's bytes split at its last newline: the complete part, and the
@@ -330,8 +520,9 @@ fn split_last_newline(bytes: &[u8]) -> (&[u8], &[u8]) {
 ///
 /// # Errors
 ///
-/// As [`read_session`] for each staging directory found, and
-/// [`ReadError::Io`] when `pending/` cannot be listed.
+/// [`ReadError::Io`] when `pending/` cannot be listed — the listing's own
+/// failure. A staging file the reader refuses is no listing failure: its
+/// entry carries the error.
 pub fn read_pending(root: &Path) -> Result<Vec<PendingEntry>, ReadError> {
     let pending = root.join(PENDING_DIR);
     let mut entries = Vec::new();
@@ -344,11 +535,11 @@ pub fn read_pending(root: &Path) -> Result<Vec<PendingEntry>, ReadError> {
             .and_then(|name| name.to_str())
             .unwrap_or_default()
             .to_owned();
-        let outcome = match read_session(&dir) {
-            Ok(outcome) => outcome,
-            Err(_) if !dir.join(EVENTS_FILE).is_file() => continue,
-            Err(error) => return Err(error),
-        };
+        let outcome = read_session(&dir);
+        if outcome.is_err() && !dir.join(EVENTS_FILE).is_file() {
+            // Gone between the listing and the read: adopted or reclaimed.
+            continue;
+        }
         let modified = std::fs::metadata(dir.join(EVENTS_FILE))
             .ok()
             .and_then(|meta| meta.modified().ok())
@@ -953,7 +1144,16 @@ mod tests {
             pending[0].name, "90904-1764294612345",
             "by its instance name"
         );
-        assert_eq!(pending[0].outcome.records.len(), 1, "and its records");
+        assert_eq!(
+            pending[0]
+                .outcome
+                .as_ref()
+                .expect("the staged file reads")
+                .records
+                .len(),
+            1,
+            "and its records"
+        );
         assert_eq!(
             pending[0].dir,
             root.join(PENDING_DIR).join("90904-1764294612345"),
@@ -963,6 +1163,101 @@ mod tests {
             read_pending(&root.join(SESSION_Y.to_string())).expect("absent"),
             Vec::<PendingEntry>::new(),
             "an absent pending/ is an empty list"
+        );
+    }
+
+    #[test]
+    fn a_complete_line_that_is_not_utf8_is_torn_and_read_past() {
+        // A crash's partial record, completed by the next run's newline and
+        // cut inside a character: the complete line is not UTF-8, and it is
+        // judged torn — counted and read past — never a record with
+        // replacement characters in it, and never the file's refusal.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let mut bytes = Vec::new();
+        bytes.extend(line_of(&record(1, Kind::SessionOpen)).into_bytes());
+        bytes.extend(b"{\"kind\":\"turn.end\",\"note\":\"\xff\xfe\"}\n");
+        bytes.extend(line_of(&record(2, Kind::TurnEnd)).into_bytes());
+        let live = dir.path().join("events.jsonl");
+        fs::write(&live, &bytes).expect("the file");
+        let outcome = read_session(dir.path()).expect("the file reads");
+        let seqs: Vec<u64> = outcome.records.iter().map(|record| record.seq).collect();
+        assert_eq!(seqs, [1, 2], "the records around the torn line: {seqs:?}");
+        assert_eq!(outcome.torn_lines, 1, "the line that is not UTF-8 is torn");
+        assert!(
+            outcome
+                .records
+                .iter()
+                .all(|record| !record.data.to_string().contains('\u{FFFD}')),
+            "no replacement character reaches a record"
+        );
+    }
+
+    #[test]
+    fn a_staging_file_the_reader_refuses_is_kept_as_its_error_not_the_listings() {
+        // Two staging directories, one the reader refuses: the listing
+        // still answers both entries, the refused one carrying its error,
+        // so the verb can say that one unreadable and show the rest.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        for (name, lines) in [
+            (
+                "90904-1764294612345",
+                vec![line_of(&record(1, Kind::SessionOpen))],
+            ),
+            (
+                "90904-1764294612346",
+                vec!["{\"kind\":\"turn.end\"}\n".to_owned()],
+            ),
+        ] {
+            let staging = root.join(PENDING_DIR).join(name);
+            fs::create_dir_all(&staging).expect("the staging directory");
+            write_lines(&staging.join(EVENTS_FILE), &lines);
+        }
+        let pending = read_pending(&root).expect("the listing answers");
+        assert_eq!(pending.len(), 2, "both entries kept");
+        assert!(pending[0].outcome.is_ok(), "the healthy one reads");
+        assert!(
+            matches!(pending[1].outcome, Err(ReadError::BadLine { .. })),
+            "the refused one carries its error: {:?}",
+            pending[1].outcome
+        );
+    }
+
+    #[test]
+    fn a_live_file_replaced_under_the_read_is_found_as_a_part() {
+        // The listing names the live file alone; before the read reaches it
+        // a writer rotates — the file becomes a part, and a new live file
+        // takes its name with the next record in it. The read takes the
+        // listing and the live file's identity again once every file is
+        // read, finds both changed, and starts over: the part's record and
+        // the new live file's are both read, where the first read alone
+        // would have shown a gap nothing explains.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let live = dir.path().join("events.jsonl");
+        fs::write(&live, line_of(&record(1, Kind::SessionOpen))).expect("one record");
+        on_live_read(|live| {
+            let part = live.with_file_name("events.0001.jsonl");
+            fs::rename(live, &part).expect("rotated away");
+            fs::write(live, line_of(&record(2, Kind::TurnEnd))).expect("the new live file");
+        });
+        let outcome = read_session(dir.path()).expect("the read stands");
+        let seqs: Vec<u64> = outcome.records.iter().map(|record| record.seq).collect();
+        assert_eq!(
+            seqs,
+            [1, 2],
+            "the part's record and the new live file's: {seqs:?}"
+        );
+        let tail = outcome
+            .tail
+            .expect("the page's tail names the new live file");
+        assert_eq!(
+            tail.path, live,
+            "the live file as it stands after the retry"
+        );
+        assert_eq!(
+            tail.offset,
+            fs::read(&live).expect("readable").len(),
+            "judged whole"
         );
     }
 

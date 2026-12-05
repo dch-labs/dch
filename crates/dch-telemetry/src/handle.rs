@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 #[cfg(feature = "http-sink")]
 use std::sync::Weak;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -124,6 +124,14 @@ pub(crate) struct Shared {
     /// producers bump it, the recorder reads the difference.
     queue_dropped: AtomicU64,
 
+    /// Whether the recorder has stopped taking records.
+    ///
+    /// Set by the recorder as its loop ends, read by every `record` under
+    /// the sending lock: from then a record is refused at the handle, its
+    /// number consumed and the refusal booked like a full queue's, so a
+    /// producer that keeps sending can no longer delay the finish.
+    closed: AtomicBool,
+
     /// The records the sinks gave up, by [`DROP_REASONS`] entry.
     ///
     /// A fixed table, so a reason is an index and counting one needs no
@@ -224,6 +232,7 @@ impl Shared {
             queued: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             queue_dropped: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
             drops: std::array::from_fn(|_| AtomicU64::new(0)),
             langfuse_losses: AtomicU64::new(0),
             export_guard: Mutex::new(None),
@@ -451,6 +460,20 @@ impl Shared {
         self.queued.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Stop taking records: every `record` from here is refused.
+    ///
+    /// The recorder's doing, as its loop ends.
+    pub(crate) fn close_admission(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
+    /// Whether the recorder has stopped taking records.
+    ///
+    /// Read under the sending lock, beside the send it governs.
+    fn admission_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
     /// Count a record dropped — a full or closed queue.
     ///
     /// The gap the sequence shows and this count agree; the total and the
@@ -636,7 +659,11 @@ impl Inner {
     /// for the recorder to learn the switch. A record the queue takes is
     /// counted before the lock goes, so a count is never behind its record:
     /// the recorder's exit drains under the same lock and finds no record
-    /// whose queued figure has not landed.
+    /// whose queued figure has not landed — and one it refuses is counted
+    /// there too, so the exit's report, taken under the same lock, never
+    /// reads a refusal's record without its count. A recorder that has
+    /// stopped taking records refuses every record: its number is consumed
+    /// all the same, the gap a drop leaves.
     fn stamp_and_send(&self, parts: Parts<'_>) -> Sent {
         let _sending = self
             .shared
@@ -649,12 +676,19 @@ impl Inner {
             self.shared.set_session(Some(session));
         }
         let record = self.shared.stamp_locked(parts);
+        if self.shared.admission_closed() {
+            self.shared.count_dropped();
+            return Sent::Dropped;
+        }
         match self.tx.try_send(Item::Record(record)) {
             Ok(()) => {
                 self.shared.count_queued();
                 Sent::Queued
             }
-            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => Sent::Dropped,
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+                self.shared.count_dropped();
+                Sent::Dropped
+            }
         }
     }
 }
@@ -822,10 +856,7 @@ impl TelemetryHandle {
         }
         match inner.stamp_and_send(parts) {
             Sent::Queued => Recorded::Queued,
-            Sent::Dropped => {
-                inner.shared.count_dropped();
-                Recorded::Skipped
-            }
+            Sent::Dropped => Recorded::Skipped,
         }
     }
 
@@ -995,22 +1026,32 @@ impl TelemetryHandle {
         let Some(inner) = &self.inner else {
             return ShutdownReport::default();
         };
-        let started = std::time::Instant::now();
+        // One deadline for the whole stop — the queue's wait, the drain and
+        // every sink's finish all spend the same budget — rather than a
+        // fresh bound for each.
+        let started = Instant::now();
+        let deadline = started.checked_add(bound).unwrap_or_else(|| {
+            Instant::now()
+                .checked_add(Duration::from_secs(3600))
+                .unwrap_or(started)
+        });
         let (reply, answers) = mpsc::channel();
         let request = StopRequest {
             reply,
             closing,
-            bound,
+            deadline,
         };
-        if !send_stop(&inner.tx, Item::Stop(request), || {
-            started.elapsed() >= bound
-        }) {
+        if !send_stop(
+            &inner.tx,
+            Item::Stop(request),
+            || Instant::now() >= deadline,
+            || deadline.saturating_duration_since(Instant::now()),
+        ) {
             return inner.shared.report(false);
         }
         #[cfg(test)]
         inner.shared.stops_queued.fetch_add(1, Ordering::Relaxed);
-        let left = bound.saturating_sub(started.elapsed());
-        match answers.recv_timeout(left) {
+        match answers.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(report) => report,
             Err(_) => inner.shared.report(false),
         }
@@ -1106,17 +1147,33 @@ impl TelemetryHandle {
 /// a millisecond and tries again while `expired` says there is time; a
 /// closed queue ends it at once, since no recorder will ever read the
 /// request.
-fn send_stop(tx: &SyncSender<Item>, stop: Item, expired: impl Fn() -> bool) -> bool {
+///
+/// One attempt at once whatever the deadline — a zero bound still reaches
+/// the queue once — and the deadline checked before every retry after it,
+/// with no sleep crossing it, so a stop is never queued after the bound.
+/// `left` is the time left before the deadline.
+fn send_stop(
+    tx: &SyncSender<Item>,
+    stop: Item,
+    expired: impl Fn() -> bool,
+    left: impl Fn() -> Duration,
+) -> bool {
     let mut pending = stop;
+    let mut first = true;
     loop {
+        if !first && expired() {
+            return false;
+        }
+        first = false;
         match tx.try_send(pending) {
             Ok(()) => return true,
             Err(TrySendError::Full(item)) => {
                 pending = item;
-                if expired() {
+                let left = left();
+                if left.is_zero() {
                     return false;
                 }
-                std::thread::sleep(Duration::from_millis(1));
+                std::thread::sleep(Duration::from_millis(1).min(left));
             }
             Err(TrySendError::Disconnected(_)) => return false,
         }
@@ -1128,6 +1185,136 @@ mod tests {
     use super::*;
 
     fn assert_send_sync<T: Send + Sync + 'static>() {}
+
+    /// A handle over a queue `deep` slots deep, with its shared state and
+    /// the queue's sending end kept for the pin.
+    fn over_queue(deep: usize) -> (TelemetryHandle, Arc<Inner>, mpsc::Receiver<Item>) {
+        let (tx, rx) = mpsc::sync_channel(deep);
+        let shared = Arc::new(Shared::new(
+            ContentPolicy::with_default_capture(crate::config::Detail::Full),
+            Arc::new(crate::recorder::SystemClock::default()),
+            65_536,
+        ));
+        let inner = Arc::new(Inner::new(tx, shared));
+        (TelemetryHandle::over(Arc::clone(&inner)), inner, rx)
+    }
+
+    fn a_note() -> Parts<'static> {
+        Parts {
+            kind: Kind::TurnEnd,
+            turn: None,
+            call_id: None,
+            span: None,
+            data: serde_json::json!({}),
+        }
+    }
+
+    #[test]
+    fn a_refused_record_is_counted_where_it_is_refused_under_the_lock() {
+        // A full queue refuses a record inside the sending lock, and the
+        // refusal is booked there too, before the lock goes: the exit takes
+        // the same lock for its report, so a refusal it can see is one it
+        // has already counted. Before, the count was the caller's, made
+        // after the lock's release, and a report taken in between showed a
+        // gap nothing explained.
+        let (handle, inner, _rx) = over_queue(1);
+        assert_eq!(
+            handle.record(a_note()),
+            Recorded::Queued,
+            "the slot is taken"
+        );
+        assert_eq!(inner.shared.dropped(), 0);
+        assert!(
+            matches!(inner.stamp_and_send(a_note()), Sent::Dropped),
+            "the full queue refuses the next"
+        );
+        assert_eq!(
+            inner.shared.dropped(),
+            1,
+            "booked by the refusing call itself, under the lock"
+        );
+        assert_eq!(inner.shared.queue_dropped(), 1, "as a queue's refusal");
+        assert_eq!(
+            handle.record(a_note()),
+            Recorded::Skipped,
+            "and the caller's answer is the skip, counted nowhere twice"
+        );
+        assert_eq!(inner.shared.dropped(), 2, "counted once per refusal");
+    }
+
+    #[test]
+    fn a_stop_is_never_queued_after_its_bound_however_the_queue_frees_up() {
+        // A queue one slot deep and full, and the deadline falling during
+        // the wait after the first refusal; the slot frees up meanwhile.
+        // The retry is still not made: the deadline is checked before every
+        // retry and no sleep crosses it. Before, the sleep was a fixed
+        // millisecond and the next attempt went unchecked, so the stop was
+        // queued after the bound.
+        let (_handle, inner, rx) = over_queue(1);
+        inner
+            .tx
+            .send(Item::Record(inner.shared.stamp(a_note())))
+            .expect("the slot is taken");
+        let (reply, _answers) = mpsc::channel();
+        let stop = Item::Stop(crate::recorder::StopRequest {
+            reply,
+            closing: None,
+            deadline: Instant::now() + Duration::from_secs(1),
+        });
+        let (done, is_done) = mpsc::channel();
+        let freer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_micros(300));
+            drop(rx.try_recv());
+            // The receiver outlives the pin's call: a dropped one would end
+            // the retries as a closed queue rather than a successful send.
+            let _kept = is_done.recv();
+        });
+        let ticks = std::cell::Cell::new(0_u32);
+        let queued = send_stop(
+            &inner.tx,
+            stop,
+            || ticks.get() >= 1,
+            || {
+                ticks.set(ticks.get().saturating_add(1));
+                Duration::from_millis(1)
+            },
+        );
+        let _sent = done.send(());
+        freer.join().expect("the freer ends");
+        assert!(
+            !queued,
+            "the deadline fell during the wait: no retry is made"
+        );
+    }
+
+    #[test]
+    fn a_zero_bound_still_reaches_the_queue_once() {
+        // A deadline already reached still gets its one attempt at once: on
+        // an open queue the stop is queued; on a full one it is refused at
+        // once, with no sleep and no retry.
+        let (_handle, inner, rx) = over_queue(1);
+        let stop = || {
+            let (reply, _answers) = mpsc::channel();
+            Item::Stop(crate::recorder::StopRequest {
+                reply,
+                closing: None,
+                deadline: Instant::now(),
+            })
+        };
+        assert!(
+            send_stop(&inner.tx, stop(), || true, || Duration::ZERO),
+            "one attempt, whatever the deadline"
+        );
+        assert!(rx.try_recv().is_ok(), "and it was queued");
+        inner
+            .tx
+            .send(Item::Record(inner.shared.stamp(a_note())))
+            .expect("the slot is taken");
+        assert!(
+            !send_stop(&inner.tx, stop(), || true, || Duration::ZERO),
+            "a full queue and nothing left: refused at once"
+        );
+    }
 
     #[test]
     fn totals_on_a_disabled_handle_are_zero() {

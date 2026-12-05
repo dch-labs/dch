@@ -325,13 +325,14 @@ fn parent_chain<S: Subscriber + for<'lookup> LookupSpan<'lookup>>(
             .from_root()
             .map(|span| span.name().to_string())
             .collect(),
-        None => ctx.lookup_current().map_or_else(Vec::new, |current| {
+        None if attrs.is_contextual() => ctx.lookup_current().map_or_else(Vec::new, |current| {
             current
                 .scope()
                 .from_root()
                 .map(|span| span.name().to_string())
                 .collect()
         }),
+        None => Vec::new(),
     };
     chain.join(" > ")
 }
@@ -776,6 +777,37 @@ mod tests {
                 record.span.as_deref(),
                 Some("agent.run > agent.turn"),
                 "the parent the span was given, with that parent's own chain"
+            );
+        }
+    }
+
+    #[test]
+    fn a_span_explicitly_rooted_is_its_own_root_whatever_scope_is_current() {
+        // A span the macro roots explicitly (`parent: None`) while
+        // `agent.run` is current: the current scope is not inferred as its
+        // parent, and its open record reads the same empty chain its close
+        // does — where the inference once wrote `agent.run` on the open
+        // alone.
+        let (handle, sink) = recorder_at(Detail::Full, &[]);
+        let records = relayed(&handle, &sink, || {
+            let current = tracing::info_span!(target: "loopctl::engine", "agent.run");
+            let _in_current = current.enter();
+            let rooted = tracing::debug_span!(
+                target: "loopctl::engine",
+                parent: None,
+                "agent.turn"
+            );
+            let _in_rooted = rooted.enter();
+        });
+        let turn: Vec<&crate::Record> = of_kind(&records, Kind::TraceSpan)
+            .into_iter()
+            .filter(|record| record.data["name"] == json!("agent.turn"))
+            .collect();
+        assert_eq!(turn.len(), 2, "an open and a close: {records:?}");
+        for record in &turn {
+            assert!(
+                record.span.is_none(),
+                "a rooted span's chain is empty on both records: {record:?}"
             );
         }
     }

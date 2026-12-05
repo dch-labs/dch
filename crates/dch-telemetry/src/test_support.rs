@@ -196,6 +196,14 @@ pub enum Behaviour {
     /// drops by one at the start of each failing call, so a sink told
     /// `FailTimes(1, ..)` costs the run exactly one sink error.
     FailTimes(usize, &'static str),
+
+    /// Refuse the first batch that holds a record of this kind with `Io`
+    /// and this text, then take everything.
+    ///
+    /// `None` once it has fired. For the notice pins: a sink that takes a
+    /// run's records and refuses the recorder's own record about them the
+    /// first time it is offered, whatever batch it travels in.
+    RefuseKind(Option<Kind>, &'static str),
 }
 
 /// What one call to the scripted sink decides before it acts.
@@ -305,6 +313,13 @@ pub struct RecordingSink {
     /// here while adding nothing to `records` — the difference between the
     /// two is what a test reads to see a sink failing.
     batches: Mutex<u64>,
+
+    /// How many records the sink was handed and refused.
+    ///
+    /// Counted per refused batch, whatever the refusal — dropped, failed
+    /// or disabled — so a test can wait for every record it queued to have
+    /// reached a sink that takes nothing before it changes the behaviour.
+    refused: Mutex<u64>,
 }
 
 impl RecordingSink {
@@ -322,6 +337,7 @@ impl RecordingSink {
             behaviour: Mutex::new(Behaviour::Keep),
             flushes: Mutex::new(0),
             batches: Mutex::new(0),
+            refused: Mutex::new(0),
             rekey_failures: Mutex::new(Vec::new()),
             rekeys: Mutex::new((0, 0)),
             rekey_sessions: Mutex::new(Vec::new()),
@@ -426,6 +442,36 @@ impl RecordingSink {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// How many records the sink was handed and refused.
+    ///
+    /// What a test waits for before it turns a refusing sink into a taking
+    /// one: once every record it queued is counted here, the next batch the
+    /// sink is handed holds only what the test records from then on. A
+    /// batch count cannot tell it — the recorder may hand the same records
+    /// as one batch or as several, and a wait on an exact count is skipped
+    /// when two arrive between two polls.
+    #[must_use]
+    pub fn refused(&self) -> u64 {
+        *self
+            .refused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Count the records of a batch the behaviour refused.
+    ///
+    /// Added to the running figure [`refused`](Self::refused) reads, so a
+    /// pin can wait for a refusal by its count rather than by the batch.
+    fn note_refused(&self, count: usize) {
+        let seen = self
+            .refused()
+            .saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
+        *self
+            .refused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = seen;
+    }
+
     /// How many rekeys the sink was asked for.
     ///
     /// Refused or taken alike; beside [`Self::rekeys`] it is what the
@@ -492,13 +538,22 @@ impl RecordingSink {
                     *left = left.saturating_sub(1);
                     Action::Fail(text)
                 }
+                Behaviour::RefuseKind(owed, text)
+                    if owed.is_some_and(|kind_of| {
+                        records.iter().any(|record| record.kind == kind_of)
+                    }) =>
+                {
+                    *owed = None;
+                    Action::Fail(text)
+                }
                 Behaviour::Keep
                 | Behaviour::SlowFinish(_)
                 | Behaviour::FailFlush(_)
                 | Behaviour::FailFinish(_)
                 | Behaviour::DisableFinish(_)
                 | Behaviour::FailFrom(..)
-                | Behaviour::FailTimes(..) => Action::Take,
+                | Behaviour::FailTimes(..)
+                | Behaviour::RefuseKind(..) => Action::Take,
                 Behaviour::Dropped(reason) => Action::Dropped(reason),
                 Behaviour::Block(gate) => Action::Wait(Arc::clone(gate)),
                 Behaviour::Fail(text) => Action::Fail(text),
@@ -508,9 +563,18 @@ impl RecordingSink {
         match action {
             Action::Take => {}
             Action::Wait(gate) => gate.wait(Duration::from_secs(10)),
-            Action::Fail(text) => return Err(SinkError::Io(text.to_string())),
-            Action::Disable(text) => return Err(SinkError::Disabled(text.to_string())),
-            Action::Dropped(reason) => return Err(SinkError::Dropped { reason }),
+            Action::Fail(text) => {
+                self.note_refused(records.len());
+                return Err(SinkError::Io(text.to_string()));
+            }
+            Action::Disable(text) => {
+                self.note_refused(records.len());
+                return Err(SinkError::Disabled(text.to_string()));
+            }
+            Action::Dropped(reason) => {
+                self.note_refused(records.len());
+                return Err(SinkError::Dropped { reason });
+            }
         }
         self.records
             .lock()
@@ -627,6 +691,10 @@ impl Sink for RecordingSink {
     }
 
     /// The export policy a test set, or `None` for a sink on the machine.
+    ///
+    /// What [`Sink::export`](crate::sink::Sink::export) answers for this
+    /// stand-in: set through `set_export`, and read by the recorder as it
+    /// decides whether to strip a copy for the sink.
     fn export(&self) -> Option<&crate::config::ContentPolicy> {
         self.exporting.get()
     }
@@ -927,29 +995,47 @@ pub fn text_turn() -> MockResponse {
 }
 
 /// One scripted answer of a [`ScriptedPoster`].
+///
+/// What one post is answered with: the status, the body, the headers the
+/// pins need, and the two waits — one on the runtime's clock, one in real
+/// time — in any combination.
 #[derive(Debug, Clone, Copy)]
 #[cfg(feature = "http-sink")]
 pub struct Scripted {
     /// The status to answer.
+    ///
+    /// Judged by the batcher as any destination's would be.
     pub status: u16,
 
     /// The `Retry-After` header to send, when scripted.
+    ///
+    /// `None` sends none; the batcher honours the seconds form up to its
+    /// cap.
     pub retry_after: Option<&'static str>,
 
     /// The body to answer.
+    ///
+    /// Read by the real poster up to its cap when the status refuses.
     pub body: &'static str,
 
     /// How long to wait before answering, on the runtime's (paused) clock.
+    ///
+    /// The batcher's timers run on the same clock, so a pin advances time
+    /// past it.
     pub after: Duration,
 
     /// How long to hold the runtime's thread before answering, in real
     /// time: a late answer a caller's bound can run out against.
+    ///
+    /// A blocking sleep inside the future, off the clock the pin controls.
     pub hold: Duration,
 }
 
 #[cfg(feature = "http-sink")]
 impl Scripted {
     /// Answer `status` at once.
+    ///
+    /// No header, no body, no wait of either kind.
     pub fn status(status: u16) -> Self {
         Self {
             status,
@@ -961,6 +1047,8 @@ impl Scripted {
     }
 
     /// Answer `status` after `after` of the runtime's clock.
+    ///
+    /// The rest as [`status`](Self::status) sets it.
     pub fn after(status: u16, after: Duration) -> Self {
         Self {
             after,
@@ -969,18 +1057,24 @@ impl Scripted {
     }
 
     /// Hold the thread `hold` in real time before this answer.
+    ///
+    /// The answer's other fields stand as they are.
     pub fn held(mut self, hold: Duration) -> Self {
         self.hold = hold;
         self
     }
 
     /// Send this `Retry-After` with the answer.
+    ///
+    /// The header's text as the destination would spell it.
     pub fn retry_after(mut self, retry_after: &'static str) -> Self {
         self.retry_after = Some(retry_after);
         self
     }
 
     /// Answer this `body`.
+    ///
+    /// Sent under the status's own content length.
     pub fn body(mut self, body: &'static str) -> Self {
         self.body = body;
         self
@@ -988,11 +1082,15 @@ impl Scripted {
 }
 
 /// One post as the scripted poster keeps it: the headers and the body.
+///
+/// Both as the batcher sent them, in the order the posts came.
 #[cfg(feature = "http-sink")]
 type Post = (Vec<(String, String)>, String);
 
 /// A scripted poster: answers in the order scripted, and keeps what it was
 /// asked to post.
+///
+/// Each post takes the next answer; a script that ran out answers `200`.
 ///
 /// The pins' stand-in for the wire: no socket, every wait on the runtime's
 /// clock, so the pins run under `tokio::time::pause`. A script that runs
@@ -1012,6 +1110,8 @@ pub struct ScriptedPoster {
 #[cfg(feature = "http-sink")]
 impl Scripted {
     /// A plain `200`.
+    ///
+    /// What a script that ran out answers.
     fn status_ok() -> Self {
         Self::status(200)
     }
@@ -1020,6 +1120,8 @@ impl Scripted {
 #[cfg(feature = "http-sink")]
 impl ScriptedPoster {
     /// A poster answering `script` in order.
+    ///
+    /// Behind an `Arc`, as the batcher and the pin both hold it.
     pub fn new(script: Vec<Scripted>) -> Arc<Self> {
         Arc::new(Self {
             script: Mutex::new(script.into()),
@@ -1030,6 +1132,8 @@ impl ScriptedPoster {
     }
 
     /// The bodies it was asked to post, in order.
+    ///
+    /// One per attempt, a retried body once more.
     pub fn bodies(&self) -> Vec<String> {
         self.posts
             .lock()
@@ -1060,6 +1164,8 @@ impl ScriptedPoster {
     }
 
     /// The headers of the first post.
+    ///
+    /// The configured ones beside the content type, as the sink sent them.
     pub fn headers(&self) -> Vec<(String, String)> {
         self.posts
             .lock()
@@ -1107,54 +1213,103 @@ impl crate::sink::http::Poster for ScriptedPoster {
 }
 
 /// One scripted answer of a [`ScriptedServer`].
+///
+/// The real poster's destination: a status line, headers and a body sent
+/// over a socket, with or without the content length the body implies.
 #[derive(Debug, Clone)]
 #[cfg(feature = "http-sink")]
 pub struct Serve {
     /// The status to answer.
+    ///
+    /// On the status line, with the server's own reason text.
     pub status: u16,
 
     /// The headers to send with it.
+    ///
+    /// After the content length, in the order given.
     pub headers: Vec<(&'static str, String)>,
 
     /// The body to answer.
+    ///
+    /// Sent whole, under the claimed length.
     pub body: &'static str,
+
+    /// The `Content-Length` to claim, when it is not the body's own.
+    ///
+    /// A length past the bytes sent makes the answer's body die
+    /// mid-stream: the client reads what came, then the connection's end —
+    /// a refused answer whose diagnostic text cannot be read whole.
+    pub claimed_length: Option<usize>,
 }
 
 #[cfg(feature = "http-sink")]
 impl Serve {
     /// Answer `status` with an empty body.
+    ///
+    /// No header, and the body's own length.
     pub fn status(status: u16) -> Self {
         Self {
             status,
             headers: Vec::new(),
             body: "",
+            claimed_length: None,
         }
     }
 
     /// Answer `status` with `body`.
+    ///
+    /// No header, and the body's own length.
     pub fn with_body(status: u16, body: &'static str) -> Self {
         Self {
             status,
             headers: Vec::new(),
             body,
+            claimed_length: None,
         }
+    }
+
+    /// Claim `length` bytes while sending fewer: the body dies mid-stream.
+    ///
+    /// The client reads what came, then the connection's end.
+    pub fn claiming_length(mut self, length: usize) -> Self {
+        self.claimed_length = Some(length);
+        self
+    }
+
+    /// Send this header with the answer.
+    ///
+    /// Added after the ones set so far.
+    pub fn with_header(mut self, name: &'static str, value: &str) -> Self {
+        self.headers.push((name, value.to_owned()));
+        self
     }
 }
 
 /// One request a [`ScriptedServer`] took.
+///
+/// The request line's parts, the headers and the whole body, read before
+/// the answer was sent.
 #[derive(Debug, Clone)]
 #[cfg(feature = "http-sink")]
 pub struct Served {
     /// The method.
+    ///
+    /// As the request line spelled it.
     pub method: String,
 
     /// The path and query.
+    ///
+    /// The request line's target, with the query when one was sent.
     pub path: String,
 
     /// The headers, in the order they came.
+    ///
+    /// Each name and value as the line gave them, trimmed.
     pub headers: Vec<(String, String)>,
 
     /// The body.
+    ///
+    /// The bytes the content length announced, as text.
     pub body: String,
 }
 
@@ -1173,6 +1328,8 @@ pub struct ScriptedServer {
     stop: Arc<AtomicBool>,
 
     /// The listener's thread, kept so `Drop` can wait for it.
+    ///
+    /// Taken when the server is dropped, and joined.
     join: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -1253,7 +1410,7 @@ impl ScriptedServer {
                     let mut lines = vec![format!(
                         "HTTP/1.1 {} X\r\nContent-Length: {}",
                         answer.status,
-                        answer.body.len()
+                        answer.claimed_length.unwrap_or(answer.body.len())
                     )];
                     for (name, value) in &answer.headers {
                         lines.push(format!("{name}: {value}"));
@@ -1272,11 +1429,16 @@ impl ScriptedServer {
     }
 
     /// The URL to post to.
+    ///
+    /// The listener's own host and port, with the root path.
     pub fn url(&self) -> String {
         format!("http://127.0.0.1:{}/", self.port)
     }
 
     /// The requests taken so far.
+    ///
+    /// In the order they were served; a request still being read is not
+    /// among them.
     pub fn requests(&self) -> Vec<Served> {
         self.requests
             .lock()
@@ -1288,6 +1450,8 @@ impl ScriptedServer {
 #[cfg(feature = "http-sink")]
 impl Drop for ScriptedServer {
     /// Stop the listener's thread and wait for it.
+    ///
+    /// A connection's own thread is left to its read timeout.
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(join) = self.join.take()

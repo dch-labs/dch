@@ -146,7 +146,10 @@ pub(crate) fn build(
 /// `dch_tools::output` warnings carry the operator's temporary paths and
 /// whose `dch_permissions::memory` warnings carry permission patterns.
 /// Under the prefix, `dch::telemetry` and `dch::content` need their own
-/// line to stand apart from `dch::`'s `INFO`.
+/// line to stand apart from `dch::`'s `INFO` — the content target in
+/// either case: at `DEBUG` when content is set, and off when it is not,
+/// since the prefix alone would otherwise admit its `INFO`, `WARN` and
+/// `ERROR` events to a sink that must carry no content.
 #[cfg(feature = "telemetry-otel")]
 pub(crate) fn admission(content: bool) -> Targets {
     let targets = Targets::new()
@@ -158,7 +161,7 @@ pub(crate) fn admission(content: bool) -> Targets {
     if content {
         targets.with_target("dch::content", tracing::Level::DEBUG)
     } else {
-        targets
+        targets.with_target("dch::content", tracing::level_filters::LevelFilter::OFF)
     }
 }
 
@@ -236,19 +239,24 @@ impl Layer<Registry> for SharedOtel {
 #[cfg(not(feature = "telemetry-otel"))]
 impl Layer<Registry> for SharedOtel {}
 
-/// Flush the Langfuse exporter and hand its figures for the close over.
+/// Flush the Langfuse exporter and keep its evictions for the close.
 ///
 /// The guard is taken off the handle's slot and typed, flushed on the
 /// runtime within `bound` — its flusher is a task on this runtime, and a
-/// blocking wrapper would starve it, as the http batcher once was — and
-/// read for the close before it goes. It comes back as the slot's own box,
-/// for the drop off the runtime after the rest: dropped on the runtime
-/// thread, it would close the sink and lose whatever still waits. A flush
-/// that outlives the bound is said once, as a flush that outlived it is.
+/// blocking wrapper would starve it, as the http batcher once was — and its
+/// evictions read into `evicted` before it goes, since the guard is the
+/// only one that knows them. It comes back as the slot's own box, for the
+/// drop off the runtime after the rest: dropped on the runtime thread, it
+/// would close the sink and lose whatever still waits. The figures
+/// themselves are handed over later, by [`flush_exporters`], once the drop
+/// is done: the batches lost are counted as they happen, and the drop's
+/// shutdown can lose more. A flush that outlives the bound is said once,
+/// as a flush that outlived it is.
 #[cfg(feature = "telemetry-langfuse")]
 async fn flush_langfuse(
     handle: &TelemetryHandle,
     bound: Duration,
+    evicted: &mut Option<u64>,
 ) -> Option<Box<dyn std::any::Any + Send>> {
     let boxed = handle.take_export_guard()?;
     let guard = match boxed.downcast::<loopctl_langfuse::LangfuseGuard>() {
@@ -262,23 +270,22 @@ async fn flush_langfuse(
             &format!("the langfuse exporter did not flush within {bound:?}"),
         );
     }
-    handle.set_export_figures(langfuse_figures(handle, &guard));
+    *evicted = Some(guard.dropped_events());
     Some(guard)
 }
 
-/// The Langfuse exporter's figures for the close.
+/// The Langfuse exporter's figures for the close, with the losses as they
+/// stand now.
 ///
-/// Evictions are the guard's own count; the batches lost to a refusal or an
-/// exhausted ladder are dch's, counted by the binary's layer since upstream
-/// counts only evictions.
+/// Evictions are the guard's own count, read before its drop; the batches
+/// lost to a refusal or an exhausted ladder are dch's, counted by the
+/// binary's layer since upstream counts only evictions, and read here —
+/// after every exporter's step, so a loss the shutdown booked is in them.
 #[cfg(feature = "telemetry-langfuse")]
-fn langfuse_figures(
-    handle: &TelemetryHandle,
-    guard: &loopctl_langfuse::LangfuseGuard,
-) -> serde_json::Value {
+fn langfuse_figures(evicted: u64, handle: &TelemetryHandle) -> serde_json::Value {
     serde_json::json!({
         "langfuse": {
-            "evicted": guard.dropped_events(),
+            "evicted": evicted,
             "batches_lost": handle.langfuse_losses(),
         }
     })
@@ -318,11 +325,14 @@ fn say_failure(handle: &TelemetryHandle, sink: &'static str, failed: &str) {
 /// finish in the background and its tail may be lost — the exit's code is
 /// never the flush's to change. A failure is one `telemetry.sink` record
 /// through the handle, `sink` naming the exporter, when a sink is left to
-/// take it. The exporters' figures for the close are handed over before
-/// anything else, so the close that follows carries them.
+/// take it. The Langfuse figures for the close are handed over last, once
+/// every exporter's step is done, and still before the close that follows:
+/// read any earlier, a batch the shutdown lost would be missing from them.
 pub(crate) async fn flush_exporters(handle: &TelemetryHandle, bound: Duration) {
     #[cfg(feature = "telemetry-langfuse")]
-    let guard = flush_langfuse(handle, bound).await;
+    let mut evicted = None;
+    #[cfg(feature = "telemetry-langfuse")]
+    let guard = flush_langfuse(handle, bound, &mut evicted).await;
     #[cfg(not(feature = "telemetry-langfuse"))]
     let guard: Option<Box<dyn std::any::Any + Send>> = handle.take_export_guard();
     if let Some(flush) = handle.export_flush() {
@@ -361,6 +371,10 @@ pub(crate) async fn flush_exporters(handle: &TelemetryHandle, bound: Duration) {
                 &format!("the langfuse exporter's shutdown did not finish within {bound:?}"),
             ),
         }
+    }
+    #[cfg(feature = "telemetry-langfuse")]
+    if let Some(evicted) = evicted {
+        handle.set_export_figures(langfuse_figures(evicted, handle));
     }
 }
 
@@ -787,6 +801,42 @@ mod guard_tests {
             "on a thread of its own, not the exit's: {log:?}"
         );
         let _report = handle.shutdown(Duration::from_secs(5));
+    }
+
+    #[cfg(feature = "telemetry-langfuse")]
+    #[tokio::test]
+    async fn the_langfuse_figures_carry_a_loss_booked_after_the_flush() {
+        // A loss booked after the Langfuse flush and before the figures
+        // are handed over — here from the otlp flush that runs between
+        // them, standing in for the shutdown's own booking in the guard's
+        // drop — is in the figures the close carries. Before, the figures
+        // were read right after the flush, and the close could report
+        // nothing lost where a batch was.
+        let config = loopctl_langfuse::LangfuseConfig {
+            host: "http://127.0.0.1:1".to_owned(),
+            ..loopctl_langfuse::LangfuseConfig::default()
+        };
+        let (_layer, guard) =
+            loopctl_langfuse::install(config).expect("a runtime is current in this test");
+        let (handle, join) = live_handle();
+        handle.set_export_guard(Box::new(guard));
+        let bumper = handle.clone();
+        handle.set_export_flush(Arc::new(move |_bound| {
+            bumper.note_langfuse_loss();
+            Ok(())
+        }));
+        flush_exporters(&handle, Duration::from_secs(2)).await;
+        assert_eq!(
+            handle.export_figures(),
+            Some(serde_json::json!({
+                "langfuse": { "evicted": 0, "batches_lost": 1 }
+            })),
+            "the loss booked after the snapshot is in the figures"
+        );
+        let _report = handle.shutdown(Duration::from_secs(5));
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
     }
 
     #[cfg(feature = "telemetry-langfuse")]

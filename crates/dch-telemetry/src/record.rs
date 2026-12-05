@@ -675,28 +675,42 @@ pub enum Recorded {
 /// capture removed.
 ///
 /// The export gate: the kind's gated field goes unless `policy` captures
-/// its class, both read from the catalog's own accessors, and the relay's
-/// stand-in — the field's bytes and hash — takes its place, so a reader of
-/// the export tells a withheld field from one that never existed;
-/// `run.end`'s
-/// `unfinished_input` goes always from an export, its gate being the
-/// writer's prompt class for the file sink alone; `trace.event`'s `message`
-/// and `fields` and `trace.span`'s
+/// its class, both read from the catalog's own accessors, and a stand-in of
+/// the field's byte count alone takes its place, so a reader of the export
+/// tells a withheld field from one that never existed — no digest rides
+/// with it, an unkeyed hash of a short answer being the answer by another
+/// name. A payload that is not an object is withheld whole the same way
+/// when its kind is gated and the class is not captured: a bare string is
+/// the text itself. `run.end`'s `unfinished_input` goes always from an
+/// export, its gate being the writer's prompt class for the file sink
+/// alone; `trace.event`'s `message` and `fields` and `trace.span`'s
 /// `fields` go always, being whatever the engine logged, free-form; and
 /// `session.open`'s `argv` goes always, since a task given on the command
 /// line is an argument. Everything else stays as the recorder scrubbed
-/// it, and a record with no payload object is returned as it is.
+/// it, and a record with no gate and no payload object is returned as it
+/// is.
 #[must_use]
 pub fn strip_for(policy: &crate::config::ContentPolicy, record: &Record) -> Record {
     let mut copy = record.clone();
+    let withheld = record
+        .kind
+        .field_gate()
+        .is_some_and(|class| !policy.captures(class));
     let Some(data) = copy.data.as_object_mut() else {
+        if withheld && let Some(field) = record.kind.gated_field() {
+            let spelled = record
+                .data
+                .as_str()
+                .map_or_else(|| record.data.to_string(), str::to_owned);
+            copy.data = json!({ format!("{field}_bytes"): spelled.len() });
+        }
         return copy;
     };
-    if let (Some(class), Some(field)) = (record.kind.field_gate(), record.kind.gated_field())
-        && !policy.captures(class)
+    if withheld
+        && let Some(field) = record.kind.gated_field()
         && let Some(value) = data.remove(field)
     {
-        stand_in(data, field, &value);
+        export_stand_in(data, field, &value);
     }
     match record.kind {
         Kind::RunEnd => {
@@ -715,6 +729,22 @@ pub fn strip_for(policy: &crate::config::ContentPolicy, record: &Record) -> Reco
         _ => {}
     }
     copy
+}
+
+/// The export's stand-in for a withheld field: its byte count alone.
+///
+/// The relay's stand-in for the file sink carries a digest besides, which
+/// tells two withheld values apart; an export's reader must not learn even
+/// that much of an answer it was not sent.
+fn export_stand_in(
+    fields: &mut serde_json::Map<String, serde_json::Value>,
+    field: &str,
+    value: &serde_json::Value,
+) {
+    let spelled = value
+        .as_str()
+        .map_or_else(|| value.to_string(), str::to_owned);
+    fields.insert(format!("{field}_bytes"), json!(spelled.len()));
 }
 
 /// The two figures the observer writes for a tool call it records itself,
@@ -749,10 +779,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_record_without_a_payload_object_is_returned_as_it_is() {
-        // The strip works on an object; a record whose payload is not one —
-        // a bare string, a number, null — has no field to remove and comes
-        // back equal to itself, under a policy that captures nothing.
+    fn a_gated_kind_without_a_payload_object_is_withheld_by_its_bytes() {
+        // The strip works on an object; a gated kind whose payload is not
+        // one — a bare string, which is the text itself, a number, null, an
+        // array — is withheld whole under a policy that does not capture its
+        // class, replaced by the byte count alone; and a kind with no gate
+        // comes back as it is, whatever its payload.
         let policy = crate::config::ContentPolicy {
             detail: Detail::Full,
             capture: BTreeSet::new(),
@@ -763,22 +795,60 @@ mod tests {
             serde_json::Value::Null,
             json!([1, 2]),
         ] {
-            let record = Record::stamped(
-                Parts {
-                    kind: Kind::TurnStart,
-                    turn: None,
-                    call_id: None,
-                    span: None,
-                    data: data.clone(),
-                },
-                1,
-                chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).expect("a time"),
-                0,
-                None,
+            let withheld = strip_for(&policy, &stamped(Kind::TurnStart, data.clone()));
+            // A string is its own text; anything else, its JSON spelling.
+            let bytes = data
+                .as_str()
+                .map_or_else(|| data.to_string().len(), str::len);
+            assert_eq!(
+                withheld.data,
+                json!({ "query_bytes": bytes }),
+                "the gated payload withheld by its bytes: {data}"
             );
-            let stripped = strip_for(&policy, &record);
-            assert_eq!(stripped, record, "nothing to strip from {data}");
+            let plain = strip_for(&policy, &stamped(Kind::RunStart, data.clone()));
+            assert_eq!(plain.data, data, "an ungated payload as it is: {data}");
         }
+    }
+
+    #[test]
+    fn an_export_withholds_a_field_by_its_bytes_and_no_digest() {
+        // The export's stand-in is the byte count alone: the file sink's
+        // carries a hash that tells two withheld answers apart, and an
+        // export's reader must not learn even that.
+        let policy = crate::config::ContentPolicy {
+            detail: Detail::Full,
+            capture: [Capture::Responses].into_iter().collect(),
+        };
+        let stripped = strip_for(
+            &policy,
+            &stamped(
+                Kind::TurnStart,
+                json!({ "turn": 1, "query": "a short answer" }),
+            ),
+        );
+        assert_eq!(stripped.data["query_bytes"], json!(14), "{stripped:#?}");
+        assert!(stripped.data.get("query").is_none(), "{stripped:#?}");
+        assert!(
+            stripped.data.get("query_hash").is_none(),
+            "no digest of a withheld answer rides the export: {stripped:#?}"
+        );
+    }
+
+    /// A record stamped with `kind` and `data`, under the test's clock.
+    fn stamped(kind: Kind, data: serde_json::Value) -> Record {
+        Record::stamped(
+            Parts {
+                kind,
+                turn: None,
+                call_id: None,
+                span: None,
+                data,
+            },
+            1,
+            chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).expect("a time"),
+            0,
+            None,
+        )
     }
 
     #[test]

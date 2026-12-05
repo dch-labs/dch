@@ -522,6 +522,7 @@ impl RunnerBuilder<'_> {
             resolved_window = discovered;
         }
         crate::model_events::request_shape(
+            &loopctl::api::ApiClient::model(client.as_ref()),
             self.config,
             &registry,
             resolved_window,

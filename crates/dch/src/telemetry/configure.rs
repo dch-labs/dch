@@ -117,6 +117,34 @@ pub(crate) fn options_from(
     args: &Args,
     instance: &Instance,
 ) -> TelemetryOptions {
+    options_from_with(config, args, instance, &process_env)
+}
+
+/// How a header's variable is read.
+///
+/// The process environment in a run; a pin's own table, so no test writes
+/// the environment its siblings read on other threads.
+type EnvLookup<'a> = &'a dyn Fn(&str) -> Result<String, std::env::VarError>;
+
+/// The process environment, as a run reads it.
+///
+/// # Errors
+///
+/// As [`std::env::var`]: the variable absent, or not Unicode.
+fn process_env(variable: &str) -> Result<String, std::env::VarError> {
+    std::env::var(variable)
+}
+
+/// [`options_from`] over `lookup` for the header variables.
+///
+/// A run reads the process environment; a pin hands a table of its own, so
+/// no two tests write and read the same variable on parallel threads.
+pub(crate) fn options_from_with(
+    config: &DchConfig,
+    args: &Args,
+    instance: &Instance,
+    lookup: EnvLookup<'_>,
+) -> TelemetryOptions {
     let detail = effective_detail(config, args);
     let mut options = TelemetryOptions::defaults();
     options.policy.detail = detail;
@@ -136,7 +164,7 @@ pub(crate) fn options_from(
     options.queue = config.telemetry.queue;
     options.flush_ms = config.telemetry.flush_ms;
     options.snapshot_secs = config.telemetry.snapshot_secs;
-    options.sinks = sinks_from(config, detail, instance);
+    options.sinks = sinks_from(config, detail, instance, lookup);
     options
 }
 
@@ -186,12 +214,17 @@ fn capture_of(class: CaptureConfig) -> Capture {
 /// option at its default — the rule the configuration's docs point at.
 /// The export sinks are carried by name; which of them this build can
 /// open is decided when the sinks are built, not here.
-fn sinks_from(config: &DchConfig, detail: Detail, instance: &Instance) -> Vec<SinkOptions> {
+fn sinks_from(
+    config: &DchConfig,
+    detail: Detail,
+    instance: &Instance,
+    lookup: EnvLookup<'_>,
+) -> Vec<SinkOptions> {
     let sinks: Vec<SinkOptions> = config
         .telemetry
         .sinks
         .iter()
-        .map(|sink| sink_of(sink, instance))
+        .map(|sink| sink_of(sink, instance, lookup))
         .collect();
     if sinks.is_empty() && detail > Detail::Off {
         return vec![SinkOptions::File(FileSinkOptions::new(
@@ -208,7 +241,7 @@ fn sinks_from(config: &DchConfig, detail: Detail, instance: &Instance) -> Vec<Si
 /// header's variable now; the otlp sink carries its table across as the
 /// exporter's options, for the binary to build or refuse; the langfuse sink
 /// carries its host alone, its keys being the environment's.
-fn sink_of(sink: &SinkConfig, instance: &Instance) -> SinkOptions {
+fn sink_of(sink: &SinkConfig, instance: &Instance, lookup: EnvLookup<'_>) -> SinkOptions {
     match sink {
         SinkConfig::File {
             dir,
@@ -236,6 +269,7 @@ fn sink_of(sink: &SinkConfig, instance: &Instance) -> SinkOptions {
             *batch_secs,
             *timeout_secs,
             capture,
+            lookup,
         )),
         SinkConfig::Otlp {
             endpoint,
@@ -251,6 +285,7 @@ fn sink_of(sink: &SinkConfig, instance: &Instance) -> SinkOptions {
             service_name,
             headers_env,
             capture,
+            lookup,
         )),
         SinkConfig::Langfuse { host } => {
             SinkOptions::Langfuse(LangfuseSinkOptions { host: host.clone() })
@@ -276,6 +311,7 @@ fn http_options(
     batch_secs: u64,
     timeout_secs: u64,
     capture: &[CaptureConfig],
+    lookup: EnvLookup<'_>,
 ) -> HttpSinkOptions {
     let mut options = HttpSinkOptions {
         url: url.to_owned(),
@@ -285,7 +321,7 @@ fn http_options(
         ..HttpSinkOptions::default()
     };
     options.capture = capture.iter().copied().map(capture_of).collect();
-    let (headers, unset_headers) = resolve_headers(headers_env);
+    let (headers, unset_headers) = resolve_headers(headers_env, lookup);
     options.headers = headers;
     options.unset_headers = unset_headers;
     options
@@ -305,11 +341,14 @@ type ResolvedHeaders = (Vec<(String, String)>, Vec<(String, String)>);
 /// or holds empty, or in text that is not Unicode — is kept beside the
 /// resolved headers by the header's name and the variable's with the
 /// reason, for the builder to say and to skip the sink by.
-fn resolve_headers(headers_env: &std::collections::BTreeMap<String, String>) -> ResolvedHeaders {
+fn resolve_headers(
+    headers_env: &std::collections::BTreeMap<String, String>,
+    lookup: EnvLookup<'_>,
+) -> ResolvedHeaders {
     let mut headers = Vec::new();
     let mut unset = Vec::new();
     for (name, variable) in headers_env {
-        let why = match std::env::var(variable) {
+        let why = match lookup(variable) {
             Ok(value) if value.is_empty() => Some("is set but empty"),
             Ok(value) => {
                 headers.push((name.clone(), value));
@@ -338,8 +377,9 @@ fn otlp_options(
     service_name: &str,
     headers_env: &std::collections::BTreeMap<String, String>,
     capture: &[CaptureConfig],
+    lookup: EnvLookup<'_>,
 ) -> OtlpSinkOptions {
-    let (headers, unset_headers) = resolve_headers(headers_env);
+    let (headers, unset_headers) = resolve_headers(headers_env, lookup);
     OtlpSinkOptions {
         endpoint: endpoint.to_owned(),
         protocol: match protocol {
@@ -457,14 +497,13 @@ pub(crate) fn configure(
             };
             registry = Some(Arc::clone(&store));
             let (handle, join) = Recorder::spawn_with_hooks(options, sinks, Some(reporter), hooks);
-            #[cfg(feature = "telemetry-otel")]
-            if let Some(exporter) = exporter_layer {
-                arm_exporter(install, &handle, exporter);
-            }
-            #[cfg(feature = "telemetry-langfuse")]
-            if let Some(built) = langfuse_built {
-                arm_langfuse(&handle, built, &mut extra_layers);
-            }
+            arm_exporters(
+                install,
+                &handle,
+                exporter_layer,
+                langfuse_built,
+                &mut extra_layers,
+            );
             (handle, join)
         }
     };
@@ -504,6 +543,61 @@ fn metrics_hooks() -> MetricsHooks {
         Arc::new(MetricsObserver::new()),
         Arc::new(MetricsRegistry::default()),
     )
+}
+
+/// Arm the exporters over a live handle, or shut them down unpublished
+/// over a disabled one.
+///
+/// A disabled handle — the OS refused the recorder's thread — discards a
+/// flush callback handed to it, and a layer installed beside it would
+/// export spans after telemetry reported itself off, with no shutdown left
+/// to remove or flush it. So a disabled handle arms nothing: the exporter
+/// is shut down where it was built, over its one copy, and the Langfuse
+/// guard is dropped off the runtime, which is its shutdown; nothing reaches
+/// the slots or the handle. A live handle arms both.
+fn arm_exporters(
+    install: &TracingInstall,
+    handle: &TelemetryHandle,
+    exporter: Option<export::SharedOtel>,
+    #[cfg(feature = "telemetry-langfuse")] langfuse: Option<LangfuseBuilt>,
+    // The Langfuse sink's place in a build without the feature: nothing
+    // ever stands in it.
+    #[cfg(not(feature = "telemetry-langfuse"))] langfuse: Option<()>,
+    layers: &mut ExportLayers,
+) {
+    #[cfg(not(feature = "telemetry-langfuse"))]
+    let _ = langfuse;
+    if !handle.is_on() {
+        #[cfg(feature = "telemetry-otel")]
+        if let Some(exporter) = exporter {
+            tokio::task::spawn_blocking(move || {
+                if let Err(text) = exporter.shut_down() {
+                    tracing::debug!(
+                        target: "dch::telemetry",
+                        %text,
+                        "the exporter built for a recorder that could not start was not shut down cleanly"
+                    );
+                }
+            });
+        }
+        #[cfg(feature = "telemetry-langfuse")]
+        if let Some(LangfuseBuilt { guard, .. }) = langfuse {
+            tokio::task::spawn_blocking(move || drop(guard));
+        }
+        return;
+    }
+    #[cfg(feature = "telemetry-otel")]
+    if let Some(exporter) = exporter {
+        arm_exporter(install, handle, exporter);
+    }
+    #[cfg(not(feature = "telemetry-otel"))]
+    let _ = (install, exporter);
+    #[cfg(feature = "telemetry-langfuse")]
+    if let Some(built) = langfuse {
+        arm_langfuse(handle, built, layers);
+    }
+    #[cfg(not(feature = "telemetry-langfuse"))]
+    let _ = layers;
 }
 
 /// Put the built exporter in its slot and arm the exit's flush.
@@ -1684,13 +1778,16 @@ mod tests {
             "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"http\"\nurl = \"https://logs.example/x\"\
              \n[telemetry.sinks.headers_env]\nX-Test = \"DCH_TEST_HTTP_TOKEN\"\n",
         );
-        let _environment = CAPTURE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // SAFETY: the variable is this pin's alone, and the suite's lock
-        // keeps every other reader of it out until the pin is done.
-        unsafe { std::env::set_var("DCH_TEST_HTTP_TOKEN", "t0k") };
-        let options = options_from(&config, &flags(&[]), &instance);
+        // The variable is read from a table of the pin's own, never the
+        // process environment: a test that wrote it would race every
+        // sibling reading the environment on another thread, and no lock
+        // reaches the native code that reads it.
+        let held = |variable: &str| {
+            (variable == "DCH_TEST_HTTP_TOKEN")
+                .then(|| "t0k".to_owned())
+                .ok_or(std::env::VarError::NotPresent)
+        };
+        let options = options_from_with(&config, &flags(&[]), &instance, &held);
         let [SinkOptions::Http(http)] = options.sinks.as_slice() else {
             panic!("one http sink: {:?}", options.sinks)
         };
@@ -1700,10 +1797,9 @@ mod tests {
             "the header carries the variable's value"
         );
         assert!(http.unset_headers.is_empty(), "{http:?}");
-        // SAFETY: as above.
-        unsafe { std::env::remove_var("DCH_TEST_HTTP_TOKEN") };
 
-        let options = options_from(&config, &flags(&[]), &instance);
+        let absent = |_: &str| Err(std::env::VarError::NotPresent);
+        let options = options_from_with(&config, &flags(&[]), &instance, &absent);
         let [SinkOptions::Http(http)] = options.sinks.as_slice() else {
             panic!("one http sink: {:?}", options.sinks)
         };
@@ -1740,15 +1836,14 @@ mod tests {
         let config = config_with(
             "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"http\"\nurl = \"https://logs.example/x\"\n[telemetry.sinks.headers_env]\nX-Test = \"DCH_TEST_HTTP_TOKEN\"\n",
         );
-        let _environment = CAPTURE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // SAFETY: the variable is this pin's alone, and the suite's lock
-        // keeps every other reader of it out until the pin is done.
-        unsafe { std::env::set_var("DCH_TEST_HTTP_TOKEN", "") };
-        let options = options_from(&config, &flags(&[]), &instance);
-        // SAFETY: as above.
-        unsafe { std::env::remove_var("DCH_TEST_HTTP_TOKEN") };
+        // Read from the pin's own table: an exported variable with nothing
+        // after the `=` is `Ok("")` to the reader.
+        let exported_empty = |variable: &str| {
+            (variable == "DCH_TEST_HTTP_TOKEN")
+                .then(String::new)
+                .ok_or(std::env::VarError::NotPresent)
+        };
+        let options = options_from_with(&config, &flags(&[]), &instance, &exported_empty);
         let [SinkOptions::Http(http)] = options.sinks.as_slice() else {
             panic!("one http sink: {:?}", options.sinks)
         };
@@ -1894,6 +1989,11 @@ mod tests {
             "no content"
         );
         assert!(
+            !plain.would_enable("dch::content", &tracing::Level::INFO)
+                && !plain.would_enable("dch::content", &tracing::Level::ERROR),
+            "and none at the levels the dch prefix would admit: the target is off, not merely under DEBUG"
+        );
+        assert!(
             !plain.would_enable("loopctl::metrics", &tracing::Level::DEBUG),
             "no metric events"
         );
@@ -1991,6 +2091,43 @@ mod tests {
             "and the switch stays where it was: on"
         );
         loopctl::tracing_spans::set_prompt_capture(true);
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "telemetry-otel")]
+    async fn a_disabled_handle_arms_nothing_and_shuts_the_exporter_down_unpublished() {
+        // The OS refuses the recorder's thread: the handle is the disabled
+        // one, and the exporter built for it is shut down where it was
+        // built — unpublished, its slot empty, no flush armed — rather than
+        // installed beside a recorder that would never flush or remove it.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = config_with(
+            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://127.0.0.1:1\"\n",
+        );
+        let options = options_from(&config, &flags(&[]), &instance);
+        let mut said = Vec::new();
+        let (_sinks, otlp, _) = build_sinks(&options, dir.path(), &mut said);
+        let otlp = otlp.expect("the otlp table is the exporter's");
+        let policy = SinkOptions::Otlp(otlp.clone()).policy(&options.policy);
+        let (agent, store) = metrics_hooks();
+        let exporter = export::build(&otlp, &policy, agent, store).expect("the exporter builds");
+        let install = TracingInstall::detached(false, None);
+        let mut layers = ExportLayers::new();
+        arm_exporters(
+            &install,
+            &TelemetryHandle::disabled(),
+            Some(exporter),
+            None,
+            &mut layers,
+        );
+        let holds = install
+            .otel_handle()
+            .with_current(Option::is_some)
+            .unwrap_or(false);
+        assert!(!holds, "the slot holds nothing over a disabled handle");
+        assert!(layers.is_empty(), "and no layer beside it");
+        assert_eq!(install.layer_count(), 0, "nothing swapped in");
     }
 
     #[tokio::test]
@@ -2247,10 +2384,8 @@ mod tests {
             "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://127.0.0.1:1\"\n\
              [telemetry.sinks.headers_env]\nX-Test = \"DCH_TEST_OTLP_TOKEN\"\n",
         );
-        let _environment = CAPTURE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let options = options_from(&config, &flags(&[]), &instance);
+        let absent = |_: &str| Err(std::env::VarError::NotPresent);
+        let options = options_from_with(&config, &flags(&[]), &instance, &absent);
         let mut said = Vec::new();
         let (sinks, exporter, _) = build_sinks(&options, dir.path(), &mut said);
         assert!(sinks.is_empty() && exporter.is_none(), "nothing built");
@@ -2264,12 +2399,15 @@ mod tests {
 
         // A header the environment holds refuses the exporter all the same:
         // the exporter carries none yet, and one resolved and never sent
-        // would be a credential the collector rejects in silence.
-        // SAFETY: the variable is this pin's alone, under the suite's lock.
-        unsafe { std::env::set_var("DCH_TEST_OTLP_TOKEN", "t0k") };
-        let options = options_from(&config, &flags(&[]), &instance);
-        // SAFETY: as above.
-        unsafe { std::env::remove_var("DCH_TEST_OTLP_TOKEN") };
+        // would be a credential the collector rejects in silence. The
+        // variable is read from the pin's own table, never written to the
+        // process environment its siblings read.
+        let held = |variable: &str| {
+            (variable == "DCH_TEST_OTLP_TOKEN")
+                .then(|| "t0k".to_owned())
+                .ok_or(std::env::VarError::NotPresent)
+        };
+        let options = options_from_with(&config, &flags(&[]), &instance, &held);
         let mut said = Vec::new();
         let (sinks, exporter, _) = build_sinks(&options, dir.path(), &mut said);
         assert!(sinks.is_empty() && exporter.is_none(), "nothing built");

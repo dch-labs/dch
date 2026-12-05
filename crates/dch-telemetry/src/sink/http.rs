@@ -22,7 +22,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::Instant;
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::config::{ContentPolicy, HttpSinkOptions};
 use crate::handle::{SinkSide, TelemetryHandle};
@@ -87,6 +87,17 @@ const CONTENT_TYPE: &str = "application/x-ndjson";
 /// by; one word, since every http sink in a run answers to it.
 const NAME: &str = "http";
 
+/// The reasons the sink books its drops under, each a slot in the drop
+/// report.
+///
+/// Constants, so the one list that reads them back — which reports are
+/// this sink's own — cannot drift from the bookings.
+const OUTBOX_FULL: &str = "http_outbox";
+const SHUTDOWN: &str = "http_shutdown";
+const RETRY_EXHAUSTED: &str = "http_retry_exhausted";
+const REJECTED: &str = "http_rejected";
+const OWN_REASONS: [&str; 4] = [OUTBOX_FULL, SHUTDOWN, RETRY_EXHAUSTED, REJECTED];
+
 /// One attempt's answer: the status, the body as the destination gave it,
 /// and `Retry-After` when it sent one.
 ///
@@ -110,7 +121,8 @@ pub(crate) struct Answer {
     ///
     /// Kept for a rejection's text, where its first 200 bytes are shown; an
     /// accepted body is not read at all, and a refused one no further than
-    /// the poster's cap.
+    /// the poster's cap — nor held up by a body that stops coming: what came
+    /// of it is kept, and the status is the answer's whatever it holds.
     pub body: String,
 }
 
@@ -165,11 +177,14 @@ enum Command {
     /// no accounting left to the sender.
     Records(Vec<Record>, Vec<OwnedSemaphorePermit>),
 
-    /// Post what is held, drop what is mid-ladder, and answer.
+    /// Post what is held within `budget`, drop what is mid-ladder, and
+    /// answer.
     ///
-    /// The sink's `finish_within` waits on the reply; a batch in flight is
-    /// given up under `http_shutdown` rather than retried past the bound.
-    Finish(std_mpsc::Sender<Result<(), SinkError>>),
+    /// The sink's `finish_within` waits on the reply for the same `budget`:
+    /// a first attempt in flight is kept within it, and a batch waiting
+    /// out a retry is given up under `http_shutdown` rather than retried
+    /// past the bound.
+    Finish(std_mpsc::Sender<Result<(), SinkError>>, Duration),
 }
 
 /// The HTTP export sink.
@@ -290,6 +305,7 @@ impl HttpSink {
             request: None,
             retry_at: None,
             finishing: None,
+            stop_by: None,
             closing: false,
             poster,
             headers: options.headers.clone(),
@@ -349,6 +365,20 @@ impl Sink for HttpSink {
         self.policy.records(kind)
     }
 
+    /// Whether the sink refuses `record` for more than its kind: the
+    /// telemetry's own reports of this sink's losses.
+    ///
+    /// A `telemetry.sink` notice naming this sink — by its name, which
+    /// every http sink of a run answers to — or a `telemetry.dropped`
+    /// report carrying a drop this sink booked is refused here, before the
+    /// strip. Sent back to a destination that is refusing batches, the
+    /// report would be a batch lost in its turn, its loss the next report,
+    /// for as long as the destination refuses and the user sends nothing;
+    /// every other sink takes the report whole, judging for itself.
+    fn refuses(&self, record: &Record) -> bool {
+        reports_this_sink(record)
+    }
+
     /// Offer the batch to the outbox, never blocking.
     ///
     /// The permits are taken first, one per record, and a batch that
@@ -362,7 +392,7 @@ impl Sink for HttpSink {
             let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else {
                 drop(permits);
                 return Err(SinkError::Dropped {
-                    reason: "http_outbox",
+                    reason: OUTBOX_FULL,
                 });
             };
             permits.push(permit);
@@ -375,7 +405,7 @@ impl Sink for HttpSink {
             Err(TrySendError::Full(Command::Records(_, permits))) => {
                 drop(permits);
                 Err(SinkError::Dropped {
-                    reason: "http_outbox",
+                    reason: OUTBOX_FULL,
                 })
             }
             Err(TrySendError::Closed(_)) => Err(SinkError::Disabled(
@@ -384,7 +414,7 @@ impl Sink for HttpSink {
             Err(TrySendError::Full(command)) => {
                 drop(command);
                 Err(SinkError::Dropped {
-                    reason: "http_outbox",
+                    reason: OUTBOX_FULL,
                 })
             }
         }
@@ -449,10 +479,13 @@ impl Sink for HttpSink {
 
     /// Post what is held within `bound`, dropping a batch mid-ladder.
     ///
-    /// `Finish` preempts a retry in flight — that batch is counted under
-    /// `http_shutdown` and its attempt cancelled, so an unreachable
-    /// destination costs an exit nothing beyond the bound — and the batcher
-    /// answers once the held records are posted or given up. The wait is at
+    /// `Finish` hands the batcher the same wait as its budget: a first
+    /// attempt in flight — or one the held records start — runs within it,
+    /// so a collector that answers in time takes its batch, while a retry
+    /// in backoff is preempted, that batch counted under `http_shutdown`,
+    /// and an unreachable destination costs an exit nothing beyond the
+    /// bound. What is still unposted when the budget runs out is booked
+    /// the same way and the batcher answers the budget. The wait is at
     /// most the lesser of `bound` and the request timeout.
     ///
     /// # Errors
@@ -460,13 +493,15 @@ impl Sink for HttpSink {
     /// [`SinkError::Disabled`] once a rejection disabled the sink, or when
     /// the batcher's channel is closed; [`SinkError::Io`] when the channel
     /// is full of batches it has not taken yet, when it did not answer in
-    /// time, or when it stopped without answering — a full channel is a
-    /// slow batcher, not a stopped one, and the sink stays in the run.
+    /// time — the budget's own answer included — or when it stopped
+    /// without answering; a full channel is a slow batcher, not a stopped
+    /// one, and the sink stays in the run.
     fn finish_within(&mut self, bound: Duration) -> Result<(), SinkError> {
         self.failure()?;
+        let budget = bound.min(self.timeout);
         let (reply, answers) = std_mpsc::channel();
         self.tx
-            .try_send(Command::Finish(reply))
+            .try_send(Command::Finish(reply, budget))
             .map_err(|sent| match sent {
                 mpsc::error::TrySendError::Full(_) => SinkError::Io(
                     "the http sink's outbox is full: the batcher has not kept up".to_string(),
@@ -475,7 +510,7 @@ impl Sink for HttpSink {
                     SinkError::Disabled("the http sink's batcher has stopped".to_string())
                 }
             })?;
-        match answers.recv_timeout(bound.min(self.timeout)) {
+        match answers.recv_timeout(budget) {
             Ok(result) => result,
             Err(std_mpsc::RecvTimeoutError::Timeout) => Err(SinkError::Io(
                 "the http sink did not finish in time".to_string(),
@@ -532,11 +567,23 @@ impl Poster for ReqwestPoster {
             let mut response = response;
             let mut body = Vec::new();
             while body.len() < BODY_CAP {
-                let Some(chunk) = response
-                    .chunk()
-                    .await
-                    .map_err(|err| err.without_url().to_string())?
-                else {
+                let chunk = match response.chunk().await {
+                    Ok(chunk) => chunk,
+                    Err(error) => {
+                        // The status and its headers are in hand, and are
+                        // the verdict: a body that cannot be read whole is
+                        // kept as far as it came, since its text is the
+                        // diagnostic's and never the judgment's.
+                        tracing::debug!(
+                            target: "dch::telemetry",
+                            %error,
+                            status,
+                            "a refused answer's body could not be read whole; its status is judged all the same"
+                        );
+                        break;
+                    }
+                };
+                let Some(chunk) = chunk else {
                     break;
                 };
                 let room = BODY_CAP.saturating_sub(body.len());
@@ -597,9 +644,10 @@ struct Batcher<P: Poster + 'static> {
     /// interval ends; what piles up behind a flight waits here.
     held: Vec<Record>,
 
-    /// The outbox permits of every record in the batcher's hands, one unit
-    /// each, held and in flight alike; released by the count of a batch as
-    /// it is posted or given up.
+    /// The outbox permits of every record in the batcher's hands.
+    ///
+    /// One unit each, held and in flight alike; released by the count of a
+    /// batch as it is posted or given up.
     permits: Vec<OwnedSemaphorePermit>,
 
     /// When the held records' interval ends, from the first of them.
@@ -607,7 +655,8 @@ struct Batcher<P: Poster + 'static> {
     /// Set when the first record arrives and cleared when the batch leaves,
     /// so a partial batch waits exactly its interval and no longer — save
     /// that an interval ending while a flight stands is owed, and the batch
-    /// leaves the moment that flight does.
+    /// leaves the moment that flight does. A remainder left behind a batch
+    /// that took an owed interval has none left, and gets one of its own.
     deadline: Option<Instant>,
 
     /// Whether the held records' interval ended behind a flight.
@@ -633,7 +682,7 @@ struct Batcher<P: Poster + 'static> {
     /// When the next attempt of the flight is due.
     ///
     /// The ladder's wait or the honoured `Retry-After`; a finish clears it
-    /// with the attempt.
+    /// with the flight it gives up.
     retry_at: Option<Instant>,
 
     /// The reply of the `Finish` being answered.
@@ -641,6 +690,15 @@ struct Batcher<P: Poster + 'static> {
     /// Set when the command arrives, taken when the batcher answers: the
     /// loop ends once nothing is left to wait for.
     finishing: Option<std_mpsc::Sender<Result<(), SinkError>>>,
+
+    /// When the finish's budget runs out, on the runtime's clock.
+    ///
+    /// Armed by `Finish` with the wait its caller keeps; the attempts the
+    /// finish lets run — a first one in flight, or one the held records
+    /// start — are bounded by it, and what is unposted when it fires is
+    /// given up under `http_shutdown`. `None` before a finish and after a
+    /// closing, which has no caller to keep a budget for.
+    stop_by: Option<Instant>,
 
     /// The handle dropped without a finish: post what is held and stop.
     ///
@@ -664,9 +722,12 @@ impl<P: Poster + 'static> Batcher<P> {
     /// held records' interval and the retry timer, polled in that order:
     /// an answer already in hand is judged before a queued command is read,
     /// so a rejection and a finish arriving together resolve to the
-    /// rejection. A finish preempts a request still pending; a rejection
-    /// disables the sink and ends the loop, the finish queued behind it
-    /// answered with it; the handle dropping is a finish nobody waits for.
+    /// rejection. A finish keeps a first attempt in flight within its
+    /// budget and preempts a retry in backoff; when the budget runs out,
+    /// what is unfinished is given up under `http_shutdown` and the finish
+    /// answers the budget. A rejection disables the sink and ends the loop,
+    /// the finish queued behind it answered with it; the handle dropping is
+    /// a finish nobody waits for.
     async fn run(mut self, mut rx: mpsc::Receiver<Command>) {
         loop {
             let mut request = self.request.take();
@@ -689,7 +750,7 @@ impl<P: Poster + 'static> Batcher<P> {
                     None => {
                         self.closing = true;
                         if let Some(flight) = self.flight.take() {
-                            self.note("http_shutdown", &flight);
+                            self.note(SHUTDOWN, &flight);
                         }
                         request = None;
                         self.retry_at = None;
@@ -703,15 +764,22 @@ impl<P: Poster + 'static> Batcher<P> {
                             self.start_attempt();
                         }
                     }
-                    Some(Command::Finish(reply)) => {
+                    Some(Command::Finish(reply, budget)) => {
                         self.finishing = Some(reply);
-                        if let Some(flight) = self.flight.take() {
-                            self.note("http_shutdown", &flight);
+                        self.stop_by = Some(later(budget));
+                        // A first attempt in flight is kept: it may answer
+                        // well within the budget, and cancelling it would
+                        // book a batch the destination was about to take. A
+                        // flight with no request in flight is waiting out a
+                        // retry: that one is given up at once, since its
+                        // next attempt would be a fresh request the budget
+                        // may not see through.
+                        if self.flight.is_some() && request.is_none() {
+                            if let Some(flight) = self.flight.take() {
+                                self.note(SHUTDOWN, &flight);
+                            }
+                            self.retry_at = None;
                         }
-                        // The attempt and its retry timer both go: nothing
-                        // of the batch is left to wait for.
-                        request = None;
-                        self.retry_at = None;
                         self.start_attempt();
                     }
                 },
@@ -724,6 +792,23 @@ impl<P: Poster + 'static> Batcher<P> {
                     self.retry_at = None;
                     self.send();
                 },
+                () = tokio::time::sleep_until(self.stop_by.unwrap_or_else(Instant::now)), if self.stop_by.is_some() => {
+                    // The finish's budget ran out with an attempt still
+                    // pending: the request is dropped with this return, and
+                    // everything unfinished is booked under `http_shutdown`.
+                    self.stop_by = None;
+                    if let Some(flight) = self.flight.take() {
+                        self.note(SHUTDOWN, &flight);
+                    }
+                    let held = std::mem::take(&mut self.held);
+                    self.book(SHUTDOWN, &held);
+                    self.retry_at = None;
+                    self.answer(Err(SinkError::Io(
+                        "the http sink's finish ran out of its budget with records unposted"
+                            .to_string(),
+                    )));
+                    return;
+                },
             }
             if !answered && self.request.is_none() {
                 self.request = request;
@@ -734,7 +819,7 @@ impl<P: Poster + 'static> Batcher<P> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
             if let Some(text) = failure {
-                self.give_up_all("http_rejected", &mut rx);
+                self.give_up_all(REJECTED, &mut rx);
                 self.answer(Err(SinkError::Disabled(text)));
                 return;
             }
@@ -765,7 +850,10 @@ impl<P: Poster + 'static> Batcher<P> {
     /// Move the held records into a flight and send its first attempt.
     ///
     /// One batch's worth at most; a flight already in flight leaves them
-    /// waiting.
+    /// waiting. What remains behind the batch is a partial batch of its
+    /// own: it keeps the interval it shares with the batch that left, and
+    /// when that was spent behind a flight, it gets a fresh one from here,
+    /// so it never waits with no timer for a record that may not come.
     fn start_attempt(&mut self) {
         if self.flight.is_some() || self.held.is_empty() {
             return;
@@ -775,6 +863,8 @@ impl<P: Poster + 'static> Batcher<P> {
         self.overdue = false;
         if self.held.is_empty() {
             self.deadline = None;
+        } else {
+            self.deadline.get_or_insert_with(|| later(self.batch_secs));
         }
         let body = body_of(&records);
         self.flight = Some(Flight {
@@ -849,8 +939,9 @@ impl<P: Poster + 'static> Batcher<P> {
     /// Retry the flight after `retry_after` or the ladder's next wait, or
     /// give it up on its last attempt.
     ///
-    /// A finish or a closing gets no retry: the batch is given up at once
-    /// under the shutdown's reason, so an exit never waits the ladder out.
+    /// A finish or a closing gets no retry from here: an attempt that fails
+    /// under one is given up at once under the shutdown's reason, so an
+    /// exit never waits the ladder out.
     fn retry_or_drop(&mut self, retry_after: Option<Duration>) {
         let Some(flight) = self.flight.as_mut() else {
             return;
@@ -858,9 +949,9 @@ impl<P: Poster + 'static> Batcher<P> {
         if self.finishing.is_some() || self.closing || flight.attempt >= ATTEMPTS {
             if let Some(flight) = self.flight.take() {
                 let reason = if self.finishing.is_some() || self.closing {
-                    "http_shutdown"
+                    SHUTDOWN
                 } else {
-                    "http_retry_exhausted"
+                    RETRY_EXHAUSTED
                 };
                 self.note(reason, &flight);
             }
@@ -880,12 +971,15 @@ impl<P: Poster + 'static> Batcher<P> {
     ///
     /// A rejection's path: the sink took these records and the destination
     /// refused them, so each is booked before the loop ends — a count the
-    /// recorder accepted must not vanish with the task that held it. The
-    /// residual is a batch that passes the recorder's failure check and
-    /// lands on the channel behind the last drain, before the task drops
-    /// its receiver: lost unbooked, in a window of microseconds, and at
-    /// most one batch.
+    /// recorder accepted must not vanish with the task that held it.
+    ///
+    /// Admission is closed first, and the drain follows: a writer that
+    /// passed the sink's failure check before the rejection and sends after
+    /// the close gets `Closed` for its command, an error it answers itself,
+    /// and one that sent before it is in the channel for the drain to book.
+    /// No record the sink accepted is lost unbooked, whatever the timing.
     fn give_up_all(&mut self, reason: &'static str, rx: &mut mpsc::Receiver<Command>) {
+        rx.close();
         if let Some(flight) = self.flight.take() {
             self.note(reason, &flight);
         }
@@ -902,7 +996,7 @@ impl<P: Poster + 'static> Batcher<P> {
                 }
                 // A finish queued behind the rejection is answered with the
                 // rejection, not left to time out as a stopped batcher.
-                Command::Finish(reply) => {
+                Command::Finish(reply, _) => {
                     if self.finishing.is_none() {
                         self.finishing = Some(reply);
                     }
@@ -941,7 +1035,7 @@ impl<P: Poster + 'static> Batcher<P> {
         self.release(flight.records.len());
         if let Some(side) = self.side.get() {
             side.note_drop(reason, count);
-            if reason == "http_retry_exhausted" {
+            if reason == RETRY_EXHAUSTED {
                 let recorded = side.record(Parts {
                     kind: Kind::TelemetrySink,
                     turn: None,
@@ -1006,6 +1100,29 @@ fn head_of(body: &str) -> String {
         end = end.saturating_sub(1);
     }
     body.get(..end).unwrap_or_default().trim_end().to_owned()
+}
+
+/// Whether `record` is the telemetry's own report of a loss this sink
+/// booked.
+///
+/// A notice naming it, or a drop report carrying one of its reasons.
+fn reports_this_sink(record: &Record) -> bool {
+    fn reason(drop: &Value) -> Option<&str> {
+        drop.get("reason").and_then(Value::as_str)
+    }
+    match record.kind {
+        Kind::TelemetrySink => record.data.get("sink").and_then(Value::as_str) == Some(NAME),
+        Kind::TelemetryDropped => record
+            .data
+            .get("drops")
+            .and_then(Value::as_array)
+            .is_some_and(|drops| {
+                drops
+                    .iter()
+                    .any(|drop| reason(drop).is_some_and(|reason| OWN_REASONS.contains(&reason)))
+            }),
+        _ => false,
+    }
 }
 
 /// A numeric `Retry-After` in seconds, capped; anything else ignored.
@@ -1433,6 +1550,56 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_sink_is_never_sent_the_report_of_its_own_loss() {
+        // A destination refusing everything, batches of one: the batch's
+        // five attempts, then the `telemetry.sink` notice and the drop
+        // report that follow. Both reach the local sink and neither goes
+        // back to the http sink, so the posts stop at five. Sent back, each
+        // report would be a batch lost in its turn, its loss the next
+        // report, for as long as the destination refuses and the user
+        // sends nothing.
+        let poster = ScriptedPoster::new(vec![Scripted::status(503); 40]);
+        let sink = start(Arc::clone(&poster), &options("http://127.0.0.1:1/", 1, 60));
+        let (handle, local, control, join) = recorder_over(sink);
+        note(&handle);
+        flush(&control).await;
+        assert_eq!(bodies(&poster).len(), 1, "the first attempt");
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        settle().await;
+        flush(&control).await;
+        let notices = of_kind(&local, Kind::TelemetrySink);
+        assert_eq!(
+            notices.len(),
+            1,
+            "the local sink takes the notice: {notices:?}"
+        );
+        assert_eq!(
+            notices[0].data["sink"],
+            json!("http"),
+            "{:?}",
+            notices[0].data
+        );
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        flush(&control).await;
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        settle().await;
+        assert_eq!(
+            bodies(&poster).len(),
+            5,
+            "the ladder, and nothing of the reports: a minute on, still five: {:?}",
+            offsets(&poster)
+        );
+        assert_eq!(
+            drops_report(&local)["drops"],
+            json!([{ "reason": "http_retry_exhausted", "count": 1 }]),
+            "and the local sink takes the drop report, the sink's loss in it: {:?}",
+            of_kind(&local, Kind::TelemetryDropped)
+        );
+        let _report = handle.shutdown(Duration::from_secs(5));
+        drop(join);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_4xx_disables_the_http_sink_and_reports_once() {
         // A 403 with a body: one request; the next write answers `Disabled`
         // naming the status and the body's head. Through a recorder that is
@@ -1709,6 +1876,76 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_remainder_left_behind_an_owed_batch_gets_an_interval_of_its_own() {
+        // Batches of two, an interval of five seconds. A flight stands from
+        // the first batch; three records pile up behind it and their
+        // interval ends there, owed. The flight is accepted and two leave at
+        // once; one remains with no interval left, the owed one spent behind
+        // the flight. It gets one of its own from then, and leaves when it
+        // ends — never waiting, with no timer, for a record that may not
+        // come.
+        let poster = ScriptedPoster::new(vec![
+            Scripted::after(200, Duration::from_secs(10)),
+            Scripted::after(200, Duration::from_millis(500)),
+            Scripted::status(200),
+        ]);
+        let mut sink = start(Arc::clone(&poster), &options("http://127.0.0.1:1/", 2, 5));
+        sink.write_batch(&records(2))
+            .expect("taken into the outbox");
+        sink.write_batch(
+            &records(3)
+                .into_iter()
+                .map(|mut record| {
+                    record.seq += 2;
+                    record
+                })
+                .collect::<Vec<_>>(),
+        )
+        .expect("taken behind the flight");
+        settle().await;
+        assert_eq!(bodies(&poster).len(), 1, "the first batch in flight");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        settle().await;
+        assert_eq!(
+            bodies(&poster).len(),
+            1,
+            "the interval ended behind the flight: owed"
+        );
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        settle().await;
+        assert_eq!(
+            bodies(&poster).len(),
+            2,
+            "the owed batch leaves with the flight"
+        );
+        assert_eq!(lines(&bodies(&poster)[1]), vec![3, 4]);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        settle().await;
+        assert_eq!(
+            bodies(&poster).len(),
+            2,
+            "the remainder waits its own interval"
+        );
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        settle().await;
+        assert_eq!(bodies(&poster).len(), 2, "not before it ends");
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        settle().await;
+        let sent = bodies(&poster);
+        assert_eq!(sent.len(), 3, "then on its own interval: {sent:?}");
+        assert_eq!(lines(&sent[2]), vec![5]);
+        assert_eq!(
+            offsets(&poster),
+            vec![
+                Duration::ZERO,
+                Duration::from_secs(10),
+                Duration::from_secs(15),
+            ],
+            "a fresh interval from the moment the remainder was left"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_full_command_channel_is_a_slow_batcher_not_a_stopped_one() {
         // The batcher has not run: thirty-two batches of one fill its
         // channel to the brim. A finish asked now cannot be queued, and the
@@ -1763,6 +2000,81 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_refused_answer_whose_body_dies_mid_stream_keeps_its_status() {
+        // The real poster against a listener that claims a hundred bytes,
+        // sends nine and closes the connection: the answer keeps the
+        // status, what came of the body and the `Retry-After`, so a 403 is
+        // judged the rejection it is and a 429 keeps its header. Before, the
+        // failed read was returned as a transport error, and the batcher
+        // retried a sink it should have disabled.
+        let server = ScriptedServer::start(vec![
+            Serve::with_body(403, "forbidden").claiming_length(100),
+            Serve::with_body(429, "slow down")
+                .claiming_length(100)
+                .with_header("retry-after", "7"),
+        ]);
+        let poster = ReqwestPoster {
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .expect("a client"),
+            url: reqwest::Url::parse(&server.url()).expect("the server's url"),
+        };
+        let refused = poster
+            .post(&[], "")
+            .await
+            .expect("the status is answered though the body died");
+        assert_eq!(refused.status, 403);
+        assert_eq!(refused.body, "forbidden", "what came of the body");
+        let limited = poster
+            .post(&[], "")
+            .await
+            .expect("the status is answered though the body died");
+        assert_eq!(limited.status, 429);
+        assert_eq!(
+            limited.retry_after.as_deref(),
+            Some("7"),
+            "the header survives the body's death"
+        );
+        assert_eq!(limited.body, "slow down");
+    }
+
+    #[tokio::test]
+    async fn a_refused_answer_whose_body_dies_mid_stream_disables_the_sink_at_once() {
+        // Through the batcher: that 403 disables the sink on its first
+        // attempt, one request on the wire and the status kept in the
+        // rejection's text — where a transport error retried into the
+        // listener's default 200, and the sink stayed in the run.
+        let server = ScriptedServer::start(vec![
+            Serve::with_body(403, "forbidden").claiming_length(100),
+        ]);
+        let mut sink = HttpSink::spawn(&options(&server.url(), 1, 60), policy()).expect("started");
+        sink.write_batch(&records(1))
+            .expect("taken into the outbox");
+        let deadline = StdInstant::now() + Duration::from_secs(3);
+        let mut failure = Ok(());
+        while StdInstant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            failure = sink.failure();
+            if failure.is_err() {
+                break;
+            }
+        }
+        match failure {
+            Err(SinkError::Disabled(text)) => assert!(
+                text.starts_with("403 forbidden"),
+                "the status and what came of the body: {text}"
+            ),
+            other => panic!("the refusal disables the sink at once, not {other:?}"),
+        }
+        assert_eq!(
+            server.requests().len(),
+            1,
+            "no retry: the status was judged"
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn finish_waits_for_the_in_flight_batch_within_the_bound() {
         // Three records held and a destination answering after 300 ms of
@@ -1808,6 +2120,100 @@ mod tests {
             other => panic!("the bound ran out, not {other:?}"),
         }
         assert_eq!(bodies(&poster).len(), 1, "the attempt was made");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_attempt_in_flight_at_the_finish_is_answered_within_the_bound() {
+        // A batch of one is full at once, so its first attempt is in flight
+        // when the finish comes, and the destination answers 300 ms of the
+        // clock later, well within a generous budget: the attempt is kept —
+        // the collector takes the batch, the report says nothing was
+        // dropped, and the post is not made twice. Before, the finish
+        // cancelled every attempt in flight and booked the batch under
+        // `http_shutdown`, though its answer was well within the bound.
+        let poster = ScriptedPoster::new(vec![Scripted::after(200, Duration::from_millis(300))]);
+        let sink = start(Arc::clone(&poster), &options("http://127.0.0.1:1/", 1, 60));
+        let (handle, local, control, join) = recorder_over(sink);
+        note(&handle);
+        // Real time and the runtime's turns until the batcher has posted:
+        // the recorder's own thread hands it the record, and under a full
+        // parallel run that takes longer than a few yields.
+        wait_posted(&poster, 1).await;
+        assert_eq!(
+            bodies(&poster).len(),
+            1,
+            "the batch is full: its first attempt in flight"
+        );
+        let caller = std::thread::spawn(move || handle.shutdown(Duration::from_secs(5)));
+        // Real time for the finish to reach the batcher, which keeps the
+        // attempt: nothing is answered yet, and nothing booked.
+        std::thread::sleep(Duration::from_millis(50));
+        settle().await;
+        assert_eq!(
+            poster.answered(),
+            0,
+            "the attempt is still pending, not cancelled"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let report = join_after(caller).await;
+        assert!(report.flushed, "{report:?}");
+        assert_eq!(
+            report.dropped, 0,
+            "the batch was taken, not booked: {report:?}"
+        );
+        let sent = bodies(&poster);
+        assert_eq!(sent.len(), 1, "posted once: {sent:?}");
+        assert!(
+            of_kind(&local, Kind::TelemetryDropped).is_empty(),
+            "no drop report: {:?}",
+            of_kind(&local, Kind::TelemetryDropped)
+        );
+        drop(control);
+        drop(join);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_attempt_that_outlives_the_finish_budget_is_booked() {
+        // The same with a destination a minute of the clock away and a
+        // five-second budget: the attempt is kept until the budget runs
+        // out, then given up under `http_shutdown` with its size, the
+        // finish answering the budget and no retry following — an exit
+        // never waits a destination out.
+        let poster = ScriptedPoster::new(vec![Scripted::after(200, Duration::from_secs(60))]);
+        let sink = start(Arc::clone(&poster), &options("http://127.0.0.1:1/", 1, 60));
+        let (handle, local, control, join) = recorder_over(sink);
+        note(&handle);
+        wait_posted(&poster, 1).await;
+        assert_eq!(bodies(&poster).len(), 1, "the first attempt in flight");
+        let caller = std::thread::spawn(move || handle.shutdown(Duration::from_secs(5)));
+        // The clock moves past the budget in small steps, with real time
+        // between them for the recorder's thread to hand the batcher its
+        // finish: whenever the budget starts, five seconds of the clock end
+        // it, and the batch is booked at that moment.
+        for _ in 0..320 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            std::thread::sleep(Duration::from_millis(3));
+            settle().await;
+        }
+        let report = join_after(caller).await;
+        assert_eq!(
+            report.dropped, 1,
+            "the batch is booked at the budget: {report:?}"
+        );
+        assert_eq!(
+            bodies(&poster).len(),
+            1,
+            "no retry after the budget: {:?}",
+            offsets(&poster)
+        );
+        assert_eq!(
+            poster.answered(),
+            0,
+            "the attempt was still pending when the budget ran out"
+        );
+        drop(local);
+        drop(control);
+        drop(join);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2066,6 +2472,62 @@ mod tests {
             }
             other => panic!("the finish answers the rejection, not {other:?}"),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rejected_batcher_closes_its_outbox_before_it_drains_it() {
+        // The rejection's terminal drain on a batcher no task runs: the
+        // outbox is closed first and the drain follows, so a writer that
+        // passed the sink's failure check before the rejection and sends
+        // afterwards gets `Closed` for its command — an error it answers
+        // itself, never a silence — while a command queued before is
+        // drained, its permits back with its booking.
+        let poster = ScriptedPoster::new(vec![]);
+        let (tx, mut rx) = mpsc::channel(COMMANDS);
+        let pool = Arc::new(Semaphore::new(4));
+        let mut batcher = Batcher {
+            held: Vec::new(),
+            permits: Vec::new(),
+            deadline: None,
+            overdue: false,
+            flight: None,
+            request: None,
+            retry_at: None,
+            finishing: None,
+            stop_by: None,
+            closing: false,
+            poster,
+            headers: Vec::new(),
+            batch_records: 1,
+            batch_secs: Duration::from_secs(60),
+            failed: Arc::new(Mutex::new(Some("403 forbidden".to_string()))),
+            bytes: Arc::new(AtomicU64::new(0)),
+            side: Arc::new(OnceLock::new()),
+        };
+        let queued: Vec<_> = (0..2)
+            .map(|_| Arc::clone(&pool).try_acquire_owned().expect("a permit"))
+            .collect();
+        tx.try_send(Command::Records(records(2), queued))
+            .expect("queued before the rejection");
+        assert_eq!(pool.available_permits(), 2);
+        batcher.give_up_all(REJECTED, &mut rx);
+        assert_eq!(
+            pool.available_permits(),
+            4,
+            "the queued command was drained: its permits are back"
+        );
+        match tx.try_send(Command::Records(records(1), Vec::new())) {
+            Err(TrySendError::Closed(_)) => {}
+            Err(TrySendError::Full(_)) => panic!("admission is closed, not full"),
+            Ok(()) => panic!("a send after the drain is refused, never lost in silence"),
+        }
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+            ),
+            "nothing is left in the outbox"
+        );
     }
 
     #[tokio::test(start_paused = true)]

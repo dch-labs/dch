@@ -1352,7 +1352,12 @@ fn write_done_file_if_requested(
     }
 }
 
+// The signal tests hold `SIGNAL_TEST_LOCK` across their awaits on purpose:
+// each run installs an interrupt bridge, and a signal another test delivers
+// while a bridge is live would land in it and exit the process. The module
+// carries the one allowance, rather than each of those tests.
 #[cfg(test)]
+#[allow(clippy::await_holding_lock)]
 mod tests {
     use super::*;
     use crate::signals::SIGNAL_TEST_LOCK;
@@ -1845,7 +1850,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn a_construction_failure_with_a_live_recorder_closes_the_file() {
         // The same refusal with telemetry on and a file sink listed: the
         // recorder stands when the damage is read, and the exit through
@@ -1858,12 +1862,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let telemetry = tempfile::tempdir().unwrap();
         let config_path = dir.path().join("config.toml");
+        // The path as a TOML string, escaped as the format spells it: a
+        // Windows temporary directory carries backslashes, and interpolated
+        // raw into a basic string they would start an escape the parser
+        // refuses, failing the run before the branch under test.
+        let telemetry_dir = toml::Value::String(telemetry.path().display().to_string()).to_string();
         std::fs::write(
             &config_path,
             format!(
                 "[api]\nmodel = \"test-model\"\n\n[telemetry]\ndetail = \"lifecycle\"\n\n\
-                 [[telemetry.sinks]]\ntype = \"file\"\ndir = \"{}\"\n",
-                telemetry.path().display()
+                 [[telemetry.sinks]]\ntype = \"file\"\ndir = {telemetry_dir}\n"
             ),
         )
         .unwrap();
@@ -1927,7 +1935,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn a_damaged_permissions_restore_refuses_the_headless_run() {
         // The fail-open this round closed, pinned end to end: the
         // snapshot the runner carries exports only the rule lists, so
@@ -1996,7 +2003,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn a_healthy_permissions_restore_rides_the_injected_root() {
         // The root threading's healthy side: a sibling carrying a real
         // remembered pair under the injected root loads without a
@@ -2683,7 +2689,6 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs a configured provider; run manually to prove the pipeline"]
-    #[allow(clippy::await_holding_lock)]
     async fn a_live_headless_run_succeeds() {
         let _signal_lock = SIGNAL_TEST_LOCK
             .lock()
@@ -2802,7 +2807,6 @@ mod tests {
     /// the run reached mid-stream: a signal fired earlier would exercise
     /// the startup path instead of the mid-run one under test.
     #[cfg(unix)]
-    #[allow(clippy::await_holding_lock)]
     async fn run_signaled_mid_stream(signal: i32, done_file: Option<&std::path::Path>) -> u8 {
         let _signal_lock = SIGNAL_TEST_LOCK
             .lock()
@@ -2870,7 +2874,6 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn a_stale_done_file_is_cleared_before_the_run_proceeds() {
         let _signal_lock = SIGNAL_TEST_LOCK
             .lock()
@@ -2919,7 +2922,6 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn an_unclearable_stale_done_file_fails_the_run() {
         use std::os::unix::fs::PermissionsExt as _;
         let _hush = hush_stderr();
@@ -2981,7 +2983,6 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn a_restrictive_marker_mode_survives_the_stale_clear() {
         use std::os::unix::fs::PermissionsExt as _;
         let _signal_lock = SIGNAL_TEST_LOCK
@@ -3236,7 +3237,6 @@ mod tests {
     /// interrupt bridge, and a signal another test delivers while a
     /// bridge is live would land in it and exit the process.
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn a_resumed_headless_run_appends_to_the_resumed_session_file() {
         let _signal_lock = SIGNAL_TEST_LOCK
             .lock()
@@ -3331,7 +3331,6 @@ mod tests {
     /// run's one save lands after the naming task resolves, and the
     /// envelope on disk carries the name a listing or resume reads.
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn a_fresh_headless_run_files_the_session_under_its_canned_title() {
         let _signal_lock = SIGNAL_TEST_LOCK
             .lock()
@@ -3429,7 +3428,6 @@ mod tests {
     /// request timeout in the config keeps the settle budget the only
     /// bound in play.
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn a_stalled_naming_call_never_delays_the_headless_outcome() {
         #[cfg(unix)]
         let _hush = hush_stderr();
@@ -3512,7 +3510,6 @@ mod tests {
     /// user message — not the follow-up — while the run itself rides
     /// the follow-up.
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn a_resumed_untitled_session_names_from_the_restored_first_prompt() {
         #[cfg(unix)]
         let _hush = hush_stderr();
@@ -3612,7 +3609,6 @@ mod tests {
     /// interrupt's 130 beside the intact success done-file.
     #[cfg(unix)]
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn a_repeated_interrupt_inside_the_title_settle_spares_the_transcript() {
         let _signal_lock = crate::signals::SIGNAL_TEST_LOCK
             .lock()
@@ -3700,7 +3696,6 @@ mod tests {
     /// throughout — each run installs an interrupt bridge, which a
     /// concurrently delivered test signal would hijack.
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn a_resumed_run_continues_the_sessions_last_model_until_the_cli_overrides_it() {
         let _signal_lock = SIGNAL_TEST_LOCK
             .lock()

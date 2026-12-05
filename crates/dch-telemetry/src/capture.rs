@@ -234,32 +234,46 @@ impl ToolMiddleware for CaptureMiddleware {
             self.store
                 .record_input(&call_id, ctx.turn_number, &ctx.tool_name, &ctx.input);
             let result = next.dispatch(ctx).await;
-            let text = content_text(&result.output);
-            self.store
-                .record_result(&call_id, cut_at(&text, self.ceiling), result.is_error);
+            let kept = content_prefix(&result.output, self.ceiling);
+            self.store.record_result(&call_id, &kept, result.is_error);
             result
         })
     }
 }
 
-/// Flatten a dispatch result's content to text.
+/// A dispatch result's content flattened to text, no further than `ceiling`.
 ///
 /// Multipart content joins its text parts with newlines, and an image
 /// stands in as a named placeholder, so a reader can tell the record holds
 /// everything the tool returned and what shape it had. The display
 /// capture's own flattening, kept apart because the crates may not share
-/// it.
-fn content_text(content: &ToolContent) -> String {
+/// it. Only the prefix within `ceiling` is ever built: a plain text is
+/// borrowed and cut, and a multipart is joined part by part until the
+/// budget runs out, so a result far over the ceiling — megabytes from a
+/// tool that does not know better — is never copied whole to keep a few
+/// kilobytes of it.
+fn content_prefix(content: &ToolContent, ceiling: usize) -> String {
     match content {
-        ToolContent::Text(text) => text.clone(),
-        ToolContent::Multipart(parts) => parts
-            .iter()
-            .map(|part| match part {
-                ToolContentPart::Text { text } => text.as_str(),
-                ToolContentPart::Image { .. } => "[image]",
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
+        ToolContent::Text(text) => cut_at(text, ceiling).to_owned(),
+        ToolContent::Multipart(parts) => {
+            let mut kept = String::new();
+            for (index, part) in parts.iter().enumerate() {
+                let separator = usize::from(index > 0);
+                if kept.len().saturating_add(separator) >= ceiling {
+                    break;
+                }
+                if index > 0 {
+                    kept.push('\n');
+                }
+                let shown = match part {
+                    ToolContentPart::Text { text } => text.as_str(),
+                    ToolContentPart::Image { .. } => "[image]",
+                };
+                let remaining = ceiling.saturating_sub(kept.len());
+                kept.push_str(cut_at(shown, remaining));
+            }
+            kept
+        }
     }
 }
 
@@ -368,6 +382,47 @@ mod tests {
     }
 
     #[test]
+    fn a_multipart_result_keeps_only_the_prefix_within_the_ceiling() {
+        // Multipart content is joined part by part until the ceiling runs
+        // out: the separators and the image's placeholder stand as they
+        // would in the whole text, and nothing past the ceiling is built —
+        // a plain text is borrowed and cut, never copied whole to keep a
+        // prefix of it.
+        use loopctl::message::ImageSource;
+        let content = ToolContent::Multipart(vec![
+            ToolContentPart::Text {
+                text: "aaaa".to_owned(),
+            },
+            ToolContentPart::Text {
+                text: "bbbb".to_owned(),
+            },
+            ToolContentPart::Image {
+                source: ImageSource::new_base64("image/png", "AAAA"),
+            },
+            ToolContentPart::Text {
+                text: "cccc".to_owned(),
+            },
+        ]);
+        assert_eq!(
+            content_prefix(&content, 12),
+            "aaaa\nbbbb\n[i",
+            "the separators, then the placeholder cut at the ceiling"
+        );
+        assert_eq!(
+            content_prefix(&content, 1_024),
+            "aaaa\nbbbb\n[image]\ncccc",
+            "the whole text when it fits"
+        );
+        let huge = "x".repeat(1_048_576);
+        let plain = ToolContent::Text(huge);
+        assert_eq!(
+            content_prefix(&plain, 64).len(),
+            64,
+            "a plain text cut to the ceiling"
+        );
+    }
+
+    #[test]
     fn an_oversized_result_is_cut_at_the_capture_ceiling() {
         // A result far over the capture's ceiling is kept only up to it —
         // the ceiling is four field caps, so a 16 KiB cap keeps 64 KiB of a
@@ -449,17 +504,17 @@ mod tests {
             },
         ]);
         assert_eq!(
-            content_text(&content),
+            content_prefix(&content, 1_024),
             "the first part\n[image]\nthe last part",
             "text parts joined, the image named"
         );
         assert_eq!(
-            content_text(&ToolContent::Text("plain".to_string())),
+            content_prefix(&ToolContent::Text("plain".to_string()), 1_024),
             "plain",
             "a plain text result is its own text"
         );
         assert_eq!(
-            content_text(&ToolContent::Multipart(Vec::new())),
+            content_prefix(&ToolContent::Multipart(Vec::new()), 1_024),
             "",
             "and empty multipart content flattens to nothing"
         );

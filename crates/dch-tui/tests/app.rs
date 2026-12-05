@@ -5445,7 +5445,7 @@ fn the_drain_stops_at_a_quit_event() {
     let redraws = app
         .drain_ready(move || queued.pop_front())
         .expect("no failure in the batch");
-    assert!(redraws, "the batch up to quit needs a redraw");
+    assert!(redraws.redraw, "the batch up to quit needs a redraw");
     assert!(app.is_quitting(), "the confirming press quits");
     assert_eq!(
         app.conversation().len(),
@@ -5473,7 +5473,7 @@ fn a_submit_before_the_quit_in_one_burst_lands() {
     let redraws = app
         .drain_ready(move || queued.pop_front())
         .expect("no failure in the batch");
-    assert!(redraws, "the landing submit redraws");
+    assert!(redraws.redraw, "the landing submit redraws");
     assert!(app.is_quitting(), "the quit chord still lands after it");
     assert_eq!(
         app.conversation().len(),

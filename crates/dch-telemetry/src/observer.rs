@@ -15,7 +15,7 @@ use std::fmt::Debug;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use loopctl::message::Message;
+use loopctl::message::{Message, MessagePart};
 use loopctl::observer::{
     AttemptResetContext, BudgetWarnContext, CompactedContext, CompactionFailedContext,
     ConvergenceDetectedContext, FallbackContext, GateDecisionContext, LoopDetectedContext,
@@ -522,6 +522,11 @@ impl LoopObserver for TelemetryObserver {
     }
 
     fn on_attempt_reset(&self, ctx: &AttemptResetContext) {
+        {
+            let mut state = self.state();
+            drop(std::mem::take(&mut state.text));
+            drop(std::mem::take(&mut state.thinking));
+        }
         if !self.handle.records(Kind::ModelAttemptReset) {
             return;
         }
@@ -778,10 +783,6 @@ impl LoopObserver for TelemetryObserver {
         );
     }
 
-    /// Clear the turn state and the history baseline.
-    ///
-    /// The session and the sequence are the recorder's and stay; a new run
-    /// over the same observer starts its turns and its history afresh.
     fn reset(&self) {
         *self.state() = TurnState::default();
     }
@@ -867,14 +868,14 @@ impl TelemetryObserver {
     /// delta kind means `responses` is captured — a gathered record is
     /// content, withheld exactly as `model.response` is. What is gathered
     /// closes by the window or the size; one delta can close the old window
-    /// and itself fill the next record, and both are then offered, the
+    /// and itself fill pieces of the next, and all are then offered, the
     /// older first, after the lock is released.
     fn delta(&self, kind: Kind, turn: usize, text: &str, which: DeltaKind) {
         if !self.handle.is_on() {
             return;
         }
         let now = self.clock.monotonic_nanos();
-        let (closed, over) = {
+        let (closed, pieces) = {
             let mut state = self.state();
             state.delta_count = state.delta_count.saturating_add(1);
             if state.first_delta_nanos.is_none() {
@@ -898,13 +899,25 @@ impl TelemetryObserver {
                 pending.opened_nanos = Some(now);
             }
             pending.text.push_str(text);
-            let over = (pending.text.len() >= DELTA_BYTES)
-                .then(|| std::mem::take(pending).into_gathered())
-                .flatten();
-            (closed, over)
+            // Pieces of the limit as the bytes arrive, each cut at a
+            // character boundary and emitted at once, the remainder pending
+            // for the window's end or the next piece — never a payload over
+            // the limit, and the older window's text first.
+            let mut pieces = Vec::new();
+            while pending.text.len() >= DELTA_BYTES {
+                let mut cut = DELTA_BYTES;
+                while !pending.text.is_char_boundary(cut) {
+                    cut = cut.saturating_sub(1);
+                }
+                let rest = pending.text.split_off(cut);
+                pieces.push(std::mem::replace(&mut pending.text, rest));
+            }
+            (closed, pieces)
         };
         self.flush(kind, Some(turn), closed);
-        self.flush(kind, Some(turn), over);
+        for piece in pieces {
+            self.flush(kind, Some(turn), Some(piece));
+        }
     }
 
     /// Read the turn state for its end, under one lock: the gathered deltas
@@ -957,7 +970,7 @@ impl TelemetryObserver {
         if !end.success || !self.handle.records(Kind::TurnHistory) {
             return;
         }
-        let (data, baseline) = history_delta(end.history, &snapshot.history);
+        let (data, baseline) = history_delta(end.history, &snapshot.history, &self.policy);
         let queued = self.offer(Kind::TurnHistory, Some(end.turn), None, data);
         let mut state = self.state();
         if state.history == snapshot.history {
@@ -1150,7 +1163,11 @@ fn cost_of(
 /// over its first `len` messages, each by the hash of its serialized form,
 /// so a change to any one of them is seen; every message is serialized
 /// twice here — once to a value for the record, once to text for the chain.
-fn history_delta(history: &[Message], baseline: &HistoryBaseline) -> (Value, HistoryBaseline) {
+fn history_delta(
+    history: &[Message],
+    baseline: &HistoryBaseline,
+    policy: &ContentPolicy,
+) -> (Value, HistoryBaseline) {
     let serialized: Vec<Value> = history.iter().map(spelled).collect();
     let prefix_holds = serialized.get(..baseline.len).and_then(chain_of) == baseline.chain;
     let next = HistoryBaseline {
@@ -1158,15 +1175,76 @@ fn history_delta(history: &[Message], baseline: &HistoryBaseline) -> (Value, His
         valid: true,
         chain: chain_of(&serialized),
     };
+    // The chain reads every message whole, so a change to any of them is
+    // seen; the record carries each part only under its own class.
+    let shown: Vec<Value> = history
+        .iter()
+        .zip(&serialized)
+        .map(|(message, spelled)| parts_under(message, spelled.clone(), policy))
+        .collect();
     if baseline.valid && prefix_holds {
-        let added: Vec<Value> = serialized.iter().skip(baseline.len).cloned().collect();
+        let added: Vec<Value> = shown.iter().skip(baseline.len).cloned().collect();
         (
             json!({ "reset": false, "from": baseline.len, "messages": added }),
             next,
         )
     } else {
-        (json!({ "reset": true, "messages": serialized }), next)
+        (json!({ "reset": true, "messages": shown }), next)
     }
+}
+
+/// The message as its classes allow it on record.
+///
+/// The history record is of the prompt class, so a policy that captures
+/// prompts alone would carry the model's replies and every tool result
+/// inside it by the back door. Each part is read under its own class: a
+/// user's text or image under `Prompts`, the assistant's text and thinking
+/// under `Responses`, a tool call's input and a tool result's output under
+/// `ToolIo`; a part whose class is withheld stands in by its bytes, in the
+/// part's own shape, so a reader sees that a part was there and how large.
+fn parts_under(message: &Message, spelled: Value, policy: &ContentPolicy) -> Value {
+    let mut shown = spelled;
+    let Some(parts) = shown.get_mut("parts").and_then(Value::as_array_mut) else {
+        return shown;
+    };
+    for (part, slot) in message.parts.iter().zip(parts.iter_mut()) {
+        let gate = |slot: &mut Value, class: Capture, fields: &[&str]| {
+            if policy.captures(class) {
+                return;
+            }
+            for field in fields {
+                let Some(value) = slot.get_mut(field) else {
+                    continue;
+                };
+                let bytes = value
+                    .as_str()
+                    .map_or_else(|| value.to_string().len(), str::len);
+                *value = json!({ "withheld": true, "bytes": bytes });
+            }
+        };
+        let user = matches!(message.role, loopctl::message::Role::User);
+        match part {
+            MessagePart::Text { .. } => {
+                let class = if user {
+                    Capture::Prompts
+                } else {
+                    Capture::Responses
+                };
+                gate(slot, class, &["text"]);
+            }
+            MessagePart::Image { .. } => gate(slot, Capture::Prompts, &["source"]),
+            MessagePart::Thinking { .. } => gate(slot, Capture::Responses, &["text", "redacted"]),
+            MessagePart::ToolCall { .. } => gate(slot, Capture::ToolIo, &["input"]),
+            MessagePart::ToolResult { .. } => gate(slot, Capture::ToolIo, &["output"]),
+            // A kind this crate does not know: it cannot say which class the
+            // part is, so the part stands in whole rather than passing ungated.
+            _ => {
+                let bytes = slot.to_string().len();
+                *slot = json!({ "withheld": true, "bytes": bytes });
+            }
+        }
+    }
+    shown
 }
 
 /// The chain hash of `messages`: each one's own hash folded over the chain
@@ -1737,6 +1815,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn turn_history_carries_only_the_content_its_classes_allow() {
+        // The history record is of the prompt class, so a prompts-only
+        // policy would carry the model's replies and the tool's result inside
+        // it by the back door. A real run — the prompt, a tool call, its
+        // result, the answer — under prompts alone: the user's text is on
+        // record, and the assistant's text, the call's input and the
+        // result's output stand in by their bytes; under every class, all
+        // of it is on record.
+        for (classes, open) in [(&[Capture::Prompts][..], false), (&ALL[..], true)] {
+            let (observer, handle, sink, _clock) = observer_at(Detail::Full, classes);
+            mock_run(
+                MockApiClient::new("test-model").with_responses(vec![tool_turn(), text_turn()]),
+                Arc::new(observer),
+            )
+            .await;
+            let records = recorded(&handle, &sink);
+            let histories = of_kind(&records, Kind::TurnHistory);
+            assert!(!histories.is_empty(), "{records:#?}");
+            let mut saw_prompt = false;
+            let mut saw_answer = false;
+            let mut saw_call = false;
+            let mut saw_result = false;
+            for record in &histories {
+                for message in record.data["messages"].as_array().into_iter().flatten() {
+                    for part in message["parts"].as_array().into_iter().flatten() {
+                        match part["type"].as_str().unwrap_or_default() {
+                            "text" if message["role"] == "user" => {
+                                assert_eq!(
+                                    part["text"],
+                                    json!("say hi"),
+                                    "the prompt, under its class"
+                                );
+                                saw_prompt = true;
+                            }
+                            "text" => {
+                                if open {
+                                    assert_eq!(part["text"], json!("done"), "the answer: {part}");
+                                } else {
+                                    assert!(
+                                        part["text"]["withheld"] == json!(true),
+                                        "the answer withheld by its bytes: {part}"
+                                    );
+                                }
+                                saw_answer = open;
+                            }
+                            "tool_call" => {
+                                if open {
+                                    assert_eq!(
+                                        part["input"],
+                                        json!({ "text": "hi" }),
+                                        "the call's input: {part}"
+                                    );
+                                } else {
+                                    assert!(
+                                        part["input"]["withheld"] == json!(true),
+                                        "the call's input withheld by its bytes: {part}"
+                                    );
+                                }
+                                saw_call = open;
+                            }
+                            "tool_result" => {
+                                if open {
+                                    assert_eq!(
+                                        part["output"],
+                                        json!("hi"),
+                                        "the result's output: {part}"
+                                    );
+                                } else {
+                                    assert!(
+                                        part["output"]["withheld"] == json!(true),
+                                        "the result's output withheld by its bytes: {part}"
+                                    );
+                                }
+                                saw_result = open;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            assert!(saw_prompt, "the prompt class is on in both arms");
+            assert_eq!(
+                (saw_answer, saw_call, saw_result),
+                (open, open, open),
+                "the rest only as their classes allow: {histories:#?}"
+            );
+            if !open {
+                let wire = histories
+                    .iter()
+                    .map(|r| r.data.to_string())
+                    .collect::<String>();
+                assert!(
+                    !wire.contains("\"done\"") && !wire.contains("\"text\":\"hi\""),
+                    "nothing of the withheld parts rides the history: {wire}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn on_tool_pre_is_silent_in_a_real_run() {
         // The one callback a host cannot call by hand and that must
         // record nothing: a real run with a tool call produces no record
@@ -2204,9 +2382,10 @@ mod tests {
     #[test]
     fn a_large_delta_on_the_call_the_window_expires_yields_both_records() {
         // The window closes with what was gathered, and the new delta is
-        // itself past the size bound: both leave the state on one call, so
-        // both are recorded, the older window first — never one for the
-        // other.
+        // itself past the size bound: both leave the state on one call, the
+        // older window first, the large one in pieces of the limit with the
+        // remainder pending for the turn's end — never one for the other,
+        // and never a payload over the limit.
         let (observer, handle, sink, clock) = observer_at(Detail::Full, &ALL);
         observer.on_turn_start(&turn_start());
         observer.on_text_delta(&text_delta("a"));
@@ -2218,16 +2397,49 @@ mod tests {
             .iter()
             .map(|r| r.data["text"].as_str().unwrap_or("").to_string())
             .collect();
+        let pieces = ["L".repeat(DELTA_BYTES), "L".repeat(5 * 1_024 - DELTA_BYTES)];
+        let expected: Vec<String> = std::iter::once("a".to_string()).chain(pieces).collect();
         assert_eq!(
-            texts,
-            vec!["a".to_string(), large.clone()],
-            "both, in order"
+            texts, expected,
+            "both, in order, the large one in pieces of the limit"
+        );
+        assert!(
+            texts.iter().all(|text| text.len() <= DELTA_BYTES),
+            "no payload over the limit: {:?}",
+            texts.iter().map(String::len).collect::<Vec<_>>()
         );
         assert_eq!(
             texts.concat(),
             format!("a{large}"),
             "and nothing of the input is lost"
         );
+    }
+
+    #[test]
+    fn an_attempt_reset_discards_the_failed_attempts_pending_text() {
+        // A delta of a failed attempt still pending when the reset comes is
+        // dropped there, before the reset's own record is weighed: the
+        // retry's first delta does not join the failed text, so the turn's
+        // records carry only what the retry streamed. The same under a
+        // policy that records nothing of the reset.
+        for classes in [&ALL[..], &[Capture::Responses][..]] {
+            let (observer, handle, sink, _clock) = observer_at(Detail::Full, classes);
+            observer.on_turn_start(&turn_start());
+            observer.on_text_delta(&text_delta("the failed attempt's words"));
+            observer.on_attempt_reset(&attempt_reset());
+            observer.on_text_delta(&text_delta("the retry's words"));
+            turn_end_by_hand(&observer, 1, true, &[]);
+            let records = recorded(&handle, &sink);
+            let texts: Vec<String> = of_kind(&records, Kind::ModelTextDelta)
+                .iter()
+                .map(|record| record.data["text"].as_str().unwrap_or_default().to_owned())
+                .collect();
+            assert_eq!(
+                texts,
+                vec!["the retry's words".to_owned()],
+                "only what the retry streamed, under {classes:?}: {records:#?}"
+            );
+        }
     }
 
     #[test]
@@ -2870,7 +3082,8 @@ mod tests {
                     Step::RewriteAt(_) | Step::Fail => {}
                 }
                 if success {
-                    let (data, next) = history_delta(&history, &baseline);
+                    let all = ContentPolicy::with_default_capture(Detail::Full);
+                    let (data, next) = history_delta(&history, &baseline, &all);
                     let messages = data["messages"].as_array().cloned().unwrap_or_default();
                     if data["reset"] == json!(true) {
                         reconstructed = messages;

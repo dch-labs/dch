@@ -263,7 +263,17 @@ fn rust_log_output_is_unchanged() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/telemetry-rust-log.golden");
     if std::env::var_os("DCH_RECORD_TELEMETRY_GOLDEN").is_some() {
-        std::fs::write(&path, &stderr).expect("the golden is written");
+        // Written beside the golden and moved into its place once whole: a
+        // direct write truncates it first, and a comparison run reading in
+        // that window would report drift the log never showed. The
+        // temporary's name is this process's own, so two recordings never
+        // share one.
+        let temporary = path.with_extension(format!("golden.{}.tmp", std::process::id()));
+        if let Err(error) = std::fs::write(&temporary, &stderr) {
+            drop(std::fs::remove_file(&temporary));
+            panic!("the golden's temporary cannot be written: {error}");
+        }
+        std::fs::rename(&temporary, &path).expect("the golden is written");
         eprintln!(
             "golden recorded: {} lines, {} bytes",
             stderr.lines().count(),
@@ -463,17 +473,20 @@ fn otlp_spans_reach_an_in_process_collector() {
     );
     let traces = traces_at(&collector);
     assert!(!traces.is_empty(), "a traces request reached the collector");
-    for (content_type, body) in &traces {
+    for (content_type, _) in &traces {
         assert_eq!(
             content_type, "application/x-protobuf",
             "OTLP over HTTP, protobuf on the wire: {content_type}"
         );
-        assert!(
-            holds(body, "invoke_agent"),
-            "the run span's name is in the body ({} bytes)",
-            body.len()
-        );
     }
+    // A small export batch can send the turn span and the run span in
+    // separate requests: the run span's name is required in one body, not
+    // in every one.
+    assert!(
+        traces.iter().any(|(_, body)| holds(body, "invoke_agent")),
+        "the run span's name is in a body: {} requests",
+        traces.len()
+    );
 }
 
 #[cfg(feature = "telemetry-otel")]
@@ -1617,13 +1630,20 @@ fn a_headless_double_interrupt_leaves_one_close_on_either_path() {
     let run_ended = records
         .iter()
         .any(|record| record["kind"] == json!("run.end"));
-    let expected = if run_ended { "normal" } else { "forced" };
-    assert_eq!(
-        closes[0]["data"]["exit"],
-        json!(expected),
-        "the close names the path that won (the run ended: {run_ended}): {:?}",
+    // A persisted `run.end` does not fix the close's path: the force hook
+    // can close the session after the engine offered the record and before
+    // headless noted the outcome, and the recorder drains the queued
+    // `run.end` behind that forced close. One close on either path is the
+    // contract; with no run end, only the forced one can have written it.
+    let exit = closes[0]["data"]["exit"].clone();
+    assert!(
+        exit == json!("normal") || exit == json!("forced"),
+        "the close names one of the two paths (the run ended: {run_ended}): {:?}",
         closes[0]
     );
+    if !run_ended {
+        assert_eq!(exit, json!("forced"), "no run end: the forced path alone");
+    }
 }
 
 #[test]
@@ -2294,6 +2314,7 @@ fn tail_follows_a_session_until_it_closes() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_ctrl_c_ends_the_tail_with_a_clean_exit() {
     // The tail's other exit: the interrupt. The session stays open, so no
@@ -2653,7 +2674,7 @@ fn the_last_batch_leaves_with_the_run() {
     // dropped on the runtime's own thread would starve the batcher and
     // lose it.
     let server = ScriptedServer::start(Vec::new());
-    let sandbox = Sandbox::sse(vec![sse_text_turn("last batch")]);
+    let sandbox = Sandbox::sse(vec![sse_text_turn("batch flushed marker")]);
     sandbox.extend_config(&format!(
         "[telemetry]\nflush_ms = 60000\n\n[[telemetry.sinks]]\ntype = \"http\"\nurl = \"{}\"\n\
          batch_records = 500\nbatch_secs = 60\n",
@@ -2663,7 +2684,10 @@ fn the_last_batch_leaves_with_the_run() {
     session.expect("test-model", Duration::from_secs(20));
     session.send(b"last batch");
     session.send(b"\r");
-    session.expect("last batch", Duration::from_secs(30));
+    // A marker the prompt does not spell: the wait is for the provider's
+    // answer, and the typed prompt itself would satisfy a search for its
+    // own words before the turn began.
+    session.expect("batch flushed marker", Duration::from_secs(30));
     let status = session.quit_and_finish(Duration::from_secs(20));
     assert!(status.success(), "the TUI exits cleanly: {status:?}");
     assert!(
@@ -3082,6 +3106,20 @@ mod langfuse {
         sandbox.dch_env(&["--telemetry", "do the thing"], &KEYS)
     }
 
+    /// The run, waited for no longer than a minute.
+    ///
+    /// A shutdown parked on the silent ingest would otherwise sit out the
+    /// fixture's two minutes, and the bound below never be judged.
+    fn run_bounded(sandbox: &Sandbox) -> std::process::Output {
+        sandbox
+            .dch_env_within(
+                &["--telemetry", "do the thing"],
+                &KEYS,
+                Duration::from_secs(60),
+            )
+            .expect("the run ends within the minute")
+    }
+
     #[test]
     fn the_langfuse_sink_batches_traces_with_basic_auth() {
         // A scripted headless run with both keys set to known values: the
@@ -3261,7 +3299,7 @@ mod langfuse {
         let silent = IngestServer::holding();
         let sandbox = ingesting(vec![sse_text_turn("held fine")], &silent, "full");
         let started = std::time::Instant::now();
-        let out = run(&sandbox);
+        let out = run_bounded(&sandbox);
         assert!(
             out.status.success(),
             "the run completes against a silent server"
@@ -3589,9 +3627,12 @@ mod wire {
         // A request past the field cap: the body on record is cut at the
         // cap with the cut said and the true size kept; with the cap raised
         // past the body, the whole of it.
+        // The prompt goes in over stdin, never the command line: a
+        // hundred KiB of argument is past the Windows command line's limit,
+        // and the child would fail to spawn before either cap were tested.
         let prompt = "x".repeat(100 * 1024);
         let sandbox = capturing(vec![sse_text_turn("large")]);
-        let out = sandbox.dch(&["--telemetry", &prompt]);
+        let out = sandbox.dch_stdin(&["--telemetry"], &prompt);
         assert!(out.status.success());
         let cut = records(&sandbox);
         let large = of_kind(&cut, "model.wire_request")
@@ -3608,7 +3649,7 @@ mod wire {
 
         let sandbox = Sandbox::with_server(CannedServer::sse(vec![sse_text_turn("large")]));
         sandbox.extend_config(&section("\"wire\"", "max_field_bytes = 400000\n"));
-        let out = sandbox.dch(&["--telemetry", &prompt]);
+        let out = sandbox.dch_stdin(&["--telemetry"], &prompt);
         assert!(out.status.success());
         let all = records(&sandbox);
         let whole = of_kind(&all, "model.wire_request")

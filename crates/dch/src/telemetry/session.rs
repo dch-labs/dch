@@ -140,7 +140,7 @@ fn argv_redacted(
         let given = argument
             .rsplit_once('=')
             .map_or(argument, |(_, value)| value);
-        let fold = |text: &str| text.to_ascii_lowercase().replace('-', "");
+        let fold = |text: &str| text.to_ascii_lowercase().replace(['-', '{', '}'], "");
         fold(given) == fold(resume)
     };
     arguments
@@ -275,10 +275,17 @@ pub(crate) fn config(
 }
 
 /// The configuration as the crate's scrubber leaves it under the common
-/// redaction, whatever the recorder runs: every string under a
-/// secret-naming key a fingerprint, every bare provider key one too, every
-/// over-long field capped — and every URL-shaped string, `base_url`
-/// included, reduced to its scheme and authority, its path and query gone.
+/// redaction, whatever the recorder runs: every URL-shaped string,
+/// `base_url` included, reduced to its scheme and authority, its path and
+/// query gone — first, on the whole value — and then every string under a
+/// secret-naming key a fingerprint, every bare provider key one too, and
+/// every over-long field capped.
+///
+/// The reduction comes first because the cap keeps a prefix: a
+/// credentialed URL longer than the cap would keep its userinfo up to the
+/// cut, with the `@` gone, and the reduction would then take that prefix
+/// for a host and write it — the user, as the record's `base_url` — where
+/// the whole URL reduced is short enough to stand.
 ///
 /// `None` when the configuration does not serialize, said on the debug log
 /// and written nowhere.
@@ -295,8 +302,8 @@ fn scrubbed_configuration(config: &dch_config::DchConfig, max_field_bytes: usize
             return None;
         }
     };
-    Redactor::new(Redaction::Common, max_field_bytes).scrub_and_cap(&mut value);
     reduce_urls(&mut value);
+    Redactor::new(Redaction::Common, max_field_bytes).scrub_and_cap(&mut value);
     Some(value)
 }
 
@@ -885,6 +892,60 @@ mod tests {
         let text = serde_json::to_string(&value).expect("serializes");
         assert!(!text.contains("swordfish"), "the password is gone: {text}");
         assert!(!text.contains("user:"), "and the user: {text}");
+    }
+
+    #[test]
+    fn a_credentialed_url_past_the_cap_is_reduced_before_it_is_capped() {
+        // A credentialed URL longer than the cap, its `@` beyond the bytes
+        // the cap keeps: the URL is reduced first, on the whole of it, and
+        // what the cap sees is the scheme and the host — short enough to
+        // stand whole. Capped first, the prefix kept the userinfo without
+        // its `@`, the reduction took that for the host, and the user — and
+        // a hash of the unreduced URL — reached the record.
+        let user = "u".repeat(300);
+        let config = config_from(&format!(
+            "[api]\nmodel = \"m\"\napi_type = \"openai\"\nbase_url = \"https://{user}:swordfish@example.internal:8443/v1\"\n"
+        ));
+        let value = scrubbed_configuration(&config, 256).expect("the configuration serializes");
+        assert_eq!(
+            value["api"]["base_url"],
+            json!("https://example.internal:8443"),
+            "the scheme and the authority, the port kept"
+        );
+        let text = serde_json::to_string(&value).expect("serializes");
+        assert!(!text.contains("swordfish"), "the password is gone: {text}");
+        assert!(!text.contains("uuu"), "and the user, however long: {text}");
+    }
+
+    #[test]
+    fn a_braced_resume_id_is_masked_like_the_plain_one() {
+        // The id's parser accepts the braced form, and an argument spelling
+        // it that way names the same id: it is masked in the argv like the
+        // plain one, glued to its flag or apart.
+        let args = flags(&["--resume", "00000000-0000-0000-0000-000000000001"]);
+        let redacted = argv_redacted(
+            &args,
+            [
+                "dch",
+                "--resume={00000000-0000-0000-0000-000000000001}",
+                "{00000000-0000-0000-0000-000000000001}",
+                "--resume",
+                "{00000000-0000-0000-0000-000000000002}",
+            ]
+            .map(std::ffi::OsString::from),
+            false,
+        );
+        assert_eq!(
+            redacted,
+            vec![
+                json!("dch"),
+                json!("<resume id>"),
+                json!("<resume id>"),
+                json!("--resume"),
+                json!("{00000000-0000-0000-0000-000000000002}"),
+            ],
+            "the braced forms of the resumed id are masked; another id is not"
+        );
     }
 
     #[test]

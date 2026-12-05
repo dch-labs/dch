@@ -314,6 +314,13 @@ pub(crate) enum BakeCause {
     /// just opened on it.
     Resume,
 
+    /// A `/clear` emptied the conversation.
+    ///
+    /// The transcript is new to the view as an empty one; rows that come
+    /// after — a help page's, a notice's — are no resume's, and the bake
+    /// that lays them is not reported as one.
+    Clear,
+
     /// The diff layout or palette changed.
     ///
     /// A tool result's rendered diff depends on the setting, so the
@@ -334,6 +341,7 @@ impl BakeCause {
             Self::Theme => "theme",
             Self::Verbosity => "verbosity",
             Self::Resume => "resume",
+            Self::Clear => "clear",
             Self::Diff => "diff",
         }
     }
@@ -1556,6 +1564,61 @@ mod tests {
     }
 
     #[test]
+    fn a_clear_bakes_under_its_own_cause_and_leaves_no_resume_behind() {
+        // A `/clear` empties the conversation under its own cause, and rows
+        // that come before the next draw — a help page's — bake under it,
+        // never under `resume`: the empty transcript's pass that would have
+        // discarded a resume cause never runs when rows follow at once.
+        let (recorder, _guard) = crate::event_capture::capture();
+        let mut subject = TuiApp::new(dch_config::DchConfig::default());
+        let now = chrono::Utc::now();
+        let draw = |subject: &mut TuiApp| {
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24))
+                .expect("a terminal");
+            terminal
+                .draw(|frame| subject.render(frame))
+                .expect("a frame");
+        };
+        let pair = |turn: &str| {
+            (
+                TuiMessage::User {
+                    text: format!("prompt {turn}"),
+                    timestamp: now,
+                    steered: false,
+                    unsent: false,
+                },
+                TuiMessage::Assistant {
+                    blocks: vec![ContentBlock::Text {
+                        text: format!("## answer {turn}\n\nsome **bold** text"),
+                    }],
+                    timestamp: now,
+                    duration_ms: Some(1),
+                },
+            )
+        };
+        let (user, assistant) = pair("one");
+        subject.replace_conversation_with(vec![user, assistant], BakeCause::Resume);
+        draw(&mut subject);
+        subject.replace_conversation_with(Vec::new(), BakeCause::Clear);
+        let (help, reply) = pair("help");
+        subject.push_message(help);
+        subject.push_message(reply);
+        draw(&mut subject);
+        let baked = recorder.of_kind("tui.bake");
+        let causes: Vec<&str> = baked
+            .iter()
+            .filter_map(|event| event.field("cause"))
+            .collect();
+        // The opening draw bakes under the resize that set the width; the
+        // draw after the clear, under the clear — never a resume.
+        assert_eq!(
+            causes,
+            ["resize", "clear"],
+            "the clear's rows bake under the clear: {baked:?}"
+        );
+    }
+
+    #[test]
     fn a_bake_names_the_fold_the_diff_and_the_resume_that_asked_for_it() {
         // The three causes no other pin reaches, each from its own site: a
         // push that folds the auto-expanded plan block retires the bake
@@ -1628,7 +1691,7 @@ mod tests {
         subject.push_message(assistant);
         let (user, assistant) = pair("three");
         let transcript = vec![user, assistant];
-        subject.replace_conversation_with(transcript);
+        subject.replace_conversation_with(transcript, BakeCause::Resume);
         draw(&mut subject);
         let baked = recorder.of_kind("tui.bake");
         assert_eq!(baked.len(), 4, "the frame after the resume bakes once");

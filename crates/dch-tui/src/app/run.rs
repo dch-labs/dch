@@ -58,10 +58,14 @@ impl TuiApp {
         let mut sources = WakeSources::spawn(self, &notify);
         self.input_quiesce = Some(sources.events.quiesce_handle());
 
+        let started = Instant::now();
         terminal.draw(|frame| self.render(frame))?;
+        self.note_frame(started.elapsed(), RedrawCause::Repaint);
         if self.retry_the_startup_background_ask() {
             terminal.clear()?;
+            let started = Instant::now();
             terminal.draw(|frame| self.render(frame))?;
+            self.note_frame(started.elapsed(), RedrawCause::Repaint);
         }
 
         while !self.quit.requested {
@@ -126,29 +130,38 @@ impl TuiApp {
                 return self.wake_on_event(maybe_event, events);
             }
             () = &mut *listener => {
+                let at = Instant::now();
                 let redraw = self.notify_wake(notify, listener);
-                Some(Wake::now(redraw, RedrawCause::Stream))
+                Some(Wake::at(at, redraw, RedrawCause::Stream))
             }
             maybe_question = next(question_rx) => {
+                let at = Instant::now();
                 let redraw = self.wake_on_question(maybe_question, question_rx, question_closed);
-                Some(Wake::now(redraw, RedrawCause::Stream))
+                Some(Wake::at(at, redraw, RedrawCause::Stream))
             }
             _instant = tick.tick() => {
-                let redraw = self.tick_wake(Instant::now());
-                Some(Wake::now(redraw, RedrawCause::Stream))
+                let at = Instant::now();
+                let redraw = self.tick_wake(at);
+                Some(Wake::at(at, redraw, RedrawCause::Stream))
             }
             _anim = animation.tick() => {
+                let at = Instant::now();
                 let redraw = self.wake_on_animation();
-                Some(Wake::now(redraw, RedrawCause::Animation))
+                Some(Wake::at(at, redraw, RedrawCause::Animation))
             }
             maybe_request = next(permission_rx) => {
+                let at = Instant::now();
                 let redraw =
                     self.wake_on_permission(maybe_request, permission_rx, permission_closed);
-                Some(Wake::now(redraw, RedrawCause::Stream))
+                Some(Wake::at(at, redraw, RedrawCause::Stream))
             }
             maybe_update = next(session_rx) => {
+                // Stamped before the update is applied: the time that takes
+                // belongs to the cycle the update woke, not pushed into the
+                // next wake's.
+                let at = Instant::now();
                 let redraw = self.wake_on_update(maybe_update, session_closed);
-                Some(Wake::now(redraw, RedrawCause::Stream))
+                Some(Wake::at(at, redraw, RedrawCause::Stream))
             }
         };
         sources.settle();
@@ -158,41 +171,58 @@ impl TuiApp {
     /// The events arm: handle what arrived, drain what is ready, and say
     /// whether a frame is owed.
     ///
-    /// The instant the select returned is taken before anything is
-    /// handled and serves two measures: the wake every cycle is counted
-    /// from, and — when the events leave a frame owed — the input sample
-    /// the next completed draw settles. An event the app did not act on
-    /// leaves no input stamp, so a later stream draw is never charged to
-    /// it; a resize or a focus regained asks for a repaint and says so.
-    /// The events drained in the same `drain_ready` count as the one take
-    /// they are. The stamp excludes the reader thread's poll wait, which
-    /// runs before the event reaches the channel.
+    /// Two instants serve two measures. The instant the select returned
+    /// is taken before anything is handled and is the wake every cycle is
+    /// counted from. The instant the reader queued the event — stamped
+    /// before the channel, so the channel's wait is in it — is, when an
+    /// input leaves a frame owed, the sample the next completed draw
+    /// settles: input latency is arrival to drawn. Input handled anywhere
+    /// in the burst counts, the first event and the drained ones alike,
+    /// whatever caused the draw — a focus regained ahead of a typed key
+    /// still samples the key; a burst of focus events alone records no
+    /// input stamp, so a later stream draw is never charged to it. A
+    /// resize or a focus regained asks for a repaint and says so.
     ///
     /// # Errors
     /// The terminal's read error, and a drain's.
     fn wake_on_event(
         &mut self,
-        maybe_event: Option<std::io::Result<crossterm::event::Event>>,
+        maybe_event: Option<std::io::Result<crate::events::Stamped>>,
         events: &mut TerminalEvents,
+    ) -> std::io::Result<Option<Wake>> {
+        self.wake_on_event_with(maybe_event, || {
+            events.poll().map(|next| next.map(|(_, event)| event))
+        })
+    }
+
+    /// [`Self::wake_on_event`] over a drain the caller names: the pin's
+    /// entrance, where the burst is fed rather than read.
+    ///
+    /// # Errors
+    ///
+    /// The first event's read error, and a drain's.
+    fn wake_on_event_with(
+        &mut self,
+        maybe_event: Option<std::io::Result<crate::events::Stamped>>,
+        mut drain: impl FnMut() -> Option<Result<crossterm::event::Event, std::io::Error>>,
     ) -> std::io::Result<Option<Wake>> {
         let Some(result) = maybe_event else {
             return Ok(None);
         };
-        let event = result?;
+        let (arrived, event) = result?;
         let at = Instant::now();
-        let mut handled = self.handle_event(&event);
-        handled |= self.drain_ready(|| events.poll())?;
-        let repaint = matches!(
-            event,
-            crossterm::event::Event::Resize(..) | crossterm::event::Event::FocusGained
-        );
+        let repaint = repaint_cause(&event);
+        let first_handled = self.handle_event(&event);
+        let burst = self.drain_ready(&mut drain)?;
+        let input_handled = burst.input || (first_handled && !repaint);
+        let handled = first_handled || burst.redraw;
         let cause = if repaint {
             RedrawCause::Repaint
         } else {
             RedrawCause::Input
         };
-        if handled && !repaint {
-            self.pacing.cycle.note_input(at);
+        if input_handled {
+            self.pacing.cycle.note_input(arrived);
         }
         Ok(Some(Wake {
             redraw: handled,
@@ -290,7 +320,13 @@ impl TuiApp {
     /// own. Every draw says its duration and cause as a `tui.draw` record
     /// at trace, which the relay lifts only at `trace` detail.
     fn note_frame(&mut self, took: Duration, cause: RedrawCause) {
-        let drawn = Instant::now();
+        self.note_frame_at(took, cause, Instant::now());
+    }
+
+    /// [`Self::note_frame`] with the draw's completion given.
+    ///
+    /// The pins' entrance, where a second can pass without the wall clock.
+    fn note_frame_at(&mut self, took: Duration, cause: RedrawCause, drawn: Instant) {
         self.pacing.cycle.settle_input(drawn);
         let took_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
         tracing::trace!(
@@ -305,9 +341,19 @@ impl TuiApp {
             input: self.pacing.cycle.input_percentiles(),
             rows: self.pacing.last_layout_lines,
         };
-        if let Some(lane) = self.pacing.frame_stats.note_draw(took, drawn) {
-            self.pacing.cycle.reset();
-            note_frame_lane(&lane);
+        match self.pacing.frame_stats.note_draw(took, drawn) {
+            Noted::Open => {}
+            Noted::Opened => {
+                // The window's epoch is this draw. The wakes counted before
+                // it were idle timer wakes of the wait for the first draw,
+                // and belong to no second: dropped here, while the input
+                // sample this draw settled stands in the closing figures.
+                self.pacing.cycle.forget_wakes();
+            }
+            Noted::Lane(lane) => {
+                self.pacing.cycle.reset();
+                note_frame_lane(&lane);
+            }
         }
     }
 
@@ -424,7 +470,7 @@ impl FrameStats {
         &mut self,
         took: std::time::Duration,
         now: std::time::Instant,
-    ) -> Option<FrameLane> {
+    ) -> Noted {
         self.draws = self.draws.saturating_add(1);
         self.worst_draw = Some(match self.worst_draw {
             Some(worst) if worst >= took => worst,
@@ -432,10 +478,10 @@ impl FrameStats {
         });
         let Some(epoch) = self.second_start else {
             self.second_start = Some(now);
-            return None;
+            return Noted::Opened;
         };
         if now.duration_since(epoch) < FRAME_REPORT_SECONDS {
-            return None;
+            return Noted::Open;
         }
         let lane = FrameLane {
             anim_wakes: self.anim_wakes,
@@ -454,8 +500,28 @@ impl FrameStats {
             second_start: Some(now),
             ..FrameStats::default()
         };
-        Some(lane)
+        Noted::Lane(lane)
     }
+}
+
+/// What one counted draw found.
+///
+/// The window still open, just opened by this draw, or closed by it.
+pub(crate) enum Noted {
+    /// The window stands open.
+    ///
+    /// Nothing is due.
+    Open,
+
+    /// This draw opened the window.
+    ///
+    /// Its epoch is the draw's instant.
+    Opened,
+
+    /// This draw closed the window.
+    ///
+    /// Its second's lane.
+    Lane(FrameLane),
 }
 
 /// One closed second of frame-lane counters, ready for the log.
@@ -729,30 +795,54 @@ pub(crate) struct Wake {
 
     /// The instant the wake was stamped.
     ///
-    /// For the events arm, the instant the select returned, before
-    /// anything was handled — the instant an input's sample is taken from.
-    /// Every other arm stamps its wake through [`Wake::now`] once its own
-    /// work is done, so the cycle such a wake closes spans the wait and not
-    /// that arm's handling. Either way it is the end of the cycle this wake
-    /// closes and the start of the next.
+    /// For every arm, the instant the select returned, before anything was
+    /// handled: the end of the cycle this wake closes and the start of the
+    /// next, which then spans the handling too — an update that takes long
+    /// to apply is charged to the cycle it woke. The events arm builds its
+    /// own wake over the same instant, and reads the input sample from the
+    /// event's arrival instead.
     pub(crate) at: Instant,
 }
 
 impl Wake {
-    /// A wake stamped once its arm's work is done.
+    /// A wake at `at`, the instant its arm was taken.
     ///
-    /// The instant is read here, once, for the arms that handle their wake
-    /// inline — the notify, the two clocks, the landed-work channels — so
-    /// the cycle this wake closes spans the wait and not the handling. The
-    /// events arm builds its own wake, stamped before it handles anything,
-    /// since an input's latency is measured from there.
-    fn now(redraw: bool, cause: RedrawCause) -> Self {
-        Self {
-            redraw,
-            cause,
-            at: Instant::now(),
-        }
+    /// Before the arm's work, so the cycle this wake closes spans the wait
+    /// and the handling alike. Every arm stamps first: an update that takes
+    /// long to apply is charged to the cycle it woke, not pushed into the
+    /// next wake's.
+    fn at(at: Instant, redraw: bool, cause: RedrawCause) -> Self {
+        Self { redraw, cause, at }
     }
+}
+
+/// What a drained burst of events did.
+///
+/// Two answers the run loop keeps apart: whether a frame is owed, and
+/// whether an input was handled.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Drain {
+    /// Whether anything in the burst requires a redraw.
+    ///
+    /// A handled event, or a quit.
+    pub redraw: bool,
+
+    /// Whether an input was handled.
+    ///
+    /// An event that is no repaint cause; the run loop samples it for
+    /// pacing whatever caused the draw.
+    pub input: bool,
+}
+
+/// Whether an event asks for a repaint by itself.
+///
+/// A resize, or the focus regained. One that does is no input, whatever
+/// handling it takes.
+pub(crate) fn repaint_cause(event: &crossterm::event::Event) -> bool {
+    matches!(
+        event,
+        crossterm::event::Event::Resize(..) | crossterm::event::Event::FocusGained
+    )
 }
 
 /// The sources the run loop selects over, and the flags their closed
@@ -1006,6 +1096,15 @@ impl CycleStats {
     ///
     /// Only the last arrival before a frame is kept: an input that comes
     /// while one is owed replaces it.
+    /// Drop the cycle samples counted so far and the wake the next cycle
+    /// would be measured from, keeping the input samples: the first wake
+    /// after this seeds no cycle, as the first of all does.
+    pub(crate) fn forget_wakes(&mut self) {
+        self.cycle_len = 0;
+        self.cycle_at = 0;
+        self.last_wake = None;
+    }
+
     pub(crate) fn note_input(&mut self, taken: Instant) {
         self.input_owed = Some(taken);
     }
@@ -1192,7 +1291,9 @@ pub(crate) const ANIMATION_INTERVAL: Duration = Duration::from_millis(20);
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{CycleStats, FrameLane, FrameStats, RedrawCause, SecondSamples, note_frame_lane};
+    use super::{
+        CycleStats, FrameLane, FrameStats, Noted, RedrawCause, SecondSamples, note_frame_lane,
+    };
     use crate::app::TuiApp;
     use crate::app::test_support::*;
 
@@ -1469,7 +1570,7 @@ mod tests {
         }
         let mut stats = FrameStats::default();
         assert!(
-            stats.note_draw(ms(1), epoch).is_none(),
+            matches!(stats.note_draw(ms(1), epoch), Noted::Opened),
             "the first draw opens the window"
         );
         stats.closing = SecondSamples {
@@ -1478,9 +1579,9 @@ mod tests {
         };
         // A second is the window: the closing draw comes a full second
         // after the one that opened it, whatever the wakes' span.
-        let lane = stats
-            .note_draw(ms(2), epoch + ms(1_000))
-            .expect("the second closes");
+        let Noted::Lane(lane) = stats.note_draw(ms(2), epoch + ms(1_000)) else {
+            panic!("the second closes");
+        };
         assert_eq!(
             (lane.cycle_p50_ms, lane.cycle_p95_ms, lane.cycle_max_ms),
             (10, 100, 100),
@@ -1493,9 +1594,9 @@ mod tests {
             cycle: cycle.cycle_percentiles(),
             ..SecondSamples::default()
         };
-        let next = stats
-            .note_draw(ms(1), epoch + ms(2_000))
-            .expect("the next second closes");
+        let Noted::Lane(next) = stats.note_draw(ms(1), epoch + ms(2_000)) else {
+            panic!("the next second closes");
+        };
         assert_eq!(
             (next.cycle_p50_ms, next.cycle_p95_ms, next.cycle_max_ms),
             (7, 7, 7),
@@ -1553,14 +1654,19 @@ mod tests {
         cycle.settle_input(epoch + Duration::from_millis(10));
         assert_eq!(cycle.input_percentiles(), Some((6, 6, 6)));
         let mut stats = FrameStats::default();
-        let _opened = stats.note_draw(Duration::from_millis(1), epoch);
+        assert!(matches!(
+            stats.note_draw(Duration::from_millis(1), epoch),
+            Noted::Opened
+        ));
         stats.closing = SecondSamples {
             input: cycle.input_percentiles(),
             ..SecondSamples::default()
         };
-        let lane = stats
-            .note_draw(Duration::from_millis(1), epoch + Duration::from_secs(2))
-            .expect("the second closes");
+        let Noted::Lane(lane) =
+            stats.note_draw(Duration::from_millis(1), epoch + Duration::from_secs(2))
+        else {
+            panic!("the second closes");
+        };
         assert_eq!(
             (lane.input_p50_ms, lane.input_p95_ms, lane.input_max_ms),
             (Some(6), Some(6), Some(6))
@@ -1621,7 +1727,10 @@ mod tests {
         let epoch = Instant::now();
         let mut stats = FrameStats::default();
         assert!(
-            stats.note_draw(Duration::from_millis(1), epoch).is_none(),
+            matches!(
+                stats.note_draw(Duration::from_millis(1), epoch),
+                Noted::Opened
+            ),
             "the window opens"
         );
         std::thread::sleep(super::FRAME_REPORT_SECONDS + Duration::from_millis(200));
@@ -1629,13 +1738,103 @@ mod tests {
             recorder.of_kind("tui.frame").is_empty(),
             "a whole quiet second closed nothing: no timer reports it"
         );
-        let closed = stats.note_draw(Duration::from_millis(1), Instant::now());
-        let lane = closed.expect("the next draw closes the long second");
+        let Noted::Lane(lane) = stats.note_draw(Duration::from_millis(1), Instant::now()) else {
+            panic!("the next draw closes the long second");
+        };
         note_frame_lane(&lane);
         assert_eq!(
             recorder.of_kind("tui.frame").len(),
             1,
             "reported once, by the draw that closed it"
+        );
+    }
+
+    #[test]
+    fn an_input_behind_a_focus_regained_is_sampled_from_its_arrival() {
+        // A focus regained arrives first and a typed key behind it in the
+        // same burst: the draw is a repaint, and the key is still the input
+        // sample the frame settles — taken from the burst's arrival at the
+        // channel, through the loop's wait and the draw. Before, the sample
+        // was gated on the draw's cause, and a focus-first burst recorded
+        // none; and it was taken when the select returned, so a key that
+        // had waited in the channel was charged the draw alone.
+        let (recorder, _guard) = crate::event_capture::capture();
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        let epoch = Instant::now();
+        let arrived = epoch
+            .checked_sub(Duration::from_millis(150))
+            .expect("a instant before now");
+        let typed = crossterm::event::Event::Key(KeyCode::Char('a').into());
+        let mut queued = std::collections::VecDeque::from([Ok(typed)]);
+        let wake = app
+            .wake_on_event_with(
+                Some(Ok((arrived, crossterm::event::Event::FocusGained))),
+                || queued.pop_front(),
+            )
+            .expect("reads")
+            .expect("a wake");
+        assert!(wake.redraw, "the key was handled");
+        assert_eq!(
+            wake.cause,
+            RedrawCause::Repaint,
+            "and the draw is a repaint"
+        );
+        let drawn = arrived + Duration::from_millis(155);
+        app.note_frame_at(Duration::from_millis(5), RedrawCause::Repaint, drawn);
+        app.note_frame_at(
+            Duration::from_millis(1),
+            RedrawCause::Stream,
+            drawn + super::FRAME_REPORT_SECONDS,
+        );
+        let frames = recorder.of_kind("tui.frame");
+        assert_eq!(frames.len(), 1, "the second closes: {frames:?}");
+        assert_eq!(
+            frames[0].field("input_p50_ms"),
+            Some("155"),
+            "arrival to drawn, the channel's wait included: {frames:?}"
+        );
+    }
+
+    #[test]
+    fn the_first_frames_window_drops_the_wakes_before_its_epoch() {
+        // The idle timer wakes of the wait for the first draw populate the
+        // cycle ring before any window stands. The first counted draw opens
+        // the window at its own instant and drops them: the second it
+        // closes reports the cycles measured from its own wakes, never the
+        // wait's.
+        let (recorder, _guard) = crate::event_capture::capture();
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        let epoch = Instant::now();
+        for before in [300, 200, 100] {
+            app.pacing.cycle.note_wake(
+                epoch
+                    .checked_sub(Duration::from_millis(before))
+                    .expect("before now"),
+            );
+        }
+        app.note_frame_at(Duration::from_millis(1), RedrawCause::Repaint, epoch);
+        app.pacing
+            .cycle
+            .note_wake(epoch + Duration::from_millis(1_010));
+        app.pacing
+            .cycle
+            .note_wake(epoch + Duration::from_millis(1_020));
+        app.note_frame_at(
+            Duration::from_millis(1),
+            RedrawCause::Stream,
+            epoch + super::FRAME_REPORT_SECONDS,
+        );
+        let frames = recorder.of_kind("tui.frame");
+        assert_eq!(frames.len(), 1, "the second closes: {frames:?}");
+        assert_eq!(
+            frames[0].field("cycle_p50_ms"),
+            Some("10"),
+            "the epoch's own cycles alone, not the wait's: {frames:?}"
+        );
+        assert_eq!(
+            frames[0].field("cycle_max_ms"),
+            Some("10"),
+            "and no cycle measured back into the wait: {frames:?}"
         );
     }
 
@@ -1647,8 +1846,15 @@ mod tests {
         // and says one, naming every draw the second held.
         let (recorder, _guard) = crate::event_capture::capture();
         let mut app = TuiApp::new(dch_config::DchConfig::default());
-        for _ in 0..60 {
-            app.note_frame(Duration::from_millis(1), RedrawCause::Stream);
+        // Explicit instants: the sixty draws inside the second and the last
+        // at its boundary, whatever the wall clock does between the calls.
+        let epoch = Instant::now();
+        for at in 0..60 {
+            app.note_frame_at(
+                Duration::from_millis(1),
+                RedrawCause::Stream,
+                epoch + Duration::from_millis(at),
+            );
         }
         assert!(
             recorder.of_kind("tui.frame").is_empty(),
@@ -1660,8 +1866,11 @@ mod tests {
             60,
             "a draw record per draw"
         );
-        std::thread::sleep(Duration::from_millis(1_100));
-        app.note_frame(Duration::from_millis(1), RedrawCause::Input);
+        app.note_frame_at(
+            Duration::from_millis(1),
+            RedrawCause::Input,
+            epoch + super::FRAME_REPORT_SECONDS,
+        );
         let frames = recorder.of_kind("tui.frame");
         assert_eq!(
             frames.len(),

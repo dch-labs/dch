@@ -446,8 +446,25 @@ impl TracingInstall {
 /// registry from the start and the directive it applies is replaced under
 /// it — `RUST_LOG`'s at install, the configuration's `level` at configure
 /// when the variable named none. Every interest answer is `sometimes`,
-/// never a cached `never` or `always`, since the directive may change.
+/// never a cached `never` or `always`, since the directive may change —
+/// and no level hint is given, for the same reason. The directive is still
+/// asked of every callsite, and told of the spans' whole life, since a
+/// directive scoped to a span — `[agent.turn]=debug` — keeps its scope by
+/// callsite and by the spans entered, which it knows only by being told:
+/// `enabled` and `event_enabled` are asked of it, and so are
+/// `callsite_enabled` and every span callback, with the interest answer
+/// replaced by `sometimes` on the way out.
 pub(crate) struct Directive(Arc<RwLock<EnvFilter>>);
+
+impl Directive {
+    /// Run `ask` on the directive in force.
+    ///
+    /// `None` when the directive cannot be read.
+    fn with<R>(&self, ask: impl FnOnce(&EnvFilter) -> R) -> Option<R> {
+        let directive = self.0.read().ok()?;
+        Some(ask(&directive))
+    }
+}
 
 impl<S> tracing_subscriber::layer::Filter<S> for Directive
 where
@@ -458,10 +475,71 @@ where
         metadata: &tracing::Metadata<'_>,
         ctx: &tracing_subscriber::layer::Context<'_, S>,
     ) -> bool {
-        let Ok(directive) = self.0.read() else {
-            return false;
-        };
-        tracing_subscriber::layer::Filter::enabled(&*directive, metadata, ctx)
+        self.with(|directive| tracing_subscriber::layer::Filter::enabled(directive, metadata, ctx))
+            .unwrap_or(false)
+    }
+
+    fn callsite_enabled(
+        &self,
+        metadata: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        self.with(|directive| {
+            <EnvFilter as tracing_subscriber::layer::Filter<S>>::callsite_enabled(
+                directive, metadata,
+            );
+        });
+        tracing::subscriber::Interest::sometimes()
+    }
+
+    fn event_enabled(
+        &self,
+        event: &tracing::Event<'_>,
+        ctx: &tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        self.with(|directive| {
+            tracing_subscriber::layer::Filter::event_enabled(directive, event, ctx)
+        })
+        .unwrap_or(true)
+    }
+
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        id: &tracing::span::Id,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        self.with(|directive| {
+            tracing_subscriber::layer::Filter::on_new_span(directive, attrs, id, ctx);
+        });
+    }
+
+    fn on_record(
+        &self,
+        id: &tracing::span::Id,
+        values: &tracing::span::Record<'_>,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        self.with(|directive| {
+            tracing_subscriber::layer::Filter::on_record(directive, id, values, ctx);
+        });
+    }
+
+    fn on_enter(&self, id: &tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        self.with(|directive| {
+            tracing_subscriber::layer::Filter::on_enter(directive, id, ctx);
+        });
+    }
+
+    fn on_exit(&self, id: &tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        self.with(|directive| {
+            tracing_subscriber::layer::Filter::on_exit(directive, id, ctx);
+        });
+    }
+
+    fn on_close(&self, id: tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        self.with(|directive| {
+            tracing_subscriber::layer::Filter::on_close(directive, id, ctx);
+        });
     }
 }
 
@@ -1049,6 +1127,36 @@ mod tests {
         assert!(text.contains("plain words"), "{text}");
         assert!(!text.contains("dch::guard"), "no target: {text}");
         assert!(!text.starts_with('{'), "not JSON: {text}");
+    }
+
+    #[test]
+    fn a_span_directive_judges_events_by_the_span_they_are_in() {
+        // `RUST_LOG=[agent.turn]=debug`: an event inside a span named
+        // `agent.turn` is logged at DEBUG, one outside it is not. The shell
+        // hands the directive the span's life — its creation and its entry
+        // — and not the event's metadata alone; before, only `enabled` was
+        // asked, the directive never learned the span was entered, and the
+        // event inside it went unlogged as the one outside.
+        let _capture = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure_benign_global();
+        let buffer = Buffer::default();
+        let directive = EnvFilter::try_new("[agent.turn]=debug").expect("a directive");
+        let layer = shaped(buffer.clone(), false, false)
+            .with_filter(Directive(Arc::new(RwLock::new(directive))));
+        tracing::subscriber::with_default(bare_registry().with(layer), || {
+            tracing::debug!(target: "dch::guard", "outside the span");
+            let span = tracing::info_span!(target: "agent.turn", "agent.turn");
+            let _entered = span.enter();
+            tracing::debug!(target: "dch::guard", "inside the span");
+        });
+        let text = buffer.text();
+        assert!(
+            text.contains("inside the span"),
+            "the span's scope holds: {text}"
+        );
+        assert!(!text.contains("outside the span"), "and only there: {text}");
     }
 
     #[test]

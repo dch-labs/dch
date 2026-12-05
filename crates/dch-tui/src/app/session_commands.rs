@@ -1142,7 +1142,7 @@ impl TuiApp {
             .remove("permission_mode");
         self.compaction_summary_owed.clear();
         self.plan.latest_todos.clear();
-        self.replace_conversation_with(Vec::new());
+        self.replace_conversation_with(Vec::new(), BakeCause::Clear);
         self.queue.handed = None;
         self.state
             .queued

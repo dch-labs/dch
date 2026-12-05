@@ -1312,9 +1312,21 @@ mod tests {
         name_session_if_owed(&untitled, &context, "name this session");
         wait_until(|| server.naming_bodies().len() == 1).await;
         wait_until(|| {
-            crate::telemetry::fixtures::every_record(&file)
-                .iter()
-                .any(|record| record["kind"] == "model.wire_request")
+            let records = crate::telemetry::fixtures::every_record(&file);
+            let Some(title) = records.iter().find(|record| {
+                record["kind"] == "model.wire_request"
+                    && record["data"]["body"]
+                        .as_str()
+                        .is_some_and(|body| body.contains(dch_loop::NAME_SYSTEM_PROMPT))
+            }) else {
+                return false;
+            };
+            let exchange = &title["data"]["exchange"];
+            records.iter().any(|record| {
+                record["kind"] == "model.wire_response" && &record["data"]["exchange"] == exchange
+            }) && records.iter().any(|record| {
+                record["kind"] == "model.wire_chunk" && &record["data"]["exchange"] == exchange
+            })
         })
         .await;
         let _report = handle.shutdown(std::time::Duration::from_secs(5));

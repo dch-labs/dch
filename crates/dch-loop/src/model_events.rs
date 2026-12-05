@@ -43,6 +43,10 @@ pub(crate) enum AuxOutcome {
 
 /// Say what the runner's requests will look like, once per build.
 ///
+/// `model` is the built client's: where the configuration named none, the
+/// profile's default applies, and the requests use that — so the event
+/// names it, never the empty configured name.
+///
 /// A `tracing` event the telemetry relay lifts into `model.request_shape`:
 /// the model, the provider family, the base URL's host — never its path or
 /// a key — the tools advertised as a comma-joined list, the turn ceiling,
@@ -54,6 +58,7 @@ pub(crate) enum AuxOutcome {
 /// relay's own admission decides whether the record is written; a run with
 /// nothing listening pays the check and nothing else.
 pub(crate) fn request_shape(
+    model: &str,
     config: &dch_config::DchConfig,
     registry: &ToolRegistry,
     context_window: u64,
@@ -72,7 +77,7 @@ pub(crate) fn request_shape(
     tracing::debug!(
         target: "dch::model",
         kind = "model.request_shape",
-        model = %config.api.model,
+        model,
         provider = provider.as_deref().unwrap_or(""),
         base_url_host = host.as_deref().unwrap_or(""),
         tools = %tools,
@@ -180,6 +185,34 @@ mod tests {
             base_url_host("https://").as_deref(),
             None,
             "no host, no answer"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_request_shape_names_the_model_the_requests_use() {
+        // A DeepSeek profile with no model named: the profile's default
+        // applies, and the requests use it. The event names that model —
+        // the built client's — rather than the empty configured name.
+        let env = loopctl::testing::EnvGuard::acquire(&["DEEPSEEK_API_KEY", "DEEPSEEK_MODEL"]);
+        env.set("DEEPSEEK_API_KEY", "env-key");
+        env.remove("DEEPSEEK_MODEL");
+        let (recorder, _guard) = capture();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = dch_config::DchConfig::from_toml_str(
+            "[api]\nmodel = \"\"\napi_type = \"deepseek\"\napi_key = \"dummy\"\nbase_url = \"http://127.0.0.1:1/v1\"\n",
+        )
+        .expect("the configuration parses");
+        let _runner = crate::Runner::builder(&config, dir.path())
+            .build()
+            .await
+            .expect("the runner constructs");
+        let events = recorder.of_kind("model.request_shape");
+        assert_eq!(events.len(), 1, "one request shape per build: {events:?}");
+        assert_eq!(
+            events[0].field("model"),
+            Some("deepseek-chat"),
+            "the profile's default, which the requests use: {:?}",
+            events[0]
         );
     }
 

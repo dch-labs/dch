@@ -51,6 +51,7 @@ use self::selection::{
 use self::session_commands::{ConfigWrites, Pickers, ThemeBrowse};
 use self::stream::FreezeCache;
 use self::todos::{ExpansionState, PlanState};
+use run::{Drain, repaint_cause};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -879,7 +880,7 @@ impl TuiApp {
         self.compaction_summary_owed.clear();
         self.plan.latest_todos.clear();
         self.plan.todo_section_changes.clear();
-        self.replace_conversation_with(transcript);
+        self.replace_conversation_with(transcript, BakeCause::Resume);
         self.queue.handed = None;
         self.state
             .queued
@@ -920,12 +921,12 @@ impl TuiApp {
     /// the old transcript's call ids die with it too: the seeding walk
     /// records the resumed transcript's own deltas afresh over the
     /// emptied map, and a cleared session carries none.
-    fn replace_conversation_with(&mut self, transcript: Vec<TuiMessage>) {
+    fn replace_conversation_with(&mut self, transcript: Vec<TuiMessage>, cause: BakeCause) {
         self.conversation.clear();
         self.plan.todo_changes.clear();
         self.plan.todo_section_changes.clear();
         self.seed_messages(transcript);
-        self.bake.rebake_whole(BakeCause::Resume);
+        self.bake.rebake_whole(cause);
         self.expansion.expanded_thinking.clear();
         self.expansion.expanded_compactions.clear();
         self.pointer.selection = None;
@@ -1431,25 +1432,30 @@ impl TuiApp {
     /// decision to leave. A read failure from the source propagates
     /// out instead of masquerading as a clean exit.
     ///
-    /// Returns whether anything in the burst requires a redraw.
+    /// Returns what the burst did: whether anything in it requires a
+    /// redraw, and whether an input — an event that is no repaint cause —
+    /// was handled, which the caller samples for pacing whatever caused
+    /// the draw.
     ///
     /// # Errors
     ///
     /// Propagates a terminal read failure delivered by the source;
     /// the caller surfaces it as a session error rather than
     /// exiting silently.
-    pub fn drain_ready<F>(&mut self, mut next: F) -> Result<bool, std::io::Error>
+    pub fn drain_ready<F>(&mut self, mut next: F) -> Result<Drain, std::io::Error>
     where
         F: FnMut() -> Option<Result<Event, std::io::Error>>,
     {
-        let mut needs_redraw = false;
+        let mut drain = Drain::default();
         while !self.quit.requested
             && let Some(result) = next()
         {
             let event = result?;
-            needs_redraw |= self.handle_event(&event);
+            let handled = self.handle_event(&event);
+            drain.redraw |= handled;
+            drain.input |= handled && !repaint_cause(&event);
         }
-        Ok(needs_redraw)
+        Ok(drain)
     }
 
     /// Ask every overlay that can own the keyboard, innermost first.

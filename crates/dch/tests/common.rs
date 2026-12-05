@@ -758,7 +758,86 @@ impl Sandbox {
         self.dch_args_env(args, stdin, &[])
     }
 
+    /// The run, waiting no longer than `bound`.
+    ///
+    /// A child that outlives the bound is killed and reaped, its output so
+    /// far kept, and the wait answers `TimedOut`: a scenario whose exit
+    /// hangs on a destination it cannot see would otherwise wait for the
+    /// fixture's own patience, and its bound never be judged.
+    ///
+    /// # Errors
+    ///
+    /// [`std::io::ErrorKind::TimedOut`] when the child outlived the bound,
+    /// killed and reaped; the spawn's or the wait's own error otherwise.
+    pub fn dch_env_within(
+        &self,
+        args: &[&str],
+        extra: &[(&str, &str)],
+        bound: std::time::Duration,
+    ) -> std::io::Result<Output> {
+        use std::io::Read as _;
+        let mut command = self.command(args, false, extra);
+        let mut child = command.spawn().expect("dch spawns");
+        let stdout = child.stdout.take().expect("stdout pipe");
+        let stderr = child.stderr.take().expect("stderr pipe");
+        let drain = |mut pipe: Box<dyn std::io::Read + Send>| {
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                let _read = pipe.read_to_end(&mut bytes);
+                bytes
+            })
+        };
+        let out = drain(Box::new(stdout));
+        let err = drain(Box::new(stderr));
+        let deadline = std::time::Instant::now()
+            .checked_add(bound)
+            .unwrap_or_else(std::time::Instant::now);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Ok(None) => {
+                    let _killed = child.kill();
+                    let _reaped = child.wait();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("dch did not exit within {bound:?}"),
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        let stdout = out.join().unwrap_or_default();
+        let stderr = err.join().unwrap_or_default();
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+
     fn dch_args_env(&self, args: &[&str], stdin: Option<&str>, extra: &[(&str, &str)]) -> Output {
+        let mut command = self.command(args, stdin.is_some(), extra);
+        let mut child = command.spawn().expect("dch spawns");
+        if let Some(text) = stdin {
+            let mut pipe = child.stdin.take().expect("stdin pipe");
+            pipe.write_all(text.as_bytes()).expect("stdin written");
+        }
+        child.wait_with_output().expect("dch runs to completion")
+    }
+
+    /// The child's command, as every run of the sandbox starts it.
+    ///
+    /// The binary over `args`, this sandbox's config, home and directory,
+    /// its output piped, `RUST_LOG` unset and `extra` in its environment.
+    fn command(
+        &self,
+        args: &[&str],
+        piped_stdin: bool,
+        extra: &[(&str, &str)],
+    ) -> std::process::Command {
         use std::process::Command;
         let mut command = Command::new(dch_binary());
         command
@@ -768,27 +847,18 @@ impl Sandbox {
             .current_dir(self.workdir.path())
             .env("HOME", self.home.path())
             .env("XDG_CONFIG_HOME", self.home.path())
-            .stdin(if stdin.is_some() {
+            .stdin(if piped_stdin {
                 Stdio::piped()
             } else {
                 Stdio::null()
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // The binary reads `RUST_LOG` at install: an exported value in the
-        // developer's or CI's shell would turn a log on under every
-        // scenario, so the child starts without it and a scenario that
-        // wants a log sets it through `extra`.
         command.env_remove("RUST_LOG");
         for (key, value) in extra {
             command.env(key, value);
         }
-        let mut child = command.spawn().expect("dch spawns");
-        if let Some(text) = stdin {
-            let mut pipe = child.stdin.take().expect("stdin pipe");
-            pipe.write_all(text.as_bytes()).expect("stdin written");
-        }
-        child.wait_with_output().expect("dch runs to completion")
+        command
     }
 
     /// Run the real binary with arguments that need not be Unicode.
@@ -2168,7 +2238,23 @@ pub struct Served {
 /// fallback once the script runs out — and keeps the request.
 pub struct ScriptedServer {
     port: u16,
-    requests: Arc<Mutex<Vec<Served>>>,
+
+    /// The script and the log of what was served, under one lock.
+    ///
+    /// One lock, so a request's place in the log is the place of the answer
+    /// it took: under two, two requests completing together could be logged
+    /// in one order and answered in the other, and a test would read the
+    /// first answer as the first request's when it was the second's.
+    script: Arc<Mutex<Script>>,
+}
+
+/// What the scripted server holds between requests.
+struct Script {
+    /// The answers left to give.
+    answers: std::collections::VecDeque<Serve>,
+
+    /// The requests served so far, in the order they took an answer.
+    requests: Vec<Served>,
 }
 
 impl ScriptedServer {
@@ -2186,31 +2272,31 @@ impl ScriptedServer {
         use std::io::Write as _;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
         let port = listener.local_addr().expect("bound").port();
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let taken = Arc::clone(&requests);
-        let answers: std::collections::VecDeque<Serve> = answers.into();
-        let answers = Arc::new(Mutex::new(answers));
+        let script = Arc::new(Mutex::new(Script {
+            answers: answers.into(),
+            requests: Vec::new(),
+        }));
+        let shared = Arc::clone(&script);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else {
                     break;
                 };
-                let requests = Arc::clone(&taken);
-                let answers = Arc::clone(&answers);
+                let script = Arc::clone(&shared);
                 let fallback = fallback.clone();
                 std::thread::spawn(move || {
                     let Some(served) = read_served(&mut stream) else {
                         return;
                     };
-                    requests
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(served);
-                    let answer = answers
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .pop_front()
-                        .unwrap_or(fallback);
+                    // Logged and answered under the one lock, released
+                    // before the response is written.
+                    let answer = {
+                        let mut script = script
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        script.requests.push(served);
+                        script.answers.pop_front().unwrap_or(fallback)
+                    };
                     let mut lines = vec![format!(
                         "HTTP/1.1 {} X\r\nContent-Length: {}",
                         answer.status,
@@ -2224,7 +2310,7 @@ impl ScriptedServer {
                 });
             }
         });
-        Self { port, requests }
+        Self { port, script }
     }
 
     /// The URL to post to.
@@ -2234,9 +2320,10 @@ impl ScriptedServer {
 
     /// The requests taken so far.
     pub fn requests(&self) -> Vec<Served> {
-        self.requests
+        self.script
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .requests
             .clone()
     }
 
@@ -2339,19 +2426,23 @@ impl IngestServer {
     pub fn holding() -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
         let port = listener.local_addr().expect("bound").port();
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let taken = Arc::clone(&requests);
+        let script = Arc::new(Mutex::new(Script {
+            answers: std::collections::VecDeque::new(),
+            requests: Vec::new(),
+        }));
+        let shared = Arc::clone(&script);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else {
                     break;
                 };
-                let requests = Arc::clone(&taken);
+                let script = Arc::clone(&shared);
                 std::thread::spawn(move || {
                     if let Some(served) = read_served(&mut stream) {
-                        requests
+                        script
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .requests
                             .push(served);
                     }
                     // The socket stays open, and unanswered, for 120 s —
@@ -2362,7 +2453,7 @@ impl IngestServer {
             }
         });
         Self {
-            server: ScriptedServer { port, requests },
+            server: ScriptedServer { port, script },
         }
     }
 
