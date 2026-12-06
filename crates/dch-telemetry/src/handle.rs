@@ -8,7 +8,6 @@
 //! every method on it is a constant.
 
 use std::collections::BTreeMap;
-#[cfg(feature = "http-sink")]
 use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
@@ -132,6 +131,21 @@ pub(crate) struct Shared {
     /// producer that keeps sending can no longer delay the finish.
     closed: AtomicBool,
 
+    /// Whether any sink configured can lose a batch on its own time.
+    ///
+    /// Set by the recorder once, from its sinks, before the first record;
+    /// read by the observers through [`TelemetryHandle::lossy_sinks`].
+    lossy: AtomicBool,
+
+    /// The session the host keys its transcript by, when it differs from
+    /// the engine's own.
+    ///
+    /// A resumed session's transcript keeps the restored id while the rebuilt
+    /// engine mints another; the observer publishes this one in `run.start`
+    /// instead, so the recorder files the run under the transcript's session
+    /// and the continuation appends to the restored file.
+    session_override: Mutex<Option<Uuid>>,
+
     /// The records the sinks gave up, by [`DROP_REASONS`] entry.
     ///
     /// A fixed table, so a reason is an index and counting one needs no
@@ -233,6 +247,10 @@ impl Shared {
             dropped: AtomicU64::new(0),
             queue_dropped: AtomicU64::new(0),
             closed: AtomicBool::new(false),
+
+            lossy: AtomicBool::new(false),
+
+            session_override: Mutex::new(None),
             drops: std::array::from_fn(|_| AtomicU64::new(0)),
             langfuse_losses: AtomicU64::new(0),
             export_guard: Mutex::new(None),
@@ -469,6 +487,11 @@ impl Shared {
 
     /// Whether the recorder has stopped taking records.
     ///
+    /// Note whether any sink configured can lose a batch on its own time.
+    pub(crate) fn set_lossy(&self, lossy: bool) {
+        self.lossy.store(lossy, Ordering::Relaxed);
+    }
+
     /// Read under the sending lock, beside the send it governs.
     fn admission_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
@@ -558,13 +581,13 @@ pub type ExportFlush = Arc<dyn Fn(Duration) -> Result<(), String> + Send + Sync>
 
 /// A handle's bookkeeping without its sender, for a sink that keeps one.
 ///
-/// Made by [`TelemetryHandle::sink_side`]: the shared counters a sink books
+/// Made by the handle's `sink_side`: the shared counters a sink books
 /// its drops into, and a weak view of the handle for its notices, so a
 /// sink in the recorder outlives the producers without keeping the queue
 /// open. A notice after the recorder is gone is skipped, since there is
 /// nothing left to record into.
-#[cfg(feature = "http-sink")]
-pub(crate) struct SinkSide {
+#[derive(Clone)]
+pub struct SinkSide {
     /// The counters the sink books its drops into.
     ///
     /// The same `Arc<Shared>` every handle holds, so a drop booked here is
@@ -581,7 +604,6 @@ pub(crate) struct SinkSide {
     inner: Option<Weak<Inner>>,
 }
 
-#[cfg(feature = "http-sink")]
 impl SinkSide {
     /// Count `n` records a sink gave up under `reason`, for a sink that
     /// drops on its own time.
@@ -591,7 +613,7 @@ impl SinkSide {
     /// the sink books it at its finish, after the recorder's last report,
     /// when the shutdown report alone carries it. Nothing is booked without
     /// a recorder behind the side.
-    pub(crate) fn note_drop(&self, reason: &'static str, n: u64) {
+    pub fn note_drop(&self, reason: &'static str, n: u64) {
         if let Some(shared) = &self.shared {
             shared.note_drop(reason, n);
         }
@@ -603,7 +625,7 @@ impl SinkSide {
     /// `try_send` — over a handle that lives only for the call; skipped
     /// once the recorder that made the side is gone.
     #[must_use]
-    pub(crate) fn record(&self, parts: Parts<'_>) -> Recorded {
+    pub fn record(&self, parts: Parts<'_>) -> Recorded {
         let Some(inner) = self.inner.as_ref().and_then(Weak::upgrade) else {
             return Recorded::Skipped;
         };
@@ -836,6 +858,49 @@ impl TelemetryHandle {
             .is_some_and(|inner| inner.shared.policy.records(kind))
     }
 
+    /// Name the session the transcript is keyed by, for the observer.
+    ///
+    /// Set by the host when it differs from the engine's own id — a
+    /// resumed session's restored id, a `/clear`'s fresh one — and read by
+    /// the observer at `run.start`, so telemetry files the run under the
+    /// transcript's session. `None` returns to the engine's.
+    pub fn set_session_override(&self, session: Option<uuid::Uuid>) {
+        if let Some(inner) = &self.inner {
+            *inner
+                .shared
+                .session_override
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = session;
+        }
+    }
+
+    /// The session the transcript is keyed by, when the host named one.
+    ///
+    /// `None` when the host named none, and then the engine's own id is
+    /// the session — the case before a resume or a `/clear` moved the
+    /// transcript off it.
+    #[must_use]
+    pub fn session_override(&self) -> Option<uuid::Uuid> {
+        self.inner.as_ref().and_then(|inner| {
+            *inner
+                .shared
+                .session_override
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        })
+    }
+
+    /// Whether a sink that can lose a batch on its own time is configured.
+    ///
+    /// The observers read it to shape what they write: a history is whole
+    /// rather than a delta over a prefix such a sink may have dropped.
+    #[must_use]
+    pub fn lossy_sinks(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|inner| inner.shared.lossy.load(Ordering::Relaxed))
+    }
+
     /// Offer one record to the recorder: the policy check, the stamping,
     /// and one non-blocking send.
     ///
@@ -894,7 +959,6 @@ impl TelemetryHandle {
     /// side holds the shared counters and a weak view of the rest, so the
     /// sink books its drops and says its notices while the recorder stands
     /// and holds nothing of the queue.
-    #[cfg(feature = "http-sink")]
     pub(crate) fn sink_side(&self) -> SinkSide {
         SinkSide {
             shared: self.inner.as_ref().map(|inner| Arc::clone(&inner.shared)),
@@ -1244,12 +1308,13 @@ mod tests {
 
     #[test]
     fn a_stop_is_never_queued_after_its_bound_however_the_queue_frees_up() {
-        // A queue one slot deep and full, and the deadline falling during
-        // the wait after the first refusal; the slot frees up meanwhile.
-        // The retry is still not made: the deadline is checked before every
-        // retry and no sleep crosses it. Before, the sleep was a fixed
-        // millisecond and the next attempt went unchecked, so the stop was
-        // queued after the bound.
+        // A queue one slot deep and full; after the first refusal the slot
+        // frees up and the deadline falls, both through `send_stop`'s own
+        // callbacks — the state is the test's to set, not a thread's
+        // timing. The retry is still not made: the deadline is checked
+        // before every retry and no sleep crosses it. Before, the sleep was
+        // a fixed millisecond and the next attempt went unchecked, so the
+        // stop was queued after the bound.
         let (_handle, inner, rx) = over_queue(1);
         inner
             .tx
@@ -1261,29 +1326,24 @@ mod tests {
             closing: None,
             deadline: Instant::now() + Duration::from_secs(1),
         });
-        let (done, is_done) = mpsc::channel();
-        let freer = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_micros(300));
-            drop(rx.try_recv());
-            // The receiver outlives the pin's call: a dropped one would end
-            // the retries as a closed queue rather than a successful send.
-            let _kept = is_done.recv();
-        });
         let ticks = std::cell::Cell::new(0_u32);
+        let freed = std::cell::Cell::new(false);
         let queued = send_stop(
             &inner.tx,
             stop,
             || ticks.get() >= 1,
             || {
                 ticks.set(ticks.get().saturating_add(1));
-                Duration::from_millis(1)
+                if !freed.replace(true) {
+                    drop(rx.try_recv());
+                }
+                Duration::ZERO
             },
         );
-        let _sent = done.send(());
-        freer.join().expect("the freer ends");
+        assert!(freed.get(), "the slot was freed after the first refusal");
         assert!(
             !queued,
-            "the deadline fell during the wait: no retry is made"
+            "the deadline fell during the wait: no retry is made, however free the queue"
         );
     }
 

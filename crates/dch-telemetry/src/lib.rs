@@ -52,7 +52,7 @@ pub use config::{
     Capture, ContentPolicy, Detail, MetricsMode, OtlpSinkOptions, Protocol, Redaction, SinkOptions,
     TelemetryOptions,
 };
-pub use handle::{Closing, ExportFlush, TelemetryHandle, Totals};
+pub use handle::{Closing, ExportFlush, SinkSide, TelemetryHandle, Totals};
 pub use metrics::{MetricDescriptor, MetricKind, MetricsSnapshot, MetricsStore, Series};
 pub use observer::TelemetryObserver;
 pub use record::{Kind, Parts, Record, Recorded};

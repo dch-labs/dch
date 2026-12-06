@@ -403,7 +403,7 @@ impl Recorder {
         };
         let handle = TelemetryHandle::over(Arc::clone(&inner));
         for sink in &sinks {
-            sink.set_handle(handle.clone());
+            sink.set_handle(handle.sink_side());
         }
         let runner = Runner::new(Arc::clone(&shared), rx, sinks, settings, hooks);
         let joined = thread::Builder::new()
@@ -535,6 +535,16 @@ struct SinkState {
     /// the whole list back, and a disabled sink drops it. Bounded by
     /// [`MAX_PENDING_NOTICES`].
     pending: Vec<Record>,
+
+    /// The session this sink is keyed to, as its own rekey confirmed it.
+    ///
+    /// `None` while it stages, or until a rekey succeeds. The recorder's
+    /// own `keyed` moves only when every active sink has confirmed, so a
+    /// snapshot or close queued to a sink that moved while another still
+    /// owes its rekey must be stamped with the recipient's key, not the
+    /// recorder's reading — the file sink moved to Y would file a close
+    /// that said X.
+    keyed: Option<Uuid>,
 
     /// The session a rekey could not deliver, kept until a retry can.
     ///
@@ -695,6 +705,7 @@ impl Runner {
         settings: RunnerSettings,
         hooks: Hooks,
     ) -> Self {
+        shared.set_lossy(sinks.iter().any(|sink| sink.may_lose_batches()));
         Self {
             shared,
             rx,
@@ -706,6 +717,7 @@ impl Runner {
                     last_error: None,
                     reported_refused: 0,
                     pending: Vec::new(),
+                    keyed: None,
                     needs_rekey: None,
                 })
                 .collect(),
@@ -788,8 +800,9 @@ impl Runner {
         self.book_the_late();
         let mut answerable = std::mem::take(&mut self.surplus_stops);
         answerable.extend(self.stop.take());
+        let report = self.shared.report(true);
         for StopRequest { reply, .. } in answerable {
-            if reply.send(self.shared.report(true)).is_err() {
+            if reply.send(report).is_err() {
                 tracing::debug!(
                     target: "dch::telemetry",
                     "a shutdown caller stopped waiting before the report"
@@ -894,7 +907,14 @@ impl Runner {
         while batch.len() < MAX_BATCH {
             match self.rx.try_recv() {
                 Ok(Item::Record(record)) => batch.push(record),
-                Ok(Item::Stop(stop)) => self.take_stop(stop),
+                Ok(Item::Stop(stop)) => {
+                    if !batch.is_empty() {
+                        self.dispatch(batch);
+                        batch.clear();
+                    }
+                    self.take_stop(stop);
+                    return;
+                }
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => return,
             }
         }
@@ -971,7 +991,6 @@ impl Runner {
             if let Some((from, new)) = self.track_session(record) {
                 switches.push((index, from, new));
             }
-            self.shared.count_written();
         }
         let mut start = 0;
         for (index, from, new) in switches {
@@ -1103,6 +1122,9 @@ impl Runner {
     /// metrics store counts the same records, after the scrubbing, so
     /// their labels are the scrubber's.
     fn write_to_sinks(&mut self, records: &[Record]) {
+        for _ in records {
+            self.shared.count_written();
+        }
         let mut said: Vec<Record> = Vec::new();
         let mut written = vec![false; records.len()];
         for state in &mut self.sinks {
@@ -1144,40 +1166,66 @@ impl Runner {
                             .note_drop(reason, u64::try_from(accepted).unwrap_or(u64::MAX));
                         vec![false; records.len()]
                     } else if let SinkError::Full(refused) = &error {
-                        sink_capped(&self.shared, &mut said, state, &error);
+                        sink_capped(&self.shared, &mut said, state, &error.to_string());
                         let mut kept = (0..accepted).map(|taken_at| !refused.contains(&taken_at));
                         accepts
                             .iter()
                             .map(|takes| *takes && kept.next().unwrap_or(false))
                             .collect()
-                    } else if let SinkError::Partial { written, .. } = &error {
+                    } else if let SinkError::Partial {
+                        written, refused, ..
+                    } = &error
+                    {
                         sink_failed(
-                            &self.shared,
+                            &mut FailureContext {
+                                shared: &self.shared,
+                                reporter: self.reporter.as_ref(),
+                                redactor: &self.redactor,
+                                closed: self.closed,
+                                metrics: &mut self.metrics,
+                            },
                             &mut said,
                             state,
                             &error,
-                            self.reporter.as_ref(),
-                            &self.redactor,
-                            self.closed,
                         );
+                        if !refused.is_empty() {
+                            sink_capped(
+                                &self.shared,
+                                &mut said,
+                                state,
+                                &SinkError::Full(refused.clone()).to_string(),
+                            );
+                        }
                         let mut left = *written;
+                        let mut at = 0_usize;
                         accepts
                             .iter()
                             .map(|takes| {
-                                let took = *takes && left > 0;
+                                if !*takes {
+                                    return false;
+                                }
+                                let position = at;
+                                at = at.saturating_add(1);
+                                if refused.contains(&position) {
+                                    return false;
+                                }
+                                let took = left > 0;
                                 left = left.saturating_sub(1);
                                 took
                             })
                             .collect()
                     } else {
                         sink_failed(
-                            &self.shared,
+                            &mut FailureContext {
+                                shared: &self.shared,
+                                reporter: self.reporter.as_ref(),
+                                redactor: &self.redactor,
+                                closed: self.closed,
+                                metrics: &mut self.metrics,
+                            },
                             &mut said,
                             state,
                             &error,
-                            self.reporter.as_ref(),
-                            &self.redactor,
-                            self.closed,
                         );
                         vec![false; records.len()]
                     }
@@ -1224,17 +1272,21 @@ impl Runner {
             match state.sink.rekey(Some(session)) {
                 Ok(()) => {
                     state.needs_rekey = None;
+                    state.keyed = Some(session);
                     state.reported_refused = state.sink.refused();
                 }
                 Err(error) => {
                     sink_failed(
-                        &self.shared,
+                        &mut FailureContext {
+                            shared: &self.shared,
+                            reporter: self.reporter.as_ref(),
+                            redactor: &self.redactor,
+                            closed: self.closed,
+                            metrics: &mut self.metrics,
+                        },
                         &mut said,
                         state,
                         &error,
-                        self.reporter.as_ref(),
-                        &self.redactor,
-                        self.closed,
                     );
                     let said_text = state
                         .last_error
@@ -1306,16 +1358,20 @@ impl Runner {
             match state.sink.rekey(Some(session)) {
                 Ok(()) => {
                     state.needs_rekey = None;
+                    state.keyed = Some(session);
                     state.reported_refused = state.sink.refused();
                 }
                 Err(error) => sink_failed(
-                    &self.shared,
+                    &mut FailureContext {
+                        shared: &self.shared,
+                        reporter: self.reporter.as_ref(),
+                        redactor: &self.redactor,
+                        closed: self.closed,
+                        metrics: &mut self.metrics,
+                    },
                     &mut said,
                     state,
                     &error,
-                    self.reporter.as_ref(),
-                    &self.redactor,
-                    self.closed,
                 ),
             }
         }
@@ -1357,7 +1413,6 @@ impl Runner {
         if self.sinks.iter().all(|state| state.pending.is_empty()) {
             return;
         }
-        let keyed = self.keyed;
         let mut said: Vec<Record> = Vec::new();
         for state in &mut self.sinks {
             if !state.active || state.pending.is_empty() {
@@ -1366,7 +1421,7 @@ impl Runner {
             let mut pending = std::mem::take(&mut state.pending);
             for record in &mut pending {
                 if record.kind != Kind::TelemetryDropped {
-                    record.session = keyed;
+                    record.session = state.keyed;
                 }
             }
             match state.sink.write_batch(&pending) {
@@ -1375,34 +1430,63 @@ impl Runner {
                 }
                 Err(error) if matches!(error, SinkError::Disabled(_)) => {
                     sink_failed(
-                        &self.shared,
+                        &mut FailureContext {
+                            shared: &self.shared,
+                            reporter: self.reporter.as_ref(),
+                            redactor: &self.redactor,
+                            closed: self.closed,
+                            metrics: &mut self.metrics,
+                        },
                         &mut said,
                         state,
                         &error,
-                        self.reporter.as_ref(),
-                        &self.redactor,
-                        self.closed,
                     );
+                }
+                Err(SinkError::Dropped { reason }) => {
+                    self.shared.note_drop(reason, 1);
                 }
                 Err(error) => {
                     let text = error.to_string();
                     if state.last_error.as_deref() != Some(text.as_str()) {
                         sink_failed(
-                            &self.shared,
+                            &mut FailureContext {
+                                shared: &self.shared,
+                                reporter: self.reporter.as_ref(),
+                                redactor: &self.redactor,
+                                closed: self.closed,
+                                metrics: &mut self.metrics,
+                            },
                             &mut said,
                             state,
                             &error,
-                            self.reporter.as_ref(),
-                            &self.redactor,
-                            self.closed,
                         );
                     }
                     let unwritten = match &error {
-                        SinkError::Partial { written, .. } => {
-                            let at = (*written).min(pending.len());
-                            let (taken, _) = pending.split_at(at);
-                            count_delivered(&self.shared, &mut self.counted_notices, taken);
-                            pending.split_off(at)
+                        SinkError::Partial {
+                            written, refused, ..
+                        } => {
+                            if !refused.is_empty() {
+                                self.shared.note_drop(
+                                    "session_cap",
+                                    u64::try_from(refused.len()).unwrap_or(u64::MAX),
+                                );
+                            }
+                            let mut left = *written;
+                            let mut taken = Vec::new();
+                            let mut tail = Vec::new();
+                            for (at, record) in pending.into_iter().enumerate() {
+                                if refused.contains(&at) {
+                                    continue;
+                                }
+                                if left > 0 {
+                                    left = left.saturating_sub(1);
+                                    taken.push(record);
+                                } else {
+                                    tail.push(record);
+                                }
+                            }
+                            count_delivered(&self.shared, &mut self.counted_notices, &taken);
+                            tail
                         }
                         _ => pending,
                     };
@@ -1655,13 +1739,16 @@ impl Runner {
                 && let Err(error) = state.sink.flush()
             {
                 sink_failed(
-                    &self.shared,
+                    &mut FailureContext {
+                        shared: &self.shared,
+                        reporter: self.reporter.as_ref(),
+                        redactor: &self.redactor,
+                        closed: self.closed,
+                        metrics: &mut self.metrics,
+                    },
                     &mut said,
                     state,
                     &error,
-                    self.reporter.as_ref(),
-                    &self.redactor,
-                    self.closed,
                 );
             }
         }
@@ -1690,13 +1777,16 @@ impl Runner {
                 && let Err(error) = state.sink.finish_within(left)
             {
                 sink_failed(
-                    &self.shared,
+                    &mut FailureContext {
+                        shared: &self.shared,
+                        reporter: self.reporter.as_ref(),
+                        redactor: &self.redactor,
+                        closed: self.closed,
+                        metrics: &mut self.metrics,
+                    },
                     &mut said,
                     state,
                     &error,
-                    self.reporter.as_ref(),
-                    &self.redactor,
-                    self.closed,
                 );
             }
         }
@@ -1764,12 +1854,7 @@ fn note_rekey_owed(
 /// it, the first time; the cap's text stands in for the failure's in the
 /// sink's remembered error, so the same text is not said again while the
 /// cap holds.
-fn sink_capped(
-    shared: &Shared,
-    notices: &mut Vec<Record>,
-    state: &mut SinkState,
-    error: &SinkError,
-) {
+fn sink_capped(shared: &Shared, notices: &mut Vec<Record>, state: &mut SinkState, error: &str) {
     let text = error.to_string();
     if state.last_error.as_deref() == Some(text.as_str()) {
         return;
@@ -1784,6 +1869,19 @@ fn sink_capped(
         span: None,
         data,
     }));
+}
+
+/// What every sink-failure path hands [`sink_failed`].
+///
+/// The recorder's shared figures, its ear and scrubber, whether the close
+/// is written, and the metrics store the failure counts into — one struct
+/// so the paths stay within the argument bound.
+struct FailureContext<'a> {
+    shared: &'a Shared,
+    reporter: Option<&'a SinkReporter>,
+    redactor: &'a Redactor,
+    closed: bool,
+    metrics: &'a mut MetricsStore,
 }
 
 /// Count one sink failure and say so, once per distinct error text.
@@ -1805,17 +1903,24 @@ fn sink_capped(
 /// dedupe on the text would lose the one word that says the run records
 /// no more.
 fn sink_failed(
-    shared: &Shared,
+    cx: &mut FailureContext<'_>,
     notices: &mut Vec<Record>,
     state: &mut SinkState,
     error: &SinkError,
-    reporter: Option<&SinkReporter>,
-    redactor: &Redactor,
-    closed: bool,
 ) {
+    let FailureContext {
+        shared,
+        reporter,
+        redactor,
+        closed,
+        metrics,
+    } = cx;
+    let (shared, reporter, redactor, closed, metrics) =
+        (*shared, *reporter, *redactor, *closed, metrics);
     let disabling = matches!(error, SinkError::Disabled(_));
     let taken_out = disabling && state.active;
     shared.count_sink_error();
+    metrics.count_sink_failure(state.sink.name());
     if disabling {
         state.active = false;
     }
@@ -2514,11 +2619,11 @@ mod tests {
     }
 
     /// A sink with one more word as it finishes: a producer's record in
-    /// the exit's window, made through the handle the recorder handed it,
-    /// and the answer the handle gave, kept for the pin.
+    /// the exit's window, made through the side the recorder handed it, and
+    /// the answer the side gave, kept for the pin.
     struct LateWord {
         inner: SharedSink,
-        handle: Mutex<Option<TelemetryHandle>>,
+        side: Arc<Mutex<Option<crate::handle::SinkSide>>>,
         answer: Mutex<Option<Recorded>>,
     }
 
@@ -2547,19 +2652,19 @@ mod tests {
         fn export(&self) -> Option<&ContentPolicy> {
             self.inner.export()
         }
-        fn set_handle(&self, handle: TelemetryHandle) {
-            *self
-                .handle
+        fn set_handle(&self, side: crate::handle::SinkSide) {
+            self.side
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .replace(side);
         }
         fn finish_within(&mut self, bound: std::time::Duration) -> Result<(), SinkError> {
-            let handle = self
-                .handle
+            let side = self
+                .side
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
-            if let Some(handle) = handle {
+            if let Some(handle) = side {
                 *self
                     .answer
                     .lock()
@@ -2586,7 +2691,7 @@ mod tests {
             on_options(),
             vec![Box::new(LateWord {
                 inner: SharedSink(Arc::clone(&sink)),
-                handle: Mutex::new(None),
+                side: Arc::new(Mutex::new(None)),
                 answer: Mutex::new(None),
             })],
         );
@@ -2612,6 +2717,60 @@ mod tests {
             handle.queue_dropped(),
             1,
             "a closed queue's refusal: the queue's own figure carries it"
+        );
+    }
+
+    #[test]
+    fn a_kept_side_holds_the_queue_open_for_no_one_and_its_late_notices_skip() {
+        // The side a sink keeps is the handle's bookkeeping without its
+        // sender: with the handle gone, the queue closes and the recorder
+        // ends although the side — here kept by the pin past the sink's own
+        // life — still stands; and a notice the side makes after that is
+        // skipped, since there is nothing left to record into. Before, the
+        // sink held the handle itself, and a sink's long life kept the
+        // recorder's thread from ever ending.
+        let side_slot: Arc<Mutex<Option<crate::handle::SinkSide>>> = Arc::new(Mutex::new(None));
+        let (handle, join) = spawn(
+            on_options(),
+            vec![Box::new(LateWord {
+                inner: SharedSink(Arc::new(RecordingSink::new("keeper"))),
+                side: Arc::clone(&side_slot),
+                answer: Mutex::new(None),
+            })],
+        );
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                side_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_some()
+            }),
+            "the sink received its side"
+        );
+        drop(handle);
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<bool>();
+        std::thread::spawn(move || {
+            let exited = match join {
+                Some(join) => join.join().is_ok(),
+                None => true,
+            };
+            let sent = done_tx.send(exited);
+            debug_assert!(sent.is_ok(), "the pin is still listening");
+        });
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(5)),
+            Ok(true),
+            "the recorder ends cleanly with the handle gone and the side still kept"
+        );
+        let side = side_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .expect("the side");
+        assert_eq!(
+            side.record(one(Kind::TurnEnd)),
+            Recorded::Skipped,
+            "a notice after the recorder is gone is skipped, not taken or lost"
         );
     }
 
@@ -2646,8 +2805,8 @@ mod tests {
         fn export(&self) -> Option<&ContentPolicy> {
             self.inner.export()
         }
-        fn set_handle(&self, handle: TelemetryHandle) {
-            self.inner.set_handle(handle);
+        fn set_handle(&self, side: crate::handle::SinkSide) {
+            self.inner.set_handle(side);
         }
         fn finish_within(&mut self, bound: Duration) -> Result<(), SinkError> {
             self.seen
@@ -2656,6 +2815,43 @@ mod tests {
                 .push(bound);
             self.inner.finish_within(bound)
         }
+    }
+
+    #[test]
+    fn a_sink_that_keeps_its_side_cannot_keep_the_queue_open() {
+        // The recorder hands its sinks its bookkeeping side, never its
+        // handle: a sink that keeps what it was handed — as this one does,
+        // to say a word at its finish — holds no sender, and the last
+        // producer's drop still closes the queue and ends the recorder. A
+        // handle kept in a sink would outlive every producer with the
+        // sender, and the join would never come.
+        let side = Arc::new(Mutex::new(None));
+        let late = LateWord {
+            inner: SharedSink(Arc::new(RecordingSink::new("late"))),
+            side: Arc::clone(&side),
+            answer: Mutex::new(None),
+        };
+        let (handle, join) = spawn(on_options(), vec![Box::new(late)]);
+        assert!(
+            wait_until(Duration::from_secs(5), || side
+                .lock()
+                .is_ok_and(|kept| kept.is_some())),
+            "the sink was handed its side"
+        );
+        let clone = handle.clone();
+        let _taken = handle.record(one(Kind::TurnEnd));
+        drop(handle);
+        drop(clone);
+        let join = join.expect("a recorder was started");
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(join.join());
+            let _sent = done.send(());
+        });
+        assert!(
+            ended.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the recorder ends on the last handle's drop, a sink holding its side notwithstanding"
+        );
     }
 
     #[test]
@@ -2736,8 +2932,8 @@ mod tests {
         fn export(&self) -> Option<&ContentPolicy> {
             self.0.export()
         }
-        fn set_handle(&self, handle: TelemetryHandle) {
-            self.0.set_handle(handle);
+        fn set_handle(&self, side: crate::handle::SinkSide) {
+            self.0.set_handle(side);
         }
     }
 
@@ -2786,80 +2982,71 @@ mod tests {
     }
 
     #[test]
-    fn a_drop_report_refused_before_a_rekey_keeps_the_session_it_is_about() {
-        // A sink drops its batches under a reason, so a drop report about
-        // X is made; the sink drops the report's own delivery too, and the
-        // rekey to Y moves it before the retry. The report then lands in
-        // the sink keyed to Y, and keeps X's id: its figures are about X,
-        // and a reader of Y's records must not take them for Y's. The flush
-        // runs on the clock the test moves.
+    fn a_notice_a_sink_drops_is_booked_under_its_reason_and_never_retried() {
+        // A sink that gives its batches up as dropped does the same to the
+        // recorder's own notices: the notice is booked under the sink's
+        // reason, as a producer's dropped batch is, and not kept pending —
+        // a retry would be refused the same way for as long as the outbox
+        // is full, each refusal a failure counted and a notice queued in
+        // its turn. Four records are dropped by the sink, and every report
+        // about them that it drops in its turn: the reason's total across
+        // the reports the steady sink holds is more than the four, and no
+        // failure was counted.
         let (clock, control) = ManualClock::shared();
-        let sink = Arc::new(RecordingSink::with_behaviour(
+        let dropping = Arc::new(RecordingSink::with_behaviour(
             "dropping",
             Behaviour::Dropped("http_outbox"),
         ));
+        let steady = Arc::new(RecordingSink::new("steady"));
         let options = TelemetryOptions {
             flush_ms: 1,
             ..on_options()
         };
         let (handle, join) = Recorder::spawn_for_test(
             &options,
-            vec![Box::new(SharedSink(Arc::clone(&sink)))],
+            vec![
+                Box::new(SharedSink(Arc::clone(&dropping))),
+                Box::new(SharedSink(Arc::clone(&steady))),
+            ],
             clock,
             None,
         );
         let _taken = handle.record(run_start_for(SESSION_X));
         assert!(
-            wait_until(Duration::from_secs(5), || sink.rekeys() == 1),
-            "the sink keyed to X"
+            wait_until(Duration::from_secs(5), || steady.rekeys() == 1),
+            "both sinks keyed to X"
         );
-        assert_eq!(handle.record(one(Kind::TurnEnd)), Recorded::Queued);
+        for _ in 0..4 {
+            let _taken = handle.record(one(Kind::TurnEnd));
+        }
+        control.advance_nanos(10 * NANOS_PER_MILLI);
         assert!(
-            wait_until(Duration::from_secs(5), || sink.refused() == 2),
-            "the opening record and the lost one, both dropped: {} batches, {} refused",
-            sink.batches(),
-            sink.refused()
-        );
-        control.advance_nanos(2 * NANOS_PER_MILLI);
-        assert!(
-            wait_until(Duration::from_secs(5), || sink.refused() == 3),
-            "the report's first delivery, dropped too: {} batches, {} refused",
-            sink.batches(),
-            sink.refused()
-        );
-        let _taken = handle.record(run_start_for(SESSION_Y));
-        assert!(
-            wait_until(Duration::from_secs(5), || sink.rekeys() == 2),
-            "the sink moved to Y with the report still owed"
-        );
-        sink.set_behaviour(Behaviour::Keep);
-        control.advance_nanos(2 * NANOS_PER_MILLI);
-        assert!(
-            wait_until(Duration::from_secs(5), || sink
+            wait_until(Duration::from_secs(5), || steady
                 .records()
                 .iter()
                 .any(|record| record.kind == Kind::TelemetryDropped)),
-            "the retry lands the report: {:?}",
-            sink.records()
+            "the drop reports reach the steady sink: {:?}",
+            steady.records()
         );
-        let _report = handle.shutdown(Duration::from_secs(5));
+        let report = handle.shutdown_closing(Duration::from_secs(5), Closing::Normal);
         if let Some(join) = join {
             join.join().expect("the recorder exits");
         }
-        let report = sink
-            .records()
-            .into_iter()
-            .find(|record| record.kind == Kind::TelemetryDropped)
-            .expect("the report");
-        assert_eq!(
-            report.data["drops"],
-            json!([{ "reason": "http_outbox", "count": 2 }]),
-            "about the batches X lost: {report:?}"
+        assert!(
+            report.sink_errors == 0,
+            "a dropped notice is no failure counted, and not retried: {report:?}"
         );
-        assert_eq!(
-            report.session,
-            Some(SESSION_X),
-            "and under X's id, though it landed after the move to Y"
+        let records = steady.records();
+        let outbox: u64 = records
+            .iter()
+            .filter(|record| record.kind == Kind::TelemetryDropped)
+            .flat_map(|record| record.data["drops"].as_array().cloned().unwrap_or_default())
+            .filter(|drop| drop["reason"] == json!("http_outbox"))
+            .map(|drop| drop["count"].as_u64().unwrap_or(0))
+            .sum();
+        assert!(
+            outbox > 4,
+            "the four records and the notices the sink dropped in their turn, all under its reason: {outbox}"
         );
     }
 
@@ -3716,6 +3903,7 @@ mod tests {
         // Both stop requests are in the queue before the gate opens — the
         // count says so, whatever the scheduler did — and the recorder is
         // still inside the blocked batch, so it cannot have read either.
+        // Both reports are one report: the figures are taken once.
         assert!(
             wait_until(Duration::from_secs(5), || probe.stops_queued() == 2),
             "both stops are queued while the recorder is inside the sink"
@@ -3727,6 +3915,10 @@ mod tests {
         assert!(
             second.flushed,
             "the surplus stop is answered too: {second:?}"
+        );
+        assert_eq!(
+            first, second,
+            "one report for both callers: the same figures, whatever landed between the replies"
         );
         if let Some(join) = join {
             join.join().expect("the recorder exits");
@@ -4931,6 +5123,386 @@ mod tests {
             "the refused content is left out and the metadata counted, each in its own batch: {}",
             close.data
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_capped_record_in_a_batch_that_fails_partway_is_booked_and_the_written_group_counted() {
+        // Through the recorder: a file sink whose cap refuses the model's
+        // text, whose next record's group is written and the rotation it
+        // triggers fails — the session's directory is read-only for the
+        // part's creation — and the third record is left unwritten behind
+        // it. The answer's refused position is the cap's, and is booked as
+        // a cap drop; the written group counts in the totals once; the
+        // unwritten record is not. Before, `written` was a position count
+        // over the batch the sink saw, and a refusal ahead of the written
+        // record made the recorder count the refused one and omit the
+        // written. The directory is made writable again once the written
+        // line is on disk, so the notices and the close land behind it.
+        use std::os::unix::fs::PermissionsExt as _;
+        if !crate::test_support::permission_bits_enforced() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let mut options = crate::config::FileSinkOptions::new("local".to_string());
+        options.dir = Some(root.clone());
+        let mut file =
+            crate::sink::file::FileSink::new(&options, dir.path()).expect("the sink opens");
+        file.rekey(Some(SESSION_X))
+            .expect("adopted before the recorder asks");
+        let turn_end = serde_json::to_vec(&crate::test_support::record(2, Kind::TurnEnd))
+            .expect("serializes")
+            .len()
+            + 1;
+        file.tighten_for_test(0, turn_end as u64 + 1);
+        let session = root.join(SESSION_X.to_string());
+        let (clock, _control) = ManualClock::shared();
+        let (handle, join) =
+            Recorder::spawn_for_test(&on_options(), vec![Box::new(file)], clock, None);
+        for (kind, data) in [
+            (Kind::ModelResponse, json!({ "text": "the answer" })),
+            (Kind::TurnEnd, json!({ "turn": 1 })),
+            (Kind::TurnEnd, json!({ "turn": 2 })),
+        ] {
+            let _taken = handle.record(Parts {
+                kind,
+                turn: None,
+                call_id: None,
+                span: None,
+                data,
+            });
+        }
+        let live = session.join("events.jsonl");
+        std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o500))
+            .expect("read-only for the part");
+        assert!(
+            wait_until(Duration::from_secs(5), || std::fs::metadata(&live)
+                .is_ok_and(|meta| meta.len() > 0),),
+            "the written group's line reaches the file while the part cannot be made"
+        );
+        std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o700))
+            .expect("writable again");
+        let report = handle.shutdown_closing(Duration::from_secs(5), Closing::Normal);
+        assert!(report.flushed, "{report:?}");
+        drop(join);
+        let records = crate::read::read_session(&session)
+            .expect("the session reads back")
+            .records;
+        let count = |name: &str| {
+            records
+                .iter()
+                .filter(|record| record.kind.name() == name)
+                .count()
+        };
+        assert_eq!(
+            count("turn.end"),
+            1,
+            "the written turn.end once; the unwritten one is not retried: {:?}",
+            records.iter().map(|record| record.kind).collect::<Vec<_>>()
+        );
+        let close = records
+            .iter()
+            .find(|record| record.kind == Kind::SessionClose)
+            .expect("the close");
+        assert_eq!(
+            close.data["by_kind"]["turn.end"],
+            json!(1),
+            "the written group counted once: {close:#?}"
+        );
+        assert!(
+            close.data["by_kind"].get("model.response").is_none(),
+            "the refused record in no total: {close:#?}"
+        );
+        let dropped = records
+            .iter()
+            .find(|record| record.kind == Kind::TelemetryDropped)
+            .expect("the refusal is reported");
+        assert_eq!(
+            dropped.data["session_cap"],
+            json!(1),
+            "booked as the cap's: {dropped:#?}"
+        );
+    }
+
+    #[test]
+    fn a_runs_closing_snapshot_counts_only_what_was_dispatched_before_it() {
+        // One batch holding X's `run.end`, Y's `run.start` and Y's
+        // `run.end`: the snapshot that follows X's end is taken before Y's
+        // start is dispatched, and must not count it — before, the written
+        // count was a pre-scan over the whole batch, so X's closing figures
+        // included Y's opening record. Y's own closing snapshot counts it,
+        // and the exit's report every record dispatched.
+        let gate = Arc::new(Gate::default());
+        let slow = Arc::new(RecordingSink::with_behaviour(
+            "slow",
+            Behaviour::Block(Arc::clone(&gate)),
+        ));
+        let (handle, join) = spawn(on_options(), vec![Box::new(SharedSink(Arc::clone(&slow)))]);
+        let _taken = handle.record(one(Kind::TurnEnd));
+        assert!(
+            wait_until(Duration::from_secs(5), || slow.batches() == 1),
+            "the recorder is inside its first batch"
+        );
+        let _taken = handle.record(Parts {
+            kind: Kind::RunEnd,
+            turn: None,
+            call_id: None,
+            span: None,
+            data: json!({ "success": true }),
+        });
+        let _taken = handle.record(run_start_for(SESSION_Y));
+        let _taken = handle.record(Parts {
+            kind: Kind::RunEnd,
+            turn: None,
+            call_id: None,
+            span: None,
+            data: json!({ "success": true }),
+        });
+        gate.open();
+        let report = handle.shutdown_closing(Duration::from_secs(5), Closing::Normal);
+        assert!(report.flushed, "{report:?}");
+        assert_eq!(report.written, 4, "every dispatched record: {report:?}");
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+        let records = slow.records();
+        let end = records
+            .iter()
+            .position(|record| record.kind == Kind::RunEnd)
+            .expect("X's end is written");
+        let snapshot = records
+            .iter()
+            .skip(end + 1)
+            .find(|record| record.kind == Kind::MetricsSnapshot)
+            .expect("a snapshot follows the run's end");
+        assert_eq!(
+            snapshot.data["telemetry"]["records"],
+            json!(2),
+            "X's closing figure counts X's two records, not Y's start: {snapshot:#?}"
+        );
+        assert!(
+            snapshot.data["dch"]["series"]
+                .as_array()
+                .expect("the series")
+                .iter()
+                .all(|series| series["labels"]["kind"] != json!("run.start")),
+            "and Y's start is in no series of it: {snapshot:#?}"
+        );
+        let later = records
+            .iter()
+            .rev()
+            .find(|record| record.kind == Kind::MetricsSnapshot)
+            .expect("Y's closing snapshot");
+        assert_eq!(
+            later.data["telemetry"]["records"],
+            json!(4),
+            "Y's own closing figure counts every record dispatched by then: {later:#?}"
+        );
+        assert!(
+            later.data["dch"]["series"]
+                .as_array()
+                .expect("the series")
+                .iter()
+                .any(|series| series["labels"]["kind"] == json!("run.start")),
+            "and Y's start in its series: {later:#?}"
+        );
+    }
+
+    #[test]
+    fn two_failures_of_one_wording_are_two_in_the_series_and_one_notice() {
+        // Two batches fail with the same text: the recorder counts both on
+        // the handle and says one notice, the wording deduplicated. The
+        // `sink_errors` series is the handle's count, taken where the
+        // failure is counted — before, it was read off the notice, and
+        // reported one.
+        let flaky = Arc::new(RecordingSink::with_behaviour(
+            "flaky",
+            Behaviour::Fail("disk gone"),
+        ));
+        let steady = Arc::new(RecordingSink::new("steady"));
+        let (handle, join) = spawn(
+            on_options(),
+            vec![
+                Box::new(SharedSink(Arc::clone(&flaky))),
+                Box::new(SharedSink(Arc::clone(&steady))),
+            ],
+        );
+        for _ in 0..2 {
+            let _taken = handle.record(one(Kind::TurnEnd));
+            let before = flaky.batches();
+            assert!(
+                wait_until(Duration::from_secs(5), || flaky.batches() > before),
+                "the batch reaches the flaky sink"
+            );
+        }
+        let report = handle.shutdown_closing(Duration::from_secs(5), Closing::Normal);
+        assert_eq!(
+            report.sink_errors, 2,
+            "both failures on the handle: {report:?}"
+        );
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+        let notices = steady
+            .records()
+            .iter()
+            .filter(|record| {
+                record.kind == Kind::TelemetrySink
+                    && record.data["sink"] == json!("flaky")
+                    && record.data["event"] == json!("failed")
+            })
+            .count();
+        assert_eq!(notices, 1, "said once, the wording's deduplication kept");
+        let close = steady
+            .records()
+            .into_iter()
+            .find(|record| record.kind == Kind::SessionClose)
+            .expect("the close");
+        let counted: u64 = close.data["metrics"]["series"]
+            .as_array()
+            .expect("the series")
+            .iter()
+            .filter(|series| {
+                series["name"] == json!("dch.telemetry.sink_errors")
+                    && series["labels"]["sink"] == json!("flaky")
+            })
+            .map(|series| series["value"].as_u64().unwrap_or(0))
+            .sum();
+        assert_eq!(counted, 2, "the series is the handle's count: {close:#?}");
+    }
+
+    #[test]
+    fn a_close_queued_while_a_sink_owes_its_rekey_is_stamped_with_the_recipients_session() {
+        // The file sink moves to Y; a second sink's rekey to Y fails, so
+        // the recorder's own reading stays at X until the retry. The close
+        // is stamped with each recipient's confirmed key: the file sink
+        // files it under Y, the session it writes in, and the sink still on
+        // X under X — before, both carried the recorder's reading, and the
+        // close in Y's file said X.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let mut options = crate::config::FileSinkOptions::new("file".to_string());
+        options.dir = Some(root.clone());
+        let file = crate::sink::file::FileSink::new(&options, dir.path()).expect("the sink opens");
+        let flaky = Arc::new(RecordingSink::new("flaky"));
+        let (clock, _control) = ManualClock::shared();
+        let (handle, join) = Recorder::spawn_for_test(
+            &on_options(),
+            vec![Box::new(file), Box::new(SharedSink(Arc::clone(&flaky)))],
+            clock,
+            None,
+        );
+        let _taken = handle.record(run_start_for(SESSION_X));
+        assert!(
+            wait_until(Duration::from_secs(5), || flaky.rekeys() == 1),
+            "both sinks keyed to X"
+        );
+        // Enough failures to still owe the rekey at the exit: the retry
+        // comes once a tick, and the ticks between here and there are not
+        // the test's to count.
+        for _ in 0..64 {
+            flaky.fail_next_rekey("disk gone");
+        }
+        let _taken = handle.record(run_start_for(SESSION_Y));
+        assert!(
+            wait_until(Duration::from_secs(5), || flaky
+                .rekey_sessions()
+                .iter()
+                .filter(|asked| asked.ends_with("8888"))
+                .count()
+                >= 2),
+            "the second sink asked for Y, and refused"
+        );
+        let report = handle.shutdown_closing(Duration::from_secs(5), Closing::Normal);
+        assert!(report.flushed, "{report:?}");
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+        let y = crate::read::read_session(&root.join(SESSION_Y.to_string()))
+            .expect("Y reads back")
+            .records;
+        let close = y
+            .iter()
+            .find(|record| record.kind == Kind::SessionClose)
+            .expect("the close in Y's file");
+        assert_eq!(
+            close.session,
+            Some(SESSION_Y),
+            "under the session it lands in, not the recorder's reading: {close:?}"
+        );
+        let flaky_close = flaky
+            .records()
+            .into_iter()
+            .find(|record| record.kind == Kind::SessionClose)
+            .expect("the close on the sink still keyed to X");
+        assert_eq!(
+            flaky_close.session,
+            Some(SESSION_X),
+            "and under the session that sink is keyed to: {flaky_close:?}"
+        );
+    }
+
+    #[test]
+    fn a_forced_stop_dispatches_the_session_boundary_ahead_of_its_close() {
+        // A `run.start` for X and a forced stop reach the queue in one
+        // read, the recorder just free of a blocked batch. The boundary is
+        // applied first — the sinks take X — and the close is written under
+        // X, behind X's opening record. Before, the stop's close was
+        // written while the start still sat in the drain's batch: the close
+        // came first, under no session, adopted into X's file ahead of X.
+        let gate = Arc::new(Gate::default());
+        let slow = Arc::new(RecordingSink::with_behaviour(
+            "slow",
+            Behaviour::Block(Arc::clone(&gate)),
+        ));
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let mut options = crate::config::FileSinkOptions::new("file".to_string());
+        options.dir = Some(root.clone());
+        let file = crate::sink::file::FileSink::new(&options, dir.path()).expect("the sink opens");
+        let (clock, _control) = ManualClock::shared();
+        let (handle, join) = Recorder::spawn_for_test(
+            &on_options(),
+            vec![Box::new(SharedSink(Arc::clone(&slow))), Box::new(file)],
+            clock,
+            None,
+        );
+        let _taken = handle.record(one(Kind::TurnEnd));
+        assert!(
+            wait_until(Duration::from_secs(5), || slow.batches() == 1),
+            "the recorder is inside its first batch"
+        );
+        let _taken = handle.record(run_start_for(SESSION_X));
+        let caller = std::thread::spawn(move || {
+            handle.shutdown_closing(Duration::from_secs(5), Closing::Forced)
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        gate.open();
+        let report = caller.join().expect("the caller returns");
+        assert!(report.flushed, "{report:?}");
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+        let records = crate::read::read_session(&root.join(SESSION_X.to_string()))
+            .expect("X reads back")
+            .records;
+        let start = records
+            .iter()
+            .position(|record| record.kind == Kind::RunStart)
+            .expect("X's opening record");
+        let close_at = records
+            .iter()
+            .position(|record| record.kind == Kind::SessionClose)
+            .expect("the close in X's file");
+        assert!(
+            start < close_at,
+            "the boundary first, the close behind it: {:?}",
+            records.iter().map(|record| record.kind).collect::<Vec<_>>()
+        );
+        let close = &records[close_at];
+        assert_eq!(close.data["exit"], json!("forced"), "{close:?}");
+        assert_eq!(close.session, Some(SESSION_X), "under X: {close:?}");
     }
 
     #[test]

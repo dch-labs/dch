@@ -161,10 +161,16 @@ pub(crate) fn launch_saver(
 /// and none at all on a fresh start without the flag. Returns the
 /// saver, the id the status bar shows, and the machine snapshot the
 /// engine seeding consumes later.
+/// Resolve the session the transcript is keyed by and start saving it.
+///
+/// The id also becomes telemetry's session for the run: a resumed
+/// session keeps the restored id while the rebuilt engine mints its own,
+/// and the recorder must file the continuation under the restored
+/// session's name, not the engine's.
 pub(crate) fn launch_identity(
     app: &mut TuiApp,
     control: ResumeControl,
-    runner: &dch_loop::Runner,
+    built: (&dch_loop::Runner, &dch_telemetry::TelemetryHandle),
     args: &Args,
     flag_mode: dch_config::PermissionMode,
     model: String,
@@ -174,6 +180,7 @@ pub(crate) fn launch_identity(
     uuid::Uuid,
     Option<Vec<loopctl::message::Message>>,
 ) {
+    let (runner, telemetry) = built;
     let mut resumed_machine: Option<Vec<loopctl::message::Message>> = None;
     let mut resumed_title: Option<String> = None;
     let mut resumed_permission_mode: Option<dch_config::PermissionMode> = None;
@@ -191,6 +198,7 @@ pub(crate) fn launch_identity(
         }
     };
     app.set_session_id(session_id.to_string());
+    telemetry.set_session_override(Some(session_id));
     let permission_override = if args.permission_mode.is_some() {
         Some(flag_mode)
     } else {
@@ -590,10 +598,28 @@ async fn session_under_recorder(
         &lanes,
         &workdir,
     );
+    // Every line the lane is handed is kept beside it: if the display
+    // never stands to drain the channel, the startup's failure says them
+    // on the terminal line, which is the operator's again.
+    let queued_notices = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let notice_lane = session_tx.clone();
-    notices.open(move |text| post_session_notice(&notice_lane, text.to_owned()));
-    let (saver, _session_id, resumed_machine) =
-        launch_identity(&mut app, control, &runner, args, flag_mode, model, &workdir);
+    let queued = Arc::clone(&queued_notices);
+    notices.open(move |text| {
+        queued
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(text.to_owned());
+        post_session_notice(&notice_lane, text.to_owned());
+    });
+    let (saver, _session_id, resumed_machine) = launch_identity(
+        &mut app,
+        control,
+        (&runner, &telemetry.0),
+        args,
+        flag_mode,
+        model,
+        &workdir,
+    );
     let (initial_transcript, transcript_worker, exit_saver) = stage_transcript_worker(
         &mut app,
         &mut driver_config,
@@ -604,7 +630,22 @@ async fn session_under_recorder(
         &permission_memory,
     );
     let (guard, mut terminal) =
-        open_session_terminal(&mut app, driver_config.display.mouse_capture)?;
+        match open_session_terminal(&mut app, driver_config.display.mouse_capture) {
+            Ok(opened) => opened,
+            Err(error) => {
+                // The display never stood, and the recorder's lane had
+                // opened onto it: a notice queued for the display would
+                // die with the channel, un-drained, and the operator would
+                // learn only the terminal's error. Said on the terminal
+                // line, which is theirs again, before that error.
+                say_queued_notices(
+                    &queued_notices
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+                return Err(error);
+            }
+        };
 
     arm_run_cancellation(&mut app, &runner, &shutting_down);
     seed_resumed_machine(
@@ -1309,12 +1350,20 @@ pub(crate) async fn resume_into_session(
     seed_token_counters(&context.state, outcome.tokens);
     let adopted = filtered_machine_history(&Arc::new(machine));
     store_machine_history(&context.state, &adopted);
+    // The boundary: the ended session's naming call is reaped before the
+    // resumed session stands, and telemetry follows the transcript to the
+    // resumed session's id — the one the rebuilt engine's is not.
+    transcript.reap_naming();
     transcript.retarget(
         target,
         &context.config.api.model,
         outcome.title.clone(),
         recorded_mode,
     );
+    context
+        .lanes
+        .telemetry
+        .set_session_override(Some(outcome.session_id));
     let enforced_mode = enforce_resumed_permissions(transcript, context, standing_mode, session_tx);
     transcript.send_machine(machine_snapshot(
         adopted,
@@ -1774,6 +1823,44 @@ mod tests {
             close["data"]["exit"],
             serde_json::json!("forced"),
             "and the close says forced: {close:?}"
+        );
+    }
+}
+
+/// Say the notices the display's lane was handed, on the terminal line.
+///
+/// For the startup whose display never stands: the lane had opened onto
+/// the session channel, and nothing will drain it. The terminal is the
+/// operator's again, so the lines go there, before the terminal's error.
+fn say_queued_notices(queued: &[String]) {
+    for notice in queued {
+        crate::signals::report(&format!("dch: {notice}"));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod notice_tests {
+    use super::say_queued_notices;
+
+    #[test]
+    fn the_notices_the_lane_was_handed_are_said_on_the_terminal_when_the_display_never_stands() {
+        // Two recorder notices reached the display's lane before the
+        // terminal failed to open: said on the terminal line, each once,
+        // oldest first — not lost with the channel nobody drained.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let said = dir.path().join("stderr");
+        let stderr = crate::telemetry::test_support::stderr_to(&said);
+        say_queued_notices(&[
+            "the http sink was taken out".to_owned(),
+            "disk gone".to_owned(),
+        ]);
+        drop(stderr);
+        let text = std::fs::read_to_string(&said).expect("the terminal line's file");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines,
+            vec!["dch: the http sink was taken out", "dch: disk gone"],
+            "each notice, in order, on the terminal"
         );
     }
 }

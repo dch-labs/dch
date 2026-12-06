@@ -30,6 +30,7 @@ reqwest = { version = "0.13", default-features = false, features = ["json"] }
 libc = "0.2"
 
 [dev-dependencies]
+dch-test-support = { path = "../dch-test-support" }
 proptest = { workspace = true }
 rmcp = { version = "3", default-features = false, features = ["server", "macros"] }
 tempfile = { workspace = true }

@@ -271,6 +271,12 @@ fn content_prefix(content: &ToolContent, ceiling: usize) -> String {
                 };
                 let remaining = ceiling.saturating_sub(kept.len());
                 kept.push_str(cut_at(shown, remaining));
+                if shown.len() > remaining {
+                    // A part clipped or unfittable ends the join: a later
+                    // part appended after it would make the kept text no
+                    // prefix of the whole, which a reader compares it with.
+                    break;
+                }
             }
             kept
         }
@@ -415,6 +421,22 @@ mod tests {
         );
         let huge = "x".repeat(1_048_576);
         let plain = ToolContent::Text(huge);
+        let skipped = ToolContent::Multipart(vec![
+            ToolContentPart::Text {
+                text: "ab".to_owned(),
+            },
+            ToolContentPart::Text {
+                text: "€".to_owned(),
+            },
+            ToolContentPart::Text {
+                text: "z".to_owned(),
+            },
+        ]);
+        assert_eq!(
+            content_prefix(&skipped, 5),
+            "ab\n",
+            "a part too wide for what remains ends the join: nothing after it is appended"
+        );
         assert_eq!(
             content_prefix(&plain, 64).len(),
             64,

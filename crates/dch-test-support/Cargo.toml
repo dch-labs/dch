@@ -1,0 +1,19 @@
+[package]
+name = "dch-test-support"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+authors.workspace = true
+description = "The test harness the dch crates share: the event capture every pin reads telemetry through"
+
+[dependencies]
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros"] }
+
+[lints]
+workspace = true

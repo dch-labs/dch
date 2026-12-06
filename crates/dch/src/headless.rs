@@ -367,6 +367,7 @@ async fn run_headless_inner(
     } = built;
 
     let session_id = resolve_session_id(&control, &runner);
+    telemetry.0.set_session_override(Some(session_id));
     let force_args = args.clone();
     let hook_mode = inherited_mode.clone();
     let outcome_recorded = Arc::new(AtomicBool::new(false));

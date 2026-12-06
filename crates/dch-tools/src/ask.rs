@@ -187,7 +187,8 @@ impl AskTool {
             };
             match answered {
                 Ok(resp) if !resp.answers.is_empty() => lines.push(format_response(&resp)),
-                Ok(_) | Err(_) => {}
+                Ok(_) => {}
+                Err(_) => cut_short = true,
             }
         }
         tracing::debug!(
@@ -503,6 +504,35 @@ mod tests {
             events[1].field("cut_short"),
             Some("true"),
             "the closed question channel is the cut: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_response_channel_closed_under_the_question_is_the_cut_too() {
+        // The bridge drops every pending response sender when the question
+        // UI closes, and the answer futures then resolve to an error before
+        // the question channel's own closing is seen: the biased select
+        // takes that answer first. The reader vanished all the same, and
+        // the record says so — before, the error path reported the batch
+        // answered in full.
+        let (recorder, _guard) = crate::event_capture::capture();
+        let (ctx, mut rx) = ctx_with_channel();
+        let vanished = tokio::spawn(async move { AskTool.call(two_questions(), &ctx).await });
+        let request = rx.recv().await.expect("the request arrives");
+        drop(request);
+        let _rx_open = rx;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), vanished)
+            .await
+            .expect("the error answers end the batch")
+            .expect("the call finishes")
+            .expect("a result");
+        let events = recorder.of_kind("question.answered");
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].field("answered"), Some("0"), "{events:?}");
+        assert_eq!(
+            events[0].field("cut_short"),
+            Some("true"),
+            "the vanished reader is reported through the error path: {events:?}"
         );
     }
 }

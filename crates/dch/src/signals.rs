@@ -359,7 +359,7 @@ async fn bridge_loop(
     source: &mut InterruptSource,
     stop: &mut tokio::sync::watch::Receiver<bool>,
     fire: impl Fn(),
-    on_force: impl Fn(),
+    on_force: impl Fn() + Send + 'static,
     finalizing: &AtomicBool,
     pending_force: &AtomicBool,
 ) -> BridgeOutcome {
@@ -408,7 +408,15 @@ async fn bridge_loop(
             }
             InterruptDecision::Force => {
                 signal_arrived(name, phase, true);
-                run_hook_guarded(on_force);
+                // The hook runs on the blocking pool, and the loop awaits
+                // it: its telemetry shutdown waits on the HTTP batcher, a
+                // task of this runtime, which could never answer while the
+                // hook held the only thread that polls it — a healthy
+                // collector lost its tail to that. The runtime polls on.
+                let hooked = tokio::task::spawn_blocking(move || run_hook_guarded(on_force)).await;
+                if hooked.is_err() {
+                    report("dch: the forced-exit hook never ran: the blocking pool was gone");
+                }
                 if finalizing.load(Ordering::SeqCst) {
                     report(
                         "dch: second interrupt received — exit deferred \

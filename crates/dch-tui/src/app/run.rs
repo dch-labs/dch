@@ -178,10 +178,12 @@ impl TuiApp {
     /// input leaves a frame owed, the sample the next completed draw
     /// settles: input latency is arrival to drawn. Input handled anywhere
     /// in the burst counts, the first event and the drained ones alike,
-    /// whatever caused the draw — a focus regained ahead of a typed key
-    /// still samples the key; a burst of focus events alone records no
-    /// input stamp, so a later stream draw is never charged to it. A
-    /// resize or a focus regained asks for a repaint and says so.
+    /// each from its own arrival — a focus regained ahead of a typed key
+    /// still samples the key, from the key's arrival and not the focus's,
+    /// and two keys in one burst are two samples; a burst of focus events
+    /// alone records no input stamp, so a later stream draw is never
+    /// charged to it. A resize or a focus regained asks for a repaint and
+    /// says so, behind a key as ahead of one.
     ///
     /// # Errors
     /// The terminal's read error, and a drain's.
@@ -190,9 +192,7 @@ impl TuiApp {
         maybe_event: Option<std::io::Result<crate::events::Stamped>>,
         events: &mut TerminalEvents,
     ) -> std::io::Result<Option<Wake>> {
-        self.wake_on_event_with(maybe_event, || {
-            events.poll().map(|next| next.map(|(_, event)| event))
-        })
+        self.wake_on_event_with(maybe_event, || events.poll())
     }
 
     /// [`Self::wake_on_event`] over a drain the caller names: the pin's
@@ -204,7 +204,7 @@ impl TuiApp {
     fn wake_on_event_with(
         &mut self,
         maybe_event: Option<std::io::Result<crate::events::Stamped>>,
-        mut drain: impl FnMut() -> Option<Result<crossterm::event::Event, std::io::Error>>,
+        mut drain: impl FnMut() -> Option<Result<crate::events::Stamped, std::io::Error>>,
     ) -> std::io::Result<Option<Wake>> {
         let Some(result) = maybe_event else {
             return Ok(None);
@@ -213,16 +213,19 @@ impl TuiApp {
         let at = Instant::now();
         let repaint = repaint_cause(&event);
         let first_handled = self.handle_event(&event);
-        let burst = self.drain_ready(&mut drain)?;
-        let input_handled = burst.input || (first_handled && !repaint);
+        let burst = self.drain_burst(&mut drain)?;
+        let mut inputs = burst.inputs;
+        if first_handled && !repaint {
+            inputs.insert(0, arrived);
+        }
         let handled = first_handled || burst.redraw;
-        let cause = if repaint {
+        let cause = if repaint || burst.repaint {
             RedrawCause::Repaint
         } else {
             RedrawCause::Input
         };
-        if input_handled {
-            self.pacing.cycle.note_input(arrived);
+        for taken in inputs {
+            self.pacing.cycle.note_input(taken);
         }
         Ok(Some(Wake {
             redraw: handled,
@@ -827,20 +830,26 @@ fn stamped(cause: RedrawCause, work: impl FnOnce(Instant) -> bool) -> Wake {
 
 /// What a drained burst of events did.
 ///
-/// Two answers the run loop keeps apart: whether a frame is owed, and
-/// whether an input was handled.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Drain {
+/// What a drained burst holds for the frame telemetry.
+#[derive(Default)]
+pub(crate) struct Drain {
     /// Whether anything in the burst requires a redraw.
     ///
     /// A handled event, or a quit.
-    pub redraw: bool,
+    pub(crate) redraw: bool,
 
-    /// Whether an input was handled.
+    /// The arrival at the channel of each input the burst handled.
     ///
-    /// An event that is no repaint cause; the run loop samples it for
-    /// pacing whatever caused the draw.
-    pub input: bool,
+    /// One sample per input, from its own arrival to the draw that
+    /// completed first after the burst — two keys in one burst are two
+    /// samples, not one of the later key.
+    pub(crate) inputs: Vec<Instant>,
+
+    /// Whether any drained event asks for a repaint by itself.
+    ///
+    /// A resize or a focus regained behind a typed key makes the frame a
+    /// repaint's, as the same event does when it wakes the loop itself.
+    pub(crate) repaint: bool,
 }
 
 /// Whether an event asks for a repaint by itself.
@@ -1062,7 +1071,7 @@ pub(crate) struct CycleStats {
     ///
     /// Replaced by a later arrival while one is owed, so the sample
     /// measures the last input's wait.
-    input_owed: Option<Instant>,
+    inputs_owed: Vec<Instant>,
 }
 
 impl Default for CycleStats {
@@ -1079,7 +1088,7 @@ impl Default for CycleStats {
             input_len: 0,
             input_at: 0,
             last_wake: None,
-            input_owed: None,
+            inputs_owed: Vec::new(),
         }
     }
 }
@@ -1117,16 +1126,19 @@ impl CycleStats {
     /// Only the last arrival before a frame is kept: an input that comes
     /// while one is owed replaces it.
     pub(crate) fn note_input(&mut self, taken: Instant) {
-        self.input_owed = Some(taken);
+        if self.inputs_owed.len() < CYCLE_RING {
+            self.inputs_owed.push(taken);
+        }
     }
 
-    /// Settle the owed input against a completed draw, as one sample.
+    /// Settle every owed input against a completed draw, one sample each.
     ///
-    /// The span from the arrival to the end of the frame is the sample,
-    /// and the stamp is cleared: one input, one sample, whichever draw
-    /// completed first after it.
+    /// The span from an arrival to the end of the frame is its sample, and
+    /// the stamps are cleared: one input, one sample, whichever draw
+    /// completed first after it — a burst's inputs settle together, each
+    /// against the same draw.
     pub(crate) fn settle_input(&mut self, drawn: Instant) {
-        if let Some(taken) = self.input_owed.take() {
+        for taken in self.inputs_owed.drain(..) {
             let latency = drawn.saturating_duration_since(taken);
             push(
                 self.inputs.as_mut(),
@@ -1777,7 +1789,10 @@ mod tests {
             .checked_sub(Duration::from_millis(150))
             .expect("a instant before now");
         let typed = crossterm::event::Event::Key(KeyCode::Char('a').into());
-        let mut queued = std::collections::VecDeque::from([Ok(typed)]);
+        // The key arrived 140 ms after the focus event did: its sample runs
+        // from its own arrival, 15 ms to the draw, not the focus's 155.
+        let key_arrived = arrived + Duration::from_millis(140);
+        let mut queued = std::collections::VecDeque::from([Ok((key_arrived, typed))]);
         let wake = app
             .wake_on_event_with(
                 Some(Ok((arrived, crossterm::event::Event::FocusGained))),
@@ -1802,9 +1817,53 @@ mod tests {
         assert_eq!(frames.len(), 1, "the second closes: {frames:?}");
         assert_eq!(
             frames[0].field("input_p50_ms"),
-            Some("155"),
-            "arrival to drawn, the channel's wait included: {frames:?}"
+            Some("15"),
+            "the key's own arrival to drawn, not the focus event's: {frames:?}"
         );
+    }
+
+    #[test]
+    fn two_keys_in_one_burst_are_two_samples_and_a_resize_behind_a_key_is_a_repaint() {
+        // Two keys handled in one burst, at 0 and 40 ms, share a draw that
+        // ends at 50: two samples, 50 and 10, and the frame reports both in
+        // its percentiles — before, the burst kept the last key's stamp
+        // alone. A resize drained behind a key asks for the repaint as it
+        // does ahead of one: the frame's cause is the repaint's whatever
+        // the order.
+        let (recorder, _guard) = crate::event_capture::capture();
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        let epoch = Instant::now();
+        let first = crossterm::event::Event::Key(KeyCode::Char('a').into());
+        let second = crossterm::event::Event::Key(KeyCode::Char('b').into());
+        let resize = crossterm::event::Event::Resize(100, 30);
+        let mut queued = std::collections::VecDeque::from([
+            Ok((epoch + Duration::from_millis(40), second)),
+            Ok((epoch + Duration::from_millis(45), resize)),
+        ]);
+        let wake = app
+            .wake_on_event_with(Some(Ok((epoch, first))), || queued.pop_front())
+            .expect("reads")
+            .expect("a wake");
+        assert_eq!(
+            wake.cause,
+            RedrawCause::Repaint,
+            "the resize behind the key"
+        );
+        let drawn = epoch + Duration::from_millis(50);
+        app.note_frame_at(Duration::from_millis(5), wake.cause, drawn);
+        app.note_frame_at(
+            Duration::from_millis(1),
+            RedrawCause::Stream,
+            drawn + super::FRAME_REPORT_SECONDS,
+        );
+        let frames = recorder.of_kind("tui.frame");
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert_eq!(
+            frames[0].field("input_p50_ms"),
+            Some("10"),
+            "two samples, the later key's the nearer: {frames:?}"
+        );
+        assert_eq!(frames[0].field("input_max_ms"), Some("50"), "{frames:?}");
     }
 
     #[test]

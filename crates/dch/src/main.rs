@@ -95,6 +95,12 @@ fn hosts_tui(args: &args::Args, stdin_is_terminal: bool) -> bool {
     prints_and_leaves(args) && !selects_single_run(args.task.as_deref(), stdin_is_terminal)
 }
 
+/// How long the exit waits for a clipboard helper still sending.
+///
+/// Well past a helper's own deadline and grace, so the copy gets its
+/// chance in full and the bound only ever binds a helper that hung.
+const CLIPBOARD_SETTLE_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
 fn main() -> std::process::ExitCode {
     let args = args::parse_args();
     let install = std::sync::Arc::new(telemetry::install_tracing(hosts_tui(
@@ -161,6 +167,11 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::from(Box::pin(tui::run_tui(&args, control, install)).await)
         }
     });
+    // The clipboard helpers still sending — a copy the operator made
+    // just before quitting — get to finish first, under a bound; the
+    // runtime's background shutdown would let the process leave under
+    // them. The exporters' flush has had its own bound already.
+    dch_tui::app::copies::settle_copies(CLIPBOARD_SETTLE_BOUND);
     runtime.shutdown_background();
     code
 }

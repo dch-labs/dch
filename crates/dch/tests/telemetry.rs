@@ -23,7 +23,7 @@ mod common;
 
 #[cfg(any(feature = "telemetry-http", feature = "telemetry-otel"))]
 use common::ScriptedServer;
-use common::{CannedServer, Sandbox, sse_text_turn, sse_tool_call_turn};
+use common::{CannedServer, Latch, Sandbox, sse_text_turn, sse_tool_call_turn};
 use serde_json::json;
 use std::time::Duration;
 
@@ -305,6 +305,45 @@ fn no_rust_log_and_no_flag_write_nothing_anywhere() {
     assert!(
         !sandbox.telemetry_dir().exists(),
         "no telemetry tree without a flag or a detail"
+    );
+}
+
+#[test]
+fn a_child_whose_descendant_holds_its_output_still_returns_within_the_bound() {
+    // A child that leaves a descendant behind holding its stderr: the
+    // child exits and the descendant does not. The follower captures into
+    // files, so nothing waits for the descendant's EOF — the output comes
+    // back with the child's status within the bound. Behind pipes, the
+    // wait for EOF had no bound at all, and the follower hung. A stand-in
+    // stands for dch, since the real one waits for its tools' children.
+    let sandbox = Sandbox::sse(Vec::new());
+    let script = sandbox.workdir().join("leaky-child.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nsleep 20 >&2 &\necho child-out\nexit 0\n",
+    )
+    .expect("the stand-in");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("executable");
+    }
+    let started = std::time::Instant::now();
+    let out = sandbox
+        .with_binary(&script)
+        .dch_env_within(&[], &[], Duration::from_secs(15))
+        .expect("the follower returns within the bound, descendant or not");
+    assert!(out.status.success(), "the stand-in's own status: {out:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "and well inside it: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "child-out\n",
+        "the child's own output is captured"
     );
 }
 
@@ -986,6 +1025,51 @@ fn an_argument_that_is_not_unicode_does_not_end_the_run() {
     );
 }
 
+/// The human-path session: a permission ask answered, a steer landed while
+/// the provider's second answer is held, the answer released.
+///
+/// The provider's second answer is held on a latch until the steer's
+/// enqueue is on record, so the run is active when `Ctrl+S` is handled
+/// however long the test thread is away — before, a delay guessed at, and a
+/// slow thread found the run complete and the words submitted as an
+/// ordinary prompt.
+fn a_steer_landed_while_the_run_was_held() -> (Sandbox, common::PtySession) {
+    let latch = Latch::new();
+    let sandbox = Sandbox::with_server(CannedServer::sse_latched(
+        vec![
+            sse_tool_call_turn("Bash", &json!({"command": "touch made.txt"})),
+            sse_text_turn("done"),
+        ],
+        latch.clone(),
+    ));
+    let mut session = sandbox.dch_pty(&["--telemetry", "--permission-mode", "interactive"]);
+    session.expect("test-model", Duration::from_secs(20));
+    session.send(b"run the command\r");
+    assert!(
+        latch.wait_taken(1, Duration::from_secs(20)),
+        "the provider took the first turn"
+    );
+    latch.release();
+    session.expect("allow 'bash'", Duration::from_secs(20));
+    session.send(b"a");
+    // The tool runs and the model's second turn is taken and held: the run
+    // is in flight until the latch opens, and the composer's `Ctrl+S`
+    // steers the words into it.
+    assert!(
+        latch.wait_taken(2, Duration::from_secs(20)),
+        "the second turn is taken and held"
+    );
+    session.send(b"a steer\x13");
+    wait_for_kind(
+        &sandbox.telemetry_dir(),
+        "queue.enqueue",
+        Duration::from_secs(20),
+    );
+    latch.open();
+    session.expect("done", Duration::from_secs(20));
+    (sandbox, session)
+}
+
 #[test]
 fn a_run_shows_the_human_path_in_order() {
     // One prompt whose run asks permission — a Bash call under a mode that
@@ -993,23 +1077,7 @@ fn a_run_shows_the_human_path_in_order() {
     // flight; `/quit`. The file shows the human path in order: the ask, the
     // answer, the gate's decision, the steer's enqueue, and the close; the
     // request shape and the title's auxiliary request ride beside.
-    let sandbox = Sandbox::with_server(CannedServer::sse_delayed(
-        vec![
-            sse_tool_call_turn("Bash", &json!({"command": "touch made.txt"})),
-            sse_text_turn("done"),
-        ],
-        Duration::from_secs(3),
-    ));
-    let mut session = sandbox.dch_pty(&["--telemetry", "--permission-mode", "interactive"]);
-    session.expect("test-model", Duration::from_secs(20));
-    session.send(b"run the command\r");
-    session.expect("allow 'bash'", Duration::from_secs(20));
-    session.send(b"a");
-    // The tool runs and the model's answer is three seconds out: the run is
-    // in flight, and the composer's `Ctrl+S` steers the words into it.
-    std::thread::sleep(Duration::from_millis(500));
-    session.send(b"a steer\x13");
-    session.expect("done", Duration::from_secs(20));
+    let (sandbox, session) = a_steer_landed_while_the_run_was_held();
     let (status, _screen) = session.quit_and_read(Duration::from_secs(20));
     assert!(status.success(), "the session exits cleanly");
     let records = events_under(&sandbox.telemetry_dir());
@@ -1400,10 +1468,12 @@ fn the_tui_run_writes_the_same_kinds_as_the_headless_run() {
 #[test]
 fn a_mode_move_keeps_telemetry_attached() {
     // A mode move rebuilds the runner through the same builder as the
-    // first one, so telemetry stays attached: the second run's story is
-    // recorded whole, from its own `run.start` to its own `run.end`, under
-    // a second session directory — a rebuilt runner is a new engine
-    // session.
+    // first one, so telemetry stays attached — and under the transcript's
+    // session: the rebuilt runner is a new engine with a new engine's id,
+    // but the session the operator is in did not change, so both runs'
+    // stories land in the one file, each whole from its own `run.start` to
+    // its own `run.end`. Before, the continuation opened a second file
+    // under the engine's id, and the session's timeline was split in two.
     let sandbox = Sandbox::sse(vec![
         sse_text_turn("first answer"),
         sse_text_turn("second answer"),
@@ -1419,19 +1489,27 @@ fn a_mode_move_keeps_telemetry_attached() {
     session.expect("second answer", Duration::from_secs(30));
     let (status, _screen) = session.quit_and_read(Duration::from_secs(20));
     assert!(status.success(), "the session exits cleanly");
-    // A rebuilt runner is a new engine session, so its records are adopted
-    // under a second telemetry session directory: one file per run, each
-    // whole from its own `run.start` to its own `run.end`.
     let files = all_session_events(&sandbox.telemetry_dir());
-    assert_eq!(files.len(), 2, "one file per engine session: {files:?}");
-    for file in &files {
-        let kinds = kinds(file);
-        assert!(
-            in_order(&kinds, &["run.start", "run.end"]),
-            "a whole run in {}: {kinds:?}",
-            file.display()
-        );
-    }
+    assert_eq!(
+        files.len(),
+        1,
+        "one file, the transcript's session: {files:?}"
+    );
+    let kinds = kinds(&files[0]);
+    assert_eq!(
+        kinds.iter().filter(|kind| *kind == "run.start").count(),
+        2,
+        "two runs in the one file: {kinds:?}"
+    );
+    assert_eq!(
+        kinds.iter().filter(|kind| *kind == "run.end").count(),
+        2,
+        "each ended where it ran: {kinds:?}"
+    );
+    assert!(
+        !kinds.contains(&"session.switch".to_string()),
+        "and no switch between them — the session never changed: {kinds:?}"
+    );
 }
 
 #[test]
@@ -1541,6 +1619,53 @@ fn a_second_interrupt_closes_the_file_within_the_forced_bound() {
     assert_eq!(signals[1]["data"]["forced"], json!(true), "{signals:?}");
 }
 
+#[cfg(feature = "telemetry-http")]
+#[test]
+fn a_forced_exit_posts_its_close_to_a_healthy_collector() {
+    // The same forced exit, with an http sink beside the file whose batch
+    // only the finish would post, and a collector that answers at once.
+    // The hook's shutdown waits on the batcher, a task of the same runtime
+    // the hook blocks: run on the runtime's thread, the batcher could
+    // never post and the process left with its records queued. Run on the
+    // blocking pool, the runtime polls the batcher while the hook waits,
+    // and the collector takes the close.
+    let server = ScriptedServer::start(vec![common::Serve::status(200)]);
+    let sandbox = Sandbox::with_server(CannedServer::sse_delayed(
+        vec![sse_text_turn("too late")],
+        Duration::from_secs(20),
+    ));
+    sandbox.extend_config(&format!(
+        "[telemetry]\nflush_ms = 60000\n[[telemetry.sinks]]\ntype = \"http\"\nurl = \"{}\"\nbatch_records = 500\nbatch_secs = 60\n",
+        server.url()
+    ));
+    let mut session = sandbox.dch_pty(&["--telemetry"]);
+    session.expect("test-model", Duration::from_secs(20));
+    session.send(b"hold on");
+    session.send(b"\r");
+    std::thread::sleep(Duration::from_millis(500));
+    // SAFETY: the pid names this session's child, proven live by the
+    // session's own reap on drop.
+    unsafe {
+        libc::kill(session.pid().cast_signed(), libc::SIGINT);
+    }
+    session.expect("interrupt received", Duration::from_secs(5));
+    // SAFETY: as above.
+    unsafe {
+        libc::kill(session.pid().cast_signed(), libc::SIGINT);
+    }
+    let status = session.wait_exit(Duration::from_secs(3));
+    assert_eq!(status.exit_code(), 130, "the interrupt status: {status:?}");
+    let requests = server.requests();
+    let forced_close = requests.iter().any(|served| {
+        served.body.contains("\"kind\":\"session.close\"")
+            && served.body.contains("\"exit\":\"forced\"")
+    });
+    assert!(
+        forced_close,
+        "the collector, healthy, takes the forced close itself — not a later normal one: {requests:?}"
+    );
+}
+
 /// Wait until a session file under `root` holds a record of `kind`.
 fn wait_for_kind(root: &std::path::Path, kind: &str, timeout: Duration) {
     let deadline = std::time::Instant::now()
@@ -1647,12 +1772,13 @@ fn a_headless_double_interrupt_leaves_one_close_on_either_path() {
 }
 
 #[test]
-fn a_mode_move_switches_the_session_file() {
-    // A mode move rebuilds the runner as a new engine session, adopted under
-    // a second telemetry directory; the switch ties the two files: the
-    // first ends with `session.switch` naming the second's id, and the
-    // second opens with its own `run.start` and closes with the session's
-    // close — one close for the process, in the file it ended on.
+fn a_mode_move_keeps_the_session_file() {
+    // The mode move's rebuilt runner files under the transcript's session,
+    // not under its own engine's id: the one file holds the first run, the
+    // second, and the process's single close at its end — a reader of the
+    // session finds the whole conversation in one place, as the operator
+    // lived it. Before, a `session.switch` tied a second file the reader
+    // had to know to follow, and the close sat in that one alone.
     let sandbox = Sandbox::sse(vec![
         sse_text_turn("first answer"),
         sse_text_turn("second answer"),
@@ -1667,84 +1793,48 @@ fn a_mode_move_switches_the_session_file() {
     session.send(b"second\r");
     session.expect("second answer", Duration::from_secs(30));
     let (status, _screen) = session.quit_and_read(Duration::from_secs(20));
-    assert!(status.success(), "the session exits cleanly");
+    assert!(status.success(), "the session exits cleanly: {status:?}");
     let files = all_session_events(&sandbox.telemetry_dir());
-    assert_eq!(files.len(), 2, "one file per engine session: {files:?}");
-    let (first, second) = {
-        let mut ordered: Vec<&std::path::PathBuf> = files.iter().collect();
-        ordered.sort_by_key(|file| {
-            !records_of(file)
-                .iter()
-                .any(|record| record["kind"] == json!("session.open"))
-        });
-        (ordered[0], ordered[1])
+    let [file] = files.as_slice() else {
+        panic!("one file, the transcript's session: {files:?}")
     };
-    let first_records = records_of(first);
-    let switch = first_records.last().expect("the first file holds records");
+    let records = records_of(file);
     assert_eq!(
-        switch["kind"],
-        json!("session.switch"),
-        "the first file ends with the switch: {switch:?}"
+        records[0]["kind"],
+        json!("session.open"),
+        "the file opens with the session's own opening: {records:?}"
     );
-    let second_id = second
-        .parent()
-        .and_then(|dir| dir.file_name())
-        .and_then(|name| name.to_str())
-        .expect("the second session's directory names its id");
-    assert_eq!(
-        switch["data"]["to"],
-        json!(second_id),
-        "naming the session the run moved to"
+    let kinds: Vec<&str> = records
+        .iter()
+        .filter_map(|record| record["kind"].as_str())
+        .collect();
+    assert!(
+        in_order(
+            &kinds
+                .iter()
+                .copied()
+                .map(str::to_string)
+                .collect::<Vec<_>>(),
+            &[
+                "run.start",
+                "run.end",
+                "run.start",
+                "run.end",
+                "session.close"
+            ]
+        ),
+        "both runs whole, then the process's close: {kinds:?}"
     );
-    let second_records = records_of(second);
-    assert_eq!(
-        second_records[0]["kind"],
-        json!("run.start"),
-        "the second file opens with its own run start: {second_records:?}"
-    );
-    let close = second_records
-        .last()
-        .expect("the second file holds records");
-    assert_eq!(
-        close["kind"],
-        json!("session.close"),
-        "and ends with the process's close: {close:?}"
-    );
+    let close = records.last().expect("the close");
     assert_eq!(
         close["data"]["exit"],
         json!("normal"),
-        "the process ended on its own, in the file it ended on"
+        "the process ended on its own: {close:?}"
     );
-    assert_eq!(
-        close["data"]["by_kind"]["session.switch"],
-        json!(1),
-        "the switch is in the totals though it landed in the file being left: {}",
+    assert!(
+        close["data"]["by_kind"].get("session.switch").is_none(),
+        "no switch was written, so none is counted: {}",
         close["data"]
-    );
-    assert!(
-        first_records
-            .iter()
-            .all(|record| record["kind"] != json!("session.close")),
-        "the file being left holds no close: the process went on"
-    );
-    // The move happens between runs, while the recorder still knows the
-    // session it is leaving: the record lands in that file, ahead of the
-    // switch — the next `run.start` is what moves the recorder over.
-    let moves = of_kind(&first_records, "permission.mode");
-    assert_eq!(
-        moves.len(),
-        1,
-        "the move is recorded where it happened: {first_records:?}"
-    );
-    assert_eq!(moves[0]["data"]["from"], json!("auto"), "{moves:?}");
-    assert_eq!(moves[0]["data"]["to"], json!("read_only"), "{moves:?}");
-    assert_eq!(moves[0]["data"]["who"], json!("user"), "{moves:?}");
-    assert!(
-        in_order(
-            &kinds_of(&first_records),
-            &["permission.mode", "session.switch"]
-        ),
-        "ahead of the switch: {first_records:?}"
     );
 }
 
@@ -1851,8 +1941,17 @@ fn json_logs_emits_one_json_object_per_line() {
     for object in &objects {
         assert!(object["timestamp"].is_string(), "{object:#?}");
         assert!(object["level"].is_string(), "{object:#?}");
-        assert!(object["fields"]["message"].is_string(), "{object:#?}");
     }
+    assert_eq!(
+        objects[0]["fields"]["message"],
+        json!("start-discipline reminder contributed"),
+        "the first event, first: {objects:#?}"
+    );
+    assert_eq!(
+        objects[1]["fields"]["message"],
+        json!("end-of-run follow-up offered"),
+        "the second behind it: {objects:#?}"
+    );
     assert!(
         !stderr.lines().any(is_log_line),
         "no text log line beside the JSON ones: {stderr}"
@@ -2121,6 +2220,44 @@ impl Drop for Follower {
 }
 
 /// The first adopted session's id under the root, once one exists.
+/// A TUI session over a latched server, its first run held in flight.
+///
+/// The prompt is sent and the provider's take of the turn waited for, so
+/// the pin that holds the latch acts on a run that is active; the session
+/// id and the telemetry root come back for a tail to attach.
+fn held_run(
+    args: &[&str],
+    prompt: &[u8],
+    latch: &Latch,
+    sandbox: &common::Sandbox,
+) -> (common::PtySession, String, String) {
+    let mut session = sandbox.dch_pty(args);
+    session.expect("test-model", Duration::from_secs(20));
+    session.send(prompt);
+    assert!(
+        latch.wait_taken(1, Duration::from_secs(20)),
+        "the provider holds the run's answer"
+    );
+    let id = wait_for_session_dir(sandbox, Duration::from_secs(20));
+    let root = sandbox.telemetry_dir().display().to_string();
+    (session, id, root)
+}
+
+/// Wait until the tail's page shows `line`, failing with its screen.
+fn tail_shows(tail: &mut Follower, line: &str, why: &str) {
+    let deadline = std::time::Instant::now()
+        .checked_add(Duration::from_secs(20))
+        .expect("deadline computable");
+    while !tail.snapshot().contains(line) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{why}:\n{}",
+            tail.snapshot()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn wait_for_session_dir(sandbox: &common::Sandbox, timeout: Duration) -> String {
     let deadline = std::time::Instant::now()
         .checked_add(timeout)
@@ -2265,37 +2402,43 @@ fn list_names_the_recorded_sessions_newest_first() {
 #[test]
 fn tail_follows_a_session_until_it_closes() {
     // The tail attaches while the TUI's first run is still in flight — the
-    // model's answer is held back — prints the run's lines as they land, and
-    // exits by itself once `/quit` closes the session.
-    let sandbox = Sandbox::with_server(CannedServer::sse_delayed(
+    // model's answer is held on a latch — and prints the run's first lines
+    // from its own read. Then the reply is released: the run ends, its
+    // `run.end` lands on record, and the tail delivers that line while the
+    // TUI still runs — a record that did not exist when the tail attached,
+    // so a tail that deferred every update until the close cannot pass.
+    // Once `/quit` closes the session it exits by itself.
+    let latch = Latch::new();
+    let sandbox = Sandbox::with_server(CannedServer::sse_latched(
         vec![sse_text_turn("done")],
-        Duration::from_secs(4),
+        latch.clone(),
     ));
-    let mut session = sandbox.dch_pty(&["--telemetry"]);
-    session.expect("test-model", Duration::from_secs(20));
-    session.send(b"do the thing\r");
-    let id = wait_for_session_dir(&sandbox, Duration::from_secs(20));
-    let root = sandbox.telemetry_dir().display().to_string();
+    let (session, id, root) = held_run(&["--telemetry"], b"do the thing\r", &latch, &sandbox);
     let mut tail = Follower::spawn(
         &sandbox,
         &["--telemetry-tail", &id, "--telemetry-dir", &root],
     );
-    let deadline = std::time::Instant::now()
-        .checked_add(Duration::from_secs(20))
-        .expect("deadline computable");
-    while !tail.snapshot().contains("run.start") {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the tail prints the run's first lines while the TUI runs:\n{}",
-            tail.snapshot()
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    tail_shows(
+        &mut tail,
+        "run.start",
+        "the tail prints the run's first lines while the TUI runs",
+    );
     assert!(
         tail.snapshot()
             .contains(&format!("dch telemetry — session {id}")),
         "{}",
         tail.snapshot()
+    );
+    assert!(
+        !tail.snapshot().contains("run.end"),
+        "the run is still in flight, its end not yet on record: {}",
+        tail.snapshot()
+    );
+    latch.open();
+    tail_shows(
+        &mut tail,
+        "run.end",
+        "the tail delivers the record the released reply produced, before any shutdown",
     );
     session.expect("done", Duration::from_secs(30));
     let status = session.quit_and_finish(Duration::from_secs(30));
@@ -2316,50 +2459,89 @@ fn tail_follows_a_session_until_it_closes() {
 
 #[cfg(unix)]
 #[test]
-fn a_ctrl_c_ends_the_tail_with_a_clean_exit() {
-    // The tail's other exit: the interrupt. The session stays open, so no
-    // close can end the follow, and the tail has printed its first lines
-    // and is ticking by the time the SIGINTs arrive — a burst across a
-    // tick period, since a tick that is reading the file is exactly where
-    // a listener re-registered per loop would miss one. The first the
-    // pinned listener hears ends the tail with exit 0.
-    let sandbox = Sandbox::with_server(CannedServer::sse_delayed(
+fn a_burst_of_interrupts_ends_the_tail_with_a_clean_exit() {
+    // The tail's other exit, as a smoke check: the session stays open —
+    // its run's answer held on a latch — so no close can end the follow,
+    // and the tail has printed its page by the time the SIGINTs arrive, a
+    // burst across a tick period. At least one reaches the listener, and
+    // the tail ends with exit 0. That a signal is never missed is the
+    // regression check's to say, with one signal: here, a later one could
+    // mask a missed one.
+    let latch = Latch::new();
+    let sandbox = Sandbox::with_server(CannedServer::sse_latched(
         vec![sse_text_turn("done")],
-        Duration::from_secs(8),
+        latch.clone(),
     ));
-    let mut session = sandbox.dch_pty(&["--telemetry"]);
-    session.expect("test-model", Duration::from_secs(20));
-    session.send(b"do the thing\r");
-    let id = wait_for_session_dir(&sandbox, Duration::from_secs(20));
-    let root = sandbox.telemetry_dir().display().to_string();
+    let (session, id, root) = held_run(&["--telemetry"], b"do the thing\r", &latch, &sandbox);
     let mut tail = Follower::spawn(
         &sandbox,
         &["--telemetry-tail", &id, "--telemetry-dir", &root],
     );
-    let deadline = std::time::Instant::now()
-        .checked_add(Duration::from_secs(20))
-        .expect("deadline computable");
-    while !tail.snapshot().contains("run.start") {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the tail prints the run's first lines while the TUI runs:\n{}",
-            tail.snapshot()
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    std::thread::sleep(Duration::from_millis(400));
-    let pid = tail.child.id().cast_signed();
+    tail_shows(
+        &mut tail,
+        "run.start",
+        "the tail prints the run's first lines while the TUI runs",
+    );
     for _ in 0..60 {
         // SAFETY: the pid names this test's follower, reaped by `wait_exit`.
         unsafe {
-            libc::kill(pid, libc::SIGINT);
+            libc::kill(tail.child.id().cast_signed(), libc::SIGINT);
         }
         std::thread::sleep(Duration::from_millis(5));
     }
     let exit = tail
         .wait_exit(Duration::from_secs(5))
-        .expect("the tail exits on Ctrl+C");
-    assert!(exit.success(), "exit 0 on Ctrl+C: {exit:?}");
+        .expect("the tail exits on the burst");
+    assert!(exit.success(), "exit 0 on the burst: {exit:?}");
+    latch.open();
+    let _ = session.quit_and_finish(Duration::from_secs(30));
+}
+
+#[cfg(unix)]
+#[test]
+fn one_interrupt_right_after_a_delivered_line_ends_the_tail() {
+    // The regression the burst could not catch, with one signal at the
+    // read boundary: the tail has just read the file and printed the line
+    // the released reply produced, and the SIGINT lands on that line's
+    // heels — in the tick's read or between the ticks, where a listener
+    // re-registered per loop was not standing and lost it. The listener is
+    // built once and polled before the page prints now, so the one signal
+    // is caught wherever in the loop it lands; a later one cannot mask a
+    // miss, there being none. The boundary is reached, not timed: the
+    // signal follows the delivered line, not a sleep.
+    let latch = Latch::new();
+    let sandbox = Sandbox::with_server(CannedServer::sse_latched(
+        vec![sse_text_turn("done")],
+        latch.clone(),
+    ));
+    let (session, id, root) = held_run(&["--telemetry"], b"do the thing\r", &latch, &sandbox);
+    let mut tail = Follower::spawn(
+        &sandbox,
+        &["--telemetry-tail", &id, "--telemetry-dir", &root],
+    );
+    tail_shows(
+        &mut tail,
+        "run.start",
+        "the tail prints the run's first lines while the TUI runs",
+    );
+    latch.open();
+    tail_shows(
+        &mut tail,
+        "run.end",
+        "the tail delivers the record the released reply produced",
+    );
+    // SAFETY: the pid names this test's follower, reaped by `wait_exit`.
+    unsafe {
+        libc::kill(tail.child.id().cast_signed(), libc::SIGINT);
+    }
+    let exit = tail
+        .wait_exit(Duration::from_secs(5))
+        .expect("the tail exits on the interrupt");
+    assert_eq!(
+        exit.code(),
+        Some(0),
+        "caught by the listener, not the default disposition: {exit:?}"
+    );
     let _ = session.quit_and_finish(Duration::from_secs(30));
 }
 
@@ -2479,8 +2661,19 @@ fn show_prints_no_content_by_default() {
         .collect();
     assert_eq!(timeline.len(), 1, "one tool.result line:\n{only}");
     assert!(
-        only.contains("run.start"),
+        timeline[0].contains("tool.result"),
+        "and the row is a tool.result row, not another kind's that passed the filter: {only}"
+    );
+    let (_, totals) = only
+        .split_once("\n\n")
+        .expect("the totals follow the timeline");
+    assert!(
+        totals.contains("run.start"),
         "the totals cover the whole session:\n{only}"
+    );
+    assert!(
+        !timeline.iter().any(|line| line.contains("run.start")),
+        "the timeline alone is narrowed: {timeline:?}"
     );
 }
 
@@ -2541,15 +2734,26 @@ fn a_short_tui_session_records_frame_seconds() {
             "and its cycle figures: {frame:?}"
         );
     }
-    let snapshots = of_kind(&records, "metrics.snapshot");
+    // The timer's snapshots alone, by sequence: those stamped before the
+    // run's end, which forces one of its own — a single timer snapshot and
+    // the forced one would otherwise satisfy a count taken over all.
+    let run_end_seq = of_kind(&records, "run.end")[0]["seq"]
+        .as_u64()
+        .expect("the run's end is sequenced");
+    let snapshots: Vec<serde_json::Value> = of_kind(&records, "metrics.snapshot")
+        .into_iter()
+        .filter(|snapshot| {
+            snapshot["seq"]
+                .as_u64()
+                .is_some_and(|seq| seq < run_end_seq)
+        })
+        .cloned()
+        .collect();
     assert!(
         snapshots.len() >= 2,
-        "the snapshot timer writes one a second: {:?}",
+        "the snapshot timer writes one a second before the run's end: {:?}",
         kinds_of(&records)
     );
-    // A run's end forces one snapshot of its own, so two consecutive ones
-    // may stand closer than a second; the timer's are the span between the
-    // first and the last.
     let first_ms = snapshots[0]["mono_ns"].as_u64().unwrap_or(0) / 1_000_000;
     let last_ms = snapshots
         .last()
@@ -2558,7 +2762,7 @@ fn a_short_tui_session_records_frame_seconds() {
         / 1_000_000;
     assert!(
         last_ms.saturating_sub(first_ms) >= 1_000,
-        "two snapshots a second apart, the timer's: {first_ms} to {last_ms} ms"
+        "two timer snapshots a second apart: {first_ms} to {last_ms} ms"
     );
     assert!(
         of_kind(&records, "tui.draw").is_empty(),
@@ -3462,7 +3666,10 @@ mod wire {
             .lines()
             .filter_map(|line| line.strip_prefix("data: "))
             .filter(|data| *data != "[DONE]")
-            .filter_map(|data| serde_json::from_str::<serde_json::Value>(data).ok())
+            .map(|data| {
+                serde_json::from_str::<serde_json::Value>(data)
+                    .unwrap_or_else(|error| panic!("a malformed data frame {data:?}: {error}"))
+            })
             .filter_map(|frame| {
                 frame["choices"][0]["delta"]["content"]
                     .as_str()
@@ -3641,6 +3848,10 @@ mod wire {
             })
             .map(|request| request["data"]["exchange"].clone())
             .collect();
+        assert!(
+            !run_exchanges.is_empty(),
+            "a recorded request whose body is the main request the provider took: {records:#?}"
+        );
         let title = of_kind(&records, "model.wire_request")
             .into_iter()
             .find(|request| {

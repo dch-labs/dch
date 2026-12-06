@@ -25,7 +25,7 @@ pub mod console_observer;
 pub mod context_probe;
 pub mod error;
 #[cfg(test)]
-pub(crate) mod event_capture;
+pub(crate) use dch_test_support::event_capture;
 pub mod known_windows;
 pub(crate) mod model_events;
 pub mod permission;

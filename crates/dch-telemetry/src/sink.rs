@@ -119,8 +119,9 @@ pub trait Sink: Send {
     /// A sink that posts to a destination waits here for what it still
     /// holds and answers [`SinkError::Io`] when the bound runs out first; a
     /// sink with nothing to wait for ignores the bound. The default calls
-    /// `finish`, which is the whole of it for every sink that writes
-    /// through.
+    /// `finish` and enforces nothing: a sink whose `finish` can block — on
+    /// a device's sync, a destination's answer — overrides this and reads
+    /// the bound itself.
     ///
     /// # Errors
     ///
@@ -162,13 +163,29 @@ pub trait Sink: Send {
         None
     }
 
-    /// Learn the recorder's handle, once the recorder stands.
+    /// Whether this sink can lose a batch it has taken, on its own time.
+    ///
+    /// The HTTP batcher gives batches up when its retries run out or the
+    /// exit's bound does, after the recorder counted them written; a file
+    /// sink's batch is on disk when it answers. A sink that can shapes what
+    /// the recorder's observers write: a `turn.history` delta over a prefix
+    /// such a sink may have lost would leave a reader with a gap no reset
+    /// marks, so with one configured every history is whole.
+    fn may_lose_batches(&self) -> bool {
+        false
+    }
+
+    /// Learn the recorder's bookkeeping side, once the recorder stands.
     ///
     /// The sinks are built before the recorder is, so a sink that needs the
-    /// handle — to book a drop it makes on its own time, or to say a notice
-    /// — receives it here, right after the recorder is spawned. A sink that
-    /// needs nothing of the recorder ignores it.
-    fn set_handle(&self, _handle: crate::handle::TelemetryHandle) {}
+    /// recorder — to book a drop it makes on its own time, or to say a
+    /// notice — receives its [`SinkSide`](crate::SinkSide) here, right after the recorder is
+    /// spawned: the shared counters, and a weak view of the handle for the
+    /// notice, upgraded for one call and dropped again. Never the handle
+    /// itself, whose sender a sink in the recorder outlives every producer
+    /// with: kept, it would hold the queue open with nothing left to read
+    /// it. A sink that needs nothing of the recorder ignores the side.
+    fn set_handle(&self, _side: crate::handle::SinkSide) {}
 }
 
 /// Why a sink could not take what the recorder handed it.
@@ -196,15 +213,22 @@ pub enum SinkError {
     Full(Vec<usize>),
 
     /// The destination failed partway through a batch: the first
-    /// `written` records it was asked for are on the destination, the rest
-    /// are not.
+    /// `written` records it was asked for are on the destination —
+    /// counting past the positions in `refused` — and the rest are not.
     ///
-    /// Counted over the records the sink accepts, as the sink saw them. The
-    /// recorder counts the written ones and retries only the tail — a
-    /// notice batch keeps its unwritten records pending, and none lands
-    /// twice. The words are the destination's own.
-    #[error("{error} (the first {written} records were written)")]
-    Partial { written: usize, error: String },
+    /// Counted over the records the sink accepts, as the sink saw them.
+    /// `refused` names the positions a session cap turned away before the
+    /// write, as [`Self::Full`] would name them alone: the recorder books
+    /// them as that error's and never retries them, counts the written
+    /// ones, and retries only the tail — a notice batch keeps its
+    /// unwritten records pending, and none lands twice. The words are the
+    /// destination's own.
+    #[error("{error} (the first {written} records were written, {refused:?} refused)")]
+    Partial {
+        written: usize,
+        refused: Vec<usize>,
+        error: String,
+    },
 
     /// The sink took itself out of the run — a configuration the
     /// destination rejected, or a failure it will not recover from. The
@@ -272,6 +296,20 @@ impl SessionCap {
         }
     }
 
+    /// A cap for a session whose file already holds `written` bytes.
+    ///
+    /// For a session resumed from a file this process did not fill through
+    /// its own cap — an orphaned staging file taken back — so the bytes on
+    /// disk count against the limit from the first record.
+    #[must_use]
+    pub fn resumed(limit_bytes: u64, written: u64) -> Self {
+        Self {
+            limit: limit_bytes,
+            written,
+            refused: 0,
+        }
+    }
+
     /// Count `bytes` written in this session.
     ///
     /// Called once per line, with the line's length.
@@ -281,10 +319,53 @@ impl SessionCap {
 
     /// Whether a record of this kind may still be written.
     ///
-    /// Metadata is always admitted; content only under the limit.
+    /// Metadata is always admitted; content only under the limit. With no
+    /// bytes of this group pending; a sink that charges the cap as it
+    /// commits asks [`Self::admits_pending`] instead, so a group buffered
+    /// but not yet written still counts against the next record.
     #[must_use]
     pub fn admits(&self, kind: Kind) -> bool {
-        self.written < self.limit || !kind.is_content_bearing()
+        self.admits_pending(kind, 0)
+    }
+
+    /// Whether this record may be written with `pending` bytes of its
+    /// group buffered ahead of it, read by its payload as well as its kind.
+    ///
+    /// A `turn.start` that carries no query is a boundary, not content, and
+    /// is admitted past the limit as any metadata is — the timeline keeps
+    /// its start beside the `turn.end` that always reaches the file. A
+    /// `run.end` past the limit is admitted for its counters, on the
+    /// understanding that the caller withholds its `unfinished_input`.
+    #[must_use]
+    pub fn admits_record(&self, record: &Record, pending: u64) -> bool {
+        if self.admits_pending(record.kind, pending) {
+            return true;
+        }
+        match record.kind {
+            Kind::TurnStart => record.data.get("query").is_none(),
+            Kind::RunEnd => true,
+            _ => false,
+        }
+    }
+
+    /// Whether `pending` more buffered bytes still leave the limit room.
+    ///
+    /// The question every admission asks of the bytes; a metadata record is
+    /// admitted whatever it answers, and a `run.end` admitted past the
+    /// limit is written without its prompt text.
+    #[must_use]
+    pub fn has_room(&self, pending: u64) -> bool {
+        self.written.saturating_add(pending) < self.limit
+    }
+
+    /// Whether a record may be written with `pending` bytes of its group
+    /// buffered ahead of it.
+    ///
+    /// The limit reads the committed bytes and the buffered ones together,
+    /// so a group in flight refuses what a committed one would.
+    #[must_use]
+    pub fn admits_pending(&self, kind: Kind, pending: u64) -> bool {
+        self.has_room(pending) || !kind.is_content_bearing()
     }
 
     /// Count one refused content record.

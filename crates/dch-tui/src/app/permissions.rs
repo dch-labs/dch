@@ -675,10 +675,14 @@ impl PermissionState {
     /// expansion beside it; a send that finds no receiver (a resolver
     /// already cancelled away) is silently fine — the gate denied
     /// that call on its own.
+    /// `answered_at` is when the answer was given, read by the caller
+    /// before any rule it adds is persisted: the event's latency is the
+    /// user's time to answer, never the write's.
     fn resolve_pending_permission(
         &mut self,
         resolution: PermissionResolution,
         remembered: Option<usize>,
+        answered_at: std::time::Instant,
     ) {
         self.permission_reason = None;
         self.permission_command_expanded = false;
@@ -686,7 +690,7 @@ impl PermissionState {
         let Some(front) = self.pending_permissions.pop_front() else {
             return;
         };
-        answer_event(front.asked_at, &resolution, remembered);
+        answer_event(front.asked_at, answered_at, &resolution, remembered);
         if front.reply.send(resolution).is_err() {
             tracing::trace!("permission reply channel already closed");
         }
@@ -727,7 +731,11 @@ impl PermissionState {
         self.pending_permissions.front()?;
         let spent = self.permission_spent.get();
         if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
-            self.resolve_pending_permission(PermissionResolution::DenyOnce, None);
+            self.resolve_pending_permission(
+                PermissionResolution::DenyOnce,
+                None,
+                std::time::Instant::now(),
+            );
             return Some(true);
         }
         if self.permission_reason.is_some() {
@@ -743,10 +751,15 @@ impl PermissionState {
         }
         match key.code {
             KeyCode::Char('y' | 'Y') if bare || shift => {
-                self.resolve_pending_permission(PermissionResolution::AllowOnce, None);
+                self.resolve_pending_permission(
+                    PermissionResolution::AllowOnce,
+                    None,
+                    std::time::Instant::now(),
+                );
                 Some(true)
             }
             KeyCode::Char('a' | 'A') if bare || shift => {
+                let answered_at = std::time::Instant::now();
                 let mut stored = None;
                 if let Some(front) = self.pending_permissions.front() {
                     let always = front.always.clone();
@@ -758,10 +771,15 @@ impl PermissionState {
                     });
                     stored = Some(self.permission_memory.remember_rules(&always));
                 }
-                self.resolve_pending_permission(PermissionResolution::AllowOnce, stored);
+                self.resolve_pending_permission(
+                    PermissionResolution::AllowOnce,
+                    stored,
+                    answered_at,
+                );
                 Some(true)
             }
             KeyCode::Char('d' | 'D') if bare || shift => {
+                let answered_at = std::time::Instant::now();
                 let mut stored = None;
                 if let Some(front) = self.pending_permissions.front() {
                     let never = front.never.clone();
@@ -773,11 +791,19 @@ impl PermissionState {
                     });
                     stored = Some(self.permission_memory.remember_deny(&never));
                 }
-                self.resolve_pending_permission(PermissionResolution::DenyOnce, stored);
+                self.resolve_pending_permission(
+                    PermissionResolution::DenyOnce,
+                    stored,
+                    answered_at,
+                );
                 Some(true)
             }
             KeyCode::Char('n' | 'N') if bare || shift => {
-                self.resolve_pending_permission(PermissionResolution::DenyOnce, None);
+                self.resolve_pending_permission(
+                    PermissionResolution::DenyOnce,
+                    None,
+                    std::time::Instant::now(),
+                );
                 Some(true)
             }
             KeyCode::Char('r' | 'R') if bare || shift => {
@@ -789,7 +815,11 @@ impl PermissionState {
                 Some(true)
             }
             KeyCode::Esc if bare => {
-                self.resolve_pending_permission(PermissionResolution::DenyOnce, None);
+                self.resolve_pending_permission(
+                    PermissionResolution::DenyOnce,
+                    None,
+                    std::time::Instant::now(),
+                );
                 Some(true)
             }
             _ => Some(false),
@@ -825,7 +855,7 @@ impl PermissionState {
                 } else {
                     PermissionResolution::DenyWithFeedback(reason)
                 };
-                self.resolve_pending_permission(resolution, None);
+                self.resolve_pending_permission(resolution, None, std::time::Instant::now());
                 true
             }
             KeyCode::Backspace if bare => {
@@ -1125,10 +1155,12 @@ pub(crate) struct PermissionSheet {
 /// and `Some(0)` says the press kept nothing — and not for `y` or `n`.
 fn answer_event(
     asked_at: std::time::Instant,
+    answered_at: std::time::Instant,
     resolution: &PermissionResolution,
     remembered: Option<usize>,
 ) {
-    let latency_ms = u64::try_from(asked_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let latency_ms = u64::try_from(answered_at.saturating_duration_since(asked_at).as_millis())
+        .unwrap_or(u64::MAX);
     let spelled = match resolution {
         PermissionResolution::AllowOnce => "allow_once",
         PermissionResolution::DenyOnce => "deny_once",
@@ -2066,6 +2098,49 @@ mod tests {
             events[2].field("remembered"),
             Some("0"),
             "a press that kept nothing says so: {events:?}"
+        );
+    }
+
+    #[test]
+    fn a_slow_persistence_hook_is_not_the_users_latency() {
+        // An `a` press adds a rule, and the memory's hook writes it through
+        // before the answer resolves; the event's latency is read at the
+        // press, ahead of that write, so a hook that takes a while is not
+        // charged to the user's time to answer.
+        let (recorder, _guard) = crate::event_capture::capture();
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        let memory = crate::queue::PermissionMemory::default();
+        memory.persist_through(std::sync::Arc::new(|_, _, _| {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }));
+        app.set_permission_memory(memory);
+        let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
+        app.permission
+            .pending_permissions
+            .push_back(crate::permission::PermissionRequest {
+                tool_name: "Bash".to_string(),
+                prompt: "Allow 'Bash'?".to_string(),
+                input: serde_json::json!({ "command": "cargo test" }),
+                always: vec![crate::queue::PermissionRule::ShellPrefix {
+                    prefix: "cargo test".to_string(),
+                }],
+                never: Vec::new(),
+                reply: reply_tx,
+                asked_at: std::time::Instant::now(),
+            });
+        let _ = app.permission.shown_permission();
+        let _ = app
+            .permission
+            .permission_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        let events = recorder.of_kind("permission.answer");
+        assert_eq!(events.len(), 1, "{events:?}");
+        let latency: u64 = events[0]
+            .field("latency_ms")
+            .and_then(|text| text.parse().ok())
+            .expect("the figure");
+        assert!(
+            latency < 300,
+            "the hook's 300 ms of writing is not the user's: {events:?}"
         );
     }
 

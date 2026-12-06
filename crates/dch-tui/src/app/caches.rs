@@ -555,7 +555,9 @@ impl TranscriptBake {
     /// `cause` is why, kept for the pass that bakes next to report with
     /// the duration only that pass can know.
     pub(super) fn rebake_whole(&mut self, cause: BakeCause) {
-        self.pending_cause = Some(cause);
+        let baked_prefix =
+            self.conversation_baked_through > 0 || !self.conversation_bake.is_empty();
+        self.pending_cause = baked_prefix.then_some(cause);
         self.bump_generation();
         self.conversation_bake.clear();
         self.conversation_bake_meta = BakeMeta::default();
@@ -1699,6 +1701,53 @@ mod tests {
             baked[3].field("cause"),
             Some("resume"),
             "a replaced transcript names the resume"
+        );
+    }
+
+    #[test]
+    fn a_cause_over_nothing_baked_never_reaches_the_first_content_without_a_draw_between() {
+        // The theme switch lands while the transcript holds the prompt
+        // alone, and the answer arrives before any draw after it: no frame
+        // stands between to clear a cause, and none is needed — over
+        // nothing baked the cause is never noted, so the answer's bake
+        // reports the stream whatever the draw timing. A frame before the
+        // switch takes the pane's width, so the first width is not the
+        // cause either.
+        let (recorder, _guard) = crate::event_capture::capture();
+        let mut subject = TuiApp::new(dch_config::DchConfig::default());
+        let now = chrono::Utc::now();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("a terminal");
+        subject.push_message(TuiMessage::User {
+            text: "the first prompt".to_string(),
+            timestamp: now,
+            steered: false,
+            unsent: false,
+        });
+        terminal
+            .draw(|frame| subject.render(frame))
+            .expect("a frame over the prompt alone");
+        assert!(
+            recorder.of_kind("tui.bake").is_empty(),
+            "nothing to bake over one message"
+        );
+        subject.set_theme(crate::theme::Theme::default());
+        subject.push_message(TuiMessage::Assistant {
+            blocks: vec![ContentBlock::Text {
+                text: "## the first answer\n\nwith a line".to_string(),
+            }],
+            timestamp: now,
+            duration_ms: Some(1),
+        });
+        terminal
+            .draw(|frame| subject.render(frame))
+            .expect("a frame over the answer");
+        let baked = recorder.of_kind("tui.bake");
+        assert_eq!(baked.len(), 1, "the answer's bake is the first: {baked:?}");
+        assert_eq!(
+            baked[0].field("cause"),
+            Some("stream"),
+            "no cause over nothing baked, with no draw between to drop it"
         );
     }
 

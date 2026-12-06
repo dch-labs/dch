@@ -622,6 +622,7 @@ dependencies = [
  "dch-loop",
  "dch-permissions",
  "dch-telemetry",
+ "dch-test-support",
  "dch-tools",
  "dch-tui",
  "libc",
@@ -663,6 +664,7 @@ version = "0.1.0"
 dependencies = [
  "dch-config",
  "dch-permissions",
+ "dch-test-support",
  "dch-tools",
  "futures",
  "libc",
@@ -710,9 +712,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "dch-test-support"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "dch-tools"
 version = "0.1.0"
 dependencies = [
+ "dch-test-support",
  "futures",
  "htmd",
  "ignore",
@@ -744,6 +755,7 @@ dependencies = [
  "crossterm",
  "dch-config",
  "dch-permissions",
+ "dch-test-support",
  "event-listener",
  "futures",
  "libc",

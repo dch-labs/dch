@@ -523,6 +523,7 @@ impl RunnerBuilder<'_> {
         }
         crate::model_events::request_shape(
             &loopctl::api::ApiClient::model(client.as_ref()),
+            &loopctl::api::ApiClient::base_url(client.as_ref()),
             self.config,
             &registry,
             resolved_window,

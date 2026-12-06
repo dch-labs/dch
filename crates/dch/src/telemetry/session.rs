@@ -59,12 +59,24 @@ impl Mode {
 /// under one `env` object only when `env` is. A run that never starts leaves
 /// this record in `pending/`, adopted by nothing; the day-old reclamation
 /// removes it. Nothing is written on a disabled handle.
-pub(crate) fn open(handle: &TelemetryHandle, mode: Mode, args: &Args, resumed: Option<Uuid>) {
+pub(crate) fn open(
+    handle: &TelemetryHandle,
+    mode: Mode,
+    args: &Args,
+    resumed: Option<Uuid>,
+    instance: Option<&str>,
+) {
     if !handle.records(Kind::SessionOpen) {
         return;
     }
     let policy = handle.policy();
     let mut data = identity(mode, resumed);
+    // The staging instance the file sink files this run's records under
+    // while it stages, the pid and its start in Unix milliseconds: the
+    // name of the pending directory a tail follows, and what an adoption
+    // is matched by when the staged file is still empty — a pid alone
+    // would match any earlier session of the same process.
+    data.insert("instance".to_string(), json!(instance));
     let arguments = argv_redacted(args, std::env::args_os(), policy.captures(Capture::Prompts));
     data.insert("argv".to_string(), Value::Array(arguments));
     if policy.captures(Capture::Env) {
@@ -140,7 +152,11 @@ fn argv_redacted(
         let given = argument
             .rsplit_once('=')
             .map_or(argument, |(_, value)| value);
-        let fold = |text: &str| text.to_ascii_lowercase().replace(['-', '{', '}'], "");
+        let fold = |text: &str| {
+            let lower = text.to_ascii_lowercase();
+            let bare = lower.strip_prefix("urn:uuid:").unwrap_or(&lower);
+            bare.replace(['-', '{', '}'], "")
+        };
         fold(given) == fold(resume)
     };
     arguments
@@ -303,8 +319,38 @@ fn scrubbed_configuration(config: &dch_config::DchConfig, max_field_bytes: usize
         }
     };
     reduce_urls(&mut value);
+    project_mcp_servers(&mut value);
     Redactor::new(Redaction::Common, max_field_bytes).scrub_and_cap(&mut value);
     Some(value)
+}
+
+/// Reduce every MCP server's table to what a reader of the record needs.
+///
+/// A server's arguments and environment carry credentials by position — a
+/// token after `--token`, a key under `API_KEY` — and the scrub, seeing
+/// the argument alone, has no name to tell it by; a value that matches no
+/// pattern would ride the record. So the arguments go, counted; the
+/// environment goes, its names kept; the name and the command stay.
+fn project_mcp_servers(value: &mut Value) {
+    let Some(servers) = value
+        .get_mut("mcp")
+        .and_then(|mcp| mcp.get_mut("servers"))
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for server in servers.iter_mut() {
+        let Value::Object(fields) = server else {
+            continue;
+        };
+        if let Some(Value::Array(args)) = fields.remove("args") {
+            fields.insert("args_count".to_string(), Value::from(args.len() as u64));
+        }
+        if let Some(Value::Object(env)) = fields.remove("env") {
+            let names: Vec<Value> = env.keys().map(|key| Value::String(key.clone())).collect();
+            fields.insert("env_keys".to_string(), Value::Array(names));
+        }
+    }
 }
 
 /// Reduce every URL-shaped string in `value` to its scheme and authority.
@@ -332,7 +378,7 @@ fn reduce_urls(value: &mut Value) {
 /// The authority ends at the first path, query or fragment marker; whatever
 /// precedes an `@` in it is userinfo and goes.
 fn scheme_and_authority(text: &str) -> Option<String> {
-    let (scheme, rest) = text.split_once("://")?;
+    let (scheme, rest) = text.trim_start().split_once("://")?;
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return None;
     }
@@ -513,7 +559,13 @@ mod tests {
         // redacted as the next pins state.
         let args = flags(&["--resume", "00000000-0000-0000-0000-000000000001"]);
         let ((), records) = staged(Detail::Lifecycle, &ALL, |handle| {
-            open(handle, Mode::Headless, &args, args.resume);
+            open(
+                handle,
+                Mode::Headless,
+                &args,
+                args.resume,
+                Some("7-1700000000000"),
+            );
         });
         let open = one(&records, Kind::SessionOpen);
         assert_eq!(open.data["mode"], json!("headless"), "{}", open.data);
@@ -609,6 +661,8 @@ mod tests {
             "--resume=00000000-0000-0000-0000-000000000001",
             "00000000000000000000000000000001",
             "00000000-0000-0000-0000-000000000001",
+            "urn:uuid:00000000-0000-0000-0000-000000000001",
+            "urn:uuid:00000000000000000000000000000001",
         ] {
             let redacted =
                 argv_redacted(&args, ["dch", given].map(std::ffi::OsString::from), false);
@@ -618,6 +672,21 @@ mod tests {
                 "as given: {given}"
             );
         }
+        let split = argv_redacted(
+            &args,
+            [
+                "dch",
+                "--resume",
+                "urn:uuid:00000000-0000-0000-0000-000000000001",
+            ]
+            .map(std::ffi::OsString::from),
+            false,
+        );
+        assert_eq!(
+            split,
+            vec![json!("dch"), json!("--resume"), json!("<resume id>")],
+            "the flag and the URN-spelled id as two arguments"
+        );
         let resembling = argv_redacted(
             &args,
             ["dch", "00000000-0000-0000-0000-000000000002"].map(std::ffi::OsString::from),
@@ -658,7 +727,7 @@ mod tests {
         // fields.
         let args = flags(&[]);
         let ((), records) = staged(Detail::Lifecycle, &[], |handle| {
-            open(handle, Mode::Tui, &args, None);
+            open(handle, Mode::Tui, &args, None, Some("7-1700000000000"));
         });
         assert_eq!(
             one(&records, Kind::SessionOpen).data["mode"],
@@ -677,14 +746,14 @@ mod tests {
         let ((), without) = staged(
             Detail::Full,
             &[Capture::Prompts, Capture::ToolIo],
-            |handle| open(handle, Mode::Headless, &args, None),
+            |handle| open(handle, Mode::Headless, &args, None, Some("7-1700000000000")),
         );
         assert!(
             one(&without, Kind::SessionOpen).data.get("env").is_none(),
             "no env object without the class, the others captured"
         );
         let ((), with) = staged(Detail::Full, &[Capture::Env], |handle| {
-            open(handle, Mode::Headless, &args, None);
+            open(handle, Mode::Headless, &args, None, Some("7-1700000000000"));
         });
         let env = &one(&with, Kind::SessionOpen).data["env"];
         assert!(env.is_object(), "the env object: {env}");
@@ -782,6 +851,57 @@ mod tests {
         }
         let key = value["api"]["api_key"].as_str().expect("a fingerprint");
         assert!(is_fingerprint(key), "the key's fingerprint: {key}");
+    }
+
+    #[test]
+    fn session_config_carries_an_mcp_servers_argument_count_and_environment_names_only() {
+        // A server's arguments and environment carry credentials by position,
+        // under no name the scrub could tell: they go from the record, the
+        // arguments counted and the environment's names kept, whatever the
+        // recorder's redaction, since this reduction runs before the offer.
+        let config = config_from(concat!(
+            "[[mcp.servers]]\nname = \"files\"\ncommand = \"files-mcp\"\n",
+            "args = [\"--token\", \"s3cret-token-value\"]\n",
+            "env = { FILES_API_KEY = \"env-secret-value\" }\n",
+        ));
+        let value = scrubbed_configuration(&config, 65_536).expect("the configuration serializes");
+        let text = value.to_string();
+        assert!(
+            !text.contains("s3cret-token-value") && !text.contains("env-secret-value"),
+            "neither the argument nor the environment's value: {text}"
+        );
+        let server = &value["mcp"]["servers"][0];
+        assert_eq!(server["name"], json!("files"), "the name stays");
+        assert_eq!(server["command"], json!("files-mcp"), "the command stays");
+        assert_eq!(
+            server["args_count"],
+            json!(2),
+            "the arguments, counted: {server}"
+        );
+        assert!(server.get("args").is_none(), "and not themselves: {server}");
+        assert_eq!(
+            server["env_keys"],
+            json!(["FILES_API_KEY"]),
+            "the environment by its names: {server}"
+        );
+        assert!(server.get("env").is_none(), "not its values: {server}");
+    }
+
+    #[test]
+    fn a_base_url_with_leading_whitespace_still_loses_its_credentials() {
+        // A configured value with a leading space is still a URL to the
+        // client; the reduction reads it as one, and the userinfo goes.
+        let config = config_from(concat!(
+            "[api]\napi_key = \"dummy\"\n",
+            "base_url = \" https://user:swordfish@api.example.test/v1\"\n",
+        ));
+        let value = scrubbed_configuration(&config, 65_536).expect("the configuration serializes");
+        assert_eq!(
+            value["api"]["base_url"],
+            json!("https://api.example.test"),
+            "scheme and host alone, as without the space: {}",
+            value["api"]["base_url"]
+        );
     }
 
     #[test]
@@ -1003,7 +1123,7 @@ mod tests {
     fn nothing_is_written_on_a_disabled_handle() {
         let handle = TelemetryHandle::disabled();
         let args = flags(&[]);
-        open(&handle, Mode::Tui, &args, None);
+        open(&handle, Mode::Tui, &args, None, Some("7-1700000000000"));
         config(&handle, &DchConfig::default(), None);
         resume(&handle, &resumed_outcome());
         // Each of the three asks the handle first, as the observer does, and

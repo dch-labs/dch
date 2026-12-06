@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 /// it — strings verbatim, numbers and debug text in their own forms — kept
 /// so a pin can read what an emitter told the relay without the relay.
 #[derive(Debug, Clone)]
-pub(crate) struct Captured {
+pub struct Captured {
     /// The `dch::` area the event was emitted on.
     ///
     /// The target the emitter's macro named, verbatim, which is how a pin
@@ -32,14 +32,16 @@ impl Captured {
     /// Reads the `kind` field, which the path events carry; an event the
     /// relay lifts whole — a todo nudge, a wire forensics line — has none
     /// and answers `None`.
-    pub(crate) fn kind(&self) -> Option<&str> {
+    #[must_use]
+    pub fn kind(&self) -> Option<&str> {
         self.field("kind")
     }
 
     /// The event's target.
     ///
     /// The `dch::` area the emitter named, as kept at recording time.
-    pub(crate) fn target(&self) -> &str {
+    #[must_use]
+    pub fn target(&self) -> &str {
         &self.target
     }
 
@@ -47,7 +49,8 @@ impl Captured {
     ///
     /// The first field of that name in recording order, as text; `None`
     /// when the event carried no field of that name.
-    pub(crate) fn field(&self, name: &str) -> Option<&str> {
+    #[must_use]
+    pub fn field(&self, name: &str) -> Option<&str> {
         self.fields
             .iter()
             .find(|(key, _)| key == name)
@@ -58,7 +61,7 @@ impl Captured {
     ///
     /// The values alone, in recording order and without their names, for a
     /// pin that scans them all.
-    pub(crate) fn values(&self) -> impl Iterator<Item = &str> {
+    pub fn values(&self) -> impl Iterator<Item = &str> {
         self.fields.iter().map(|(_, value)| value.as_str())
     }
 }
@@ -69,7 +72,7 @@ impl Captured {
 /// held behind a mutex because `tracing` hands an event over on the
 /// recording thread while the pin reads from its own.
 #[derive(Debug, Default)]
-pub(crate) struct Recorder {
+pub struct Recorder {
     /// The events in the order they arrived.
     ///
     /// Behind a lock because a subscriber must be `Send + Sync` to stand
@@ -85,7 +88,8 @@ impl Recorder {
     ///
     /// A snapshot: the events are cloned out under the lock, so the pin
     /// reads a stable vector while recording may go on.
-    pub(crate) fn events(&self) -> Vec<Captured> {
+    #[must_use]
+    pub fn events(&self) -> Vec<Captured> {
         self.events
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -96,7 +100,8 @@ impl Recorder {
     ///
     /// The subset of [`Recorder::events`] whose `kind` field equals the
     /// argument — the usual way a pin asks for one emitter's events.
-    pub(crate) fn of_kind(&self, kind: &str) -> Vec<Captured> {
+    #[must_use]
+    pub fn of_kind(&self, kind: &str) -> Vec<Captured> {
         self.events()
             .into_iter()
             .filter(|event| event.kind() == Some(kind))
@@ -165,7 +170,7 @@ impl tracing::Subscriber for Anchor {
 /// here run on — where the task runs on the capturing thread. A
 /// multi-thread runtime's workers carry no default, and an event first
 /// emitted there reaches no recorder.
-pub(crate) fn capture() -> (Arc<Recorder>, tracing::subscriber::DefaultGuard) {
+pub fn capture() -> (Arc<Recorder>, tracing::subscriber::DefaultGuard) {
     ANCHOR.get_or_init(|| tracing::Dispatch::new(Anchor));
     let recorder = Arc::new(Recorder::default());
     let guard = tracing::subscriber::set_default(Arc::clone(&recorder));

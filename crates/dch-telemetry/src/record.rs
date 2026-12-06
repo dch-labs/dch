@@ -210,6 +210,29 @@ macro_rules! catalog {
             ///
             /// True for a record-level class or a gated field alike, which
             /// is what the session byte cap refuses first: once a session
+            /// Whether the recorder itself stamps this kind, on its own
+            /// thread, between the records it dispatches.
+            ///
+            /// The notices and the snapshots are stamped when made and
+            /// delivered when a sink takes them, so one can reach a file
+            /// after a record the producers stamped later: `1, 3, 2` is a
+            /// valid order, not a drop of `2` nor a new process's clock.
+            /// A reader keeps the clock across such a record and reads the
+            /// gap as a gap only once a later record proves the number
+            /// missing. Distinct from the totals' rule, which counts a
+            /// `session.switch` as the run's own.
+            #[must_use]
+            pub const fn is_recorder_notice(self) -> bool {
+                matches!(
+                    self,
+                    Kind::TelemetryDropped
+                        | Kind::TelemetrySink
+                        | Kind::MetricsSnapshot
+                        | Kind::SessionClose
+                        | Kind::SessionSwitch
+                )
+            }
+
             /// has run past its cap, these are the records it stops
             /// writing while metadata keeps flowing.
             #[must_use]
@@ -671,6 +694,26 @@ pub enum Recorded {
     Skipped,
 }
 
+/// Whether `key` is a record's own — a gated field's name, its stand-ins,
+/// or a field the export strips always — and so never cut by the cap.
+///
+/// The export gate finds a withheld field by name; a key the cap cut to
+/// `inpu` would pass the gate by, carrying its content to an export.
+#[must_use]
+pub(crate) fn reserved_key(key: &str) -> bool {
+    let bare = key
+        .strip_suffix("_bytes")
+        .or_else(|| key.strip_suffix("_hash"))
+        .unwrap_or(key);
+    Kind::ALL
+        .iter()
+        .any(|kind| kind.gated_field() == Some(bare))
+        || matches!(
+            bare,
+            "unfinished_input" | "message" | "fields" | "argv" | "args_digest"
+        )
+}
+
 /// A copy of `record` with the content an export sink's policy does not
 /// capture removed.
 ///
@@ -681,17 +724,26 @@ pub enum Recorded {
 /// with it, an unkeyed hash of a short answer being the answer by another
 /// name. A stand-in already in the record, written by the relay or the
 /// observer for a class the session does not capture, keeps its byte
-/// count and loses its digest. A payload that is not an object is withheld
-/// whole the same way
-/// when its kind is gated and the class is not captured: a bare string is
-/// the text itself. `run.end`'s `unfinished_input` goes always from an
-/// export, its gate being the writer's prompt class for the file sink
-/// alone; `trace.event`'s `message` and `fields` and `trace.span`'s
-/// `fields` go always, being whatever the engine logged, free-form; and
+/// count and loses its digest. A bare payload the cap turned into the
+/// truncation marker is that bare payload still: withheld to its byte
+/// count, its leading text and digest gone with it. A payload that is not
+/// an object is withheld whole the same way when its kind is gated and
+/// the class is not captured: a bare string is the text itself; a trace
+/// record's is free-form content with no field to strip, and goes whole.
+/// `run.end`'s `unfinished_input` goes always from an export, its gate
+/// being the writer's prompt class for the file sink alone;
+/// `trace.event`'s `message` and `fields` and `trace.span`'s `fields` go
+/// always, being whatever the engine logged, free-form; and
 /// `session.open`'s `argv` goes always, since a task given on the command
-/// line is an argument. Everything else stays as the recorder scrubbed
-/// it, and a record with no gate and no payload object is returned as it
-/// is.
+/// line is an argument. A `permission.decision`'s `args_digest`, an
+/// unkeyed hash of the tool's input, goes unless `tool_io` is captured; a
+/// `turn.history`'s messages have their parts read under the export's own
+/// policy again — user text and images as `prompts`, assistant text and
+/// thinking as `responses`, tool input and output as `tool_io`, a
+/// withheld part by its byte count — since the session's policy may have
+/// kept what this export's does not. Everything else stays as the
+/// recorder scrubbed it, and a record with no gate and no payload object
+/// is returned as it is.
 #[must_use]
 pub fn strip_for(policy: &crate::config::ContentPolicy, record: &Record) -> Record {
     let mut copy = record.clone();
@@ -706,12 +758,20 @@ pub fn strip_for(policy: &crate::config::ContentPolicy, record: &Record) -> Reco
                 .as_str()
                 .map_or_else(|| record.data.to_string(), str::to_owned);
             copy.data = json!({ format!("{field}_bytes"): spelled.len() });
+        } else if matches!(record.kind, Kind::TraceEvent | Kind::TraceSpan) {
+            copy.data = serde_json::Value::Null;
         }
         return copy;
     };
     if withheld && let Some(field) = record.kind.gated_field() {
         if let Some(value) = data.remove(field) {
             export_stand_in(data, field, &value);
+        } else if capped_marker(data) {
+            let bytes = data.get("bytes").cloned();
+            data.clear();
+            if let Some(bytes) = bytes {
+                data.insert(format!("{field}_bytes"), bytes);
+            }
         }
         data.remove(format!("{field}_hash").as_str());
     }
@@ -729,9 +789,88 @@ pub fn strip_for(policy: &crate::config::ContentPolicy, record: &Record) -> Reco
         Kind::SessionOpen => {
             data.remove("argv");
         }
+        Kind::PermissionDecision if !policy.captures(Capture::ToolIo) => {
+            data.remove("args_digest");
+        }
+        Kind::TurnHistory => history_under(data, policy),
         _ => {}
     }
     copy
+}
+
+/// Whether a payload is the cap's truncation marker.
+///
+/// A bare string the redactor replaced by its leading text, byte count and
+/// digest: with the gated field absent, such a marker is that field still.
+#[must_use]
+fn capped_marker(data: &serde_json::Map<String, serde_json::Value>) -> bool {
+    data.get("truncated")
+        .is_some_and(|flag| flag == &json!(true))
+        && data.get("text").is_some_and(serde_json::Value::is_string)
+        && data.get("bytes").is_some_and(serde_json::Value::is_u64)
+}
+
+/// Read a `turn.history`'s messages under the export's own policy.
+///
+/// The observer already read each part under the session's policy; an
+/// export sink's policy may be narrower, and the history line would carry
+/// the model's replies and every tool result inside it by the back door.
+/// The same mapping, over the serialized part: a part's class by its
+/// `type` and, for text, by the role; a withheld field stands in by its
+/// byte count alone; a part of a kind this crate does not know stands in
+/// whole, since it cannot say which class the part is.
+fn history_under(
+    data: &mut serde_json::Map<String, serde_json::Value>,
+    policy: &crate::config::ContentPolicy,
+) {
+    use serde_json::Value;
+    let Some(messages) = data.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for message in messages {
+        let user = message.get("role").and_then(Value::as_str) == Some("user");
+        let Some(parts) = message.get_mut("parts").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for part in parts {
+            let Some(kind) = part.get("type").and_then(Value::as_str) else {
+                continue;
+            };
+            let (class, fields): (Capture, &[&str]) = match kind {
+                "text" => (
+                    if user {
+                        Capture::Prompts
+                    } else {
+                        Capture::Responses
+                    },
+                    &["text"],
+                ),
+                "image" => (Capture::Prompts, &["source"]),
+                "thinking" => (Capture::Responses, &["text", "redacted"]),
+                "tool_call" => (Capture::ToolIo, &["input"]),
+                "tool_result" => (Capture::ToolIo, &["output"]),
+                _ => {
+                    let bytes = part.to_string().len();
+                    *part = json!({ "withheld": true, "bytes": bytes });
+                    continue;
+                }
+            };
+            if policy.captures(class) {
+                continue;
+            }
+            let Some(slot) = part.as_object_mut() else {
+                continue;
+            };
+            for field in fields {
+                if let Some(value) = slot.get_mut(*field) {
+                    let bytes = value
+                        .as_str()
+                        .map_or_else(|| value.to_string().len(), str::len);
+                    *value = json!({ "withheld": true, "bytes": bytes });
+                }
+            }
+        }
+    }
 }
 
 /// The export's stand-in for a withheld field: its byte count alone.
@@ -747,7 +886,11 @@ fn export_stand_in(
     let spelled = value
         .as_str()
         .map_or_else(|| value.to_string(), str::to_owned);
-    fields.insert(format!("{field}_bytes"), json!(spelled.len()));
+    let bytes = value
+        .get("bytes")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_else(|| u64::try_from(spelled.len()).unwrap_or(u64::MAX));
+    fields.insert(format!("{field}_bytes"), json!(bytes));
 }
 
 /// The two figures the observer writes for a tool call it records itself,
@@ -854,6 +997,212 @@ mod tests {
             bare.data,
             json!({ "turn": 2 }),
             "nothing withheld, nothing invented: {bare:#?}"
+        );
+    }
+
+    #[test]
+    fn a_capped_bare_payload_is_withheld_to_its_bytes() {
+        // A prompt longer than the field cap arrives at the gate as the
+        // cap's marker — leading text, byte count, digest — with no `query`
+        // to remove; the gate saw an object and passed it whole. The
+        // marker is the bare payload still: its count rides, its text and
+        // digest do not.
+        let policy = crate::config::ContentPolicy {
+            detail: Detail::Full,
+            capture: [Capture::ToolIo].into_iter().collect(),
+        };
+        let stripped = strip_for(
+            &policy,
+            &stamped(
+                Kind::TurnStart,
+                json!({
+                    "truncated": true,
+                    "bytes": 900,
+                    "hash": "fnv1a64:0000000000000001",
+                    "text": "QUERY PREFIX"
+                }),
+            ),
+        );
+        assert_eq!(
+            stripped.data,
+            json!({ "query_bytes": 900 }),
+            "the bare payload's count alone: {stripped:#?}"
+        );
+        let structured = strip_for(
+            &crate::config::ContentPolicy {
+                detail: Detail::Full,
+                capture: BTreeSet::new(),
+            },
+            &stamped(
+                Kind::ToolResult,
+                json!({ "tool": "Bash", "result": {
+                    "truncated": true, "bytes": 40, "hash": "fnv1a64:2", "text": "OUTPUT PREFIX"
+                }}),
+            ),
+        );
+        assert_eq!(
+            structured.data,
+            json!({ "tool": "Bash", "result_bytes": 40 }),
+            "a capped structured field's count is the marker's own: {structured:#?}"
+        );
+    }
+
+    #[test]
+    fn a_trace_payload_that_is_not_an_object_goes_whole() {
+        // The trace's content is free-form, and a payload that is not an
+        // object has no `message` or `fields` to strip: it goes whole,
+        // whatever a producer put there. Any other kind's bare payload is
+        // left to its gate.
+        let policy = crate::config::ContentPolicy {
+            detail: Detail::Full,
+            capture: BTreeSet::new(),
+        };
+        for kind in [Kind::TraceEvent, Kind::TraceSpan] {
+            for data in [json!("a bare message"), json!(7), json!(["a", "b"])] {
+                let stripped = strip_for(&policy, &stamped(kind, data.clone()));
+                assert!(
+                    stripped.data.is_null(),
+                    "{kind:?}: {data} goes whole: {stripped:#?}"
+                );
+            }
+        }
+        let kept = strip_for(&policy, &stamped(Kind::RunStart, json!("bare, ungated")));
+        assert_eq!(
+            kept.data,
+            json!("bare, ungated"),
+            "an ungated kind as it is"
+        );
+    }
+
+    #[test]
+    fn a_permission_decision_leaves_its_args_digest_unless_tool_io_is_captured() {
+        // The decision's digest of the tool's input is unkeyed: a reader
+        // could test guessed arguments against it. Under an export without
+        // `tool_io` it goes with the input it stands for; with the class
+        // listed, the record is as the recorder scrubbed it.
+        let record = stamped(
+            Kind::PermissionDecision,
+            json!({ "turn": 1, "tool": "Bash", "args_digest": "fnv1a64:0000000000000009", "verdict": "allow" }),
+        );
+        let without = crate::config::ContentPolicy {
+            detail: Detail::Full,
+            capture: BTreeSet::new(),
+        };
+        let stripped = strip_for(&without, &record);
+        assert!(
+            stripped.data.get("args_digest").is_none(),
+            "no digest of a withheld input: {stripped:#?}"
+        );
+        assert_eq!(stripped.data["verdict"], json!("allow"), "the rest stays");
+        let with = crate::config::ContentPolicy {
+            detail: Detail::Full,
+            capture: [Capture::ToolIo].into_iter().collect(),
+        };
+        assert_eq!(
+            strip_for(&with, &record).data,
+            record.data,
+            "with the class listed, as it was"
+        );
+    }
+
+    #[test]
+    fn a_historys_parts_are_read_under_the_exports_own_policy() {
+        // The session captures everything, so the history line carries
+        // every part whole; an export that lists `prompts` alone must not
+        // receive the model's replies and the tool's output inside it. The
+        // same mapping the observer applies, over the serialized part: a
+        // withheld part keeps its byte count.
+        let history = stamped(
+            Kind::TurnHistory,
+            json!({ "reset": true, "from": 0, "messages": [
+                { "role": "user", "parts": [
+                    { "type": "text", "text": "list the files" },
+                    { "type": "image", "source": { "media_type": "image/png", "data": "AAAA" } }
+                ]},
+                { "role": "assistant", "parts": [
+                    { "type": "text", "text": "Running it." },
+                    { "type": "thinking", "text": "a plan", "redacted": null },
+                    { "type": "tool_call", "id": "c1", "name": "Bash", "input": "ls -la /" }
+                ]},
+                { "role": "tool", "parts": [
+                    { "type": "tool_result", "call_id": "c1", "name": "Bash", "output": "total 0" }
+                ]}
+            ]}),
+        );
+        let prompts_only = crate::config::ContentPolicy {
+            detail: Detail::Full,
+            capture: [Capture::Prompts].into_iter().collect(),
+        };
+        let stripped = strip_for(&prompts_only, &history);
+        let messages = stripped.data["messages"]
+            .as_array()
+            .expect("the messages stay");
+        assert_eq!(
+            messages[0]["parts"][0]["text"],
+            json!("list the files"),
+            "the user's text stays"
+        );
+        assert_eq!(
+            messages[0]["parts"][1]["source"]["media_type"],
+            json!("image/png"),
+            "the user's image is a prompts part, and stays"
+        );
+        let nothing = crate::config::ContentPolicy {
+            detail: Detail::Full,
+            capture: BTreeSet::new(),
+        };
+        let source_bytes = history.data["messages"][0]["parts"][1]["source"]
+            .to_string()
+            .len();
+        assert_eq!(
+            strip_for(&nothing, &history).data["messages"][0]["parts"][1]["source"],
+            json!({ "withheld": true, "bytes": source_bytes }),
+            "without the class, by its bytes"
+        );
+        assert_eq!(
+            messages[1]["parts"][0]["text"],
+            json!({ "withheld": true, "bytes": "Running it.".len() }),
+            "the reply, withheld by its bytes: {messages:?}"
+        );
+        assert_eq!(
+            messages[1]["parts"][1]["text"],
+            json!({ "withheld": true, "bytes": 6 })
+        );
+        assert_eq!(
+            messages[1]["parts"][2]["input"],
+            json!({ "withheld": true, "bytes": 8 })
+        );
+        assert_eq!(
+            messages[1]["parts"][2]["name"],
+            json!("Bash"),
+            "the tool's name is metadata"
+        );
+        assert_eq!(
+            messages[2]["parts"][0]["output"],
+            json!({ "withheld": true, "bytes": 7 })
+        );
+        let everything = crate::config::ContentPolicy {
+            detail: Detail::Full,
+            capture: [Capture::Prompts, Capture::Responses, Capture::ToolIo]
+                .into_iter()
+                .collect(),
+        };
+        assert_eq!(
+            strip_for(&everything, &history).data,
+            history.data,
+            "a policy that captures every class leaves the line as it was"
+        );
+        let unknown = strip_for(
+            &prompts_only,
+            &stamped(
+                Kind::TurnHistory,
+                json!({ "messages": [{ "role": "user", "parts": [{ "type": "tomorrow", "x": 1 }] }] }),
+            ),
+        );
+        assert_eq!(
+            unknown.data["messages"][0]["parts"][0],
+            json!({ "withheld": true, "bytes": r#"{"type":"tomorrow","x":1}"#.len() }),
+            "a part of a kind this crate does not know stands in whole"
         );
     }
 

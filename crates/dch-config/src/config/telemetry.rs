@@ -850,13 +850,15 @@ fn validate_http_sink(
 ///
 /// # Errors
 ///
-/// [`DchConfigError::Invalid`] naming the address otherwise.
+/// [`DchConfigError::Invalid`] naming the setting otherwise — never the
+/// address, which may carry a credential in its userinfo or its query and
+/// reaches the terminal through the error's text unscrubbed.
 fn require_url_scheme(address: &str, what: &str) -> Result<(), DchConfigError> {
     if address.starts_with("http://") || address.starts_with("https://") {
         return Ok(());
     }
     Err(DchConfigError::Invalid(format!(
-        "{what} must start with http:// or https://: {address:?}"
+        "{what} must start with http:// or https://"
     )))
 }
 
@@ -1219,16 +1221,21 @@ host = "https://us.cloud.langfuse.com"
     }
 
     #[test]
-    fn an_http_sink_without_a_url_scheme_is_refused() {
-        let message =
-            refusal("[[telemetry.sinks]]\ntype = \"http\"\nurl = \"logs.example:443/x\"\n");
+    fn an_http_sink_without_a_url_scheme_is_refused_without_naming_the_address() {
+        // The refusal names the setting, never the address: a scheme-less
+        // value can carry a credential in its userinfo or its query, and
+        // the error's text reaches the terminal unscrubbed.
+        let message = refusal(concat!(
+            "[[telemetry.sinks]]\ntype = \"http\"\n",
+            "url = \"collector.example/x?token=private-value\"\n",
+        ));
         assert!(
             message.starts_with("the http sink's url must start with http:// or https://"),
             "{message}"
         );
         assert!(
-            message.contains("logs.example:443/x"),
-            "the value is named: {message}"
+            !message.contains("collector.example") && !message.contains("private-value"),
+            "the address is nowhere in the refusal: {message}"
         );
         load("[[telemetry.sinks]]\ntype = \"http\"\nurl = \"https://logs.example/x\"\n")
             .expect("an https url is admitted");

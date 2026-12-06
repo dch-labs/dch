@@ -18,7 +18,7 @@ use std::time::SystemTime;
 use serde_json::Value;
 
 use crate::record::{Kind, Record};
-use crate::sink::file::{EVENTS_FILE, PENDING_DIR};
+use crate::sink::file::{EVENTS_FILE, FileLock, PENDING_DIR};
 
 /// One recorded session under a root.
 ///
@@ -94,9 +94,13 @@ pub struct PendingEntry {
 /// as a part.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageTail {
-    /// The live file the page read.
+    /// The last file the page read.
     ///
-    /// `events.jsonl`, in the session's directory.
+    /// `events.jsonl`, in the session's directory, when there is one; the
+    /// last rotated part when the page found none — a session between a
+    /// rotation and the writer's next line. The cursor is taken from the
+    /// page's own read either way, so a live file a resumed writer creates
+    /// after the page is read from its start, not from wherever it has got.
     pub path: PathBuf,
 
     /// Its first line, the marker a rotation changes.
@@ -235,6 +239,9 @@ pub fn sessions(root: &Path) -> Result<Vec<SessionEntry>, ReadError> {
         let Ok(id) = name.parse::<uuid::Uuid>() else {
             continue;
         };
+        if id.to_string() != name {
+            continue;
+        }
         let files = events_files(&dir)?;
         if files.is_empty() {
             continue;
@@ -297,6 +304,13 @@ pub fn read_session(dir: &Path) -> Result<ReadOutcome, ReadError> {
     let mut retried = false;
     let mut rotations = 0_u8;
     'files: loop {
+        // The writer's rotation lock, held over the listing and the live
+        // file's read: a rotation publishes a copied part before it
+        // truncates the live file, and a read between the two would list
+        // the part and read the old live records under it as well — the
+        // same records twice, under two identities the re-listing cannot
+        // tell apart. Under the lock the writer waits, or the read does.
+        let _rotation = lock_live(dir);
         let last = files.len().saturating_sub(1);
         outcome = ReadOutcome::default();
         let mut page_tail = None;
@@ -345,7 +359,7 @@ pub fn read_session(dir: &Path) -> Result<ReadOutcome, ReadError> {
             outcome.records.append(&mut parsed.records);
             outcome.unknown_kinds = outcome.unknown_kinds.saturating_add(parsed.unknown_kinds);
             outcome.torn_lines = outcome.torn_lines.saturating_add(parsed.torn_lines);
-            if index == last && is_live(path) {
+            if index == last {
                 live_before = identity(path).ok();
                 page_tail = Some(PageTail {
                     path: path.clone(),
@@ -384,6 +398,17 @@ pub fn read_session(dir: &Path) -> Result<ReadOutcome, ReadError> {
     Ok(outcome)
 }
 
+/// The writer's lock on the live file, when there is one to lock.
+///
+/// A session with parts and no live file has nothing to rotate and nothing
+/// to wait for; one whose live file cannot be opened or locked is read
+/// without the lock rather than not at all — the re-listing below still
+/// catches a rotation that moved under the read.
+fn lock_live(dir: &Path) -> Option<FileLock> {
+    let live = std::fs::File::open(dir.join(EVENTS_FILE)).ok()?;
+    FileLock::hold(&live).ok()
+}
+
 /// How many times a read straddling a rotation starts over.
 ///
 /// A writer rotating faster than that is reported, not chased.
@@ -391,7 +416,9 @@ const ROTATION_RETRIES: u8 = 3;
 
 /// Whether `path` is the live events file by its name.
 ///
-/// `events.jsonl`, the sink's spelling.
+/// `events.jsonl`, the sink's spelling. A pin's hook alone asks: the
+/// page tail is taken from the last file read, live or part.
+#[cfg(test)]
 fn is_live(path: &Path) -> bool {
     path.file_name().is_some_and(|name| name == EVENTS_FILE)
 }
@@ -988,6 +1015,65 @@ mod tests {
         assert_eq!(outcome.unknown_kinds, 1, "counted");
         let seqs: Vec<u64> = outcome.records.iter().map(|record| record.seq).collect();
         assert_eq!(seqs, [1, 3], "its neighbours are present");
+    }
+
+    #[test]
+    fn a_read_waits_for_the_writers_rotation_lock() {
+        // The writer holds the live file's lock from the part's copy to the
+        // live file's truncation; a read in between would see the part and
+        // the old live records both. The read takes the same lock over its
+        // listing and live read: held by another for a while, the read
+        // waits that long rather than straddling the rotation — timed by
+        // the reader itself, since the holder's sleep is the test's own.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let session = dir.path().join("telemetry");
+        write_lines(
+            &session.join(EVENTS_FILE),
+            &[line_of(&record(1, Kind::RunStart))],
+        );
+        let live = std::fs::File::open(session.join(EVENTS_FILE)).expect("the live file");
+        let held = FileLock::hold(&live).expect("locked as the writer holds it");
+        let reader = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let outcome = read_session(&session).expect("reads");
+            (started.elapsed(), outcome.records.len())
+        });
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        drop(held);
+        let (waited, records) = reader.join().expect("the reader thread ends");
+        assert!(
+            waited >= std::time::Duration::from_millis(300),
+            "the read waited for the lock: {waited:?}"
+        );
+        assert_eq!(records, 1);
+    }
+
+    #[test]
+    fn a_session_directory_under_a_noncanonical_name_is_not_listed() {
+        // The listing prints the id it parsed, and the lookup rebuilds the
+        // directory's name from an id in the canonical spelling; a
+        // directory named otherwise — upper case, or without hyphens —
+        // could be advertised and never opened, so it is not listed.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let id = uuid::Uuid::from_u128(0xAB);
+        for name in [id.to_string().to_uppercase(), id.simple().to_string()] {
+            write_lines(
+                &root.join(name).join(EVENTS_FILE),
+                &[line_of(&record(1, Kind::RunStart))],
+            );
+        }
+        assert!(
+            sessions(&root).expect("lists").is_empty(),
+            "no spelling but the canonical is a session to the listing"
+        );
+        write_lines(
+            &root.join(id.to_string()).join(EVENTS_FILE),
+            &[line_of(&record(1, Kind::RunStart))],
+        );
+        let listed = sessions(&root).expect("lists");
+        assert_eq!(listed.len(), 1, "the canonical directory alone: {listed:?}");
+        assert_eq!(listed[0].id, id);
     }
 
     #[test]

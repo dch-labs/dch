@@ -43,22 +43,27 @@ pub(crate) enum AuxOutcome {
 
 /// Say what the runner's requests will look like, once per build.
 ///
-/// `model` is the built client's: where the configuration named none, the
-/// profile's default applies, and the requests use that — so the event
-/// names it, never the empty configured name.
+/// `model` and `base_url` are the built client's: where the configuration
+/// named none, the profile's default applies, and the requests use that —
+/// so the event names them, never the empty configured values, and the host
+/// is the endpoint the requests will reach, a stock profile's included.
 ///
 /// A `tracing` event the telemetry relay lifts into `model.request_shape`:
 /// the model, the provider family, the base URL's host — never its path or
 /// a key — the tools advertised as a comma-joined list, the turn ceiling,
 /// the resolved context window and the system prompt's length. The prompt
-/// itself rides beside for a relay whose policy captures `prompts`, and is
-/// dropped by one whose does not. The list and the host are built only when
+/// itself rides beside only while the process-wide prompt switch
+/// ([`loopctl::tracing_spans::prompt_capture`], which the host sets from
+/// its strictest capturing policy) is on: the event is shared with every
+/// `tracing` layer, and a plain `DEBUG` log of this target must not carry
+/// a prompt no sink captures. The list and the host are built only when
 /// something listens for the target: with telemetry installed the relay
 /// answers `sometimes` for every callsite, so the fields are built and the
 /// relay's own admission decides whether the record is written; a run with
 /// nothing listening pays the check and nothing else.
 pub(crate) fn request_shape(
     model: &str,
+    base_url: &str,
     config: &dch_config::DchConfig,
     registry: &ToolRegistry,
     context_window: u64,
@@ -67,9 +72,8 @@ pub(crate) fn request_shape(
     if !tracing::enabled!(target: "dch::model", tracing::Level::DEBUG) {
         return;
     }
-    let host = crate::provider::effective_base_url(&config.api)
-        .ok()
-        .and_then(|url| base_url_host(&url));
+    let host = base_url_host(base_url);
+    let prompt = system_prompt.filter(|_| loopctl::tracing_spans::prompt_capture());
     let tools = registry.tool_names().join(",");
     let provider = serde_json::to_value(config.api.api_type)
         .ok()
@@ -83,7 +87,7 @@ pub(crate) fn request_shape(
         tools = %tools,
         max_turns = config.runner.max_turns,
         context_window,
-        system_prompt = system_prompt.unwrap_or(""),
+        system_prompt = prompt.unwrap_or(""),
         system_prompt_chars = system_prompt.map_or(0, |prompt| prompt.chars().count()),
     );
 }
@@ -98,7 +102,7 @@ pub(crate) fn request_shape(
 pub fn base_url_host(url: &str) -> Option<String> {
     let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
     let authority = after_scheme
-        .split(['/', '?', '#'])
+        .split(['/', '\\', '?', '#'])
         .next()
         .unwrap_or_default();
     let host = authority
@@ -160,6 +164,11 @@ mod tests {
 
     use super::*;
 
+    /// Held by every test that emits the request shape: the prompt switch
+    /// is process-wide, so a test that turns it off would silence another's
+    /// prompt mid-build.
+    static SWITCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// A configuration whose endpoint names no real server and whose family
     /// is named, with the window stated so the builder asks nothing.
     fn config_with(endpoint: &str) -> dch_config::DchConfig {
@@ -186,6 +195,11 @@ mod tests {
             None,
             "no host, no answer"
         );
+        assert_eq!(
+            base_url_host("https://example.com\\tenant-private/v1").as_deref(),
+            Some("example.com"),
+            "a backslash is a path boundary to a URL parser, and to the host here: nothing past it"
+        );
     }
 
     #[tokio::test]
@@ -193,6 +207,7 @@ mod tests {
         // A DeepSeek profile with no model named: the profile's default
         // applies, and the requests use it. The event names that model —
         // the built client's — rather than the empty configured name.
+        let _held = SWITCH.lock().await;
         let env = loopctl::testing::EnvGuard::acquire(&["DEEPSEEK_API_KEY", "DEEPSEEK_MODEL"]);
         env.set("DEEPSEEK_API_KEY", "env-key");
         env.remove("DEEPSEEK_MODEL");
@@ -222,6 +237,7 @@ mod tests {
         // endpoint's host without its path, every advertised tool, the turn
         // ceiling, the window the builder resolved, and the system prompt's
         // length — the prompt itself beside, for the relay to gate.
+        let _held = SWITCH.lock().await;
         let (recorder, _guard) = capture();
         let dir = tempfile::tempdir().expect("tempdir");
         let config = config_with("http://127.0.0.1:1/v1");
@@ -269,11 +285,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_request_shape_leaves_the_host_empty_when_the_stock_profile_names_it() {
+    async fn the_request_shape_names_the_stock_profiles_host_as_the_client_resolved_it() {
         // A profiled provider with no configured endpoint takes it from its
-        // stock profile inside loopctl, which dch never sees — so the record
-        // carries an empty host rather than a guess, and the runner still
-        // builds on that profile.
+        // stock profile inside loopctl. The event's host is the built
+        // client's own endpoint — read back from a client built the same
+        // way — rather than the empty configured value, which no host
+        // reading of the configuration could name.
+        let _held = SWITCH.lock().await;
         let (recorder, _guard) = capture();
         let dir = tempfile::tempdir().expect("tempdir");
         let mut config = config_with("");
@@ -282,13 +300,62 @@ mod tests {
             .build()
             .await
             .expect("the runner constructs on the stock profile");
+        let client = crate::create_client_with(&config.api, None).expect("a client on the profile");
         let events = recorder.of_kind("model.request_shape");
         assert_eq!(events.len(), 1, "one request shape per build: {events:?}");
         assert_eq!(events[0].field("provider"), Some("moonshot"), "{events:?}");
+        let resolved = base_url_host(&loopctl::api::ApiClient::base_url(&client))
+            .expect("the profile names a host");
+        assert!(
+            !resolved.is_empty(),
+            "the stock profile's host, not dch's empty setting: {resolved}"
+        );
         assert_eq!(
             events[0].field("base_url_host"),
-            Some(""),
-            "the host is the profile's, not dch's to name: {events:?}"
+            Some(resolved.as_str()),
+            "the host the requests will reach: {events:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn the_request_shape_carries_the_prompt_only_while_the_prompt_switch_is_on() {
+        // The event is shared with every `tracing` layer: a plain `DEBUG`
+        // log of the target would carry the prompt. So the prompt rides only
+        // while the process-wide switch — the host sets it from its
+        // strictest capturing policy — is on; its length is metadata and
+        // rides either way. The switch is process-wide: the lock every shape
+        // test holds serializes this one, and the switch is put back as the
+        // test found it.
+        let _held = SWITCH.lock().await;
+        let before = loopctl::tracing_spans::prompt_capture();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = config_with("http://127.0.0.1:1/v1");
+        for (on, carries) in [(false, false), (true, true)] {
+            loopctl::tracing_spans::set_prompt_capture(on);
+            let (recorder, _guard) = capture();
+            let _runner = crate::Runner::builder(&config, dir.path())
+                .build()
+                .await
+                .expect("the runner constructs");
+            let events = recorder.of_kind("model.request_shape");
+            assert_eq!(events.len(), 1, "one request shape per build: {events:?}");
+            let prompt = events[0]
+                .field("system_prompt")
+                .expect("the field is there");
+            assert_eq!(
+                !prompt.is_empty(),
+                carries,
+                "the prompt {} the event with the switch {}: {events:?}",
+                if carries { "rides" } else { "stays off" },
+                on
+            );
+            let chars: usize = events[0]
+                .field("system_prompt_chars")
+                .expect("its length")
+                .parse()
+                .expect("a number");
+            assert!(chars > 0, "the length is metadata, and rides either way");
+        }
+        loopctl::tracing_spans::set_prompt_capture(before);
     }
 }

@@ -382,6 +382,17 @@ impl RecordingSink {
         sink
     }
 
+    /// Fail the next rekey with an I/O error carrying `text`.
+    ///
+    /// Queued behind any failures the sink was built with; a sink that
+    /// keyed to one session cleanly can fail the next.
+    pub fn fail_next_rekey(&self, text: &'static str) {
+        self.rekey_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(text);
+    }
+
     /// A healthy sink called `name` that takes records of `kind` only.
     ///
     /// For the partial-batch path of the recorder's dispatch: a sink that
@@ -595,6 +606,7 @@ impl RecordingSink {
                     .extend_from_slice(&records[..taken]);
                 return Err(SinkError::Partial {
                     written: taken,
+                    refused: Vec::new(),
                     error: "the sync failed after the write".to_string(),
                 });
             }
@@ -1011,6 +1023,7 @@ pub fn permission_bits_enforced() -> bool {
 /// # Panics
 ///
 /// Never; a step that cannot be made answers `true`, the cautious way.
+#[cfg(unix)]
 pub fn permission_bits_enforced_in(base: &std::path::Path) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
     let locked = base.join("locked");

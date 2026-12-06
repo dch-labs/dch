@@ -460,6 +460,7 @@ pub(crate) fn configure_with(
     lookup: EnvLookup<'_>,
 ) -> TelemetryHandle {
     let options = options_from_with(config, args, instance, lookup);
+    set_prompt_switch(&options.policy);
     let mut said: Vec<(&'static str, String)> = Vec::new();
     let (sinks, exporter, langfuse) = if options.policy.detail == Detail::Off {
         (Vec::new(), None, None)
@@ -542,7 +543,13 @@ pub(crate) fn configure_with(
         ResumeControl::Resumed(outcome) => Some(outcome.session_id),
         ResumeControl::Fresh { .. } => None,
     };
-    session::open(&handle, instance.mode, args, resumed);
+    session::open(
+        &handle,
+        instance.mode,
+        args,
+        resumed,
+        Some(&instance.staging_name()),
+    );
     session::config(&handle, config, args.config.config_path.as_deref());
     if let ResumeControl::Resumed(outcome) = control {
         session::resume(&handle, outcome);
@@ -690,6 +697,19 @@ fn langfuse_config_of(host: Option<&str>, lookup: EnvLookup<'_>) -> Result<Langf
         host.clone_into(&mut config.host);
     }
     Ok(config)
+}
+
+/// Set the process-wide prompt switch from the session's own policy.
+///
+/// The switch is read by every emitter that shares a `tracing` event with
+/// the plain log — the request shape, the engine's turn span — and the
+/// session's policy is the strictest any sink serves; an exporter narrows
+/// it further when it is built. A run that captures no prompts leaves the
+/// switch off, and a `DEBUG` log of those targets carries none.
+fn set_prompt_switch(policy: &dch_telemetry::ContentPolicy) {
+    loopctl::tracing_spans::set_prompt_capture(
+        policy.detail != Detail::Off && policy.captures(dch_telemetry::Capture::Prompts),
+    );
 }
 
 /// Build the Langfuse layer over `agent`, behind the native route's filter.
@@ -1300,6 +1320,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "telemetry-http"))]
     #[test]
     fn an_export_sink_this_build_lacks_is_skipped_with_one_warning_and_nothing_runs() {
         let dir = tempfile::tempdir().expect("a config dir");
@@ -1341,6 +1362,10 @@ mod tests {
             .collect();
         assert_eq!(warnings.len(), 1, "exactly one warning: {text}");
         assert!(warnings[0].contains("sink=\"http\""), "{text}");
+        assert!(
+            warnings[0].contains("not built in this build"),
+            "and the reason is the build's, not a runtime's absence: {text}"
+        );
         assert!(
             !handle.is_on(),
             "no recorder over no sink: nothing is stamped and queued for nothing"
@@ -1416,6 +1441,49 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg(feature = "telemetry-langfuse")]
+    #[test]
+    fn the_prompt_switch_follows_the_session_policy_whatever_the_sinks() {
+        // The switch is process-wide and read by emitters that share their
+        // event with the plain log, so it follows the session's policy as
+        // the recorder is configured — a file sink alone, which no
+        // exporter would have set it for, included. The lock: the switch is
+        // one for the process, and this test reads it between builds.
+        let _capture = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loopctl::tracing_spans::set_prompt_capture(true);
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let without = config_with(
+            "[telemetry]\ndetail = \"full\"\ncapture = [\"tool_io\"]\n[[telemetry.sinks]]\ntype = \"file\"\n",
+        );
+        let _ = configured_with_warnings(&without, &instance, &|_| {
+            Err(std::env::VarError::NotPresent)
+        });
+        assert!(
+            !loopctl::tracing_spans::prompt_capture(),
+            "a session that captures no prompts turns the switch off, file sink alone"
+        );
+        let with = config_with(
+            "[telemetry]\ndetail = \"full\"\ncapture = [\"prompts\"]\n[[telemetry.sinks]]\ntype = \"file\"\n",
+        );
+        let _ =
+            configured_with_warnings(&with, &instance, &|_| Err(std::env::VarError::NotPresent));
+        assert!(
+            loopctl::tracing_spans::prompt_capture(),
+            "one that captures them turns it on"
+        );
+        let off = config_with("[telemetry]\ndetail = \"off\"\n");
+        let _ = configured_with_warnings(&off, &instance, &|_| Err(std::env::VarError::NotPresent));
+        assert!(
+            !loopctl::tracing_spans::prompt_capture(),
+            "and a run with telemetry off leaves nothing on the log"
+        );
+        loopctl::tracing_spans::set_prompt_capture(true);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn the_recorder_says_a_failed_rekey_through_the_ear_the_mode_chose() {
         // The recorder's one mid-session word — a sink that cannot file its
@@ -1434,8 +1502,8 @@ mod tests {
         let instance = instance_under(dir.path());
         let root = dir.path().join("telemetry");
         let config = config_with(&format!(
-            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"file\"\ndir = \"{}\"\n",
-            root.display()
+            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"file\"\ndir = {}\n",
+            toml::Value::String(root.display().to_string())
         ));
         let said = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let ear = std::sync::Arc::clone(&said);
@@ -1506,8 +1574,8 @@ mod tests {
         let blocked = dir.path().join("blocked");
         std::fs::write(&blocked, b"not a directory").expect("a file where the sink wants a tree");
         let config = config_with(&format!(
-            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"file\"\ndir = \"{}\"\n",
-            blocked.join("telemetry").display()
+            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"file\"\ndir = {}\n",
+            toml::Value::String(blocked.join("telemetry").display().to_string())
         ));
         let _capture = CAPTURE_LOCK
             .lock()
@@ -2163,6 +2231,9 @@ mod tests {
     #[tokio::test]
     #[cfg(feature = "telemetry-otel")]
     async fn a_disabled_handle_arms_nothing_and_shuts_the_exporter_down_unpublished() {
+        let _capture = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // The OS refuses the recorder's thread: the handle is the disabled
         // one, and the exporter built for it is shut down where it was
         // built — unpublished, its slot empty, no flush armed — rather than
@@ -2338,8 +2409,8 @@ mod tests {
 
         let config = config_with(&format!(
             "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://[broken\"\n\
-             \n[[telemetry.sinks]]\ntype = \"file\"\ndir = \"{}\"\n",
-            dir.path().join("place").display()
+             \n[[telemetry.sinks]]\ntype = \"file\"\ndir = {}\n",
+            toml::Value::String(dir.path().join("place").display().to_string())
         ));
         let handle = configure(
             &install,

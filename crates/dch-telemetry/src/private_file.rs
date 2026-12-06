@@ -30,8 +30,11 @@ const FILE_MODE: u32 = 0o600;
 /// Every component the call creates gets the mode, not only the last,
 /// since a telemetry tree with a world-readable parent is a world-readable
 /// tree; components that already exist are left as they are, except the
-/// leaf, which is tightened. On a platform without the Unix modes the
-/// call is an ordinary recursive create.
+/// leaf, which is tightened — unless the leaf is a symbolic link, whose
+/// target is another directory the operator did not ask to change: a
+/// shared directory a configured root points at keeps its mode, and
+/// whoever it is shared with keeps their access. On a platform without the
+/// Unix modes the call is an ordinary recursive create.
 ///
 /// # Errors
 ///
@@ -48,7 +51,9 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(DIR_MODE))?;
+        if !std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(DIR_MODE))?;
+        }
     }
     Ok(())
 }
@@ -199,6 +204,33 @@ mod tests {
                 & 0o777,
             0o700,
             "an existing directory is tightened, not left as it was"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_root_keeps_its_targets_mode() {
+        // A configured root that is a symbolic link to a directory shared
+        // with others: the link is followed for the tree beneath it, and
+        // the target's mode is left as it is — tightening it would take
+        // the shared directory from its other readers.
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let shared = dir.path().join("shared");
+        std::fs::create_dir(&shared).expect("the shared directory");
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755))
+            .expect("shared with the group");
+        let link = dir.path().join("telemetry");
+        std::os::unix::fs::symlink(&shared, &link).expect("the configured root links to it");
+        create_private_dir_all(&link).expect("made, through the link");
+        assert_eq!(
+            std::fs::metadata(&shared)
+                .expect("the target")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755,
+            "the target keeps its mode: the call tightened the link's leaf, not its destination"
         );
     }
 }

@@ -700,9 +700,10 @@ impl MetricsStore {
     /// A drop report's two named figures count under their own names, and
     /// each entry of its `drops` list under the reason the sink gave, so a
     /// sink's outbox and its exhausted retries are series of their own. A
-    /// `telemetry.sink` notice counts into `sink_errors` when its event is
-    /// `failed` or `disabled`, both failures the recorder counted on the
-    /// handle.
+    /// `telemetry.sink` notice counts into nothing here: the failure it
+    /// reports was counted by [`Self::count_sink_failure`] when the
+    /// recorder counted it, once per failure however many notices the
+    /// wording deduplicated into one.
     fn count_telemetry(&mut self, record: &Record) {
         let data = &record.data;
         if record.kind == Kind::TelemetryDropped {
@@ -723,17 +724,20 @@ impl MetricsStore {
                     }
                 }
             }
-        } else if data
-            .get("event")
-            .and_then(Value::as_str)
-            .is_some_and(|event| event == "failed" || event == "disabled")
-        {
-            self.add(
-                "dch.telemetry.sink_errors",
-                &[("sink", text(data, "sink"))],
-                1,
-            );
         }
+    }
+
+    /// Count one failure of the sink named `sink`.
+    ///
+    /// Called where the recorder counts a failure on the handle, so the
+    /// series and the shutdown report agree; cap refusals and retries the
+    /// recorder does not count as failures are not counted here either.
+    pub(crate) fn count_sink_failure(&mut self, sink: &str) {
+        self.add(
+            "dch.telemetry.sink_errors",
+            &[("sink", sink.to_string())],
+            1,
+        );
     }
 
     /// Grow a counter, a sum or a gauge by `by`.
@@ -1233,12 +1237,19 @@ mod tests {
                 Kind::TelemetryDropped,
                 json!({ "queue_full": 2, "session_cap": 0 }),
             ),
-            (
-                "dch.telemetry.sink_errors",
-                Kind::TelemetrySink,
-                json!({ "sink": "file", "event": "failed" }),
-            ),
         ]
+    }
+
+    /// The catalog rows no record fills, and the call that fills each.
+    ///
+    /// `sink_errors` is counted where the recorder counts a failure, not
+    /// from the notice that displays it; the row's promise is kept by that
+    /// call under the descriptor's labels.
+    fn counted_by_call(name: &str, store: &mut MetricsStore) {
+        match name {
+            "dch.telemetry.sink_errors" => store.count_sink_failure("file"),
+            _ => panic!("{name} is filled by a record, or by nothing"),
+        }
     }
 
     #[test]
@@ -1253,16 +1264,31 @@ mod tests {
         // their fixture once spelled a field the counter never read and
         // filed every call under `unknown` while the keys still matched.
         let cases = catalog_cases();
-        for (name, kind, data) in &cases {
+        let by_call = ["dch.telemetry.sink_errors"];
+        for (name, kind, data) in cases
+            .iter()
+            .map(|(name, kind, data)| (*name, *kind, data.clone()))
+            .chain(
+                by_call
+                    .into_iter()
+                    .map(|name| (name, Kind::RunStart, Value::Null)),
+            )
+        {
             let descriptor = METRICS
                 .iter()
-                .find(|descriptor| descriptor.name == *name)
+                .find(|descriptor| descriptor.name == name)
                 .unwrap_or_else(|| panic!("{name} is not a catalog row"));
-            let snapshot = counted(*kind, data.clone()).snapshot();
+            let snapshot = if by_call.contains(&name) {
+                let mut store = MetricsStore::default();
+                counted_by_call(name, &mut store);
+                store.snapshot()
+            } else {
+                counted(kind, data).snapshot()
+            };
             let series = snapshot
                 .series
                 .iter()
-                .find(|series| series.name == *name)
+                .find(|series| series.name == name)
                 .unwrap_or_else(|| {
                     panic!(
                         "no {name} series after one {kind:?} record: {:?}",
@@ -1316,7 +1342,9 @@ mod tests {
         // The recorder's contract: a batch the session cap refuses is
         // reported as `capped` and counted under the cap's drop reason, not
         // as a sink error — the store follows the recorder, so the
-        // `sink_errors` series holds failures alone.
+        // `sink_errors` series holds failures alone. The series is filled
+        // where the recorder counts a failure, once per failure; a notice
+        // is the display's, deduplicated on its wording, and counts nothing.
         let capped = counted(
             Kind::TelemetrySink,
             json!({ "sink": "file", "event": "capped", "bytes": 10 }),
@@ -1330,23 +1358,33 @@ mod tests {
             "a capped batch is no sink error: {:?}",
             capped.snapshot().series
         );
-        let failed = counted(
+        let noticed = counted(
             Kind::TelemetrySink,
             json!({ "sink": "file", "event": "failed" }),
         );
+        assert!(
+            noticed
+                .snapshot()
+                .series
+                .iter()
+                .all(|series| series.name != "dch.telemetry.sink_errors"),
+            "and a notice alone is no count either: {:?}",
+            noticed.snapshot().series
+        );
+        let mut failed = MetricsStore::default();
+        failed.count_sink_failure("file");
+        failed.count_sink_failure("file");
         assert_eq!(
             scalar(
                 &failed.snapshot(),
                 "dch.telemetry.sink_errors",
                 &[("sink", "file")]
             ),
-            1,
-            "a failed batch is"
+            2,
+            "two failures of one wording are two in the series, as on the handle"
         );
-        let disabled = counted(
-            Kind::TelemetrySink,
-            json!({ "sink": "http", "event": "disabled", "error": "403 no" }),
-        );
+        let mut disabled = MetricsStore::default();
+        disabled.count_sink_failure("http");
         assert_eq!(
             scalar(
                 &disabled.snapshot(),
@@ -1354,7 +1392,7 @@ mod tests {
                 &[("sink", "http")]
             ),
             1,
-            "a sink taken out of the run is a failure too: {:?}",
+            "a sink taken out of the run is a failure too, counted where the recorder counts it: {:?}",
             disabled.snapshot().series
         );
         let skipped = counted(

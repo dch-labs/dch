@@ -7151,3 +7151,62 @@ fn a_resize_emits_the_new_size() {
     assert_eq!(resizes[0].field("cols"), Some("120"));
     assert_eq!(resizes[0].field("rows"), Some("40"));
 }
+
+#[tokio::test]
+async fn the_exit_settles_the_clipboard_helpers_under_a_bound() {
+    // A copy helper that takes a while is waited out by the exit, up
+    // to its bound: a helper still sending gets its chance before the
+    // runtime is shut down in the background, and a helper that hangs
+    // costs the exit the bound and no more.
+    use super::clipboard::{CopyOutcomes, CopyVerdict};
+    use super::copies::{copy_via_transports, settle_copies};
+    let outcomes: CopyOutcomes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let attempts = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let wake = Arc::new(event_listener::Event::new());
+    copy_via_transports(
+        Some("sleep 0.3"),
+        1,
+        "the answer",
+        &attempts,
+        &outcomes,
+        &wake,
+    );
+    let started = std::time::Instant::now();
+    assert!(
+        settle_copies(std::time::Duration::from_secs(5)),
+        "the helper finished within the bound"
+    );
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(250),
+        "and the settle waited for it: {:?}",
+        started.elapsed()
+    );
+    copy_via_transports(
+        Some("sleep 0.5"),
+        2,
+        "the answer",
+        &attempts,
+        &outcomes,
+        &wake,
+    );
+    assert!(
+        !settle_copies(std::time::Duration::from_millis(20)),
+        "a helper still sending past the bound is left, not waited for ever"
+    );
+    assert!(
+        settle_copies(std::time::Duration::from_secs(5)),
+        "and settles after"
+    );
+    let verdicts = outcomes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(
+        verdicts
+            .iter()
+            .map(|verdict: &CopyVerdict| verdict.attempt)
+            .collect::<Vec<_>>(),
+        vec![1, 2],
+        "both helpers ran to their verdict"
+    );
+}

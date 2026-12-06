@@ -372,11 +372,14 @@ impl LoopObserver for TelemetryObserver {
         if !self.handle.records(Kind::RunStart) {
             return;
         }
+        // The transcript's session when the host named one: a resumed
+        // session's restored id, which the rebuilt engine's own is not.
+        let session = self.handle.session_override().unwrap_or(ctx.session_id);
         self.offer(
             Kind::RunStart,
             None,
             None,
-            json!({ "session": ctx.session_id.to_string() }),
+            json!({ "session": session.to_string() }),
         );
     }
 
@@ -903,15 +906,22 @@ impl TelemetryObserver {
             // character boundary and emitted at once, the remainder pending
             // for the window's end or the next piece — never a payload over
             // the limit, and the older window's text first.
+            // One walk over the text: each piece copied out once at its
+            // boundary, and only the remainder kept — a split-off per piece
+            // would copy the whole remaining suffix every time, under the
+            // lock every exchange shares.
+            let text = std::mem::take(&mut pending.text);
             let mut pieces = Vec::new();
-            while pending.text.len() >= DELTA_BYTES {
-                let mut cut = DELTA_BYTES;
-                while !pending.text.is_char_boundary(cut) {
+            let mut start = 0;
+            while text.len().saturating_sub(start) >= DELTA_BYTES {
+                let mut cut = start.saturating_add(DELTA_BYTES);
+                while !text.is_char_boundary(cut) {
                     cut = cut.saturating_sub(1);
                 }
-                let rest = pending.text.split_off(cut);
-                pieces.push(std::mem::replace(&mut pending.text, rest));
+                pieces.push(text[start..cut].to_owned());
+                start = cut;
             }
+            text[start..].clone_into(&mut pending.text);
             (closed, pieces)
         };
         self.flush(kind, Some(turn), closed);
@@ -970,7 +980,12 @@ impl TelemetryObserver {
         if !end.success || !self.handle.records(Kind::TurnHistory) {
             return;
         }
-        let (data, baseline) = history_delta(end.history, &snapshot.history, &self.policy);
+        let (data, baseline) = history_delta(
+            end.history,
+            &snapshot.history,
+            &self.policy,
+            self.handle.lossy_sinks(),
+        );
         let queued = self.offer(Kind::TurnHistory, Some(end.turn), None, data);
         let mut state = self.state();
         if state.history == snapshot.history {
@@ -1167,6 +1182,7 @@ fn history_delta(
     history: &[Message],
     baseline: &HistoryBaseline,
     policy: &ContentPolicy,
+    whole: bool,
 ) -> (Value, HistoryBaseline) {
     let serialized: Vec<Value> = history.iter().map(spelled).collect();
     let prefix_holds = serialized.get(..baseline.len).and_then(chain_of) == baseline.chain;
@@ -1182,7 +1198,7 @@ fn history_delta(
         .zip(&serialized)
         .map(|(message, spelled)| parts_under(message, spelled.clone(), policy))
         .collect();
-    if baseline.valid && prefix_holds {
+    if !whole && baseline.valid && prefix_holds {
         let added: Vec<Value> = shown.iter().skip(baseline.len).cloned().collect();
         (
             json!({ "reset": false, "from": baseline.len, "messages": added }),
@@ -1408,6 +1424,35 @@ mod tests {
         RunStartContext {
             session_id: SESSION_X,
         }
+    }
+
+    #[test]
+    fn a_run_start_names_the_transcripts_session_when_the_host_named_one() {
+        // A resumed session keeps the restored transcript id while the
+        // rebuilt engine mints its own: the host names the transcript's on
+        // the handle, and `run.start` publishes that one, so the recorder
+        // files the continuation under the restored session. With none
+        // named, the engine's, as before.
+        let (observer, handle, sink, _clock) = observer_at(Detail::Full, &ALL);
+        let restored = uuid::Uuid::from_u128(0x5151);
+        handle.set_session_override(Some(restored));
+        observer.on_run_start(&run_start());
+        handle.set_session_override(None);
+        observer.on_run_start(&run_start());
+        let records = recorded(&handle, &sink);
+        let starts = of_kind(&records, Kind::RunStart);
+        assert_eq!(starts.len(), 2, "{records:?}");
+        assert_eq!(
+            starts[0].data["session"],
+            json!(restored.to_string()),
+            "the transcript's session: {:?}",
+            starts[0]
+        );
+        assert_eq!(
+            starts[1].data["session"],
+            json!(run_start().session_id.to_string()),
+            "and the engine's once more with none named"
+        );
     }
 
     fn run_end() -> RunEndContext {
@@ -2817,6 +2862,87 @@ mod tests {
     }
 
     #[test]
+    fn a_sink_that_may_lose_batches_gets_whole_histories() {
+        // An HTTP-style sink gives batches up on its own time, after the
+        // recorder counted them written; the observer's baseline would
+        // then lean on a prefix the sink may have dropped, and the next
+        // history would be a delta over a gap no reset marks. With such a
+        // sink configured, every history is whole; the recorder says so
+        // once, from its sinks, and the observer reads it off the handle.
+        let (clock, _control) = ManualClock::shared();
+        let inner = Arc::new(RecordingSink::new("lossy"));
+        let options = TelemetryOptions {
+            policy: ContentPolicy {
+                detail: Detail::Full,
+                capture: ALL.into_iter().collect(),
+            },
+            snapshot_secs: 0,
+            ..TelemetryOptions::defaults()
+        };
+        let (handle, join) = Recorder::spawn_for_test(
+            &options,
+            vec![Box::new(Lossy(SharedSink(Arc::clone(&inner))))],
+            Arc::clone(&clock),
+            None,
+        );
+        let observer = TelemetryObserver::with_clock(handle.clone(), clock);
+        assert!(
+            handle.lossy_sinks(),
+            "the recorder published what its sinks said of themselves"
+        );
+        observer.on_turn_start(&turn_start());
+        turn_end_by_hand(&observer, 1, true, &history(2));
+        observer.on_turn_start(&turn_start());
+        turn_end_by_hand(&observer, 2, true, &history(3));
+        let records = recorded(&handle, &inner);
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+        let histories = of_kind(&records, Kind::TurnHistory);
+        assert_eq!(histories.len(), 2, "{records:?}");
+        for (at, history) in histories.iter().enumerate() {
+            assert_eq!(
+                history.data["reset"],
+                json!(true),
+                "whole, every turn: {histories:?}"
+            );
+            assert_eq!(
+                history.data["messages"].as_array().map(Vec::len),
+                Some(at + 2),
+                "the whole history as it stood: {histories:?}"
+            );
+        }
+    }
+
+    /// A sink that says what the HTTP batcher would: it can lose a batch
+    /// on its own time.
+    struct Lossy(SharedSink);
+
+    impl crate::sink::Sink for Lossy {
+        fn name(&self) -> &'static str {
+            self.0.name()
+        }
+        fn accepts(&self, kind: Kind) -> bool {
+            self.0.accepts(kind)
+        }
+        fn write_batch(&mut self, records: &[Record]) -> Result<(), crate::sink::SinkError> {
+            self.0.write_batch(records)
+        }
+        fn flush(&mut self) -> Result<(), crate::sink::SinkError> {
+            self.0.flush()
+        }
+        fn rekey(&mut self, session: Option<uuid::Uuid>) -> Result<(), crate::sink::SinkError> {
+            self.0.rekey(session)
+        }
+        fn finish(&mut self) -> Result<(), crate::sink::SinkError> {
+            self.0.finish()
+        }
+        fn may_lose_batches(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
     fn a_dropped_history_record_leaves_the_baseline_untrusted() {
         // A queue of two slots, filled, and a sink blocked inside its
         // batch: the queue is full when the first turn end offers its
@@ -3083,7 +3209,7 @@ mod tests {
                 }
                 if success {
                     let all = ContentPolicy::with_default_capture(Detail::Full);
-                    let (data, next) = history_delta(&history, &baseline, &all);
+                    let (data, next) = history_delta(&history, &baseline, &all, false);
                     let messages = data["messages"].as_array().cloned().unwrap_or_default();
                     if data["reset"] == json!(true) {
                         reconstructed = messages;

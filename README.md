@@ -60,7 +60,8 @@ crates/
 ├── dch-tui/        # Terminal UI (ratatui) — app loop, markdown pipeline, theming
 ├── dch-config/     # Configuration loading (TOML)
 ├── dch-permissions/ # The permission domain: modes, rules, engine, memory, policy seam
-└── dch-telemetry/  # The flight recorder: records, the recorder thread, the sinks
+├── dch-telemetry/  # The flight recorder: records, the recorder thread, the sinks
+└── dch-test-support/ # The test harness the crates share: the event capture (dev-only)
 xtask/              # Workspace automation (crate-boundary checks)
 ```
 
@@ -70,7 +71,9 @@ depend on no workspace crate (`dch-tools` and `dch-telemetry` on `loopctl`
 alone), `dch-config` on `dch-permissions`, `dch-tui` on `dch-config` and
 `dch-permissions`, `dch-loop` on `dch-config`, `dch-permissions` and
 `dch-tools`, and the `dch` binary on `dch-config`, `dch-loop`,
-`dch-permissions`, `dch-telemetry`, `dch-tools` and `dch-tui`.
+`dch-permissions`, `dch-telemetry`, `dch-tools` and `dch-tui`. The rules read
+runtime dependencies alone: `dch-test-support`, the event capture the pins
+read telemetry through, is a dev-dependency wherever it appears.
 
 ## Installation
 

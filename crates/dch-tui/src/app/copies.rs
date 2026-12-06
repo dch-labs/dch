@@ -171,6 +171,7 @@ pub(in crate::app) fn copy_via_transports(
     let wake = Arc::clone(wake);
     let attempts = Arc::clone(attempts);
     let text = text.to_string();
+    COPY_JOBS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let job = move || {
         let commands = transport_commands(command_line.as_deref());
         let verified = fenced_process_writes(attempt, &attempts, commands, &text);
@@ -180,6 +181,7 @@ pub(in crate::app) fn copy_via_transports(
             escape_written,
             verified,
         });
+        COPY_JOBS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         wake.notify(1);
     };
     if tokio::runtime::Handle::try_current().is_ok() {
@@ -188,6 +190,32 @@ pub(in crate::app) fn copy_via_transports(
         drop(std::thread::spawn(job));
     }
     answer
+}
+
+/// The copy jobs in flight, on the blocking pool or a thread of their own.
+///
+/// Counted for the exit: a helper that is the selection's only transport,
+/// where the terminal ignores OSC 52, must get to send it before the
+/// runtime is shut down in the background and the process leaves.
+static COPY_JOBS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Wait for every copy job in flight to finish, up to `bound`.
+///
+/// Called by the exit ahead of the runtime's background shutdown, which
+/// would otherwise let the process leave with a helper still sending; a
+/// helper that hangs costs the exit the bound and no more. Whether
+/// everything finished by then.
+pub fn settle_copies(bound: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now()
+        .checked_add(bound)
+        .unwrap_or_else(std::time::Instant::now);
+    while COPY_JOBS.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    true
 }
 
 /// Write the OSC 52 clipboard escape for `text`.

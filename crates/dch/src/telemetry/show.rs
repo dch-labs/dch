@@ -134,30 +134,66 @@ pub(crate) fn timeline_lines(
 ) -> Vec<String> {
     let mut columns = Columns::default();
     columns.ensure(records);
-    render_from(records, options, from, &columns)
+    render_from(records, options, from, &columns, false)
 }
 
 /// The timeline's lines from the `from`-th record on.
 ///
 /// In columns made already, over the whole `records`: the follow's, grown
-/// as records arrive.
+/// as records arrive. A page reads the whole file at once and reports every
+/// gap it sees; a live follow defers the gap that ends at its last record,
+/// since a recorder notice stamped before it may still be on its way —
+/// the next record tells a drop from a late notice.
 fn render_from(
     records: &[Record],
     options: &ShowOptions,
     from: usize,
     columns: &Columns,
+    live: bool,
 ) -> Vec<String> {
     let kind_width = kind_width();
     let offset_width = columns.offset_width;
     let turn_width = columns.turn_width;
     let mut lines = Vec::new();
+    // The numbers the file holds anywhere: a recorder notice stamped before
+    // a record can be delivered after it, so its number is no drop — only a
+    // number in no record at all is.
+    let present: std::collections::HashSet<u64> = records.iter().map(|record| record.seq).collect();
+    let gap_between = |before: &Record, record: &Record| -> usize {
+        // Counted from the numbers present, never by walking the range: two
+        // processes' numbers can stand far apart, and the range between
+        // them is no measure of what the file holds.
+        let span = usize::try_from(record.seq.saturating_sub(before.seq).saturating_sub(1))
+            .unwrap_or(usize::MAX);
+        let held = present
+            .iter()
+            .filter(|seq| **seq > before.seq && **seq < record.seq)
+            .count();
+        span.saturating_sub(held)
+    };
+    // The jump into the record that was last on the previous pass is now
+    // interior: whatever it lacked is a drop, and is said here, once.
+    if live
+        && let (Some(before), Some(last)) = (
+            from.checked_sub(2).and_then(|index| records.get(index)),
+            from.checked_sub(1).and_then(|index| records.get(index)),
+        )
+    {
+        let gap = gap_between(before, last);
+        if gap > 0 {
+            lines.push(format!("… {gap} records dropped …"));
+        }
+    }
     let mut previous = from.checked_sub(1).and_then(|index| records.get(index));
     for (index, record) in records.iter().enumerate().skip(from) {
         if let Some(before) = previous
             && record.seq > before.seq.saturating_add(1)
+            && !(live && index.saturating_add(1) == records.len())
         {
-            let gap = record.seq.saturating_sub(before.seq).saturating_sub(1);
-            lines.push(format!("… {gap} records dropped …"));
+            let gap = gap_between(before, record);
+            if gap > 0 {
+                lines.push(format!("… {gap} records dropped …"));
+            }
         }
         previous = Some(record);
         if !shows(options, record) {
@@ -225,9 +261,15 @@ impl Columns {
     /// The records already judged are left as they are.
     fn ensure(&mut self, records: &[Record]) {
         for record in records.get(self.offsets.len()..).unwrap_or(&[]) {
+            // A recorder notice can carry a number below the last record's:
+            // stamped between dispatches and delivered after a later one,
+            // it is no new process, and the clock runs on through it.
             let restart = match self.base {
                 None => true,
-                Some(base) => record.seq <= self.previous_seq || record.mono_ns < base,
+                Some(base) => {
+                    (record.seq <= self.previous_seq && !record.kind.is_recorder_notice())
+                        || record.mono_ns < base
+                }
             };
             if restart {
                 self.base = Some(record.mono_ns);
@@ -338,7 +380,7 @@ fn summary(record: &Record) -> String {
         | Kind::ModelWireChunk
         | Kind::ModelAux => model_line(record.kind, data),
         Kind::GuardRepetition | Kind::ToolCall | Kind::ToolResult | Kind::ToolDenied => {
-            tool_line(record.kind, data)
+            tool_line(record.kind, data, record.call_id.as_deref())
         }
         Kind::PermissionDecision
         | Kind::PermissionMode
@@ -669,8 +711,17 @@ fn model_line(kind: Kind, data: &Value) -> String {
 /// The tool's records: names, ids, lengths, durations and verdicts.
 ///
 /// `tool.call`, `tool.result`, `tool.denied` and `guard.repetition`.
-fn tool_line(kind: Kind, data: &Value) -> String {
+fn tool_line(kind: Kind, data: &Value, call_id: Option<&str>) -> String {
     let mut parts = Vec::new();
+    let push_call_id = |parts: &mut Vec<String>| {
+        // The envelope's id first: the observer puts a result's there and
+        // not in its payload, so a reader can match each result to its call.
+        if let Some(id) = call_id {
+            parts.push(id.to_owned());
+        } else {
+            push_id(parts, data, "call_id", "");
+        }
+    };
     match kind {
         Kind::GuardRepetition => {
             push_text(&mut parts, data, "period_bytes");
@@ -678,7 +729,7 @@ fn tool_line(kind: Kind, data: &Value) -> String {
         }
         Kind::ToolCall => {
             push_text(&mut parts, data, "tool");
-            push_id(&mut parts, data, "call_id", "");
+            push_call_id(&mut parts);
             match data.get("input") {
                 Some(Value::Object(input)) => parts.push(format!("{} fields", input.len())),
                 _ => {
@@ -688,7 +739,7 @@ fn tool_line(kind: Kind, data: &Value) -> String {
         }
         Kind::ToolResult => {
             push_text(&mut parts, data, "tool");
-            push_id(&mut parts, data, "call_id", "");
+            push_call_id(&mut parts);
             parts.push(
                 if data.get("is_error").and_then(Value::as_bool) == Some(true) {
                     "error".to_owned()
@@ -1238,14 +1289,35 @@ fn millis(nanos: u64) -> u64 {
 /// sink's `failed` or `disabled` event, never its `capped` one, which is
 /// the session cap's drop and already among the reasons — and
 /// `session.close`'s totals.
+///
+/// A report's figures are its top-level counts — `queue_full`,
+/// `session_cap` — and the entries of its `drops` list, each under the
+/// reason its sink gave: an HTTP outbox's `http_rejected` is a drop the
+/// footer counts, not one it reads past. The close's own aggregate is not
+/// summed with them: it is their total already.
 fn telemetry_block(records: &[Record]) -> Vec<String> {
+    fn count<'a>(drops: &mut std::collections::BTreeMap<&'a str, u64>, reason: &'a str, n: u64) {
+        let sum = drops.get(reason).copied().unwrap_or(0);
+        drops.insert(reason, sum.saturating_add(n));
+    }
     let mut drops = std::collections::BTreeMap::<&str, u64>::new();
     for record in records.iter().filter(|r| r.kind == Kind::TelemetryDropped) {
         if let Value::Object(fields) = &record.data {
             for (key, value) in fields {
                 if let Some(n) = value.as_u64() {
-                    let sum = drops.get(key.as_str()).copied().unwrap_or(0);
-                    drops.insert(key.as_str(), sum.saturating_add(n));
+                    count(&mut drops, key.as_str(), n);
+                }
+                if key == "drops"
+                    && let Some(entries) = value.as_array()
+                {
+                    for entry in entries {
+                        if let (Some(reason), Some(n)) = (
+                            text_of(entry, "reason"),
+                            entry.get("count").and_then(Value::as_u64),
+                        ) {
+                            count(&mut drops, reason, n);
+                        }
+                    }
                 }
             }
         }
@@ -1883,8 +1955,19 @@ struct Follow {
 
     /// Whether the session has closed.
     ///
-    /// Set when a `session.close` arrives; the tick that sees it ends the follow.
+    /// Set when a `session.close` arrives; the tick that sees it ends the
+    /// follow — unless the close was forced, which [`stand`](Self::stand)
+    /// holds open until the file is quiet behind it.
     closed: bool,
+
+    /// Behind a forced close, the bytes shown and the ticks that passed
+    /// without more.
+    ///
+    /// `None` until a forced close is read. A forced close is written
+    /// ahead of the drain that follows it — the signal event that caused
+    /// it, the drop reports — and the process leaves within a bound; the
+    /// follow reads on until the file has been quiet for longer than that.
+    forced_quiet: Option<(usize, usize)>,
 
     /// The root, for the search when a pending session is adopted.
     ///
@@ -2060,9 +2143,24 @@ impl Follow {
     ) -> Result<(), Tick> {
         let unreadable =
             |error: std::io::Error| Tick::Unreadable(format!("{}: {error}", path.display()));
-        let (start, bytes) = read_from(path, from).map_err(unreadable)?;
-        let head = head_of_file(path).map_err(unreadable)?;
-        let judged = complete_len(&bytes);
+        // One read, both answers: the head and the suffix come from the
+        // same bytes, so a rotation landing between two reads cannot pair
+        // the new file's head with the old file's offset — a cursor the
+        // next tick would resume inside the new file, past the rotated
+        // part's unread suffix.
+        let whole = std::fs::read(path).map_err(unreadable)?;
+        let head = head_of_bytes(&whole);
+        let start = resume_at(whole.len(), from);
+        let bytes = whole.get(start..).unwrap_or(&[]);
+        let judged = complete_len(bytes);
+        if judged == 0 {
+            // No complete line: a live file truncated ahead of its first
+            // new line, as a rotation leaves it for a moment, or a file
+            // still empty. The cursor stays where it was. Saved now, its
+            // head would be empty, and the first line's arrival would find
+            // no part with that head — and print every old part again.
+            return Ok(());
+        }
         let parsed = dch_telemetry::read::parse_bytes(path, bytes.get(..judged).unwrap_or(&[]))
             .map_err(|error| Tick::Unreadable(format!("{}: {error}", path.display())))?;
         self.shown_bytes = start.saturating_add(judged);
@@ -2092,9 +2190,34 @@ impl Follow {
 
     /// Whether the session stands open or has closed.
     ///
-    /// By the `closed` flag, set when a close record was read.
-    fn stand(&self) -> Tick {
-        if self.closed {
+    /// By the `closed` flag, set when a close record was read. A forced
+    /// close is held open until the file has been quiet behind it for
+    /// [`FORCED_QUIET_TICKS`]: written ahead of the drain that follows it,
+    /// it must not end the follow before that drain's records are read.
+    fn stand(&mut self) -> Tick {
+        if !self.closed {
+            return Tick::Open;
+        }
+        let last = self
+            .records
+            .iter()
+            .rev()
+            .find(|record| matches!(record.kind, Kind::SessionOpen | Kind::SessionClose));
+        let forced = last.is_some_and(|record| {
+            record.kind == Kind::SessionClose && text_of(&record.data, "exit") == Some("forced")
+        });
+        if !forced {
+            self.forced_quiet = None;
+            return Tick::Closed;
+        }
+        let (bytes, ticks) = self.forced_quiet.unwrap_or((self.shown_bytes, 0));
+        let quiet = if bytes == self.shown_bytes {
+            (bytes, ticks.saturating_add(1))
+        } else {
+            (self.shown_bytes, 0)
+        };
+        self.forced_quiet = Some(quiet);
+        if quiet.1 >= FORCED_QUIET_TICKS {
             Tick::Closed
         } else {
             Tick::Open
@@ -2147,11 +2270,16 @@ impl Follow {
     /// The session a run adopted the pending file into: its id, directory,
     /// records as read now, and where the staged records begin in them.
     ///
-    /// By the staged file's first record when it has one; by the process
-    /// otherwise, for a file still empty.
+    /// A staged file with a record is found by it, and by nothing else: a
+    /// process match instead could name an earlier session of the same
+    /// process, and the follow would attach to a session that never took
+    /// the file. A file still empty is found by its instance — the pid and
+    /// start the pending directory is named for, which the adopting run's
+    /// `session.open` carries — or, for a file from before that field, by
+    /// the process among the sessions that carry none.
     fn find_adoption(&self, name: &str) -> Option<(uuid::Uuid, PathBuf, read::ReadOutcome, usize)> {
         if let Some(first) = self.records.first() {
-            let by_record = read::sessions(&self.root)
+            return read::sessions(&self.root)
                 .unwrap_or_default()
                 .into_iter()
                 .find_map(|entry| {
@@ -2161,21 +2289,35 @@ impl Follow {
                     })?;
                     Some((entry.id, entry.dir, outcome, at))
                 });
-            if by_record.is_some() {
-                return by_record;
-            }
         }
         let pid = pid_of(name)?;
-        read::sessions(&self.root)
-            .unwrap_or_default()
-            .into_iter()
+        let instance = instance_of(name);
+        let opened_by = |entry: &read::SessionEntry, by: fn(&Value, u64, &str) -> bool| {
+            read::read_session(&entry.dir).ok().and_then(|outcome| {
+                outcome
+                    .records
+                    .iter()
+                    .any(|record| {
+                        record.kind == Kind::SessionOpen && by(&record.data, pid, &instance)
+                    })
+                    .then_some((entry.id, entry.dir.clone(), outcome, 0))
+            })
+        };
+        let entries = read::sessions(&self.root).unwrap_or_default();
+        entries
+            .iter()
             .find_map(|entry| {
-                let outcome = read::read_session(&entry.dir).ok()?;
-                let opened = outcome.records.iter().any(|record| {
-                    record.kind == Kind::SessionOpen
-                        && record.data.get("pid").and_then(Value::as_u64) == Some(pid)
-                });
-                opened.then_some((entry.id, entry.dir, outcome, 0))
+                opened_by(entry, |data, _, instance| {
+                    data.get("instance").and_then(Value::as_str) == Some(instance)
+                })
+            })
+            .or_else(|| {
+                entries.iter().find_map(|entry| {
+                    opened_by(entry, |data, pid, _| {
+                        data.get("instance").is_none()
+                            && data.get("pid").and_then(Value::as_u64) == Some(pid)
+                    })
+                })
             })
     }
 
@@ -2187,7 +2329,13 @@ impl Follow {
     /// never one record less.
     fn print_from(&mut self, from: usize, options: &ShowOptions, out: &mut Vec<String>) {
         self.columns.ensure(&self.records);
-        out.extend(render_from(&self.records, options, from, &self.columns));
+        out.extend(render_from(
+            &self.records,
+            options,
+            from,
+            &self.columns,
+            true,
+        ));
     }
 
     /// Append `records` and print their lines.
@@ -2227,6 +2375,15 @@ fn ends_closed(records: &[Record]) -> bool {
     closed
 }
 
+/// How many quiet ticks behind a forced close end the follow.
+///
+/// The close is written the moment the recorder sees the forced stop, and
+/// the records queued ahead of it — the signal event, a drop report — are
+/// drained after; the process is gone within its bound. Ten ticks of the
+/// poll's 200 ms is twice that bound with nothing new, and then the file is
+/// as complete as it will be.
+const FORCED_QUIET_TICKS: usize = 10;
+
 /// How many ticks a gone staging directory is given before its session is
 /// declared lost: the 200 ms poll, times twenty-five — five seconds.
 ///
@@ -2257,21 +2414,19 @@ fn follow_from_page(
     };
     let (head, shown_bytes) = match tail {
         Some(tail) => (Some(tail.head), tail.offset),
-        None => events_paths(&dir)
-            .last()
-            .and_then(|last| {
-                let head = head_of_file(last).ok()?;
-                let bytes = std::fs::read(last).ok()?;
-                Some((head, complete_len(&bytes)))
-            })
-            .map_or((None, 0), |(head, len)| (Some(head), len)),
+        // No file for the page to read: an empty session. Nothing is taken
+        // from a later listing — a live file created since would hand the
+        // cursor its end, and its first records would never be shown.
+        None => (None, 0),
     };
+    let closed = ends_closed(&records);
     Follow {
         dir,
         records,
         columns: Columns::default(),
         shown_bytes,
-        closed: false,
+        closed,
+        forced_quiet: None,
         root: root.to_path_buf(),
         pending,
         gone_for: 0,
@@ -2286,26 +2441,40 @@ fn pid_of(name: &str) -> Option<u64> {
     name.split('-').next()?.parse().ok()
 }
 
-/// The bytes of a file past `from`, with the offset they were read from.
+/// The instance a pending directory's name spells: `<pid>-<started-ms>`,
+/// with the sink's session counter of its own stripped — `<pid>-<ms>.1` is
+/// the same instance's later staging file.
+fn instance_of(name: &str) -> String {
+    name.rsplit_once('.')
+        .filter(|(_, counter)| {
+            !counter.is_empty() && counter.bytes().all(|byte| byte.is_ascii_digit())
+        })
+        .map_or(name, |(base, _)| base)
+        .to_owned()
+}
+
+/// Where a read of a file `len` bytes long resumes given a cursor at
+/// `from`.
 ///
-/// Only the suffix is read: the file is opened, sought and read from `from`
-/// to its end. More consumed than the file holds means a shorter file has
-/// taken the old one's place, and the whole of it is new, read from zero.
+/// The cursor's own offset while the file is as long or longer; a shorter
+/// file has taken the old one's place, and the whole of it is new, read
+/// from zero.
+fn resume_at(len: usize, from: usize) -> usize {
+    if len < from { 0 } else { from }
+}
+
+/// The first line of `bytes`, without its newline.
 ///
-/// # Errors
-///
-/// The OS's reason when the file cannot be opened, measured, sought or read.
-fn read_from(path: &Path, from: usize) -> std::io::Result<(usize, Vec<u8>)> {
-    use std::io::{Read as _, Seek as _};
-    let mut file = std::fs::File::open(path)?;
-    let len = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
-    let start = if len < from { 0 } else { from };
-    file.seek(std::io::SeekFrom::Start(
-        u64::try_from(start).unwrap_or(u64::MAX),
-    ))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok((start, bytes))
+/// As [`head_of_file`] reads it, from bytes already in hand — the cursor's
+/// identity of a file is its first line, taken from the same read as the
+/// suffix the tick consumes.
+fn head_of_bytes(bytes: &[u8]) -> String {
+    let end = bytes
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .unwrap_or(bytes.len())
+        .min(16 << 20);
+    String::from_utf8_lossy(bytes.get(..end).unwrap_or(&[])).into_owned()
 }
 
 /// The first line of the file at `path`, without its newline, read no
@@ -2353,9 +2522,19 @@ fn complete_len(bytes: &[u8]) -> usize {
 /// A pending session is followed through its adoption; the tick that sees
 /// the session end closed — a close with no later open, so a resumed file
 /// is followed through its second process — ends the follow. The Ctrl+C
-/// listener is built once and pinned across the ticks, so an interrupt that
-/// lands while a tick runs is not lost to a re-registration.
+/// listener is built once and polled once before the page prints — the
+/// handler registers on the first poll — and pinned across the ticks, so
+/// an interrupt that lands while a tick runs is not lost to a
+/// re-registration, and one that lands on the first line's heels is caught
+/// rather than ending the process by default disposition.
 pub(crate) async fn run_tail(root: &Path, reference: &SessionRef, options: &ShowOptions) -> ! {
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+    tokio::select! {
+        biased;
+        _ = &mut ctrl_c => std::process::exit(0),
+        () = tokio::task::yield_now() => {}
+    }
     let (dir, title, outcome) = locate(root, reference);
     let about = About {
         title,
@@ -2369,8 +2548,6 @@ pub(crate) async fn run_tail(root: &Path, reference: &SessionRef, options: &Show
     if ends_closed(&follow.records) {
         std::process::exit(0);
     }
-    let ctrl_c = tokio::signal::ctrl_c();
-    tokio::pin!(ctrl_c);
     let mut ticker = tokio::time::interval(Duration::from_millis(200));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -2443,6 +2620,205 @@ tools     calls 1  errors 0  p50 57 ms  max 57 ms
 permissions  decisions 1  allow_once 1  asks 1  answers 1  ask p50 1.20 s  max 1.20 s
 telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  queued 20
 "#;
+
+    #[test]
+    fn a_tool_results_row_reads_its_call_id_from_the_envelope() {
+        // The observer puts a result's call id on the record's envelope,
+        // not in its payload; the row reads the envelope first and the
+        // payload as the fallback, so results match their calls by id as
+        // the file has them — not only as the golden fixture spells them.
+        let mut result = at(
+            3,
+            6,
+            Kind::ToolResult,
+            json!({ "tool": "Read", "duration_ms": 57 }),
+        );
+        result.call_id = Some("call_7".to_owned());
+        let row = summary(&result);
+        assert!(row.contains("call_7"), "the envelope's id: {row}");
+        let bare = at(
+            4,
+            7,
+            Kind::ToolResult,
+            json!({ "tool": "Read", "call_id": "call_9" }),
+        );
+        assert!(
+            summary(&bare).contains("call_9"),
+            "the payload's, as the fallback"
+        );
+    }
+
+    #[test]
+    fn a_recorder_notice_behind_a_later_record_is_no_drop_and_no_new_clock() {
+        // The recorder stamps a notice at 2, dispatches a producer's 3, and
+        // delivers the notice after it: `1, 3, 2` in the file. A reader
+        // counts no drop at the 1→3 jump — the number is in the file — and
+        // keeps the clock through the notice: its offset runs on from the
+        // base the first record set, as a later process's record would not.
+        let records = [
+            at(1, 0, Kind::RunStart, json!({})),
+            at(3, 5, Kind::TurnEnd, json!({})),
+            at(2, 3, Kind::MetricsSnapshot, json!({})),
+        ];
+        let lines = timeline_lines(&records, &options(None, false), 0);
+        assert!(
+            !lines.iter().any(|line| line.contains("records dropped")),
+            "the notice's number is in the file: {lines:?}"
+        );
+        let mut columns = Columns::default();
+        columns.ensure(&records);
+        assert_eq!(
+            columns.offsets[2], 3,
+            "no restart at the notice: {:?}",
+            columns.offsets
+        );
+        assert!(
+            columns.offsets[1] > columns.offsets[2],
+            "the clock runs on through it, so the notice shows its own stamp"
+        );
+    }
+
+    #[test]
+    fn a_live_follow_defers_the_gap_at_its_last_record_until_the_next_arrives() {
+        // Live, `1, 3` arrives and 2 is a notice still on its way: the tick
+        // prints no drop line for the jump at its last record, and none
+        // when the notice lands; a jump the arrival after it confirms is
+        // reported. A page of the bare `1, 3` — a whole file, nothing
+        // pending — reports the drop.
+        let records = [
+            at(1, 0, Kind::RunStart, json!({})),
+            at(3, 5, Kind::TurnEnd, json!({})),
+        ];
+        let page = timeline_lines(&records, &options(None, false), 0);
+        assert!(
+            page.iter().any(|line| line.contains("1 records dropped")),
+            "the page reports what the file lacks: {page:?}"
+        );
+        let mut follow = Follow {
+            dir: std::env::temp_dir(),
+            records: records[..1].to_vec(),
+            columns: Columns::default(),
+            shown_bytes: 0,
+            closed: false,
+            forced_quiet: None,
+            root: std::env::temp_dir(),
+            pending: None,
+            gone_for: 0,
+            reference: SessionRef::Session(uuid::Uuid::from_u128(9)),
+            head: None,
+        };
+        let options = options(None, false);
+        let mut out = Vec::new();
+        follow.print_new(records[1..].to_vec(), &options, &mut out);
+        assert!(
+            !out.iter().any(|line| line.contains("records dropped")),
+            "the live follow defers the gap at its last record: {out:?}"
+        );
+        follow.print_new(
+            vec![at(2, 3, Kind::MetricsSnapshot, json!({}))],
+            &options,
+            &mut out,
+        );
+        assert!(
+            !out.iter().any(|line| line.contains("records dropped")),
+            "and the notice lands with no gap ever reported: {out:?}"
+        );
+        let mut out = Vec::new();
+        follow.print_new(vec![at(5, 9, Kind::TurnEnd, json!({}))], &options, &mut out);
+        assert!(
+            !out.iter().any(|line| line.contains("records dropped")),
+            "the jump to 5 is at the last record, and waits: {out:?}"
+        );
+        follow.print_new(
+            vec![at(6, 12, Kind::TurnEnd, json!({}))],
+            &options,
+            &mut out,
+        );
+        assert!(
+            out.iter().any(|line| line.contains("1 records dropped")),
+            "and the next arrival confirms 4 as dropped: {out:?}"
+        );
+    }
+
+    #[test]
+    fn a_forced_close_holds_the_follow_open_until_the_file_is_quiet() {
+        // A forced close is written ahead of the drain behind it: the
+        // signal event that caused it can land after the close. The follow
+        // does not end at that close; it reads on, prints the signal when
+        // it lands, and ends only once the file has been quiet for longer
+        // than the exit's bound. A normal close still ends it at once.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let live = dir.path().join("events.jsonl");
+        let forced = at(2, 3, Kind::SessionClose, json!({ "exit": "forced" }));
+        let start = at(1, 0, Kind::RunStart, json!({}));
+        std::fs::write(
+            &live,
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&start).unwrap(),
+                serde_json::to_string(&forced).unwrap()
+            ),
+        )
+        .expect("a forced close on disk");
+        let page = dch_telemetry::read::read_session(dir.path()).expect("the page reads");
+        let mut follow = follow_from_page(
+            dir.path().to_path_buf(),
+            page.records,
+            SessionRef::Session(uuid::Uuid::from_u128(9)),
+            dir.path(),
+            page.tail,
+        );
+        let options = options(None, false);
+        let mut out = Vec::new();
+        assert_eq!(
+            follow.tick(&options, &mut out),
+            Tick::Open,
+            "held open: {out:?}"
+        );
+        let signal = at(
+            3,
+            4,
+            Kind::ProcessSignal,
+            json!({ "signal": "SIGINT", "forced": true }),
+        );
+        std::fs::write(
+            &live,
+            format!(
+                "{}\n{}\n{}\n",
+                serde_json::to_string(&start).unwrap(),
+                serde_json::to_string(&forced).unwrap(),
+                serde_json::to_string(&signal).unwrap()
+            ),
+        )
+        .expect("the signal lands behind the close");
+        let mut out = Vec::new();
+        assert_eq!(follow.tick(&options, &mut out), Tick::Open, "{out:?}");
+        assert_eq!(out.len(), 1, "the signal is printed: {out:?}");
+        assert!(out[0].contains("process.signal"), "{out:?}");
+        for _ in 0..FORCED_QUIET_TICKS {
+            let mut out = Vec::new();
+            follow.tick(&options, &mut out);
+        }
+        let mut out = Vec::new();
+        assert_eq!(
+            follow.tick(&options, &mut out),
+            Tick::Closed,
+            "quiet long enough"
+        );
+        let mut plain = follow_from_page(
+            dir.path().to_path_buf(),
+            vec![at(1, 0, Kind::SessionClose, json!({ "exit": "normal" }))],
+            SessionRef::Session(uuid::Uuid::from_u128(9)),
+            dir.path(),
+            None,
+        );
+        plain.closed = true;
+        assert_eq!(
+            plain.stand(),
+            Tick::Closed,
+            "a normal close ends it at once"
+        );
+    }
 
     /// A record stamped from a millisecond offset, so clocks are fixed:
     /// the same wall instant, and `ms` milliseconds on the monotonic clock.
@@ -3255,6 +3631,7 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             columns: Columns::default(),
             shown_bytes: usize::try_from(std::fs::metadata(&path).unwrap().len()).unwrap_or(0),
             closed: false,
+            forced_quiet: None,
             root: dir.path().to_path_buf(),
             pending: None,
             gone_for: 0,
@@ -3322,6 +3699,7 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             )
             .unwrap_or(0),
             closed: false,
+            forced_quiet: None,
             root: root.clone(),
             pending: Some(name.to_owned()),
             gone_for: 0,
@@ -3381,6 +3759,134 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
         );
     }
 
+    fn adoption_follow(name: &str, staged: &Path, records: Vec<Record>) -> Follow {
+        Follow {
+            dir: staged.to_path_buf(),
+            records,
+            columns: Columns::default(),
+            shown_bytes: 0,
+            closed: false,
+            forced_quiet: None,
+            root: staged
+                .parent()
+                .and_then(Path::parent)
+                .unwrap()
+                .to_path_buf(),
+            pending: Some(name.to_owned()),
+            gone_for: 0,
+            reference: SessionRef::Pending(name.to_owned()),
+            head: None,
+        }
+    }
+
+    fn session_under(root: &Path, id: u128, records: &[Record]) -> PathBuf {
+        let dir = root.join(uuid::Uuid::from_u128(id).to_string());
+        std::fs::create_dir_all(&dir).expect("the session directory");
+        let mut text = String::new();
+        for record in records {
+            text.push_str(&serde_json::to_string(record).unwrap());
+            text.push('\n');
+        }
+        std::fs::write(dir.join("events.jsonl"), text).expect("written");
+        dir
+    }
+
+    #[test]
+    fn a_staged_file_with_records_is_never_adopted_by_its_process() {
+        // The staged file holds records no session holds — its adoption
+        // has not landed, or it never will. An earlier session of the same
+        // process is no answer: a match by the pid alone would attach the
+        // follow to a session that never took the file, and the pending
+        // session would be followed as that one. The file is not found,
+        // and after the patience it is lost, as a reclamation is.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let name = "42-1700000000000";
+        let staged = root.join("pending").join(name);
+        std::fs::create_dir_all(&staged).expect("the staging directory");
+        let earlier = at(1, 0, Kind::SessionOpen, json!({ "pid": 42 }));
+        session_under(&root, 7, &[earlier, at(2, 5, Kind::RunEnd, json!({}))]);
+        let staged_first = at(3, 9, Kind::SessionOpen, json!({ "pid": 42 }));
+        std::fs::write(
+            staged.join("events.jsonl"),
+            format!("{}\n", serde_json::to_string(&staged_first).unwrap()),
+        )
+        .expect("staged");
+        let follow = adoption_follow(name, &staged, vec![staged_first]);
+        assert!(
+            follow.find_adoption(name).is_none(),
+            "the earlier session of the process is not this file's adoption"
+        );
+    }
+
+    #[test]
+    fn an_empty_staged_file_is_adopted_by_its_instance() {
+        // Two sessions of one process, each opened under its own staging
+        // instance; the pending directory is the later instance's, its
+        // file still empty. The adoption is the later session's — the one
+        // whose `session.open` names that instance — never the earlier
+        // session's, which shares the pid and nothing else. A file from
+        // before the field was written is still found by its process, among
+        // the sessions that carry none.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let earlier_name = "42-1700000000000";
+        let name = "42-1700000001000.1";
+        let staged = root.join("pending").join(name);
+        std::fs::create_dir_all(&staged).expect("the staging directory");
+        std::fs::write(staged.join("events.jsonl"), b"").expect("still empty");
+        session_under(
+            &root,
+            7,
+            &[
+                at(
+                    1,
+                    0,
+                    Kind::SessionOpen,
+                    json!({ "pid": 42, "instance": earlier_name }),
+                ),
+                at(2, 5, Kind::RunEnd, json!({})),
+            ],
+        );
+        session_under(
+            &root,
+            9,
+            &[
+                at(
+                    3,
+                    0,
+                    Kind::SessionOpen,
+                    json!({ "pid": 42, "instance": "42-1700000001000" }),
+                ),
+                at(4, 5, Kind::RunEnd, json!({})),
+            ],
+        );
+        let follow = adoption_follow(name, &staged, Vec::new());
+        let (id, _, outcome, _) = follow.find_adoption(name).expect("found by its instance");
+        assert_eq!(id, uuid::Uuid::from_u128(9), "the later instance's session");
+        assert_eq!(outcome.records.len(), 2);
+    }
+
+    #[test]
+    fn an_empty_staged_file_from_before_the_field_is_adopted_by_its_process() {
+        // A file staged before `session.open` named its instance: found by
+        // the process, among the sessions that carry no instance, as before.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let name = "42-1700000000000";
+        let staged = root.join("pending").join(name);
+        std::fs::create_dir_all(&staged).expect("the staging directory");
+        std::fs::write(staged.join("events.jsonl"), b"").expect("still empty");
+        session_under(
+            &root,
+            7,
+            &[at(1, 0, Kind::SessionOpen, json!({ "pid": 42 }))],
+        );
+        let follow = adoption_follow(name, &staged, Vec::new());
+        let (id, _, _, _) = follow.find_adoption(name).expect("found by its process");
+        assert_eq!(id, uuid::Uuid::from_u128(7));
+    }
+
     #[test]
     fn a_pending_session_that_vanishes_is_lost_after_a_patience() {
         // A decoy sits beside it: another session, with other records. The
@@ -3419,6 +3925,7 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             )
             .unwrap_or(0),
             closed: false,
+            forced_quiet: None,
             root,
             pending: Some("42-7".to_owned()),
             gone_for: 0,
@@ -3463,6 +3970,7 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             columns: Columns::default(),
             shown_bytes: fresh(0, &std::fs::read_to_string(&path).unwrap()).1,
             closed: false,
+            forced_quiet: None,
             root: dir.path().to_path_buf(),
             pending: None,
             gone_for: 0,
@@ -3526,6 +4034,7 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             columns: Columns::default(),
             shown_bytes: fresh(0, &std::fs::read_to_string(&live).unwrap()).1,
             closed: false,
+            forced_quiet: None,
             root: dir.path().to_path_buf(),
             pending: None,
             gone_for: 0,
@@ -3603,6 +4112,7 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             columns: Columns::default(),
             shown_bytes: usize::try_from(std::fs::metadata(&path).unwrap().len()).unwrap_or(0),
             closed: false,
+            forced_quiet: None,
             root: dir.path().to_path_buf(),
             pending: None,
             gone_for: 0,
@@ -3724,6 +4234,7 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             columns: Columns::default(),
             shown_bytes: fresh(0, &text).1,
             closed: false,
+            forced_quiet: None,
             root: dir.to_path_buf(),
             pending: None,
             gone_for: 0,
@@ -3852,6 +4363,7 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             )
             .1,
             closed: false,
+            forced_quiet: None,
             root: root.clone(),
             pending: Some(name.to_owned()),
             gone_for: 0,
@@ -3978,6 +4490,7 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             )
             .1,
             closed: false,
+            forced_quiet: None,
             root: root.clone(),
             pending: Some(name.to_owned()),
             gone_for: 0,
@@ -4455,6 +4968,119 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
     }
 
     #[test]
+    fn a_page_of_parts_alone_hands_the_tail_the_last_parts_cursor() {
+        // The page finds rotated parts and no live file — a session between
+        // a rotation and the writer's next line — and the cursor is the
+        // last part's, from the page's own read. A resumed writer creates
+        // the live file before the follow stands: its first records are
+        // shown by the first tick. Before, the cursor was taken from a
+        // listing made after the page, and the new live file's end was
+        // where the follow began — its first records never shown.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let records = [
+            at(1, 0, Kind::RunStart, json!({})),
+            at(2, 3, Kind::TurnEnd, json!({})),
+            at(3, 6, Kind::RunEnd, json!({})),
+        ];
+        let mut text = String::new();
+        for record in &records[..1] {
+            text.push_str(&serde_json::to_string(record).unwrap());
+            text.push('\n');
+        }
+        std::fs::write(dir.path().join("events.0001.jsonl"), &text).expect("a part alone");
+        let page = dch_telemetry::read::read_session(dir.path()).expect("the page reads");
+        assert_eq!(page.records.len(), 1, "the page shows the part's record");
+        let tail = page.tail.clone().expect("the part's cursor");
+        assert!(
+            tail.path.ends_with("events.0001.jsonl"),
+            "taken from the page's own read: {}",
+            tail.path.display()
+        );
+        let resumed = format!(
+            "{}\n{}\n",
+            serde_json::to_string(&records[1]).unwrap(),
+            serde_json::to_string(&records[2]).unwrap()
+        );
+        std::fs::write(dir.path().join("events.jsonl"), &resumed).expect("the writer resumes");
+        let mut follow = follow_from_page(
+            dir.path().to_path_buf(),
+            page.records,
+            SessionRef::Session(uuid::Uuid::from_u128(9)),
+            dir.path(),
+            page.tail,
+        );
+        assert_eq!(
+            follow.shown_bytes,
+            text.len(),
+            "the cursor at the part's end, not the new live file's"
+        );
+        let options = options(None, false);
+        let mut out = Vec::new();
+        assert_eq!(follow.tick(&options, &mut out), Tick::Open, "{out:?}");
+        assert_eq!(out.len(), 2, "the resumed writer's first records: {out:?}");
+        assert!(
+            out[0].contains("turn.end") && out[1].contains("run.end"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn a_truncated_live_file_leaves_the_cursor_on_its_rotated_part() {
+        // The page consumed a live file of two records; the writer then
+        // rotates — the two land in a part, the live file is emptied — and
+        // a tick runs before the first new line is written. The cursor
+        // stays on the head it had, which the part now carries; when the
+        // new line arrives the tick reads the part for what it added and
+        // the live file from zero, and prints that line alone. Before, the
+        // empty file saved an empty head, the new line's head matched no
+        // part, and every old record printed a second time.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let records = [
+            at(1, 0, Kind::RunStart, json!({})),
+            at(2, 3, Kind::TurnEnd, json!({})),
+            at(3, 6, Kind::RunEnd, json!({})),
+        ];
+        let live = dir.path().join("events.jsonl");
+        let mut text = String::new();
+        for record in &records[..2] {
+            text.push_str(&serde_json::to_string(record).unwrap());
+            text.push('\n');
+        }
+        std::fs::write(&live, &text).expect("two records on disk");
+        let page = dch_telemetry::read::read_session(dir.path()).expect("the page reads");
+        assert_eq!(page.records.len(), 2, "the page shows two");
+        let mut follow = follow_from_page(
+            dir.path().to_path_buf(),
+            page.records,
+            SessionRef::Session(uuid::Uuid::from_u128(9)),
+            dir.path(),
+            page.tail,
+        );
+        let cursor = follow.head.clone().expect("the page's cursor");
+        std::fs::write(dir.path().join("events.0001.jsonl"), &text).expect("the part, a copy");
+        std::fs::write(&live, b"").expect("the live file, emptied");
+        let options = options(None, false);
+        let mut out = Vec::new();
+        assert_eq!(follow.tick(&options, &mut out), Tick::Open, "{out:?}");
+        assert!(out.is_empty(), "nothing new in the part: {out:?}");
+        assert_eq!(
+            follow.head.as_deref(),
+            Some(cursor.as_str()),
+            "the cursor stays on the head the part carries"
+        );
+        let third = format!("{}\n", serde_json::to_string(&records[2]).unwrap());
+        std::fs::write(&live, &third).expect("the first new line");
+        let mut out = Vec::new();
+        assert_eq!(follow.tick(&options, &mut out), Tick::Open, "{out:?}");
+        assert_eq!(
+            out.len(),
+            1,
+            "the new line alone, no old record again: {out:?}"
+        );
+        assert!(out[0].contains("run.end"), "{out:?}");
+    }
+
+    #[test]
     fn an_empty_page_leaves_the_record_that_lands_before_the_follow_to_the_first_tick() {
         // The page finds the live file empty — the sink makes it before its
         // first record — and the first record lands before the follow is
@@ -4547,6 +5173,31 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             "only the record that came after the page: {out:?}"
         );
         assert!(out[0].contains("run.end"), "{out:?}");
+    }
+
+    #[test]
+    fn the_footer_counts_a_drop_reports_entries_under_their_reasons() {
+        // An HTTP outbox's losses ride a report as entries of its `drops`
+        // list, each under the reason the sink gave; the footer counts them
+        // beside the top-level figures, so a report of four `http_rejected`
+        // and nothing else reads as four dropped, not zero.
+        let report = [at(
+            1,
+            0,
+            Kind::TelemetryDropped,
+            json!({
+                "queue_full": 0,
+                "session_cap": 0,
+                "drops": [
+                    { "reason": "http_rejected", "count": 3 },
+                    { "reason": "http_outbox", "count": 1 }
+                ]
+            }),
+        )];
+        let footer = telemetry_block(&report).join("\n");
+        assert!(footer.contains("dropped 4"), "the entries summed: {footer}");
+        assert!(footer.contains("http_rejected 3"), "{footer}");
+        assert!(footer.contains("http_outbox 1"), "{footer}");
     }
 
     #[test]
@@ -4739,23 +5390,16 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
 
     #[test]
     fn a_tick_reads_only_the_bytes_appended_since_the_cursor() {
-        // The suffix reader a steady tick stands on: from the cursor to the
-        // file's end, and nothing before it; a cursor past the file's end
-        // means a shorter file has taken the old one's place, and the whole
-        // of it is new.
+        // The rule a steady tick stands on: the read resumes from the
+        // cursor's offset, and a cursor past the file's end means a shorter
+        // file has taken the old one's place, so the whole of it is read.
         let dir = tempfile::tempdir().expect("a tempdir");
         let path = dir.path().join("events.jsonl");
         std::fs::write(&path, b"first\nsecond\n").expect("the file");
-        assert_eq!(
-            read_from(&path, 6).expect("reads"),
-            (6, b"second\n".to_vec()),
-            "only the suffix"
-        );
-        assert_eq!(
-            read_from(&path, 99).expect("reads"),
-            (0, b"first\nsecond\n".to_vec()),
-            "a shorter file is read whole"
-        );
+        let len = usize::try_from(std::fs::metadata(&path).expect("the file").len())
+            .unwrap_or(usize::MAX);
+        assert_eq!(resume_at(len, 6), 6, "from the cursor");
+        assert_eq!(resume_at(len, 99), 0, "a shorter file is read whole");
         let mut grown = Columns::default();
         grown.ensure(&records_of(2));
         grown.ensure(&records_of(5));

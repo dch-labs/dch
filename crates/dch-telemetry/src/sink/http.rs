@@ -25,7 +25,7 @@ use tokio::time::Instant;
 use serde_json::{Value, json};
 
 use crate::config::{ContentPolicy, HttpSinkOptions};
-use crate::handle::{SinkSide, TelemetryHandle};
+use crate::handle::SinkSide;
 use crate::record::{Kind, Parts, Record};
 use crate::sink::{Sink, SinkError};
 use uuid::Uuid;
@@ -177,14 +177,17 @@ enum Command {
     /// no accounting left to the sender.
     Records(Vec<Record>, Vec<OwnedSemaphorePermit>),
 
-    /// Post what is held within `budget`, drop what is mid-ladder, and
+    /// Post what is held within the budget, drop what is mid-ladder, and
     /// answer.
     ///
-    /// The sink's `finish_within` waits on the reply for the same `budget`:
-    /// a first attempt in flight is kept within it, and a batch waiting
-    /// out a retry is given up under `http_shutdown` rather than retried
-    /// past the bound.
-    Finish(std_mpsc::Sender<Result<(), SinkError>>, Duration),
+    /// The budget is carried as one absolute deadline, taken by the sink's
+    /// `finish_within` before the command is sent: the batcher's stop and
+    /// the caller's wait both end at it, so the command's transit is
+    /// charged to the budget and a finish never outlives the caller's bound
+    /// by the time it took to reach the batcher. A first attempt in flight
+    /// is kept within the budget, and a batch waiting out a retry is given
+    /// up under `http_shutdown` rather than retried past the bound.
+    Finish(std_mpsc::Sender<Result<(), SinkError>>, std::time::Instant),
 }
 
 /// The HTTP export sink.
@@ -471,8 +474,12 @@ impl Sink for HttpSink {
     ///
     /// Set once, by the recorder as it takes its sinks; a second call is
     /// noted and ignored, since the batcher already holds the first.
-    fn set_handle(&self, handle: TelemetryHandle) {
-        if self.side.set(handle.sink_side()).is_err() {
+    fn may_lose_batches(&self) -> bool {
+        true
+    }
+
+    fn set_handle(&self, side: SinkSide) {
+        if self.side.set(side).is_err() {
             tracing::debug!(target: "dch::telemetry", "the http sink was handed a handle twice");
         }
     }
@@ -499,9 +506,19 @@ impl Sink for HttpSink {
     fn finish_within(&mut self, bound: Duration) -> Result<(), SinkError> {
         self.failure()?;
         let budget = bound.min(self.timeout);
+        // One deadline for both sides of the command: the batcher stops at
+        // it and the wait below ends at it, so the transit between them is
+        // the budget's to spend.
+        let deadline = std::time::Instant::now()
+            .checked_add(budget)
+            .unwrap_or_else(|| {
+                std::time::Instant::now()
+                    .checked_add(std::time::Duration::from_secs(3600))
+                    .unwrap_or_else(std::time::Instant::now)
+            });
         let (reply, answers) = std_mpsc::channel();
         self.tx
-            .try_send(Command::Finish(reply, budget))
+            .try_send(Command::Finish(reply, deadline))
             .map_err(|sent| match sent {
                 mpsc::error::TrySendError::Full(_) => SinkError::Io(
                     "the http sink's outbox is full: the batcher has not kept up".to_string(),
@@ -510,7 +527,8 @@ impl Sink for HttpSink {
                     SinkError::Disabled("the http sink's batcher has stopped".to_string())
                 }
             })?;
-        match answers.recv_timeout(budget) {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match answers.recv_timeout(remaining) {
             Ok(result) => result,
             Err(std_mpsc::RecvTimeoutError::Timeout) => Err(SinkError::Io(
                 "the http sink did not finish in time".to_string(),
@@ -764,9 +782,9 @@ impl<P: Poster + 'static> Batcher<P> {
                             self.start_attempt();
                         }
                     }
-                    Some(Command::Finish(reply, budget)) => {
+                    Some(Command::Finish(reply, deadline)) => {
                         self.finishing = Some(reply);
-                        self.stop_by = Some(later(budget));
+                        self.stop_by = Some(Instant::from_std(deadline));
                         // A first attempt in flight is kept: it may answer
                         // well within the budget, and cancelling it would
                         // book a batch the destination was about to take. A
@@ -841,8 +859,17 @@ impl<P: Poster + 'static> Batcher<P> {
     /// the moment that flight ends; a partial one still waits for its
     /// interval, unless that interval ended behind the flight — then it is
     /// owed, and leaves at once.
+    /// Start the next flight when its turn has come.
+    ///
+    /// During the run: when the held records make a batch, or the interval
+    /// they share is spent. Under a finish or a closing: after every
+    /// completed attempt, a partial batch included — the batcher is on its
+    /// way out, and a partial batch left to wait for an interval longer
+    /// than the shutdown's bound would be dropped while the destination
+    /// stood ready to take it.
     fn start_if_full(&mut self) {
-        if self.held.len() >= self.batch_records || self.overdue {
+        let draining = self.finishing.is_some() || self.closing;
+        if draining || self.held.len() >= self.batch_records || self.overdue {
             self.start_attempt();
         }
     }
@@ -2330,6 +2357,51 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_finish_that_lands_late_still_ends_at_the_callers_deadline() {
+        // One absolute deadline across the command: the caller takes it
+        // before the finish is sent, and the batcher stops at it, so the
+        // command's transit is the budget's to spend. A destination a
+        // minute away holds a batch in flight; the clock moves 900 ms of a
+        // second's budget between the deadline's taking and the command's
+        // landing, and the finish answers within the 100 ms left to it —
+        // before, the batcher started a fresh second on arrival and the
+        // finish outlived the caller's bound by its own transit.
+        let poster = ScriptedPoster::new(vec![Scripted::after(200, Duration::from_secs(60))]);
+        let mut sink = start(Arc::clone(&poster), &options("http://127.0.0.1:1/", 1, 60));
+        sink.write_batch(&records(1))
+            .expect("the outbox takes the batch");
+        wait_posted(&poster, 1).await;
+        let budget = Duration::from_secs(1);
+        let deadline = std::time::Instant::now()
+            .checked_add(budget)
+            .expect("a deadline");
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let (reply, answers) = std_mpsc::channel();
+        sink.tx
+            .try_send(Command::Finish(reply, deadline))
+            .expect("the outbox takes the finish");
+        let (done, answered) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let sent = done.send(answers.recv_timeout(Duration::from_secs(5)));
+            debug_assert!(sent.is_ok(), "the listener stays");
+        });
+        let at = tokio::time::Instant::now();
+        let outcome = answered
+            .await
+            .expect("the listener stays")
+            .expect("the finish answered within the caller's wait");
+        let elapsed = at.elapsed();
+        assert!(
+            matches!(outcome, Err(SinkError::Io(ref text)) if text.contains("ran out of its budget")),
+            "the attempt outlived the budget and was given up under it: {outcome:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "and at the deadline the caller took, the transit charged: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn finish_preempts_a_retry_in_flight() {
         // A destination answering 503 forever, one batch mid-ladder: the
         // recorder's shutdown answers within the pause, that batch is
@@ -2439,6 +2511,57 @@ mod tests {
                 })
             })
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_http_sink_says_it_may_lose_a_batch() {
+        // The batcher gives batches up on its own time, after the recorder
+        // counted them written; the recorder asks each sink, and shapes the
+        // observers' records by the answer.
+        let poster = ScriptedPoster::new(Vec::new());
+        let sink = start(Arc::clone(&poster), &options("http://127.0.0.1:1/", 10, 60));
+        assert!(sink.may_lose_batches());
+        assert!(!crate::test_support::RecordingSink::new("file").may_lose_batches());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_finish_starts_the_partial_batch_behind_a_flight_at_once() {
+        // A batch of two in flight and one record held behind it, and the
+        // finish arriving while the attempt waits: the attempt is kept, and
+        // when it answers the held record starts at once as a partial batch
+        // rather than waiting for the minute-long interval it would have
+        // shared — an interval past the shutdown's bound, at whose end the
+        // record would be dropped with the collector ready to take it.
+        let poster = ScriptedPoster::new(vec![
+            Scripted::after(200, Duration::from_millis(100)),
+            Scripted::status(200),
+        ]);
+        let mut sink = start(Arc::clone(&poster), &options("http://127.0.0.1:1/", 2, 60));
+        sink.write_batch(&records(3))
+            .expect("taken into the outbox");
+        settle().await;
+        assert_eq!(bodies(&poster).len(), 1, "the batch of two is in flight");
+        let caller = std::thread::spawn(move || sink.finish_within(Duration::from_secs(5)));
+        std::thread::sleep(Duration::from_millis(50));
+        settle().await;
+        tokio::time::advance(Duration::from_millis(100)).await;
+        settle().await;
+        let finished = join_after(caller).await;
+        assert!(
+            finished.is_ok(),
+            "the finish sees both batches through: {finished:?}"
+        );
+        let sent = bodies(&poster);
+        assert_eq!(
+            sent.len(),
+            2,
+            "the partial batch followed the first at once: {sent:?}"
+        );
+        assert_eq!(
+            lines(&sent[1]),
+            vec![3],
+            "the held record, alone in its batch"
+        );
     }
 
     #[tokio::test]

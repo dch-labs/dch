@@ -274,7 +274,10 @@ pub(crate) async fn switch_provider(
             let window = built.context_window();
             provider_changed(
                 &previous_family,
-                &family(protocol),
+                // The built configuration's family, not the protocol the
+                // switch named: the selected profile's own api type can
+                // replace it, and the runner is built on that.
+                &family(config.api.api_type),
                 &config.api.model,
                 dch_loop::base_url_host(&config.api.base_url).as_deref(),
             );
@@ -2025,6 +2028,55 @@ mod tests {
         assert!(
             events[0].values().all(|value| !value.contains("/v1")),
             "never the endpoint's path: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_provider_switch_reports_the_family_the_profile_built() {
+        // The command names a protocol, and the selected profile replaces
+        // it with its own; the runner is built on the profile's, and the
+        // record says that family — before, it said the command's, and a
+        // reader was told the session moved to a provider it never used.
+        let (recorder, _guard) = crate::telemetry::event_capture::capture();
+        let mut runner = unreachable_runner().await;
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        let mut base = unreachable_config();
+        base.models = vec![dch_config::ModelProfile {
+            model: "elsewhere".to_string(),
+            api_type: Some(dch_config::ApiType::Anthropic),
+            ..dch_config::ModelProfile::default()
+        }];
+        let mut context = DriverContext {
+            config: unreachable_config(),
+            config_base: std::sync::Arc::new(base),
+            workdir: std::path::PathBuf::from("."),
+            sessions_root: crate::session::sessions_dir(),
+            state,
+            shutting_down: shutdown_flag(false),
+            lanes: InteractiveLanes::detached(),
+            overrides: RunOverrides::default(),
+        };
+        context.config.api.base_url = "http://127.0.0.1:9/v1".to_string();
+        let transcript = parked_transcript();
+        apply_session_command(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            SessionCommand::SwitchProvider {
+                model: "elsewhere".to_string(),
+                base_url: String::new(),
+                api_type: "openai".to_string(),
+            },
+            &mut context,
+        )
+        .await;
+        let events = recorder.of_kind("provider.changed");
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(
+            events[0].field("to"),
+            Some("anthropic"),
+            "the built configuration's family, not the command's: {events:?}"
         );
     }
 }

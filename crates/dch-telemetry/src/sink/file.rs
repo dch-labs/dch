@@ -50,7 +50,7 @@ pub(crate) const PENDING_DIR: &str = "pending";
 /// does not take it is not stopped — the rollback still refuses to cut
 /// past what it did not write, and the rotation's tail keeps what was
 /// appended during the copy.
-struct FileLock(File);
+pub(crate) struct FileLock(File);
 
 impl FileLock {
     /// Hold a clone of `file`'s lock, blocking until it is free: the clone
@@ -60,7 +60,7 @@ impl FileLock {
     /// # Errors
     ///
     /// The clone's or the lock's own I/O error, with nothing held.
-    fn hold(file: &File) -> std::io::Result<Self> {
+    pub(crate) fn hold(file: &File) -> std::io::Result<Self> {
         let handle = file.try_clone()?;
         handle.lock()?;
         Ok(Self(handle))
@@ -685,6 +685,19 @@ impl FileSink {
         Ok(line)
     }
 
+    /// The record as a line, with one payload field left out.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::line_of`]: the copy that does not serialize.
+    fn line_without(record: &Record, field: &str) -> Result<Vec<u8>, SinkError> {
+        let mut copy = record.clone();
+        if let Some(data) = copy.data.as_object_mut() {
+            data.remove(field);
+        }
+        Self::line_of(&copy)
+    }
+
     /// Whether a line of `line_len` bytes rotates the live file first,
     /// with `pending` bytes of the batch already buffered for it.
     ///
@@ -704,6 +717,31 @@ impl FileSink {
             && self.rotate_at > 0
             && ahead > 0
             && ahead.saturating_add(line_len) > self.rotate_at
+    }
+
+    /// Count a written group: its records committed, its bytes charged.
+    ///
+    /// The cap reads committed bytes only, so a group that fails and rolls
+    /// back charges nothing and a later one is admitted as if it had never
+    /// been; a group that was written is charged before the rotation it
+    /// triggers is attempted, so a failed rotation cannot hand its records
+    /// back for a second writing.
+    fn commit_group(&mut self, lines: &mut Vec<Vec<u8>>, pending: &mut u64, committed: &mut usize) {
+        self.cap.add(*pending);
+        *committed = committed.saturating_add(lines.len());
+        *pending = 0;
+        lines.clear();
+    }
+
+    /// Tighten the sink for a pin.
+    ///
+    /// The session cap of `cap_bytes`, set as the configuration's own so a
+    /// rebuilt cap reads it too, and a rotation at every `rotate_at` bytes.
+    #[cfg(test)]
+    pub(crate) fn tighten_for_test(&mut self, cap_bytes: u64, rotate_at: u64) {
+        self.cap_limit = cap_bytes;
+        self.cap = SessionCap::new(cap_bytes);
+        self.rotate_at = rotate_at;
     }
 
     /// Write `lines` to the live file as one step that either holds or is
@@ -816,12 +854,17 @@ impl Sink for FileSink {
         let mut committed = 0_usize;
         let mut failure: Option<SinkError> = None;
         for (position, record) in records.iter().enumerate() {
-            if !self.cap.admits(record.kind) {
+            if !self.cap.admits_record(record, pending) {
                 self.cap.refuse();
                 refused.push(position);
                 continue;
             }
-            let line = match Self::line_of(record) {
+            let capped_end = record.kind == Kind::RunEnd && !self.cap.has_room(pending);
+            let line = match if capped_end {
+                Self::line_without(record, "unfinished_input")
+            } else {
+                Self::line_of(record)
+            } {
                 Ok(line) => line,
                 Err(error) => {
                     failure = Some(error);
@@ -830,17 +873,18 @@ impl Sink for FileSink {
             };
             let length = u64::try_from(line.len()).unwrap_or(u64::MAX);
             if self.rotates_before(pending, length) {
-                if let Err(error) = self.write_group(&lines).and_then(|()| self.rotate()) {
+                if let Err(error) = self.write_group(&lines) {
                     failure = Some(error);
                     break;
                 }
-                committed = committed.saturating_add(lines.len());
-                lines.clear();
-                pending = 0;
+                self.commit_group(&mut lines, &mut pending, &mut committed);
+                if let Err(error) = self.rotate() {
+                    failure = Some(error);
+                    break;
+                }
             }
             lines.push(line);
             pending = pending.saturating_add(length);
-            self.cap.add(length);
         }
         if failure.is_none()
             && !lines.is_empty()
@@ -848,12 +892,14 @@ impl Sink for FileSink {
         {
             failure = Some(error);
         }
+        if failure.is_none() && !lines.is_empty() {
+            self.commit_group(&mut lines, &mut pending, &mut committed);
+        }
         drop(lock);
         if let Some(error) = failure {
-            // The groups before the failure are in the file; the batch's
-            // tail is not, and the recorder retries only that.
             return Err(SinkError::Partial {
                 written: committed,
+                refused,
                 error: error.to_string(),
             });
         }
@@ -868,12 +914,15 @@ impl Sink for FileSink {
     ///
     /// The lines are appended through a `BufWriter`, so until this runs a
     /// reader may see the file one buffer behind; the recorder calls it on
-    /// its interval, after a run or turn ends, and before `finish`. While
-    /// the sink is still staging, each flush also touches the staging file:
+    /// its interval, after a run or turn ends, and before `finish`. Each
+    /// flush also touches the file it holds, staging or a session's own:
     /// its time is what the retention reads, and the interval is the tick a
     /// live sink can always be counted on to reach — so a process alive for
     /// longer than the window keeps its directory, and one that died does
-    /// not.
+    /// not. A session's own file is touched for another process's sake: an
+    /// idle TUI on a session older than the window holds the file open, and
+    /// a retention that read only its age would delete the directory under
+    /// it — the writes still landing in a file no reader could find.
     ///
     /// # Errors
     ///
@@ -881,13 +930,11 @@ impl Sink for FileSink {
     fn flush(&mut self) -> Result<(), SinkError> {
         if let Some(current) = self.writer.as_mut() {
             current.writer.flush()?;
-            if self.session.is_none() {
-                current
-                    .writer
-                    .get_ref()
-                    .set_modified(SystemTime::now())
-                    .ok();
-            }
+            current
+                .writer
+                .get_ref()
+                .set_modified(SystemTime::now())
+                .ok();
         }
         Ok(())
     }
@@ -924,30 +971,20 @@ impl Sink for FileSink {
             return Ok(());
         }
         if let Some(current) = self.writer.as_mut() {
-            // The file being left is flushed and made durable; nothing more
-            // is written to it, since the task that emits `session.switch`
-            // records that first.
             current.writer.flush()?;
             current.writer.get_ref().sync_all()?;
         }
         if self.take_orphan(session) {
-            self.cap = SessionCap::new(self.cap_limit);
+            let staged = self.writer.as_ref().map_or(0, |current| current.bytes);
+            self.cap = SessionCap::resumed(self.cap_limit, staged);
             return self.adopt(session);
         }
-        // The current file is a staging file this session takes as it is:
-        // its own, the adoption still owed — the records since are in it —
-        // or the process's first, opened before any session was known.
         if self.staging_owner == Some(session)
             || (self.staging_owner.is_none() && self.session.is_none())
         {
             self.staging_owner = Some(session);
-            self.cap = SessionCap::new(self.cap_limit);
             return self.adopt(session);
         }
-        // No staging file of this session's: a fresh one is opened for it
-        // first — a failure there leaves the sink exactly as it was, and
-        // the next rekey retries — and the current one, another session's
-        // staging file whose adoption failed, is then set aside for it.
         let earlier_seq = self.staging_seq;
         self.staging_seq = self.staging_seq.saturating_add(1);
         let fresh = match self.fresh_staging() {
@@ -984,6 +1021,29 @@ impl Sink for FileSink {
         if let Some(current) = self.writer.as_mut() {
             current.writer.flush()?;
             current.writer.get_ref().sync_all()?;
+        }
+        Ok(())
+    }
+
+    /// Flush what is buffered; sync only while the bound has time left.
+    ///
+    /// A sync is the device's to take as long as it takes, and the
+    /// recorder calls this with what remains of its shutdown bound — zero,
+    /// once the deadline has passed. The buffered lines still go out, which
+    /// is the write's own cost; the sync is skipped when nothing is left to
+    /// spend on it, so a stalled device cannot hold the recorder's thread
+    /// past the budget the run was promised.
+    ///
+    /// # Errors
+    ///
+    /// [`SinkError::Io`] when the buffer cannot be written, or the file
+    /// cannot be synced within the bound that was given.
+    fn finish_within(&mut self, bound: std::time::Duration) -> Result<(), SinkError> {
+        if let Some(current) = self.writer.as_mut() {
+            current.writer.flush()?;
+            if !bound.is_zero() {
+                current.writer.get_ref().sync_all()?;
+            }
         }
         Ok(())
     }
@@ -1414,7 +1474,11 @@ fn last_write(dir: &Path) -> std::io::Result<Option<SystemTime>> {
             continue;
         };
         if is_events_file(name) {
-            let written = entry.metadata()?.modified()?;
+            let meta = entry.metadata()?;
+            if !meta.is_file() {
+                continue;
+            }
+            let written = meta.modified()?;
             newest = Some(newest.map_or(written, |seen| seen.max(written)));
         }
     }
@@ -1810,6 +1874,26 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_named_like_an_events_file_is_no_evidence_of_a_session() {
+        // Retention reads a session's age from its events files; a
+        // directory that merely carries the name is no file of records,
+        // and an old one beside other contents must not mark the session
+        // for deletion on the strength of its name.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let session = dir.path().join(SESSION_X.to_string());
+        std::fs::create_dir_all(session.join(EVENTS_FILE)).expect("a directory by the name");
+        assert!(
+            last_write(&session).expect("lists").is_none(),
+            "no events file here"
+        );
+        std::fs::write(session.join("events.0001.jsonl"), "x\n").expect("a part");
+        assert!(
+            last_write(&session).expect("lists").is_some(),
+            "a regular file by the name is the evidence"
+        );
+    }
+
+    #[test]
     fn retention_keeps_the_newest_sessions_only() {
         let dir = tempfile::tempdir().expect("a tempdir");
         let root = dir.path().join("telemetry");
@@ -2145,6 +2229,98 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg(unix)]
+    #[test]
+    fn a_retry_of_a_failed_adoption_keeps_the_cap_the_staging_file_filled() {
+        // Y's adoption fails; Y's content fills the cap in the staging
+        // file; the retry for Y adopts that file as it is. The cap the
+        // sink kept through those writes stands, so content is still
+        // refused after the adoption — before, the retry reset it, and
+        // every failed adoption let the same staging file fill past the
+        // limit once more, the adopted file omitting all of it.
+        use std::os::unix::fs::PermissionsExt as _;
+        if !permission_bits_enforced() {
+            eprintln!("skipped: permission bits are not enforced for this user (root)");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let mut sink = FileSink::new(&options(&root), dir.path()).expect("the sink opens");
+        sink.tighten_for_test(1, u64::MAX);
+        let blocked = root.join(SESSION_Y.to_string());
+        std::fs::create_dir_all(&blocked).expect("a file where Y's directory would be");
+        std::fs::write(blocked.join("held"), b"held").expect("content");
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o500))
+            .expect("not writable");
+        sink.rekey(Some(SESSION_Y)).expect_err("Y's adoption fails");
+        sink.write_batch(&[record(1, Kind::ModelResponse)])
+            .expect("the first content record fills the cap");
+        assert!(
+            matches!(
+                sink.write_batch(&[record(2, Kind::ModelResponse)]),
+                Err(SinkError::Full(_))
+            ),
+            "the cap refuses the second"
+        );
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o700))
+            .expect("writable again");
+        std::fs::remove_dir_all(&blocked).expect("Y's way is clear");
+        sink.rekey(Some(SESSION_Y))
+            .expect("the retry adopts the staging file");
+        assert_eq!(sink.session(), Some(SESSION_Y));
+        assert!(
+            matches!(
+                sink.write_batch(&[record(3, Kind::ModelResponse)]),
+                Err(SinkError::Full(_))
+            ),
+            "and the cap the staging file filled still refuses content"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_orphan_taken_back_counts_its_staged_bytes_in_the_cap() {
+        // Y's adoption fails and Y's content fills the cap; Z takes over and
+        // Y's staging file is set aside for it; Y comes back through the
+        // orphan. The bytes on disk count against the cap from the first
+        // record after — before, the cap was rebuilt from zero and Y's
+        // file could take the limit's worth once more.
+        use std::os::unix::fs::PermissionsExt as _;
+        if !permission_bits_enforced() {
+            eprintln!("skipped: permission bits are not enforced for this user (root)");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let mut sink = FileSink::new(&options(&root), dir.path()).expect("the sink opens");
+        sink.tighten_for_test(1, u64::MAX);
+        let blocked = root.join(SESSION_Y.to_string());
+        std::fs::create_dir_all(&blocked).expect("a file where Y's directory would be");
+        std::fs::write(blocked.join("held"), b"held").expect("content");
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o500))
+            .expect("not writable");
+        sink.rekey(Some(SESSION_Y)).expect_err("Y's adoption fails");
+        sink.write_batch(&[record(1, Kind::ModelResponse)])
+            .expect("Y's content fills the cap");
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o700))
+            .expect("writable again");
+        std::fs::remove_dir_all(&blocked).expect("Y's way is clear");
+        let session_z = Uuid::from_u128(0x5000_0000_0000_0000_0000_0000_0000_0003);
+        sink.rekey(Some(session_z)).expect("Z's adoption");
+        sink.write_batch(&[record(2, Kind::ModelResponse)])
+            .expect("Z's own cap admits its first");
+        sink.rekey(Some(SESSION_Y))
+            .expect("Y comes back through the orphan");
+        assert_eq!(sink.session(), Some(SESSION_Y));
+        assert!(
+            matches!(
+                sink.write_batch(&[record(3, Kind::ModelResponse)]),
+                Err(SinkError::Full(_))
+            ),
+            "Y's staged bytes count against the cap from the first record back"
+        );
+    }
+
     #[test]
     fn a_failed_adoption_keeps_the_staging_file_for_its_own_session() {
         // Session Y's adoption fails — its directory cannot be made — and
@@ -2357,6 +2533,7 @@ mod tests {
         assert!(pending.is_empty(), "no staging directory is left over");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_failed_append_leaves_the_file_whole_and_the_retry_appends_once() {
         if !permission_bits_enforced() {
@@ -2399,6 +2576,128 @@ mod tests {
     }
 
     #[test]
+    fn a_finish_with_no_bound_left_still_writes_what_was_buffered() {
+        // The recorder's finish with a spent budget: the buffered lines go
+        // out — that is the write's own cost — and the sync, the device's
+        // to take as long as it takes, is the step skipped. Before, the
+        // default ran the whole of `finish`, sync included, past the bound.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let mut sink = FileSink::new(&options(dir.path()), dir.path()).expect("the sink opens");
+        sink.write_batch(&[record(1, Kind::RunStart)])
+            .expect("buffered");
+        sink.finish_within(std::time::Duration::ZERO)
+            .expect("no bound, no refusal");
+        let text = std::fs::read_to_string(staging(dir.path()).join(EVENTS_FILE))
+            .expect("the staging file");
+        assert!(
+            text.contains("\"run.start\""),
+            "the buffered line is in the file: {text}"
+        );
+    }
+
+    #[test]
+    fn a_capped_run_end_is_written_without_its_unfinished_input_and_a_bare_turn_start_passes() {
+        // Past the limit: a `turn.start` with only its turn and query length
+        // is a boundary, and is written — the timeline keeps its start
+        // beside the end that always reaches the file; one carrying a query
+        // is content, and refused. A `run.end` is written for its counters
+        // with the prompt text it can carry withheld; one with none is
+        // written as it is.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let mut sink = FileSink::new(&options(&root), dir.path()).expect("the sink opens");
+        sink.rekey(Some(SESSION_X)).expect("adopted");
+        sink.tighten_for_test(0, u64::MAX);
+        let mut bare_start = record(1, Kind::TurnStart);
+        bare_start.data = serde_json::json!({ "turn": 1, "query_chars": 5 });
+        sink.write_batch(&[bare_start])
+            .expect("a boundary passes the cap");
+        let mut with_query = record(2, Kind::TurnStart);
+        with_query.data = serde_json::json!({ "turn": 2, "query": "the next task" });
+        assert!(
+            matches!(sink.write_batch(&[with_query]), Err(SinkError::Full(_))),
+            "a query is content, and refused"
+        );
+        let mut end = record(3, Kind::RunEnd);
+        end.data = serde_json::json!({ "success": true, "unfinished_input": "do the other" });
+        sink.write_batch(&[end])
+            .expect("the boundary is written past the cap");
+        sink.write_batch(&[record(4, Kind::RunEnd)])
+            .expect("and one with nothing to withhold");
+        let lines = lines(&sink.session_dir(SESSION_X).join(EVENTS_FILE));
+        assert!(
+            !lines.iter().any(|line| line.contains("unfinished_input")),
+            "the prompt text never reaches the file: {lines:?}"
+        );
+        assert_eq!(lines.len(), 3, "the start and both ends: {lines:?}");
+        assert!(
+            lines[1].contains("\"success\":true"),
+            "the counters stay: {}",
+            lines[1]
+        );
+        assert!(
+            lines[0].contains("\"query_chars\":5"),
+            "the start's metadata stays: {}",
+            lines[0]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_group_written_before_a_failed_rotation_is_acknowledged_with_the_batchs_refusals() {
+        // A cap of nothing refuses the first record; the turn.end after it
+        // is written, and the rotation its group triggers fails — the
+        // session's directory is read-only for the part's creation, while
+        // the open file still takes the append. The answer names the
+        // written group and the refused position both: before, the group
+        // was left out of `written` and went back to the recorder for a
+        // second writing, and the refusal was lost with it, to be retried
+        // as unwritten. The written group's bytes are the cap's; the
+        // unwritten tail's are not.
+        if !permission_bits_enforced() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let mut sink = FileSink::new(&options(&root), dir.path()).expect("the sink opens");
+        sink.rekey(Some(SESSION_X))
+            .expect("the staging file is adopted");
+        sink.tighten_for_test(0, 1);
+        let session = root.join(SESSION_X.to_string());
+        std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o500))
+            .expect("read-only for the part");
+        let answer = sink.write_batch(&[
+            record(1, Kind::ModelResponse),
+            record(2, Kind::TurnEnd),
+            record(3, Kind::TurnEnd),
+        ]);
+        std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o700))
+            .expect("writable again");
+        match answer {
+            Err(SinkError::Partial {
+                written, refused, ..
+            }) => {
+                assert_eq!(written, 1, "the group before the rotation is written");
+                assert_eq!(refused, vec![0], "and the refused position rides along");
+            }
+            other => panic!("a partial answer: {other:?}"),
+        }
+        assert_eq!(
+            seqs(&session.join(EVENTS_FILE)),
+            [2],
+            "the one line, once: nothing of it handed back for a retry"
+        );
+        assert_eq!(
+            sink.cap.written,
+            std::fs::metadata(session.join(EVENTS_FILE))
+                .expect("the live file")
+                .len(),
+            "the written group's bytes are charged to the cap, the refused and the unwritten tail's are not"
+        );
+        assert_eq!(sink.refused(), 1, "the refusal counted once");
+    }
+
+    #[test]
     fn a_live_sink_touches_its_staging_file_at_every_flush_so_the_retention_spares_it() {
         // A TUI opens, stages its opening records and sits idle past the
         // window; the recorder's interval flush keeps touching the staging
@@ -2428,6 +2727,44 @@ mod tests {
         assert!(
             staged.is_file(),
             "a live sink's staging directory is never reclaimed, however long it has been open"
+        );
+    }
+
+    #[test]
+    fn a_live_sink_touches_its_session_file_at_every_flush_so_another_processs_retention_spares_it()
+    {
+        // A TUI adopts a session and sits idle on it for longer than the
+        // window; a second process's retention reads the session by its
+        // events file's age, and would have removed the directory under the
+        // first's open handle. The interval flush touches the session's
+        // file as it does a staging one, so the idle writer's session reads
+        // as written to now and is spared; a writer that died touches
+        // nothing, and its session is reclaimed as before.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let now = SystemTime::now();
+        let mut sink = FileSink::new(&options(&root), dir.path()).expect("the sink opens");
+        sink.rekey(Some(SESSION_X)).expect("adopted");
+        sink.write_batch(&[record(1, Kind::RunStart)])
+            .expect("written");
+        let live = root.join(SESSION_X.to_string()).join(EVENTS_FILE);
+        File::open(&live)
+            .expect("the session file opens")
+            .set_modified(now - Duration::from_hours(48))
+            .expect("aged past the window");
+        sink.flush().expect("flushed");
+        let touched = std::fs::metadata(&live)
+            .expect("the session file stats")
+            .modified()
+            .expect("its time");
+        assert!(
+            is_recent(touched, now),
+            "the flush moved the session file's time inside the window: {touched:?}"
+        );
+        retain_newest(&root, 1, Uuid::from_u128(0x9999), now);
+        assert!(
+            live.is_file(),
+            "a live writer's session is never reclaimed, however long it has been idle"
         );
     }
 

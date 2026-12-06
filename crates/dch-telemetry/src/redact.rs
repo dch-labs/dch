@@ -275,8 +275,14 @@ impl Redactor {
     /// The same treatment as a string value, counted in the same stats,
     /// with one difference forced by the shape: a key over the cap is cut
     /// at a character boundary rather than replaced by the truncation
-    /// marker, since a key is a string and the marker is an object.
+    /// marker, since a key is a string and the marker is an object. A
+    /// record's own key — `record::reserved_key` — is never cut: the export gate
+    /// finds a withheld field by name, and `input` cut to `inpu` would
+    /// pass it by with its content.
     fn key(&self, key: &mut String, stats: &mut RedactionStats) {
+        if crate::record::reserved_key(key) {
+            return;
+        }
         if let Some(patterns) = &self.patterns {
             let before = key.len();
             if patterns.scrub(key) > 0 {
@@ -415,13 +421,16 @@ const SECRET_KEY_NAMES: [&str; 12] = [
 ///
 /// The names in [`SECRET_KEY_NAMES`] are matched anywhere in the key,
 /// case-insensitively; `token` must end the key, so `max_tokens` and
-/// `tokenizer` pass while `auth_token` and `session_token` qualify. A
-/// false is a decision too: a value under a key that does not qualify is
-/// left to the pattern scrub alone.
+/// `tokenizer` pass while `auth_token` and `session_token` qualify. The
+/// plural `api_tokens` names a list of credentials by position, as the
+/// singular does one. A false is a decision too: a value under a key that
+/// does not qualify is left to the pattern scrub alone.
 #[must_use]
 fn is_secret_key(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
-    key.ends_with("token") || SECRET_KEY_NAMES.iter().any(|name| key.contains(name))
+    key.ends_with("token")
+        || key.ends_with("api_tokens")
+        || SECRET_KEY_NAMES.iter().any(|name| key.contains(name))
 }
 
 /// The process's hash key, drawn by the standard library from the
@@ -572,6 +581,68 @@ mod tests {
         assert!(
             off.to_string().contains("sk-live-0123456789abcdef"),
             "off means off, for keys as for values"
+        );
+    }
+
+    #[test]
+    fn an_api_tokens_list_is_fingerprinted_by_position_and_a_count_is_not() {
+        // `api_tokens` names a list of credentials by position, as
+        // `api_token` names one; the plural missed the singular's suffix
+        // rule, and a short token that matched no pattern rode every sink.
+        // `max_tokens` stays a count.
+        let mut data = serde_json::json!({
+            "api_tokens": ["gh-1", "gh-2"],
+            "max_tokens": 512
+        });
+        Redactor::new(Redaction::Common, 65_536).scrub_and_cap(&mut data);
+        assert_eq!(
+            data["api_tokens"][0],
+            Value::String(fingerprint("gh-1")),
+            "each of the list's strings, by position: {data}"
+        );
+        assert_eq!(data["api_tokens"][1], Value::String(fingerprint("gh-2")));
+        assert_eq!(
+            data["max_tokens"],
+            serde_json::json!(512),
+            "a count is not a credential"
+        );
+    }
+
+    #[test]
+    fn a_records_own_key_is_never_cut_by_the_cap() {
+        // A key over the cap is cut — a free-form key still is — but never
+        // a record's own: the export gate finds a withheld field by name,
+        // and `input` cut to `inpu` would carry a tool's arguments past a
+        // policy that withholds them.
+        let mut data = serde_json::json!({
+            "input": "rm -rf /tmp/x",
+            "query": "a prompt",
+            "unfinished_input": "a tail",
+            "input_hash": "fnv1a64:0",
+            "observations_about_tokens": "free text"
+        });
+        let stats = Redactor::new(Redaction::Off, 4).scrub_and_cap(&mut data);
+        let kept: Vec<&str> = data
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert!(
+            kept.contains(&"input")
+                && kept.contains(&"query")
+                && kept.contains(&"unfinished_input")
+                && kept.contains(&"input_hash"),
+            "the record's own keys keep their names: {kept:?}"
+        );
+        assert!(
+            kept.iter()
+                .any(|key| key.starts_with("obse") && key.len() == 4),
+            "a free-form key is still cut: {kept:?}"
+        );
+        assert!(
+            stats.capped_fields >= 1,
+            "and the cut is counted: {stats:?}"
         );
     }
 

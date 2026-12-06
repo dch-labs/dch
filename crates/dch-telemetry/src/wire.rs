@@ -38,18 +38,34 @@ const CHUNK_BYTES: usize = 4096;
 
 /// Whether `byte` can be part of a credential after its prefix.
 ///
-/// The word characters both patterns admit; anything else — a quote, a
-/// space, a newline — ends the credential, so a prefix whose run reaches
-/// the buffer's end may continue in the next frame, and one followed by
-/// such a byte is complete here.
+/// The characters both patterns admit; anything else — a quote, a space,
+/// a newline — ends the credential, so a prefix whose run reaches the
+/// buffer's end may continue in the next frame, and one followed by such a
+/// byte is complete here. The same set as the patterns, so a hold and a
+/// scrub always agree on where a credential ends.
 fn credential_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+    byte.is_ascii_alphanumeric() || b"._~+/=-".contains(&byte)
 }
 
 /// A `Bearer` token's shape.
 ///
-/// The scheme, a space, sixteen or more word characters.
-const BEARER_PATTERN: &str = r"Bearer [A-Za-z0-9_-]{16,}";
+/// The scheme, a space, then sixteen or more token characters — the
+/// `b64token` grammar, letters and digits beside `-._~+/` and `=` — so a
+/// token of dot-separated segments, a JWT's three, is matched whole. A
+/// pattern that stopped at the first dot scrubbed the first segment and
+/// left the rest of the token in the record.
+const BEARER_PATTERN: &str = r"Bearer [A-Za-z0-9._~+/=-]{16,}";
+
+/// The most a flush holds back as a possible credential.
+///
+/// No credential is this long; a run of credential bytes that reaches past
+/// it is text — a frame of one character repeated, a base64 blob — and is
+/// emitted, scrubbed by the patterns, with only the last of it still held
+/// for a prefix that may start there. Without the bound, a frame whose
+/// bytes were all credential bytes stayed in the buffer for the whole
+/// exchange while later frames extended it, and every flush walked it again
+/// under the tap's one lock.
+const MAX_CREDENTIAL_BYTES: usize = 8192;
 
 /// What a credential scrubbed here reads as.
 ///
@@ -280,6 +296,19 @@ impl WireRecorder {
 /// so each prefix is sought once over the range where it could end there,
 /// and no suffix is walked again for each match.
 fn hold_from(buffer: &[u8]) -> usize {
+    let held = dangling_from(buffer);
+    if buffer.len().saturating_sub(held) > MAX_CREDENTIAL_BYTES {
+        return buffer.len().saturating_sub(MAX_CREDENTIAL_BYTES);
+    }
+    held
+}
+
+/// Where the dangling prefix's hold starts in `buffer`, unbounded.
+///
+/// At the earliest prefix whose run of credential bytes reaches the end;
+/// [`hold_from`] bounds what it returns, so a run longer than any
+/// credential is held only in part.
+fn dangling_from(buffer: &[u8]) -> usize {
     const PREFIXES: [&[u8]; 2] = [b"sk-", b"Bearer "];
     let mut run_start = buffer.len();
     while run_start > 0
@@ -1039,16 +1068,18 @@ mod tests {
     #[test]
     fn a_long_bearer_token_split_far_past_its_prefix_is_scrubbed_whole() {
         // A response frame of nine KiB whose `Bearer ` token of three
-        // hundred characters starts 3,900 bytes in: the first window's cut
-        // at 4,096 falls 189 bytes into the token, far past any short
-        // look-back. The head of the token is not scrubbed alone in one
-        // window with its tail written verbatim in the next — the prefix
-        // is held and the whole token scrubbed as one, in every piece.
+        // hundred characters starts 3,900 bytes in, split across two
+        // callbacks: the first window's cut at 4,096 falls 189 bytes into
+        // the token, far past any short look-back. The head of the token is
+        // not scrubbed alone in one window with its tail written verbatim
+        // in the next — the prefix is held across the callback and the
+        // whole token scrubbed as one. A quote ends the token, and the
+        // ordinary text after it is written in pieces of its own, so the
+        // trailing data is never mistaken for the token's tail.
         let (tap, handle, sink) = tap_over(wire_policy(Detail::Full));
         let token = "a".repeat(300);
         let mut frame: Vec<u8> = std::iter::repeat_n(b'p', 3_900).collect();
-        frame.extend_from_slice(format!("Bearer {token}").as_bytes());
-        frame.extend(std::iter::repeat_n(b'p', 9 * 1024 - frame.len()));
+        frame.extend_from_slice(format!("Bearer {}", &token[..150]).as_bytes());
         tap.on_response(
             exchange(1),
             WireResponseHead {
@@ -1064,6 +1095,15 @@ mod tests {
                 data: &frame,
             },
         );
+        let mut rest: Vec<u8> = format!("{}\"", &token[150..]).into_bytes();
+        rest.extend(std::iter::repeat_n(b'p', 9 * 1024));
+        tap.on_chunk(
+            exchange(1),
+            WireChunk {
+                event: "delta",
+                data: &rest,
+            },
+        );
         tap.on_exchange_end(exchange(1), ended());
         let records = records_of(&handle, &sink);
         let pieces: Vec<&str> = records
@@ -1072,8 +1112,8 @@ mod tests {
             .filter_map(|record| record.data["data"].as_str())
             .collect();
         assert!(
-            pieces.len() >= 2,
-            "the frame was cut into pieces: {pieces:?}"
+            pieces.len() >= 3,
+            "the head, the token's window, and the trailing text in pieces: {pieces:?}"
         );
         let leak = "a".repeat(24);
         for piece in &pieces {
@@ -1082,11 +1122,143 @@ mod tests {
                 "no run of the token rides a piece verbatim: {piece}"
             );
         }
-        assert!(
+        assert_eq!(
             pieces
                 .iter()
-                .any(|piece| piece.contains("Bearer [redacted]")),
-            "the whole token scrubbed as one: {pieces:?}"
+                .filter(|piece| piece.contains("Bearer [redacted]"))
+                .count(),
+            1,
+            "the whole token scrubbed as one, in one piece: {pieces:?}"
         );
+        let trailing: String = pieces.concat();
+        assert!(
+            trailing.ends_with(&"p".repeat(4_096)),
+            "the text after the token is written as it came: {} bytes",
+            trailing.len()
+        );
+    }
+
+    #[test]
+    fn a_bearer_token_of_dot_separated_segments_is_scrubbed_whole_in_a_body_and_a_frame() {
+        // The token grammar is `b64token`: a JWT's three dot-separated
+        // segments are one token. The body scrub and the streaming hold
+        // agree on that — before, both stopped at the first dot and the
+        // signature segment rode the record — across a size flush that
+        // cuts the token in its last segment, as across the body.
+        let (tap, handle, sink) = tap_over(wire_policy(Detail::Full));
+        let token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlLXNlZ21lbnQ";
+        let body = format!(
+            r#"{{"authorization": "Bearer {token}", "x": "Bearer sk-live.0123456789abcdef"}}"#
+        );
+        tap.on_request(
+            exchange(1),
+            WireRequestHead {
+                method: "POST",
+                url: std::borrow::Cow::Borrowed("https://api.example/v1/x"),
+                headers: vec![],
+                body: body.as_bytes(),
+            },
+        );
+        let mut head: Vec<u8> = std::iter::repeat_n(b'p', 4_096).collect();
+        head.extend_from_slice(format!("data: Bearer {}", &token[..60]).as_bytes());
+        let tail = format!("{}\"\n\ndata: [DONE]\n\n", &token[60..]);
+        tap.on_response(
+            exchange(2),
+            WireResponseHead {
+                status: 200,
+                headers: vec![],
+                latency: Duration::from_millis(5),
+            },
+        );
+        tap.on_chunk(
+            exchange(2),
+            WireChunk {
+                event: "delta",
+                data: &head,
+            },
+        );
+        tap.on_chunk(
+            exchange(2),
+            WireChunk {
+                event: "delta",
+                data: tail.as_bytes(),
+            },
+        );
+        tap.on_exchange_end(exchange(2), ended());
+        let records = records_of(&handle, &sink);
+        let text = serde_json::to_string(&records).expect("serializable");
+        for fragment in [
+            "c2lnbmF0dXJl",
+            "lLXNlZ21lbnQ",
+            "0123456789abcdef",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+        ] {
+            assert!(
+                !text.contains(fragment),
+                "no segment of a token rides: {fragment} in {text}"
+            );
+        }
+        assert!(
+            records[0].data["body"]
+                .as_str()
+                .is_some_and(|body| body.matches("Bearer [redacted]").count() == 2),
+            "both tokens of the body scrubbed whole: {}",
+            records[0].data["body"]
+        );
+    }
+
+    #[test]
+    fn a_possible_credential_longer_than_any_credential_is_not_held_forever() {
+        // A frame of one credential byte repeated, two hundred KiB of it
+        // after an `sk-`: no credential is that long, so the run is text —
+        // emitted in pieces, scrubbed by the pattern as a whole — and only
+        // the last bounded stretch of it stays held for a prefix that may
+        // start there. Before, every byte of it stayed in the buffer and
+        // each later frame walked it again under the tap's lock.
+        let (tap, handle, sink) = tap_over(wire_policy(Detail::Full));
+        let mut frame = b"sk-".to_vec();
+        frame.extend(std::iter::repeat_n(b'a', 200 * 1024));
+        tap.on_response(
+            exchange(1),
+            WireResponseHead {
+                status: 200,
+                headers: vec![],
+                latency: Duration::from_millis(5),
+            },
+        );
+        tap.on_chunk(
+            exchange(1),
+            WireChunk {
+                event: "delta",
+                data: &frame,
+            },
+        );
+        let held = tap
+            .exchanges
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&exchange(1))
+            .map_or(0, |state| state.buffer.len());
+        assert!(
+            held <= MAX_CREDENTIAL_BYTES,
+            "the buffer holds no more than a credential could be: {held}"
+        );
+        let records = records_of(&handle, &sink);
+        let pieces: Vec<&str> = records
+            .iter()
+            .filter(|record| record.kind == Kind::ModelWireChunk)
+            .filter_map(|record| record.data["data"].as_str())
+            .collect();
+        assert!(
+            !pieces.is_empty(),
+            "the run is written, not held: {records:?}"
+        );
+        let leak = "a".repeat(24);
+        for piece in &pieces {
+            assert!(
+                !piece.contains(leak.as_str()),
+                "scrubbed by the pattern, whole: {piece}"
+            );
+        }
     }
 }

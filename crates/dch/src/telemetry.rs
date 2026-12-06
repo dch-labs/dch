@@ -14,7 +14,7 @@
 mod attach;
 mod configure;
 #[cfg(test)]
-pub(crate) mod event_capture;
+pub(crate) use dch_test_support::event_capture;
 mod export;
 mod install;
 mod session;
@@ -368,6 +368,7 @@ pub(crate) mod test_support {
     /// # Panics
     ///
     /// Never; a step that cannot be made answers `true`, the cautious way.
+    #[cfg(unix)]
     pub(crate) fn permission_bits_enforced_in(base: &std::path::Path) -> bool {
         use std::os::unix::fs::PermissionsExt as _;
         let locked = base.join("locked");

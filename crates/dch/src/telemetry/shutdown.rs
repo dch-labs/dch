@@ -32,7 +32,79 @@ const EXPORTER_BOUND: Duration = Duration::from_millis(250);
 /// lasts. A disabled handle writes nothing and returns at once.
 pub(crate) fn forced(handle: &TelemetryHandle) {
     super::export::flush_exporters_sync(handle, EXPORTER_BOUND);
-    let _report = handle.shutdown_closing(FORCED_BOUND, Closing::Forced);
+    let report = handle.shutdown_closing(FORCED_BOUND, Closing::Forced);
+    if handle.is_on() && !report.flushed {
+        // The one exit no guard lives to see: nobody else will say that the
+        // close record or the queued records behind it may be missing.
+        crate::signals::report(
+            "dch: the forced close did not finish within its bound; the close record or queued \
+             records may be missing",
+        );
+    }
+}
+
+#[cfg(test)]
+mod forced_close_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn an_incomplete_forced_close_is_said_on_the_terminal_line() {
+        // A sink whose finish outlasts the forced bound: the close is not
+        // confirmed, and the hook — the only exit no guard sees — says so
+        // where the operator reads, before the process leaves.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let said = dir.path().join("stderr");
+        let mut file = dch_telemetry::config::FileSinkOptions::new("slow".to_string());
+        file.dir = Some(dir.path().join("telemetry"));
+        let sink = dch_telemetry::FileSink::new(&file, dir.path()).expect("the file sink opens");
+        let options = dch_telemetry::TelemetryOptions {
+            policy: dch_telemetry::ContentPolicy::with_default_capture(dch_telemetry::Detail::Full),
+            ..dch_telemetry::TelemetryOptions::defaults()
+        };
+        let (handle, _join) =
+            dch_telemetry::Recorder::spawn(options, vec![Box::new(Stalled(sink))], None);
+        let stderr = crate::telemetry::test_support::stderr_to(&said);
+        forced(&handle);
+        drop(stderr);
+        let text = std::fs::read_to_string(&said).expect("the terminal line's file");
+        assert!(
+            text.contains("did not finish within its bound"),
+            "said before the exit: {text}"
+        );
+    }
+
+    /// A file sink whose finish stalls past the forced bound, as a stalled
+    /// device would have it.
+    struct Stalled(dch_telemetry::FileSink);
+
+    impl dch_telemetry::sink::Sink for Stalled {
+        fn name(&self) -> &'static str {
+            self.0.name()
+        }
+        fn accepts(&self, kind: dch_telemetry::Kind) -> bool {
+            self.0.accepts(kind)
+        }
+        fn write_batch(
+            &mut self,
+            records: &[dch_telemetry::Record],
+        ) -> Result<(), dch_telemetry::sink::SinkError> {
+            self.0.write_batch(records)
+        }
+        fn flush(&mut self) -> Result<(), dch_telemetry::sink::SinkError> {
+            self.0.flush()
+        }
+        fn rekey(
+            &mut self,
+            session: Option<uuid::Uuid>,
+        ) -> Result<(), dch_telemetry::sink::SinkError> {
+            self.0.rekey(session)
+        }
+        fn finish(&mut self) -> Result<(), dch_telemetry::sink::SinkError> {
+            std::thread::sleep(FORCED_BOUND + Duration::from_millis(300));
+            self.0.finish()
+        }
+    }
 }
 
 #[cfg(test)]

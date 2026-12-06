@@ -98,6 +98,7 @@ tempfile   = { workspace = true }
 libc       = { workspace = true }
 
 [dev-dependencies]
+dch-test-support = { path = "../dch-test-support" }
 crossterm    = { workspace = true }
 dch-loop     = { workspace = true, features = ["testing"] }
 portable-pty = { workspace = true }

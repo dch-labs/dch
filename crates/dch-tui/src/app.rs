@@ -9,7 +9,7 @@ pub(crate) mod clipboard;
 mod completion;
 mod composer;
 mod context;
-mod copies;
+pub mod copies;
 mod exit;
 mod keys;
 pub(crate) mod notices;
@@ -1442,18 +1442,39 @@ impl TuiApp {
     /// Propagates a terminal read failure delivered by the source;
     /// the caller surfaces it as a session error rather than
     /// exiting silently.
-    pub fn drain_ready<F>(&mut self, mut next: F) -> Result<Drain, std::io::Error>
+    pub fn drain_ready<F>(&mut self, mut next: F) -> Result<bool, std::io::Error>
     where
         F: FnMut() -> Option<Result<Event, std::io::Error>>,
     {
+        self.drain_burst(&mut || {
+            next().map(|result| result.map(|event| (std::time::Instant::now(), event)))
+        })
+        .map(|burst| burst.redraw)
+    }
+
+    /// Drain a burst as [`Self::drain_ready`] does, keeping what the frame
+    /// telemetry reads off it: each handled input's arrival at the channel,
+    /// and whether any drained event asks for a repaint.
+    ///
+    /// # Errors
+    ///
+    /// An event's read error.
+    pub(crate) fn drain_burst(
+        &mut self,
+        mut next: impl FnMut() -> Option<Result<crate::events::Stamped, std::io::Error>>,
+    ) -> Result<Drain, std::io::Error> {
         let mut drain = Drain::default();
         while !self.quit.requested
             && let Some(result) = next()
         {
-            let event = result?;
+            let (arrived, event) = result?;
             let handled = self.handle_event(&event);
             drain.redraw |= handled;
-            drain.input |= handled && !repaint_cause(&event);
+            if repaint_cause(&event) {
+                drain.repaint = true;
+            } else if handled {
+                drain.inputs.push(arrived);
+            }
         }
         Ok(drain)
     }

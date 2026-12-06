@@ -26,7 +26,7 @@ pub mod commands;
 pub mod config_fields;
 pub mod diff;
 #[cfg(test)]
-pub(crate) mod event_capture;
+pub(crate) use dch_test_support::event_capture;
 pub mod events;
 pub mod guidance;
 pub mod input;

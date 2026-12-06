@@ -304,10 +304,11 @@ pub(crate) fn name_session_if_owed(
         return;
     }
     let transcript = transcript.clone();
+    let holder = transcript.clone();
     let api = context.config.api.clone();
     let tap = crate::telemetry::wire_tap(&context.lanes.telemetry);
     let prompt = naming_prompt.to_string();
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let title = tokio::time::timeout(
             std::time::Duration::from_secs(30),
             dch_loop::session_title_with(&api, &prompt, tap),
@@ -319,6 +320,9 @@ pub(crate) fn name_session_if_owed(
         }
         transcript.settle_naming(id);
     });
+    if let Some(stale) = holder.hold_naming(task) {
+        stale.abort();
+    }
 }
 
 /// The claim-edge publisher that carries retired plan entries to
@@ -1321,11 +1325,13 @@ mod tests {
             }) else {
                 return false;
             };
-            let exchange = &title["data"]["exchange"];
+            let Some(exchange) = title["data"]["exchange"].as_u64() else {
+                return false;
+            };
             records.iter().any(|record| {
-                record["kind"] == "model.wire_response" && &record["data"]["exchange"] == exchange
+                record["kind"] == "model.wire_response" && record["data"]["exchange"] == exchange
             }) && records.iter().any(|record| {
-                record["kind"] == "model.wire_chunk" && &record["data"]["exchange"] == exchange
+                record["kind"] == "model.wire_chunk" && record["data"]["exchange"] == exchange
             })
         })
         .await;
@@ -1343,13 +1349,9 @@ mod tests {
         let [title] = title_requests.as_slice() else {
             panic!("one title request on the wire: {records:#?}")
         };
-        let exchange = title["data"]["exchange"].clone();
-        assert!(
-            records.iter().any(|record| {
-                record["kind"] == "model.wire_response" && record["data"]["exchange"] == exchange
-            }),
-            "its head beside it: {records:#?}"
-        );
+        let exchange = title["data"]["exchange"].as_u64().unwrap_or_else(|| {
+            panic!("the title request carries a numeric exchange id: {records:#?}")
+        });
         assert!(
             records.iter().any(|record| {
                 record["kind"] == "model.wire_chunk" && record["data"]["exchange"] == exchange

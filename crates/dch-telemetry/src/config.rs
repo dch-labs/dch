@@ -577,14 +577,18 @@ impl Default for HttpSinkOptions {
 ///
 /// A query can carry a token and so can the `user:password@` before the
 /// host; neither belongs in a panic message or a test's assertion output.
+/// Slashes before the authority — a scheme-relative `//host/`, or a run of
+/// them a parser walks past — are skipped before the authority is read, so
+/// a scheme-less endpoint's credentials are masked as a schemed one's.
 fn masked_endpoint(endpoint: &str) -> String {
     let (before_query, query) = endpoint.split_once('?').unwrap_or((endpoint, ""));
     let tail = if query.is_empty() { "" } else { "?<query>" };
     let (scheme, rest) = before_query
         .split_once("://")
         .map_or((String::new(), before_query), |(scheme, rest)| {
-            (format!("{scheme}://"), rest.trim_start_matches('/'))
+            (format!("{scheme}://"), rest)
         });
+    let rest = rest.trim_start_matches('/');
     let end = rest.find(['/', '#']).unwrap_or(rest.len());
     let (authority, path) = rest.split_at(end);
     let shown = match authority.rsplit_once('@') {
@@ -931,7 +935,17 @@ mod tests {
         assert_eq!(
             masked_endpoint("h:4318"),
             "h:4318",
-            "no scheme, nothing to mask"
+            "no scheme and no userinfo: nothing to mask"
+        );
+        assert_eq!(
+            masked_endpoint("//user:example@collector/path"),
+            "<userinfo>@collector/path",
+            "a scheme-relative endpoint's credentials are masked as a schemed one's"
+        );
+        assert_eq!(
+            masked_endpoint("https:///u:p@h/x"),
+            "https://<userinfo>@h/x",
+            "extra slashes before the authority still find it"
         );
         assert_eq!(
             masked_endpoint("u:p@h/x?t=1"),

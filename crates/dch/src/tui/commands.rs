@@ -181,7 +181,11 @@ pub(crate) fn post_session_notice(session_tx: &mpsc::UnboundedSender<SessionUpda
     if let Err(mpsc::error::SendError(SessionUpdate::Notice { text })) =
         session_tx.send(SessionUpdate::Notice { text })
     {
-        tracing::warn!(notice = %text, "a session notice was lost with the display gone");
+        // The display is gone, so the terminal is the operator's again:
+        // said there, whatever the log level — a warning alone reached no
+        // one under quiet logging, and a sink's failure went unheard.
+        crate::signals::report(&format!("dch: {text}"));
+        tracing::warn!(notice = %text, "a session notice went to the terminal, the display gone");
     }
 }
 
@@ -289,12 +293,24 @@ fn land_session_clear<E: std::fmt::Display>(
 ) -> bool {
     let rotated = rewind_earned_fresh_session(&rewind);
     if rotated {
+        // The boundary: a naming call the ended session fired is reaped
+        // before the fresh session stands, so its late answer and wire
+        // records never land under the fresh session's name.
+        transcript.reap_naming();
         let _adoption = context
             .lanes
             .adoption_guard
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let id = transcript.rotate(&context.config.api.model);
+        // Telemetry follows the transcript: the next run files under the
+        // fresh session's id, not the cleared one's.
+        if let Ok(telemetry_id) = uuid::Uuid::parse_str(&id) {
+            context
+                .lanes
+                .telemetry
+                .set_session_override(Some(telemetry_id));
+        }
         let default = context.overrides.permission_default;
         context.config.runner.permission_mode = default;
         *context
@@ -421,6 +437,81 @@ mod tests {
         );
         worker.join();
         let _ = driver.await;
+    }
+
+    #[tokio::test]
+    async fn a_clear_moves_telemetry_to_the_fresh_session() {
+        // The rotation opened a fresh transcript; the recorder's session
+        // moves with it, so the next run's records file under the fresh
+        // id and never under the cleared session's.
+        let runner = unreachable_runner().await;
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let id = uuid::Uuid::new_v4();
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            id,
+            "m".to_string(),
+            dir.path().to_path_buf(),
+        ));
+        let (transcript, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (submit_tx, submit_rx) = mpsc::unbounded_channel();
+        let (session_tx, mut session_rx) = mpsc::unbounded_channel();
+        let (recorder, recorder_join) = dch_telemetry::Recorder::spawn(
+            dch_telemetry::TelemetryOptions {
+                policy: dch_telemetry::ContentPolicy::with_default_capture(
+                    dch_telemetry::Detail::Full,
+                ),
+                ..dch_telemetry::TelemetryOptions::defaults()
+            },
+            Vec::new(),
+            None,
+        );
+        let (lanes, permission_rx, prompt_rx, memory) =
+            InteractiveLanes::bridges(&dch_config::DchConfig::default(), &recorder);
+        drop((permission_rx, prompt_rx, memory));
+        recorder.set_session_override(Some(id));
+        submit_tx
+            .send(Submission::Command {
+                command: SessionCommand::Clear,
+            })
+            .expect("driver channel open");
+        drop(submit_tx);
+        let driver = tokio::spawn(Box::pin(run_driver_loop(
+            runner,
+            submit_rx,
+            DriverContext {
+                config: dch_config::DchConfig::default(),
+                config_base: std::sync::Arc::new(dch_config::DchConfig::default()),
+                workdir: std::path::PathBuf::from("."),
+                sessions_root: dir.path().to_path_buf(),
+                state,
+                shutting_down: shutdown_flag(false),
+                lanes,
+                overrides: RunOverrides::default(),
+            },
+            transcript.clone(),
+            session_tx,
+        )));
+        let update = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
+            .await
+            .expect("a session id is published")
+            .expect("the session channel is open");
+        let SessionUpdate::SessionId { id: published } = update else {
+            panic!("a clear publishes a fresh session id, got {update:?}");
+        };
+        let published = uuid::Uuid::parse_str(&published).expect("an id");
+        assert_ne!(published, id, "the rotation moved off the old session");
+        assert_eq!(
+            recorder.session_override(),
+            Some(published),
+            "telemetry follows the transcript to the fresh session"
+        );
+        worker.join();
+        let _ = driver.await;
+        drop(recorder);
+        if let Some(join) = recorder_join {
+            join.join().expect("the recorder exits");
+        }
     }
 
     #[tokio::test]
@@ -556,6 +647,29 @@ mod tests {
             "the gate's shared cell hands the ended session's move back"
         );
         worker.join();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_notice_the_closed_display_cannot_take_is_said_on_the_terminal() {
+        // The display is gone and its channel with it: the exporter's
+        // notice, which under quiet logging a warning alone would take
+        // nowhere, is said on the terminal line — the operator's again.
+        let (session_tx, session_rx) = mpsc::unbounded_channel();
+        drop(session_rx);
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let said = dir.path().join("stderr");
+        let stderr = crate::telemetry::test_support::stderr_to(&said);
+        post_session_notice(
+            &session_tx,
+            "the http sink was taken out of the run".to_owned(),
+        );
+        drop(stderr);
+        let text = std::fs::read_to_string(&said).expect("the terminal line's file");
+        assert!(
+            text.contains("dch: the http sink was taken out of the run"),
+            "said where the operator reads, whatever the log level: {text}"
+        );
     }
 
     #[test]

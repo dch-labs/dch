@@ -58,6 +58,111 @@ struct CannedResponse {
     delay: std::time::Duration,
 }
 
+/// A latch a pin closes on the provider's answer and opens when it wills.
+///
+/// A latched [`CannedServer`] takes each turn's request — recording it, so
+/// the pin reads what the model was shown — counts the take, and waits on
+/// the latch before answering. [`Latch::release`] lets exactly one held
+/// answer go, so a pin can answer a turn and hold the next; [`Latch::open`]
+/// opens the latch for good, and every answer after is immediate. Clones
+/// share one latch, as a pin and its server do.
+#[derive(Clone, Default)]
+pub struct Latch {
+    taken: Arc<(Mutex<usize>, std::sync::Condvar)>,
+    gate: Arc<(Mutex<Gate>, std::sync::Condvar)>,
+}
+
+/// The latch's state: how many answers may go, and whether all may.
+#[derive(Default)]
+struct Gate {
+    permits: usize,
+    open: bool,
+}
+
+impl Latch {
+    /// A latch closed: every answer is held until the first release.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The server's side: count the take, then wait for a permit.
+    fn hold(&self) {
+        let (taken, counted) = &*self.taken;
+        {
+            let mut taken = taken
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *taken = taken.saturating_add(1);
+        }
+        counted.notify_all();
+        let (gate, released) = &*self.gate;
+        let gate = gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut gate = released
+            .wait_while(gate, |gate| gate.permits == 0 && !gate.open)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !gate.open {
+            gate.permits = gate.permits.saturating_sub(1);
+        }
+    }
+
+    /// Wait until the server has taken `n` held requests.
+    ///
+    /// Whether it had within `timeout`; a pin that hears `false` failed to
+    /// reach the moment and must not go on to act on a run not in flight.
+    pub fn wait_taken(&self, n: usize, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now()
+            .checked_add(timeout)
+            .expect("deadline computable");
+        let (taken, counted) = &*self.taken;
+        let taken = taken
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *taken >= n {
+            return true;
+        }
+        let (taken, _) = counted
+            .wait_timeout_while(
+                taken,
+                deadline.saturating_duration_since(std::time::Instant::now()),
+                |taken| *taken < n,
+            )
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *taken >= n
+    }
+
+    /// Let exactly one held answer go — the next one waiting, or the next
+    /// to arrive — and hold the rest.
+    pub fn release(&self) {
+        let (gate, released) = &*self.gate;
+        let mut gate = gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gate.permits = gate.permits.saturating_add(1);
+        released.notify_all();
+    }
+
+    /// Let every held answer go, and hold none after.
+    pub fn open(&self) {
+        let (gate, released) = &*self.gate;
+        let mut gate = gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gate.open = true;
+        released.notify_all();
+    }
+
+    /// The requests taken and held so far.
+    pub fn taken(&self) -> usize {
+        *self
+            .taken
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// A canned provider endpoint on an ephemeral local port.
 ///
 /// Serves one response body per accepted connection, in the order they
@@ -119,6 +224,36 @@ impl CannedServer {
                 })
                 .collect(),
             false,
+        )
+    }
+
+    /// Start an SSE server that takes each turn's request and then holds
+    /// its answer until [`Latch::release`].
+    ///
+    /// For scenarios that must act between the provider's taking a request
+    /// and its answering: the pin waits for the take with
+    /// [`Latch::wait_taken`], does its work against a run in flight, and
+    /// lets the answer go when it wills — no sleep guesses the moment, and
+    /// the hold is as long as the pin needs. [`Latch::release`] lets one
+    /// held answer go and [`Latch::open`] opens the latch for good, so every
+    /// answer after is immediate. A session-title request is answered at
+    /// once, as every server here answers it.
+    pub fn sse_latched(bodies: Vec<String>, latch: Latch) -> Self {
+        let latch = Arc::new(latch);
+        Self::start_split_held(
+            bodies
+                .into_iter()
+                .map(|body| CannedResponse {
+                    status: 200,
+                    content_type: "text/event-stream".to_string(),
+                    body,
+                    delay: std::time::Duration::ZERO,
+                })
+                .collect(),
+            false,
+            None,
+            String::new(),
+            Some(latch),
         )
     }
 
@@ -265,6 +400,18 @@ impl CannedServer {
         nonstream: Option<CannedResponse>,
         head_extra: String,
     ) -> Self {
+        Self::start_split_held(responses, repeat_last, nonstream, head_extra, None)
+    }
+
+    /// [`Self::start_split`] over a server that may hold its answers on a
+    /// latch.
+    fn start_split_held(
+        responses: Vec<CannedResponse>,
+        repeat_last: bool,
+        nonstream: Option<CannedResponse>,
+        head_extra: String,
+        latch: Option<Arc<Latch>>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("ephemeral bind");
         let port = listener.local_addr().expect("bound address").port();
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -324,6 +471,9 @@ impl CannedServer {
                     stream.write_all(head.as_bytes()).ok();
                     stream.write_all(response.body.as_bytes()).ok();
                     continue;
+                }
+                if let Some(latch) = &latch {
+                    latch.hold();
                 }
                 let served = queue.front().map(|response| {
                     if response.delay > std::time::Duration::ZERO {
@@ -455,6 +605,14 @@ pub struct Sandbox {
     /// is touched.
     home: tempfile::TempDir,
 
+    /// A stand-in for the binary, when a scenario drives the spawner
+    /// itself rather than dch.
+    ///
+    /// `None` for every ordinary scenario: the spawners run the dch this
+    /// build produced, or the `DCH_BIN` override. A pin about the spawner's
+    /// own conduct — how it waits, what it captures — sets a script here.
+    binary: Option<PathBuf>,
+
     /// The directory the binary and its tools operate in.
     ///
     /// Spawned as the child's working directory, so relative tool paths
@@ -502,10 +660,20 @@ impl Sandbox {
         .expect("config written");
         Self {
             server,
+            binary: None,
             home,
             workdir,
             config_path,
         }
+    }
+
+    /// Run `binary` in place of dch for every spawn from this sandbox.
+    ///
+    /// For a pin on the spawner's own conduct; the stand-in receives the
+    /// arguments and the environment dch would.
+    pub fn with_binary(mut self, binary: impl Into<PathBuf>) -> Self {
+        self.binary = Some(binary.into());
+        self
     }
 
     /// The workdir the spawned binary and its tools operate in.
@@ -592,6 +760,7 @@ impl Sandbox {
         .expect("config written");
         Self {
             server,
+            binary: None,
             home,
             workdir,
             config_path,
@@ -715,6 +884,7 @@ impl Sandbox {
         .expect("config written");
         Self {
             server,
+            binary: None,
             home,
             workdir,
             config_path,
@@ -775,20 +945,24 @@ impl Sandbox {
         extra: &[(&str, &str)],
         bound: std::time::Duration,
     ) -> std::io::Result<Output> {
-        use std::io::Read as _;
+        use std::io::{Read as _, Seek as _};
         let mut command = self.command(args, false, extra);
+        // Captured into files, not pipes: a child can exit while a
+        // descendant it spawned still holds its stdout or stderr, and a
+        // pipe's reader would then wait for an EOF that is not the child's
+        // to send. A file has no EOF to wait for, and nothing to fill that
+        // could block the child. The command's own piped settings are
+        // replaced here, for this call alone.
+        let out_file = tempfile::tempfile().expect("a capture file");
+        let err_file = tempfile::tempfile().expect("a capture file");
+        command.stdout(std::process::Stdio::from(
+            out_file.try_clone().expect("cloned"),
+        ));
+        command.stderr(std::process::Stdio::from(
+            err_file.try_clone().expect("cloned"),
+        ));
+        command.stdin(std::process::Stdio::null());
         let mut child = command.spawn().expect("dch spawns");
-        let stdout = child.stdout.take().expect("stdout pipe");
-        let stderr = child.stderr.take().expect("stderr pipe");
-        let drain = |mut pipe: Box<dyn std::io::Read + Send>| {
-            std::thread::spawn(move || {
-                let mut bytes = Vec::new();
-                let _read = pipe.read_to_end(&mut bytes);
-                bytes
-            })
-        };
-        let out = drain(Box::new(stdout));
-        let err = drain(Box::new(stderr));
         let deadline = std::time::Instant::now()
             .checked_add(bound)
             .unwrap_or_else(std::time::Instant::now);
@@ -809,8 +983,14 @@ impl Sandbox {
                 Err(error) => return Err(error),
             }
         };
-        let stdout = out.join().unwrap_or_default();
-        let stderr = err.join().unwrap_or_default();
+        let read = |mut file: std::fs::File| {
+            let _seek = file.rewind();
+            let mut bytes = Vec::new();
+            let _read = file.read_to_end(&mut bytes);
+            bytes
+        };
+        let stdout = read(out_file);
+        let stderr = read(err_file);
         Ok(Output {
             status,
             stdout,
@@ -839,7 +1019,7 @@ impl Sandbox {
         extra: &[(&str, &str)],
     ) -> std::process::Command {
         use std::process::Command;
-        let mut command = Command::new(dch_binary());
+        let mut command = Command::new(self.binary.clone().unwrap_or_else(dch_binary));
         command
             .args(args)
             .arg("--config")
@@ -868,7 +1048,7 @@ impl Sandbox {
     /// does, with the same config, home and directory as [`Self::dch`].
     pub fn dch_os(&self, args: &[std::ffi::OsString]) -> Output {
         use std::process::Command;
-        let mut command = Command::new(dch_binary());
+        let mut command = Command::new(self.binary.clone().unwrap_or_else(dch_binary));
         command
             .args(args)
             .arg("--config")
