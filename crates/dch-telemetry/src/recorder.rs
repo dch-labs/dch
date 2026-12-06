@@ -1137,6 +1137,10 @@ impl Runner {
         }
         let mut said: Vec<Record> = Vec::new();
         let mut written = vec![false; records.len()];
+        // A history is confirmed only when every sink offered it wrote it; a
+        // sink whose policy takes no history is not one missing it.
+        let mut offered = vec![0_usize; records.len()];
+        let mut writers = vec![0_usize; records.len()];
         for state in &mut self.sinks {
             if !state.active {
                 continue;
@@ -1168,6 +1172,11 @@ impl Runner {
                     .collect();
                 state.sink.write_batch(&taken)
             };
+            for (at, takes) in accepts.iter().enumerate() {
+                if *takes && let Some(count) = offered.get_mut(at) {
+                    *count = count.saturating_add(1);
+                }
+            }
             let wrote = match result {
                 Ok(()) => accepts,
                 Err(error) => {
@@ -1241,15 +1250,26 @@ impl Runner {
                     }
                 }
             };
-            for (slot, took) in written.iter_mut().zip(&wrote) {
+            for (at, (slot, took)) in written.iter_mut().zip(&wrote).enumerate() {
                 if *took {
                     *slot = true;
+                    if let Some(count) = writers.get_mut(at) {
+                        *count = count.saturating_add(1);
+                    }
                 }
             }
         }
-        for (record, &took) in records.iter().zip(&written) {
-            if record.kind == Kind::TurnHistory && !took {
+        // A history no sink wrote, or not every sink offered it, leaves its
+        // prefix on record nowhere for some reader: the observer writes the next
+        // whole. One every offered sink wrote confirms the baseline for a delta.
+        for ((record, &writers), &offered) in records.iter().zip(&writers).zip(&offered) {
+            if record.kind != Kind::TurnHistory {
+                continue;
+            }
+            if offered == 0 || writers < offered {
                 self.shared.note_history_lost();
+            } else if let Some(turn) = record.turn {
+                self.shared.note_history_delivered(turn);
             }
         }
         let written_records = records
@@ -3205,8 +3225,11 @@ mod tests {
             Behaviour::Dropped("http_outbox"),
         ));
         let steady = Arc::new(RecordingSink::new("steady"));
-        let (handle, join) = spawn(
-            on_options(),
+        // A stationary clock: no periodic flush lands a batch of its own
+        // and adds drops the count here does not name.
+        let (clock, _control) = ManualClock::shared();
+        let (handle, join) = Recorder::spawn_for_test(
+            &on_options(),
             vec![
                 Box::new(SharedSink(Arc::new(RecordingSink::with_behaviour(
                     "failing",
@@ -3219,6 +3242,8 @@ mod tests {
                 Box::new(SharedSink(Arc::clone(&dropping))),
                 Box::new(SharedSink(Arc::clone(&steady))),
             ],
+            clock,
+            None,
         );
         let _taken = handle.record(one(Kind::TurnEnd));
         assert!(

@@ -117,7 +117,7 @@ pub(crate) async fn apply_session_command(
             false
         }
         SessionCommand::Clear => {
-            land_session_clear(runner.rewind_history_to(0), transcript, session_tx, context)
+            land_session_clear(runner.rewind_history_to(0), transcript, session_tx, context).await
         }
         SessionCommand::SwitchProvider {
             model,
@@ -285,7 +285,7 @@ fn rewind_earned_fresh_session<E>(rewind: &Result<usize, E>) -> bool {
 /// resume adopts the resumed file's own standing instead of
 /// re-reading the cleared default as an override — a refused rewind
 /// keeps the statement, the still-open session still runs under it.
-fn land_session_clear<E: std::fmt::Display>(
+async fn land_session_clear<E: std::fmt::Display>(
     rewind: Result<usize, E>,
     transcript: &TranscriptHandle,
     session_tx: &mpsc::UnboundedSender<SessionUpdate>,
@@ -296,7 +296,7 @@ fn land_session_clear<E: std::fmt::Display>(
         // The boundary: a naming call the ended session fired is reaped
         // before the fresh session stands, so its late answer and wire
         // records never land under the fresh session's name.
-        transcript.reap_naming();
+        transcript.reap_naming().await;
         let _adoption = context
             .lanes
             .adoption_guard
@@ -540,7 +540,7 @@ mod tests {
             lanes: InteractiveLanes::detached(),
             overrides: RunOverrides::default(),
         };
-        land_session_clear(Err(refused), &handle, &session_tx, &mut context);
+        land_session_clear(Err(refused), &handle, &session_tx, &mut context).await;
         let notice = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
             .await
             .expect("the refusal is said aloud")
@@ -609,7 +609,8 @@ mod tests {
             &handle,
             &session_tx,
             &mut context,
-        );
+        )
+        .await;
         let SessionUpdate::SessionId { id: fresh } =
             tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
                 .await
@@ -672,8 +673,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_cleared_session_retires_the_launch_permission_statement() {
+    #[tokio::test]
+    async fn a_cleared_session_retires_the_launch_permission_statement() {
         // The flag named the launch's mode; the rotation adopted the
         // file default, so the statement retires with the session it
         // named — a later `/resume` must adopt the resumed file's own
@@ -709,7 +710,8 @@ mod tests {
             &handle,
             &session_tx,
             &mut context,
-        );
+        )
+        .await;
         assert!(
             !context.overrides.permission_named,
             "the rotation retires the launch statement it ended"
@@ -740,7 +742,8 @@ mod tests {
             &handle,
             &session_tx,
             &mut kept,
-        );
+        )
+        .await;
         assert!(
             kept.overrides.permission_named,
             "a refused rewind keeps the launch statement — the session it named still stands"
@@ -1162,7 +1165,8 @@ mod tests {
             &handle,
             &session_tx,
             &mut context,
-        );
+        )
+        .await;
 
         assert!(
             !context.lanes.memory.damage_standing(),
@@ -1251,7 +1255,8 @@ mod tests {
             &handle,
             &session_tx,
             &mut context,
-        );
+        )
+        .await;
 
         assert_eq!(
             context
@@ -1310,7 +1315,8 @@ mod tests {
             &handle,
             &session_tx,
             &mut context,
-        );
+        )
+        .await;
         let SessionUpdate::SessionId { id: fresh } =
             tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
                 .await
@@ -1383,7 +1389,8 @@ mod tests {
             &handle,
             &session_tx,
             &mut context,
-        );
+        )
+        .await;
         let SessionUpdate::SessionId { .. } =
             tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
                 .await

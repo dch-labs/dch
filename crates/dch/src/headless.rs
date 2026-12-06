@@ -591,36 +591,6 @@ fn save_transcript(
     }
 }
 
-/// The force hook's marker write, stood down once a run outcome exists.
-///
-/// The bridge stays armed through the run's own finalization so an
-/// interrupt during the write fails closed; after that write completes,
-/// the recorded outcome is authoritative — a repeat interrupt still
-/// exits 130 through the force path, but no longer replaces the
-/// done-file's real outcome with the fixed cancel message. The
-/// marker carries the session id the run was bound to — the hook is
-/// armed only after the id resolves.
-fn write_force_marker_unless_recorded(
-    args: &Args,
-    session_id: uuid::Uuid,
-    recorded: &AtomicBool,
-    finalizing: &AtomicBool,
-    inherited_mode: Option<&std::fs::Permissions>,
-) {
-    let _outcome = OUTCOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if recorded.load(Ordering::SeqCst) || finalizing.load(Ordering::SeqCst) {
-        return;
-    }
-    write_done_file_if_requested(
-        args,
-        Some(session_id),
-        &HeadlessOutcome::failure(130, FORCE_CANCEL_MESSAGE),
-        inherited_mode,
-    );
-}
-
 /// Flush the exporters within their bound, then drop the recorder off the
 /// runtime.
 ///
@@ -657,6 +627,34 @@ fn record_outcome_and_begin_finalization(
     bridge.begin_finalization();
 }
 
+/// The force's claim on the outcome, held under the outcome's lock.
+///
+/// Taken when neither an outcome is recorded nor finalization has begun —
+/// both read under the lock, since a hook that waited for it saw them clear
+/// when it started — and held through the marker's write, so the normal
+/// path's write and finalization cannot straddle it. The force that holds
+/// the claim won: its marker, then its close.
+struct ForceClaim {
+    /// The outcome's lock.
+    ///
+    /// Held until the claim drops: the marker is written under it.
+    _outcome: std::sync::MutexGuard<'static, ()>,
+}
+
+/// Claim the force's right to the outcome.
+///
+/// `None` when the run's own outcome or its finalization won: the marker
+/// and the close are both skipped then, by the one decision.
+fn claim_force(recorded: &AtomicBool, finalizing: &AtomicBool) -> Option<ForceClaim> {
+    let outcome = OUTCOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if recorded.load(Ordering::SeqCst) || finalizing.load(Ordering::SeqCst) {
+        return None;
+    }
+    Some(ForceClaim { _outcome: outcome })
+}
+
 /// The lock the done-file's writers take in turn.
 ///
 /// The normal path's outcome write with the finalization it begins, and
@@ -677,6 +675,11 @@ static OUTCOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// bridge's own `finalizing` flag and, finding it set, writes neither the
 /// marker nor the close — the outcome is the run's own, its done-file
 /// already written or about to be, and the recorder is the guard's.
+///
+/// One decision for both effects: the claim the marker is written under
+/// decides the recorder's close too. A finalization that won between the
+/// hook's checks skips both, and a force that won writes the marker before
+/// the close — done-file or no done-file.
 fn forced_exit_hook(
     args: Args,
     session_id: uuid::Uuid,
@@ -685,37 +688,73 @@ fn forced_exit_hook(
     telemetry: dch_telemetry::TelemetryHandle,
     finalizing: Arc<AtomicBool>,
 ) -> impl Fn() + Send + 'static {
+    forced_exit_hook_with(
+        args,
+        session_id,
+        recorded,
+        inherited_mode,
+        telemetry,
+        finalizing,
+        None,
+    )
+}
+
+/// [`forced_exit_hook`] with `passed_guard` run once the hook is past its
+/// first finalization check and about to claim the outcome.
+///
+/// A pin's seam: it waits for that word before it changes what the claim
+/// reads, so the hook it parks is one already past the unlocked check —
+/// never one that would turn back there.
+fn forced_exit_hook_with(
+    args: Args,
+    session_id: uuid::Uuid,
+    recorded: Arc<AtomicBool>,
+    inherited_mode: Option<std::fs::Permissions>,
+    telemetry: dch_telemetry::TelemetryHandle,
+    finalizing: Arc<AtomicBool>,
+    passed_guard: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+) -> impl Fn() + Send + 'static {
     move || {
         if finalizing.load(Ordering::SeqCst) {
             return;
         }
-        write_force_marker_unless_recorded(
+        if let Some(passed_guard) = &passed_guard {
+            passed_guard();
+        }
+        let Some(claim) = claim_force(&recorded, &finalizing) else {
+            return;
+        };
+        write_done_file_if_requested(
             &args,
-            session_id,
-            &recorded,
-            &finalizing,
+            Some(session_id),
+            &HeadlessOutcome::failure(130, FORCE_CANCEL_MESSAGE),
             inherited_mode.as_ref(),
         );
+        drop(claim);
         crate::telemetry::forced(&telemetry);
     }
 }
 
 /// The force hook over a lock the pin holds, as the normal path would
-/// mid-write.
+/// mid-write: with the recorder the close would land in, and a word for
+/// the pin when the hook is past its first check.
 #[cfg(test)]
 fn hook_for_pin(
     args: Args,
     session_id: uuid::Uuid,
     recorded: Arc<AtomicBool>,
     finalizing: Arc<AtomicBool>,
+    telemetry: dch_telemetry::TelemetryHandle,
+    passed_guard: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 ) -> impl Fn() + Send + 'static {
-    forced_exit_hook(
+    forced_exit_hook_with(
         args,
         session_id,
         recorded,
         None,
-        dch_telemetry::TelemetryHandle::disabled(),
+        telemetry,
         finalizing,
+        passed_guard,
     )
 }
 
@@ -2143,18 +2182,35 @@ mod tests {
         // the finalization it begins. A hook arriving meanwhile waits for
         // the lock — before, its check passed, it paused, the run wrote
         // its success and began finalizing, and the hook's rename then
-        // replaced the success with a forced marker. Released, the hook
-        // finds finalization begun and writes nothing: the success stands.
+        // replaced the success with a forced marker. The hook says when it
+        // is past its first check, and the finalization is begun only then,
+        // so the hook parked is one already committed to the claim: the
+        // test's setting the flag earlier would turn it back at the
+        // unlocked check and prove nothing of the lock. Released, the hook
+        // finds finalization begun and writes nothing — the success stands,
+        // and the telemetry is not forced: one decision for both effects,
+        // through a live telemetry.
         let tmp = tempfile::TempDir::new().unwrap();
         let path = tmp.path().join("done.json");
         let args = parse(&["x", "--done-file", path.to_str().unwrap()]);
         let recorded = Arc::new(AtomicBool::new(false));
         let finalizing = Arc::new(AtomicBool::new(false));
+        let PinRecorder {
+            handle: telemetry,
+            kept,
+            join,
+        } = recorder_for_pin();
+        let (passed_tx, passed_rx) = std::sync::mpsc::channel::<()>();
         let hook = hook_for_pin(
             args,
             uuid::Uuid::nil(),
             Arc::clone(&recorded),
             Arc::clone(&finalizing),
+            telemetry.clone(),
+            Some(Arc::new(move || {
+                let said = passed_tx.send(());
+                debug_assert!(said.is_ok(), "the pin is still listening");
+            })),
         );
         let held = OUTCOME_LOCK
             .lock()
@@ -2163,10 +2219,12 @@ mod tests {
             hook();
             "the hook returned"
         });
-        std::thread::sleep(std::time::Duration::from_millis(150));
+        passed_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the hook passed its first check");
         assert!(
             !writer.is_finished(),
-            "the hook waits for the outcome's write to finish"
+            "and waits for the outcome's write to finish"
         );
         // The normal path's transition, under the lock it still holds.
         finalizing.store(true, Ordering::SeqCst);
@@ -2184,22 +2242,150 @@ mod tests {
             !recorded.load(Ordering::SeqCst),
             "and the hook recorded nothing"
         );
+        assert!(
+            telemetry.is_on(),
+            "the telemetry was not forced: the run's own close is still to come"
+        );
+        let closes = kept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|record| record.kind == dch_telemetry::Kind::SessionClose)
+            .count();
+        assert_eq!(closes, 0, "no forced close reached the sink");
+        drop(telemetry);
+        if let Some(join) = join {
+            join.join().expect("the telemetry exits");
+        }
+    }
+
+    #[test]
+    fn a_force_that_wins_writes_its_marker_then_forces_the_recorder() {
+        // The other side of the one decision: with no outcome recorded and
+        // no finalization begun, the force claims the outcome, writes its
+        // marker, and forces the telemetry — the close lands behind the
+        // marker, with a done-file or without.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("done.json");
+        let args = parse(&["x", "--done-file", path.to_str().unwrap()]);
+        let PinRecorder {
+            handle: telemetry,
+            kept,
+            join,
+        } = recorder_for_pin();
+        let with_file = hook_for_pin(
+            args,
+            uuid::Uuid::nil(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            telemetry,
+            None,
+        );
+        with_file();
+        assert!(
+            path.exists(),
+            "the force claimed the outcome and wrote its marker"
+        );
+        let closes: Vec<dch_telemetry::Record> = kept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|record| record.kind == dch_telemetry::Kind::SessionClose)
+            .cloned()
+            .collect();
+        assert_eq!(closes.len(), 1, "one forced close behind it");
+        assert_eq!(closes[0].data["exit"], serde_json::json!("forced"));
+        if let Some(join) = join {
+            join.join().expect("the telemetry exits");
+        }
+    }
+
+    /// A sink that keeps every record it is handed, for a pin that reads
+    /// what a forced close reached.
+    struct Keeping(Arc<std::sync::Mutex<Vec<dch_telemetry::Record>>>);
+
+    impl dch_telemetry::sink::Sink for Keeping {
+        fn name(&self) -> &'static str {
+            "keeping"
+        }
+        fn accepts(&self, _kind: dch_telemetry::Kind) -> bool {
+            true
+        }
+        fn write_batch(
+            &mut self,
+            records: &[dch_telemetry::Record],
+        ) -> Result<(), dch_telemetry::SinkError> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(records);
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<(), dch_telemetry::SinkError> {
+            Ok(())
+        }
+        fn rekey(&mut self, _session: Option<uuid::Uuid>) -> Result<(), dch_telemetry::SinkError> {
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), dch_telemetry::SinkError> {
+            Ok(())
+        }
+        fn refused(&self) -> u64 {
+            0
+        }
+        fn export(&self) -> Option<&dch_telemetry::ContentPolicy> {
+            None
+        }
+    }
+
+    /// A live recorder over a keeping sink, for a pin that reads what a
+    /// forced close reached.
+    struct PinRecorder {
+        /// The recorder's handle, the close would be forced through.
+        handle: dch_telemetry::TelemetryHandle,
+        /// Every record the sink was handed.
+        kept: Arc<std::sync::Mutex<Vec<dch_telemetry::Record>>>,
+        /// The recorder's thread, joined once the pin is done reading.
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    /// Start a [`PinRecorder`], recording everything.
+    fn recorder_for_pin() -> PinRecorder {
+        let options = dch_telemetry::TelemetryOptions {
+            policy: dch_telemetry::ContentPolicy::with_default_capture(dch_telemetry::Detail::Full),
+            flush_ms: 1,
+            ..dch_telemetry::TelemetryOptions::defaults()
+        };
+        let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (handle, join) = dch_telemetry::Recorder::spawn(
+            options,
+            vec![Box::new(Keeping(Arc::clone(&kept)))],
+            None,
+        );
+        PinRecorder { handle, kept, join }
     }
 
     #[test]
     fn the_force_hook_stands_down_once_an_outcome_is_recorded() {
+        // The force claims the outcome unless one is already recorded:
+        // before, the hook's marker lands; once the run's own outcome is
+        // recorded — the flag the hook reads under the claim's lock — the
+        // same hook writes nothing over it.
         let tmp = tempfile::TempDir::new().unwrap();
         let path = tmp.path().join("done.json");
         let args = parse(&["x", "--done-file", path.to_str().unwrap()]);
-
-        let recorded = AtomicBool::new(false);
-        write_force_marker_unless_recorded(
-            &args,
-            uuid::Uuid::nil(),
-            &recorded,
-            &AtomicBool::new(false),
-            None,
-        );
+        let recorded = Arc::new(AtomicBool::new(false));
+        let hook = |recorded: Arc<AtomicBool>| {
+            hook_for_pin(
+                parse(&["x", "--done-file", path.to_str().unwrap()]),
+                uuid::Uuid::nil(),
+                recorded,
+                Arc::new(AtomicBool::new(false)),
+                dch_telemetry::TelemetryHandle::disabled(),
+                None,
+            )
+        };
+        hook(Arc::clone(&recorded))();
         let first: DoneStatus =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(first.message.as_deref(), Some(FORCE_CANCEL_MESSAGE));
@@ -2211,19 +2397,14 @@ mod tests {
             None,
         );
         recorded.store(true, Ordering::SeqCst);
-        write_force_marker_unless_recorded(
-            &args,
-            uuid::Uuid::nil(),
-            &recorded,
-            &AtomicBool::new(false),
-            None,
-        );
-        let final_status: DoneStatus =
+        hook(Arc::clone(&recorded))();
+
+        let second: DoneStatus =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(
-            final_status.message.as_deref(),
+            second.message.as_deref(),
             Some("engine error text"),
-            "a recorded outcome is authoritative — the hook must not replace it"
+            "the recorded outcome stands: the force wrote nothing over it"
         );
     }
 

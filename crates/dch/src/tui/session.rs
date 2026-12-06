@@ -1335,7 +1335,7 @@ pub(crate) async fn resume_into_session(
     let (standing_mode, recorded_mode) = resumed_modes(context, &outcome);
     config.runner.permission_mode = standing_mode;
     let previous = context.lanes.telemetry.session();
-    context.lanes.telemetry.adopt_session(outcome.session_id);
+    quiesce_naming_then_adopt(transcript, &context.lanes.telemetry, outcome.session_id).await;
     let Some(built) = adopt_resumed_runner(context, &config, &machine, &id, session_tx).await
     else {
         if let Some(previous) = previous {
@@ -1355,10 +1355,6 @@ pub(crate) async fn resume_into_session(
     seed_token_counters(&context.state, outcome.tokens);
     let adopted = filtered_machine_history(&Arc::new(machine));
     store_machine_history(&context.state, &adopted);
-    // The boundary: the ended session's naming call is reaped before the
-    // resumed session stands, and telemetry follows the transcript to the
-    // resumed session's id — the one the rebuilt engine's is not.
-    transcript.reap_naming();
     transcript.retarget(
         target,
         &context.config.api.model,
@@ -1381,8 +1377,142 @@ pub(crate) async fn resume_into_session(
     true
 }
 
+/// End the naming call in flight, then move telemetry to `session`.
+///
+/// The naming task's last records — a word said as it is dropped — keep
+/// the session they were fired under: the reap, which waits for the drop,
+/// comes first, so nothing of the session being left is stamped with the
+/// one adopted.
+async fn quiesce_naming_then_adopt(
+    transcript: &TranscriptHandle,
+    telemetry: &dch_telemetry::TelemetryHandle,
+    session: uuid::Uuid,
+) {
+    transcript.reap_naming().await;
+    telemetry.adopt_session(session);
+}
+
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a_naming_call_reaped_before_the_adoption_keeps_its_session() {
+        // A naming call is in flight for session A when the resume adopts
+        // B: the call is reaped first, and the record it leaves as it is
+        // dropped — the wire's last word of the ended session — is stamped
+        // with A. Adopted first, the drop's record would carry B, a record
+        // of A's title request filed under the resumed session.
+        struct LastWord(dch_telemetry::TelemetryHandle);
+        impl Drop for LastWord {
+            fn drop(&mut self) {
+                let _ = self.0.record(dch_telemetry::Parts {
+                    kind: dch_telemetry::Kind::TurnEnd,
+                    turn: None,
+                    call_id: None,
+                    span: None,
+                    data: serde_json::json!({ "last word": true }),
+                });
+            }
+        }
+
+        let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let options = dch_telemetry::TelemetryOptions {
+            policy: dch_telemetry::ContentPolicy::with_default_capture(dch_telemetry::Detail::Full),
+            flush_ms: 1,
+            ..dch_telemetry::TelemetryOptions::defaults()
+        };
+        let (handle, join) = dch_telemetry::Recorder::spawn(
+            options,
+            vec![Box::new(Keeping(Arc::clone(&kept)))],
+            None,
+        );
+        let (transcript, _worker) = TranscriptWorker::spawn(Arc::new(
+            crate::session::SessionSaver::with_model(uuid::Uuid::from_u128(1), "m".to_string()),
+        ));
+        let a = uuid::Uuid::from_u128(0xA);
+        let b = uuid::Uuid::from_u128(0xB);
+        handle.adopt_session(a);
+        let firing = handle.clone();
+        let task = tokio::spawn(async move {
+            let _last_word = LastWord(firing);
+            std::future::pending::<()>().await;
+        });
+        assert!(
+            transcript.hold_naming(task).is_none(),
+            "the call is in flight"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        super::quiesce_naming_then_adopt(&transcript, &handle, b).await;
+        assert_eq!(handle.session(), Some(b), "adopted");
+        for _ in 0..200 {
+            if kept
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|record| record.data["last word"] == serde_json::json!(true))
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let _ = handle.shutdown(std::time::Duration::from_secs(5));
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+        let records = kept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let last: Vec<_> = records
+            .iter()
+            .filter(|record| record.data["last word"] == serde_json::json!(true))
+            .collect();
+        assert_eq!(
+            last.len(),
+            1,
+            "the dropped call's last word reached the sink: {records:?}"
+        );
+        assert_eq!(
+            last[0].session,
+            Some(a),
+            "stamped with the session it was fired under, not the one adopted"
+        );
+    }
+
+    /// A sink that keeps every record it is handed.
+    struct Keeping(Arc<std::sync::Mutex<Vec<dch_telemetry::Record>>>);
+
+    impl dch_telemetry::sink::Sink for Keeping {
+        fn name(&self) -> &'static str {
+            "keeping"
+        }
+        fn accepts(&self, _kind: dch_telemetry::Kind) -> bool {
+            true
+        }
+        fn write_batch(
+            &mut self,
+            records: &[dch_telemetry::Record],
+        ) -> Result<(), dch_telemetry::SinkError> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(records);
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<(), dch_telemetry::SinkError> {
+            Ok(())
+        }
+        fn rekey(&mut self, _session: Option<uuid::Uuid>) -> Result<(), dch_telemetry::SinkError> {
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), dch_telemetry::SinkError> {
+            Ok(())
+        }
+        fn refused(&self) -> u64 {
+            0
+        }
+        fn export(&self) -> Option<&dch_telemetry::ContentPolicy> {
+            None
+        }
+    }
     use super::*;
     use crate::tui::transcript::TranscriptWorker;
     use clap::Parser as _;

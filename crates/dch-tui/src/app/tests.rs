@@ -7154,55 +7154,49 @@ fn a_resize_emits_the_new_size() {
 
 #[tokio::test]
 async fn the_exit_settles_the_clipboard_helpers_under_a_bound() {
-    // A copy helper that takes a while is waited out by the exit, up
-    // to its bound: a helper still sending gets its chance before the
-    // runtime is shut down in the background, and a helper that hangs
-    // costs the exit the bound and no more.
+    // A copy helper that takes a while is waited out by the exit, up to
+    // its bound: a helper still sending gets its chance before the runtime
+    // is shut down in the background, and a helper that hangs costs the
+    // exit the bound and no more. The helper says when it is running and
+    // waits to be let go, so each settle is read while a helper is known
+    // to stand — never guessed at by a sleep — and the answers come
+    // through the job counter the exit reads: false within a short bound
+    // while it stands, true once it is let go and lands its verdict.
     use super::clipboard::{CopyOutcomes, CopyVerdict};
     use super::copies::{Transports, copy_through, settle_copies};
+    use std::sync::atomic::AtomicU64;
     let outcomes: CopyOutcomes = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let attempts = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let attempts = Arc::new(AtomicU64::new(0));
     let wake = Arc::new(event_listener::Event::new());
-    // The pin's own chain: a helper that takes a while, and no escape
-    // to the terminal or the host's clipboard — a unit-test run must not
-    // write the developer's clipboard over.
-    let mut slow = std::process::Command::new("sleep");
-    slow.arg("0.3");
+    let (running_tx, running_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let helper = move |_attempt: u64, _attempts: &AtomicU64, _text: &str| {
+        let said = running_tx.send(());
+        debug_assert!(said.is_ok(), "the pin is still listening");
+        let let_go = go_rx.recv_timeout(std::time::Duration::from_secs(10));
+        debug_assert!(let_go.is_ok(), "the pin lets the helper go");
+        let_go.is_ok()
+    };
     copy_through(
-        Transports::for_pin(vec![slow]),
+        Transports::for_pin(Box::new(helper)),
         1,
         "the answer",
         &attempts,
         &outcomes,
         &wake,
     );
-    let started = std::time::Instant::now();
+    running_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the helper is running");
+    assert!(
+        !settle_copies(std::time::Duration::from_millis(50)),
+        "a helper known to stand: the settle answers false within the bound"
+    );
+    let let_go = go_tx.send(());
+    debug_assert!(let_go.is_ok(), "the helper is still waiting");
     assert!(
         settle_copies(std::time::Duration::from_secs(5)),
-        "the helper finished within the bound"
-    );
-    assert!(
-        started.elapsed() >= std::time::Duration::from_millis(250),
-        "and the settle waited for it: {:?}",
-        started.elapsed()
-    );
-    let mut longer = std::process::Command::new("sleep");
-    longer.arg("0.5");
-    copy_through(
-        Transports::for_pin(vec![longer]),
-        2,
-        "the answer",
-        &attempts,
-        &outcomes,
-        &wake,
-    );
-    assert!(
-        !settle_copies(std::time::Duration::from_millis(20)),
-        "a helper still sending past the bound is left, not waited for ever"
-    );
-    assert!(
-        settle_copies(std::time::Duration::from_secs(5)),
-        "and settles after"
+        "let go, the helper lands and the settle answers true"
     );
     let verdicts = outcomes
         .lock()
@@ -7213,7 +7207,11 @@ async fn the_exit_settles_the_clipboard_helpers_under_a_bound() {
             .iter()
             .map(|verdict: &CopyVerdict| verdict.attempt)
             .collect::<Vec<_>>(),
-        vec![1, 2],
-        "both helpers ran to their verdict"
+        vec![1],
+        "the helper ran to its verdict once: {verdicts:?}"
+    );
+    assert!(
+        verdicts[0].verified,
+        "and its verdict says the delivery was verified: {verdicts:?}"
     );
 }

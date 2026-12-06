@@ -12,6 +12,7 @@
 //! session the next run resumes; and a JSON line that is not a record is an
 //! error naming its file and line.
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -288,21 +289,38 @@ pub fn sessions(root: &Path) -> Result<Vec<SessionEntry>, ReadError> {
 /// parts exist reads as its parts — what a live file removed by hand, or
 /// not yet recreated after its removal, leaves.
 ///
-/// The writer's rotation lock is held over the snapshot alone — the bytes
-/// of every file, the listing taken again, the live file's identity — and
-/// released before a line is parsed: a page can cover hundreds of `MiB` of
-/// parts, and the recorder, which takes the same lock to write, must wait
-/// out a read's file reads and not its parsing, or its queue fills behind
-/// a `show`.
+/// The writer's rotation lock is held over the snapshot alone — the live
+/// file's bytes, a handle on every published part, the listing taken again,
+/// the live file's identity — and released before a line is parsed or a
+/// part is read: a page can cover hundreds of `MiB` of parts, and the
+/// recorder, which takes the same lock to write, must wait out neither a
+/// read's parsing nor its parts' reads, or its queue fills behind a
+/// `show`. The live file is copied whole under the lock, since a rotation
+/// truncates it in place; a published part nothing rewrites, so its handle
+/// reads it true once the lock is gone, one part at a time, and no page is
+/// ever held twice over — raw beside parsed.
 ///
 /// # Errors
 ///
 /// [`ReadError::Io`] when the directory cannot be listed, holds no events
-/// file, or a file cannot be read; [`ReadError::BadLine`] for a JSON line
-/// that is not a record or an incomplete
-/// line anywhere but the last file's end. A complete line that is not JSON
-/// at all is counted torn, wherever it sits.
+/// file, or a file cannot be opened or read; [`ReadError::BadLine`] for a
+/// JSON line that is not a record or an incomplete line anywhere but the
+/// last file's end. A complete line that is not JSON at all is counted
+/// torn, wherever it sits.
 pub fn read_session(dir: &Path) -> Result<ReadOutcome, ReadError> {
+    read_session_with(dir, &mut || {})
+}
+
+/// [`read_session`] with `on_parse` run once as the parsing starts, the
+/// rotation lock released.
+///
+/// A pin's entrance, handed to the one read it means to park: no hook
+/// stands process-wide for a parallel reader to take.
+///
+/// # Errors
+///
+/// As [`read_session`].
+fn read_session_with(dir: &Path, on_parse: &mut dyn FnMut()) -> Result<ReadOutcome, ReadError> {
     let mut files = events_files(dir)?;
     if files.is_empty() {
         return Err(ReadError::Io(format!("{}: no events file", dir.display())));
@@ -311,20 +329,37 @@ pub fn read_session(dir: &Path) -> Result<ReadOutcome, ReadError> {
     let mut retried = false;
     let mut rotations = 0_u8;
     'files: loop {
+        // The writer's rotation lock, held over the snapshot — the live
+        // file's bytes, a handle on every part, the listing taken again,
+        // the live file's identity — and released before a part is read or
+        // a line is parsed: a rotation publishes a copied part before it
+        // truncates the live file, and a read between the two would list
+        // the part and read the old live records under it as well — the
+        // same records twice, under two identities the re-listing cannot
+        // tell apart. Under the lock the writer waits, or the read does;
+        // the reads and the parsing keep the lock from no one.
         let rotation = lock_live(dir);
         let last = files.len().saturating_sub(1);
-        let mut snapshot = Vec::with_capacity(files.len());
-        for path in &files {
+        let mut snapshot: Vec<Snapshot> = Vec::with_capacity(files.len());
+        for (index, path) in files.iter().enumerate() {
             #[cfg(test)]
-            if is_live(path) {
+            if is_live(path)
+                && let Some(mut hook) = ON_LIVE_READ.with_borrow_mut(Option::take)
+            {
                 // Once: a pin's replacement is an event, not a habit, and
                 // the read it provokes starts over on its own.
-                if let Some(mut hook) = ON_LIVE_READ.with_borrow_mut(Option::take) {
-                    hook(path);
-                }
+                hook(path);
             }
-            let bytes = match std::fs::read(path) {
-                Ok(bytes) => bytes,
+            let opened = if index < last {
+                std::fs::File::open(path).map(|file| {
+                    let len = file.metadata().map_or(0, |meta| meta.len());
+                    Snapshot::Part(file, len)
+                })
+            } else {
+                std::fs::read(path).map(Snapshot::Live)
+            };
+            let opened = match opened {
+                Ok(opened) => opened,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound && !retried => {
                     retried = true;
                     files = events_files(dir)?;
@@ -337,9 +372,15 @@ pub fn read_session(dir: &Path) -> Result<ReadOutcome, ReadError> {
                     return Err(ReadError::Io(format!("{}: {error}", path.display())));
                 }
             };
-            snapshot.push(bytes);
+            snapshot.push(opened);
         }
         let live_before = files.get(last).and_then(|path| identity(path).ok());
+        // The listing is taken again under the lock: a writer that rotated
+        // in the meantime — a new part in the listing, or a live file
+        // replaced under its name — left this snapshot straddling two
+        // states, its old live file a part the listing never named; the
+        // read starts over, a few times at most. An append to the same live
+        // file changes neither, and is no reason to retry.
         let listed_again = events_files(dir)?;
         let stands = listed_again == files
             && files.get(last).and_then(|path| identity(path).ok()) == live_before;
@@ -360,15 +401,20 @@ pub fn read_session(dir: &Path) -> Result<ReadOutcome, ReadError> {
         }
         outcome = ReadOutcome::default();
         let mut page_tail = None;
-        #[cfg(test)]
-        if let Some(hook) = ON_PARSE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            hook();
-        }
-        for (index, (path, bytes)) in files.iter().zip(snapshot).enumerate() {
+        on_parse();
+        for (index, (path, source)) in files.iter().zip(&mut snapshot).enumerate() {
+            let bytes = match source {
+                Snapshot::Part(file, len) => {
+                    let mut bytes = Vec::new();
+                    if let Ok(capacity) = usize::try_from(*len) {
+                        bytes.reserve(capacity.min(MAX_PART_HINT));
+                    }
+                    file.read_to_end(&mut bytes)
+                        .map_err(|error| ReadError::Io(format!("{}: {error}", path.display())))?;
+                    bytes
+                }
+                Snapshot::Live(bytes) => std::mem::take(bytes),
+            };
             let (complete, rest) = split_last_newline(&bytes);
             let newlines = complete.split_inclusive(|&byte| byte == b'\n').count();
             let mut parsed = parse_bytes(path, complete)?;
@@ -403,6 +449,29 @@ pub fn read_session(dir: &Path) -> Result<ReadOutcome, ReadError> {
     }
     Ok(outcome)
 }
+
+/// What the snapshot holds for one file of the session.
+///
+/// A part by handle, the one nothing rewrites; the live file by its bytes,
+/// the one a rotation truncates in place.
+enum Snapshot {
+    /// A published part, by handle and length.
+    ///
+    /// Opened under the lock and read after it, one at a time.
+    Part(std::fs::File, u64),
+
+    /// The live file's bytes.
+    ///
+    /// Copied under the lock, since a rotation truncates it in place.
+    Live(Vec<u8>),
+}
+
+/// The most a part's length hints at a buffer's capacity.
+///
+/// A length is a hint and not a promise — the part is read to its end
+/// whatever it holds — so a length beyond any part is not believed enough
+/// to reserve it up front.
+const MAX_PART_HINT: usize = 64 * 1024 * 1024;
 
 /// The writer's lock on the live file, when there is one to lock.
 ///
@@ -475,26 +544,6 @@ fn identity(path: &Path) -> std::io::Result<FileId> {
         #[cfg(not(unix))]
         created: meta.created().ok(),
     })
-}
-
-/// What a pin runs as the parsing starts, the rotation lock released.
-///
-/// Set with [`on_parse`], and run once.
-#[cfg(test)]
-type ParseHook = Box<dyn FnOnce() + Send>;
-
-/// Process-wide, unlike [`ON_LIVE_READ`]: the pin that uses it reads on a
-/// thread of its own, parked in the hook while a writer takes the lock.
-#[cfg(test)]
-static ON_PARSE: std::sync::Mutex<Option<ParseHook>> = std::sync::Mutex::new(None);
-
-/// Run `hook` as [`read_session`] starts parsing its snapshot, after the
-/// rotation lock is released.
-#[cfg(test)]
-pub(crate) fn on_parse(hook: impl FnOnce() + Send + 'static) {
-    *ON_PARSE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(hook));
 }
 
 /// What a pin runs on the live file just before it is read.
@@ -1111,12 +1160,13 @@ mod tests {
     fn the_rotation_lock_is_released_before_the_page_is_parsed() {
         // The lock covers the snapshot — the files' bytes, the listing
         // again, the live file's identity — and no more. A page can cover
-        // hundreds of `MiB` of parts, and the recorder takes the same lock to
+        // hundreds of MiB of parts, and the recorder takes the same lock to
         // write: held through the parsing, a `show` would stall it behind
         // JSON and its queue could fill. The pin parks the read at the
-        // parse's start, and a writer takes the lock meanwhile; before, the
-        // writer waited for the whole page to parse, and with the read
-        // parked on the pin, for ever.
+        // parse's start — the hook handed to that one read, so no parallel
+        // reader takes it — and a writer takes the lock meanwhile and says
+        // so before the read is let go: a writer that merely finished later
+        // would prove nothing, since it finishes once the read ends anyhow.
         let dir = tempfile::tempdir().expect("a tempdir");
         let session = dir.path().join("telemetry");
         write_lines(
@@ -1125,41 +1175,48 @@ mod tests {
         );
         let (parsing_tx, parsing_rx) = std::sync::mpsc::channel::<()>();
         let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
-        on_parse(move || {
-            if parsing_tx.send(()).is_err() {
-                return;
-            }
-            if go_rx
-                .recv_timeout(std::time::Duration::from_secs(10))
-                .is_err()
-            {
-                // The pin let go, or timed out: the read goes on either way.
-            }
-        });
+        let (took_tx, took_rx) = std::sync::mpsc::channel::<()>();
         let reader_session = session.clone();
         let reader = std::thread::spawn(move || {
-            read_session(&reader_session).map(|page| page.records.len())
+            read_session_with(&reader_session, &mut || {
+                if parsing_tx.send(()).is_err() {
+                    return;
+                }
+                if go_rx
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .is_err()
+                {
+                    // The pin let go, or timed out: the read goes on either
+                    // way.
+                }
+            })
+            .map(|page| page.records.len())
         });
         parsing_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("the read reached its parsing");
         let writer = std::thread::spawn(move || {
             let live = std::fs::File::open(session.join(EVENTS_FILE)).expect("the live file");
-            let took = FileLock::hold(&live);
-            drop(live);
-            took.is_ok()
+            let took = FileLock::hold(&live).is_ok();
+            let said = took_tx.send(());
+            debug_assert!(said.is_ok(), "the pin is still listening");
+            took
         });
-        let writer_took = matches!(writer.join(), Ok(true));
-        drop(go_tx);
-        let records = reader
-            .join()
-            .expect("the reader thread ends")
-            .expect("reads");
+        // The writer's take is the read's precondition to go on, within a
+        // bound shorter than the hook's own fallback; and whatever came of
+        // it, both workers are let go and joined.
+        let writer_took = took_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .is_ok();
+        let let_go = go_tx.send(());
+        debug_assert!(let_go.is_ok(), "the reader is still parked");
+        let writer_took = writer.join().expect("the writer thread ends") && writer_took;
+        let records = reader.join().expect("the reader thread ends");
         assert!(
             writer_took,
             "a writer takes the rotation lock while the page is being parsed"
         );
-        assert_eq!(records, 1);
+        assert_eq!(records.expect("reads"), 1);
     }
 
     #[test]

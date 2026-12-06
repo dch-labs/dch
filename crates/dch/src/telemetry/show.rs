@@ -155,16 +155,9 @@ fn render_from(
     let offset_width = columns.offset_width;
     let turn_width = columns.turn_width;
     let mut lines = Vec::new();
-    let epochs = epochs_of(records);
-    let present = numbers_present(records, &epochs);
+    let mut gaps = Gaps::new(records, epochs_of(records));
     if live && from >= 2 {
-        let gap = gap_between(
-            records,
-            &epochs,
-            &present,
-            from.saturating_sub(2),
-            from.saturating_sub(1),
-        );
+        let gap = gaps.take(records, from.saturating_sub(2), from.saturating_sub(1));
         if gap > 0 {
             lines.push(format!("… {gap} records dropped …"));
         }
@@ -176,7 +169,7 @@ fn render_from(
             && record.seq > before_seq.saturating_add(1)
             && !(live && index.saturating_add(1) == records.len())
         {
-            let gap = gap_between(records, &epochs, &present, before, index);
+            let gap = gaps.take(records, before, index);
             if gap > 0 {
                 lines.push(format!("… {gap} records dropped …"));
             }
@@ -289,58 +282,114 @@ fn epochs_of(records: &[Record]) -> Vec<usize> {
     epochs
 }
 
-/// The numbers the file holds, by process.
+/// The drops one rendering of the timeline reports, by process.
 ///
-/// One set per epoch of [`epochs_of`]: a late notice fills a gap only among
-/// the numbers its own process assigned.
-fn numbers_present(records: &[Record], epochs: &[usize]) -> Vec<std::collections::HashSet<u64>> {
-    let mut present: Vec<std::collections::HashSet<u64>> = Vec::new();
-    for (record, epoch) in records.iter().zip(epochs) {
-        let set = present.len() > *epoch;
-        if !set {
-            present.resize(
-                present.len().saturating_add(1),
-                std::collections::HashSet::new(),
-            );
-        }
-        if let Some(set) = present.get_mut(*epoch) {
-            set.insert(record.seq);
-        }
-    }
-    present
+/// Each process's numbers are indexed once, sorted and deduplicated, and
+/// every gap is read off that index with two searches — never a scan of
+/// the process for each jump, which a long session's every pair of
+/// out-of-order records would cost. The numbers already reported missing
+/// are kept as ranges per process, so two jumps that cover the same
+/// missing numbers — an out-of-order file's `1, 5, 2, 6` — report them
+/// once.
+struct Gaps {
+    /// The process each record's number was assigned by.
+    ///
+    /// As [`epochs_of`] numbers them, one per record.
+    epochs: Vec<usize>,
+
+    /// Each process's numbers, sorted and deduplicated.
+    ///
+    /// Two searches answer what a gap's span holds.
+    present: Vec<Vec<u64>>,
+
+    /// The numbers each process has already reported missing.
+    ///
+    /// Closed ranges in ascending order, none overlapping.
+    counted: Vec<Vec<(u64, u64)>>,
 }
 
-/// The records missing between `before` and `record`, by the numbers
-/// present in their own process.
-///
-/// None across two processes: a jump from one's numbers to the other's is
-/// no drop. Counted from the numbers present, never by walking the range:
-/// two processes' numbers can stand far apart, and the range between them
-/// is no measure of what the file holds.
-fn gap_between(
-    records: &[Record],
-    epochs: &[usize],
-    present: &[std::collections::HashSet<u64>],
-    before: usize,
-    record: usize,
-) -> usize {
-    let (Some(before_epoch), Some(record_epoch)) = (epochs.get(before), epochs.get(record)) else {
-        return 0;
-    };
-    let (Some(low), Some(high)) = (
-        records.get(before).map(|record| record.seq),
-        records.get(record).map(|record| record.seq),
-    ) else {
-        return 0;
-    };
-    if before_epoch != record_epoch {
-        return 0;
+impl Gaps {
+    /// Index the records' numbers by process.
+    ///
+    /// One sorted, deduplicated list per process; nothing reported yet.
+    fn new(records: &[Record], epochs: Vec<usize>) -> Self {
+        let processes = epochs
+            .iter()
+            .copied()
+            .max()
+            .map_or(0, |last| last.saturating_add(1));
+        let mut present = vec![Vec::new(); processes];
+        for (record, &epoch) in records.iter().zip(&epochs) {
+            if let Some(numbers) = present.get_mut(epoch) {
+                numbers.push(record.seq);
+            }
+        }
+        for numbers in &mut present {
+            numbers.sort_unstable();
+            numbers.dedup();
+        }
+        Self {
+            epochs,
+            present,
+            counted: vec![Vec::new(); processes],
+        }
     }
-    let span = usize::try_from(high.saturating_sub(low).saturating_sub(1)).unwrap_or(usize::MAX);
-    let held = present.get(*record_epoch).map_or(0, |set| {
-        set.iter().filter(|seq| **seq > low && **seq < high).count()
-    });
-    span.saturating_sub(held)
+
+    /// The records missing between `before` and `record` and not reported
+    /// before, by the numbers present in their own process.
+    ///
+    /// Zero across two processes: a jump from one's numbers to the other's
+    /// is no drop. Counted from the index — the numbers strictly between
+    /// the two, by two searches — and less what an earlier jump already
+    /// reported, so a number is reported once however many jumps cover it.
+    fn take(&mut self, records: &[Record], before: usize, record: usize) -> usize {
+        let (Some(&before_epoch), Some(&record_epoch)) =
+            (self.epochs.get(before), self.epochs.get(record))
+        else {
+            return 0;
+        };
+        let (Some(low), Some(high)) = (
+            records.get(before).map(|record| record.seq),
+            records.get(record).map(|record| record.seq),
+        ) else {
+            return 0;
+        };
+        if before_epoch != record_epoch || high <= low.saturating_add(1) {
+            return 0;
+        }
+        let span =
+            usize::try_from(high.saturating_sub(low).saturating_sub(1)).unwrap_or(usize::MAX);
+        let present = self.present.get(record_epoch).map_or(0, |numbers| {
+            numbers
+                .partition_point(|seq| *seq < high)
+                .saturating_sub(numbers.partition_point(|seq| *seq <= low))
+        });
+        let (first, last) = (low.saturating_add(1), high.saturating_sub(1));
+        let counted = self.counted.get(record_epoch).map_or(0, |ranges| {
+            ranges
+                .iter()
+                .map(|&(lo, hi)| {
+                    usize::try_from(hi.min(last).saturating_sub(lo.max(first)).saturating_add(1))
+                        .unwrap_or(0)
+                })
+                .sum()
+        });
+        if let Some(ranges) = self.counted.get_mut(record_epoch) {
+            ranges.push((first, last));
+            ranges.sort_unstable();
+            let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+            for &(lo, hi) in ranges.iter() {
+                match merged.last_mut() {
+                    Some((_, last_hi)) if lo <= last_hi.saturating_add(1) => {
+                        *last_hi = (*last_hi).max(hi);
+                    }
+                    _ => merged.push((lo, hi)),
+                }
+            }
+            *ranges = merged;
+        }
+        span.saturating_sub(present).saturating_sub(counted)
+    }
 }
 
 impl Columns {
@@ -1321,10 +1370,12 @@ fn frames_block(records: &[Record]) -> Vec<String> {
             previous_producer_seq = record.seq;
         }
         let at_ms = millis(record.mono_ns);
-        if !restart {
+        if restart {
+            previous_ms = at_ms;
+        } else {
             drawing_ms = drawing_ms.saturating_add(at_ms.saturating_sub(previous_ms));
+            previous_ms = previous_ms.max(at_ms);
         }
-        previous_ms = at_ms;
         if record.kind != Kind::TuiFrame {
             continue;
         }
@@ -2080,6 +2131,10 @@ struct Follow {
     /// one among the parts, to resume its unread suffix. `None` until the
     /// follow has a cursor.
     head: Option<String>,
+
+    /// Whether the last pass started over, its live file replaced under its
+    /// name between two of its reads.
+    relisted: bool,
 }
 
 /// What one tick of the follow found.
@@ -2111,6 +2166,46 @@ enum Tick {
     Unreadable(String),
 }
 
+/// How many times a tick starts over.
+///
+/// Its live file replaced under its name between two of its reads; a file
+/// that keeps being replaced is reported, not chased.
+const RELIST_RETRIES: u8 = 3;
+
+/// What one consume of a file read.
+///
+/// The caller judges a replacement against the head it read, and starts
+/// the tick over on one.
+#[derive(Debug, PartialEq, Eq)]
+enum Consume {
+    /// The file's bytes were consumed, and the cursor moved.
+    Read,
+
+    /// The file was replaced under its name since the caller read its head.
+    ///
+    /// Nothing was consumed, and the cursor stands.
+    Replaced,
+}
+
+/// What a pin runs on the live file between a tick's reading its head and
+/// its consuming it: the rotation's window.
+#[cfg(test)]
+type LiveConsumeHook = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_LIVE_CONSUME: std::cell::RefCell<Option<LiveConsumeHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `hook` as the next tick consumes the live file it read the head of.
+///
+/// Once: the hook is taken by the first tick that reaches the consume.
+#[cfg(test)]
+fn before_live_consume(hook: impl FnMut(&Path) + 'static) {
+    BEFORE_LIVE_CONSUME.with_borrow_mut(|slot| *slot = Some(Box::new(hook)));
+}
+
 impl Follow {
     /// Read what is new and print it; say how the session stands.
     ///
@@ -2132,6 +2227,33 @@ impl Follow {
     /// session by id whose directory went is given a patience, and then each
     /// is lost, naming its reference.
     fn tick(&mut self, options: &ShowOptions, out: &mut Vec<String>) -> Tick {
+        // A live file replaced under its name between two reads of one
+        // pass: the pass starts over, a few times at most.
+        let mut relists = 0_u8;
+        loop {
+            self.relisted = false;
+            let tick = self.tick_once(&mut relists, options, out);
+            if !self.relisted {
+                return tick;
+            }
+            if relists > RELIST_RETRIES {
+                return Tick::Unreadable(format!(
+                    "{}: the live file kept rotating under the follow",
+                    self.dir.display()
+                ));
+            }
+        }
+    }
+
+    /// One pass of [`Self::tick`] over one listing of the session's files.
+    ///
+    /// A replaced live file is reported back as a pass to start over.
+    fn tick_once(
+        &mut self,
+        relists: &mut u8,
+        options: &ShowOptions,
+        out: &mut Vec<String>,
+    ) -> Tick {
         let files = events_paths(&self.dir);
         let Some(live) = files.last() else {
             return self.gone(options, out);
@@ -2150,20 +2272,30 @@ impl Follow {
             }
         };
         self.gone_for = 0;
-        let Some(cursor) = self.head.as_deref() else {
+        let Some(cursor) = self.head.clone() else {
             for part in earlier {
-                if let Err(tick) = self.consume(part, 0, options, out) {
+                if let Err(tick) = self.consume(part, 0, None, options, out) {
                     return tick;
                 }
             }
-            if let Err(tick) = self.consume(live, self.shown_bytes, options, out) {
+            if let Err(tick) = self.consume(live, self.shown_bytes, None, options, out) {
                 return tick;
             }
             return self.stand();
         };
         if cursor == live_head {
-            if let Err(tick) = self.consume(live, self.shown_bytes, options, out) {
-                return tick;
+            #[cfg(test)]
+            if let Some(mut hook) = BEFORE_LIVE_CONSUME.with_borrow_mut(Option::take) {
+                hook(live);
+            }
+            match self.consume(live, self.shown_bytes, Some(&cursor), options, out) {
+                Ok(Consume::Read) => {}
+                Ok(Consume::Replaced) => {
+                    *relists = relists.saturating_add(1);
+                    self.relisted = true;
+                    return Tick::Open;
+                }
+                Err(tick) => return tick,
             }
             return self.stand();
         }
@@ -2174,13 +2306,13 @@ impl Follow {
                 Err(error) => return Tick::Unreadable(format!("{}: {error}", part.display())),
             }
         }
-        let Some(at) = heads.iter().position(|head| head == cursor) else {
+        let Some(at) = heads.iter().position(|head| *head == cursor) else {
             for part in earlier {
-                if let Err(tick) = self.consume(part, 0, options, out) {
+                if let Err(tick) = self.consume(part, 0, None, options, out) {
                     return tick;
                 }
             }
-            if let Err(tick) = self.consume(live, 0, options, out) {
+            if let Err(tick) = self.consume(live, 0, None, options, out) {
                 return tick;
             }
             return self.stand();
@@ -2190,11 +2322,11 @@ impl Follow {
                 continue;
             }
             let from = if index == at { self.shown_bytes } else { 0 };
-            if let Err(tick) = self.consume(part, from, options, out) {
+            if let Err(tick) = self.consume(part, from, None, options, out) {
                 return tick;
             }
         }
-        if let Err(tick) = self.consume(live, 0, options, out) {
+        if let Err(tick) = self.consume(live, 0, None, options, out) {
             return tick;
         }
         self.stand()
@@ -2214,22 +2346,28 @@ impl Follow {
     ///
     /// [`Tick::Unreadable`] naming the file when it cannot be read or the
     /// reader refuses one of its lines; the tick fails with it.
+    ///
+    /// With `expected`, the head the caller read `path` under: a file whose
+    /// head differs once its bytes arrive was replaced under the name, and
+    /// is [`Consume::Replaced`] — nothing consumed, the cursor untouched.
     fn consume(
         &mut self,
         path: &Path,
         from: usize,
+        expected: Option<&str>,
         options: &ShowOptions,
         out: &mut Vec<String>,
-    ) -> Result<(), Tick> {
+    ) -> Result<Consume, Tick> {
         let unreadable =
             |error: std::io::Error| Tick::Unreadable(format!("{}: {error}", path.display()));
         // One read, both answers: the head and the suffix come from the
-        // same bytes, so a rotation landing between two reads cannot pair
-        // the new file's head with the old file's offset — a cursor the
-        // next tick would resume inside the new file, past the rotated
-        // part's unread suffix.
+        // same bytes, and the caller's head, when it read one, is judged
+        // against them before anything is consumed.
         let whole = std::fs::read(path).map_err(unreadable)?;
         let head = head_of_bytes(&whole);
+        if expected.is_some_and(|expected| expected != head) {
+            return Ok(Consume::Replaced);
+        }
         let start = resume_at(whole.len(), from);
         let bytes = whole.get(start..).unwrap_or(&[]);
         let judged = complete_len(bytes);
@@ -2239,7 +2377,7 @@ impl Follow {
             // still empty. The cursor stays where it was. Saved now, its
             // head would be empty, and the first line's arrival would find
             // no part with that head — and print every old part again.
-            return Ok(());
+            return Ok(Consume::Read);
         }
         let parsed = dch_telemetry::read::parse_bytes(path, bytes.get(..judged).unwrap_or(&[]))
             .map_err(|error| Tick::Unreadable(format!("{}: {error}", path.display())))?;
@@ -2248,7 +2386,7 @@ impl Follow {
         if !parsed.records.is_empty() {
             self.print_new(parsed.records, options, out);
         }
-        Ok(())
+        Ok(Consume::Read)
     }
 
     /// No live file: look for an adoption, or count the absence.
@@ -2512,6 +2650,7 @@ fn follow_from_page(
         gone_for: 0,
         reference,
         head,
+        relisted: false,
     }
 }
 
@@ -2783,6 +2922,31 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
     }
 
     #[test]
+    fn two_jumps_over_the_same_missing_numbers_report_them_once() {
+        // One process, out of order: 1, 5, 2, 6. The jump 1→5 finds 3 and
+        // 4 missing — 2 is in the file, behind — and reports two; the jump
+        // 2→6 covers 3, 4 and 5, of which 5 is present and 3 and 4 were
+        // reported already: nothing more. Before, each jump counted what it
+        // covered, and the same two records were reported dropped twice.
+        let records = [
+            at(1, 0, Kind::RunStart, json!({})),
+            at(5, 4, Kind::TurnEnd, json!({})),
+            at(2, 1, Kind::MetricsSnapshot, json!({})),
+            at(6, 5, Kind::SessionClose, json!({})),
+        ];
+        let lines = timeline_lines(&records, &options(None, false), 0);
+        let gaps: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.contains("records dropped"))
+            .collect();
+        assert_eq!(
+            gaps,
+            vec![&"… 2 records dropped …".to_string()],
+            "two missing numbers, reported once: {lines:?}"
+        );
+    }
+
+    #[test]
     fn a_second_processs_number_fills_no_gap_of_the_first() {
         // The first process wrote 1 and 3, and its 2 is missing; a resumed
         // process wrote 1 and 2 of its own. One set of numbers for both
@@ -2836,6 +3000,7 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             gone_for: 0,
             reference: SessionRef::Session(uuid::Uuid::from_u128(9)),
             head: None,
+            relisted: false,
         };
         let options = options(None, false);
         let mut out = Vec::new();
@@ -3338,6 +3503,35 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
     }
 
     #[test]
+    fn the_frame_span_never_moves_its_baseline_backwards_within_a_process() {
+        // Stamps at 0, 5, 3 and 9 seconds, one process: the late 3 is no
+        // new base, and the span is 9 seconds — the first to the highest.
+        // Before, the baseline followed each record, the 3 drew it back,
+        // and the 9 added six seconds to a span that already held five.
+        let frame = |seq: u64, at_ms: u64| {
+            at(
+                seq,
+                at_ms,
+                Kind::TuiFrame,
+                json!({ "draws": 10, "worst_draw_ms": 5, "cycle_p95_ms": 4 }),
+            )
+        };
+        let records = vec![
+            frame(1, 0),
+            frame(2, 5_000),
+            at(3, 3_000, Kind::MetricsSnapshot, json!({})),
+            frame(4, 9_000),
+        ];
+        let lines = stats_lines(&records);
+        let frame_line =
+            "frames    3 records  9.0 s of drawing  mean 3.3 draws/s  worst 5 ms  cycle p95 4 ms";
+        assert!(
+            lines.iter().any(|line| line == frame_line),
+            "the span from the first stamp to the highest: {lines:?}"
+        );
+    }
+
+    #[test]
     fn the_frame_block_measures_each_process_in_its_own_clock() {
         // A resumed file: the first process draws two seconds, a second
         // apart, from its opening record; the second process's clock
@@ -3767,6 +3961,7 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             gone_for: 0,
             reference: SessionRef::Pending("42-7".to_owned()),
             head: head_of(&path),
+            relisted: false,
         };
         let options = options(None, false);
         let mut out = Vec::new();
@@ -3835,6 +4030,7 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             gone_for: 0,
             reference: SessionRef::Pending(name.to_owned()),
             head: head_of(&staged.join("events.jsonl")),
+            relisted: false,
         };
         let options = options(None, false);
         let mut out = Vec::new();
@@ -3906,6 +4102,7 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             gone_for: 0,
             reference: SessionRef::Pending(name.to_owned()),
             head: None,
+            relisted: false,
         }
     }
 
@@ -4061,6 +4258,7 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             gone_for: 0,
             reference: SessionRef::Pending("42-7".to_owned()),
             head: head_of(&staged.join("events.jsonl")),
+            relisted: false,
         };
         std::fs::remove_dir_all(&staged).expect("reclaimed");
         let options = options(None, false);
@@ -4106,6 +4304,7 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             gone_for: 0,
             reference: SessionRef::Pending("42-7".to_owned()),
             head: head_of(&path),
+            relisted: false,
         };
         std::fs::write(
             &path,
@@ -4170,6 +4369,7 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             gone_for: 0,
             reference: SessionRef::Session(uuid::Uuid::from_u128(1)),
             head: head_of(&live),
+            relisted: false,
         };
         std::fs::rename(&live, dir.path().join("events.0001.jsonl")).expect("rotated");
         std::fs::write(
@@ -4248,6 +4448,7 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             gone_for: 0,
             reference: SessionRef::Pending("42-7".to_owned()),
             head: head_of(&path),
+            relisted: false,
         };
         let mut text = std::fs::read_to_string(&path).unwrap();
         text.push_str("{\"kind\":\"run.start\",\"seq\":\"two\"}\n");
@@ -4370,6 +4571,7 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             gone_for: 0,
             reference,
             head: head_of(&live),
+            relisted: false,
         }
     }
 
@@ -4409,6 +4611,83 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
         follow.tick(&options, &mut out);
         assert_eq!(out.len(), 1, "the new live file from its start: {out:?}");
         assert!(out[0].contains("run.end"), "and only its record: {out:?}");
+    }
+
+    #[test]
+    fn a_live_file_replaced_between_its_heads_read_and_its_consume_is_relisted() {
+        // The tick reads the live file's head and finds it the cursor's;
+        // before it consumes the file's suffix, the writer rotates — the
+        // live file is now a part, and a new live file stands under the
+        // name with a different first line and more bytes than the offset.
+        // Resuming the new file at the old offset would read it from inside
+        // its second record and lose the first. The bytes consumed are
+        // judged against the head they were read under; a mismatch re-lists,
+        // and the tick reads the part's suffix and the new file from its
+        // start — every record once.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let first = at(1, 0, Kind::RunStart, json!({}));
+        let second = at(2, 5, Kind::TurnEnd, json!({}));
+        let mut follow = follow_over(
+            dir.path(),
+            &[first, second.clone()],
+            SessionRef::Pending("7-1".to_owned()),
+        );
+        let live = dir.path().join("events.jsonl");
+        let appended = [
+            at(3, 9, Kind::RunEnd, json!({})),
+            at(4, 12, Kind::TurnEnd, json!({})),
+        ];
+        let mut text = std::fs::read_to_string(&live).expect("the live file");
+        for record in &appended {
+            text.push_str(&serde_json::to_string(record).expect("serializes"));
+            text.push('\n');
+        }
+        std::fs::write(&live, &text).expect("appended");
+        let fresh = [
+            at(1, 0, Kind::SessionOpen, json!({ "fresh": true })),
+            second,
+        ];
+        let mut fresh_text = String::new();
+        for record in &fresh {
+            fresh_text.push_str(&serde_json::to_string(record).expect("serializes"));
+            fresh_text.push('\n');
+        }
+        assert!(
+            fresh_text.len() > follow.shown_bytes,
+            "longer than the cursor's offset: resumed there, its first record would be lost"
+        );
+        let session_dir = dir.path().to_path_buf();
+        before_live_consume(move |live| {
+            std::fs::rename(live, session_dir.join("events.0001.jsonl"))
+                .expect("rotated under the tick");
+            std::fs::write(live, &fresh_text).expect("the new live file");
+        });
+        let options = options(None, false);
+        let mut out = Vec::new();
+        assert_eq!(
+            follow.tick(&options, &mut out),
+            Tick::Open,
+            "one tick, re-listed"
+        );
+        assert_eq!(
+            out.len(),
+            4,
+            "the appended two, then the new file's two: {out:?}"
+        );
+        assert!(
+            out[0].contains("run.end") && out[1].contains("turn.end"),
+            "{out:?}"
+        );
+        assert!(
+            out[2].contains("session.open") && out[3].contains("turn.end"),
+            "the new live file from its start, its first record included: {out:?}"
+        );
+        assert_eq!(
+            follow.records.len(),
+            6,
+            "every record read once: {:?}",
+            follow.records
+        );
     }
 
     #[test]
@@ -4499,6 +4778,7 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             gone_for: 0,
             reference: SessionRef::Pending(name.to_owned()),
             head: head_of(&staged.join("events.jsonl")),
+            relisted: false,
         };
         let id = uuid::Uuid::from_u128(7);
         let session = root.join(id.to_string());
@@ -4626,6 +4906,7 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             gone_for: 0,
             reference: SessionRef::Pending(name.to_owned()),
             head: head_of(&staged.join("events.jsonl")),
+            relisted: false,
         };
         let id = uuid::Uuid::from_u128(7);
         let session = root.join(id.to_string());

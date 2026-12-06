@@ -1288,17 +1288,32 @@ mod tests {
     #[tokio::test]
     async fn a_stopped_bridge_answers_whether_a_force_was_recorded_once_its_task_has_finished() {
         // The host reads the deferred force after the bridge's task is
-        // joined: a force the task recorded as it finished is in the
-        // answer. Before, the host read the flag before the join, and the
-        // task set it after — a deferred forced exit returned the run's own
-        // code instead of 130.
-        let bridge = |pending: bool| CancelBridge {
-            stop: tokio::sync::watch::channel(false).0,
-            task: tokio::spawn(async {
-                tokio::task::yield_now().await;
-            }),
-            finalizing: std::sync::Arc::new(AtomicBool::new(true)),
-            pending_force: std::sync::Arc::new(AtomicBool::new(pending)),
+        // joined: a force the task records as it finishes — after `stop`
+        // asked it to, while `stop` is waiting on it — is in the answer.
+        // Before, the host read the flag before the join, and the task set
+        // it after — a deferred forced exit returned the run's own code
+        // instead of 130. The flag starts clear in both cases, so the
+        // answer is the task's doing and not the fixture's.
+        let bridge = |force_while_waiting: bool| {
+            let pending_force = std::sync::Arc::new(AtomicBool::new(false));
+            let recorded = std::sync::Arc::clone(&pending_force);
+            let (stop, mut asked) = tokio::sync::watch::channel(false);
+            let task = tokio::spawn(async move {
+                while !*asked.borrow_and_update() {
+                    if asked.changed().await.is_err() {
+                        return;
+                    }
+                }
+                if force_while_waiting {
+                    recorded.store(true, Ordering::SeqCst);
+                }
+            });
+            CancelBridge {
+                stop,
+                task,
+                finalizing: std::sync::Arc::new(AtomicBool::new(true)),
+                pending_force,
+            }
         };
         assert!(
             !bridge(false).stop().await,
@@ -1306,7 +1321,7 @@ mod tests {
         );
         assert!(
             bridge(true).stop().await,
-            "a deferred force: the run exits 130 after its writes"
+            "a force recorded while stop waited: the run exits 130 after its writes"
         );
     }
 }

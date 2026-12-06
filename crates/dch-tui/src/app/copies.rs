@@ -168,6 +168,13 @@ pub(in crate::app) fn copy_via_transports(
     )
 }
 
+/// One copy's helper chain, run for the attempt `id` under its fence.
+///
+/// Handed the attempt's id, the counter it is fenced by, and the text;
+/// answers whether a helper verified the delivery.
+pub(in crate::app) type Deliver =
+    Box<dyn FnOnce(u64, &std::sync::atomic::AtomicU64, &str) -> bool + Send>;
+
 /// The ways a copy reaches the operator.
 ///
 /// The terminal's escape, and the helper commands behind it. Production
@@ -181,34 +188,48 @@ pub(in crate::app) struct Transports {
     /// side.
     osc52: fn(&str) -> bool,
 
-    /// The helper commands, in order.
+    /// Whether any helper is scheduled behind the escape.
     ///
-    /// The configured command first, then the host's transports as the
-    /// environment names them.
-    commands: Vec<std::process::Command>,
+    /// What the immediate answer to the operator claims: a helper may
+    /// still verify the delivery the terminal has not confirmed.
+    scheduled: bool,
+
+    /// The helper chain, as [`Deliver`].
+    ///
+    /// Production runs the configured command and the host's transports; a
+    /// pin's says when it is running and waits to be let go, so the job
+    /// count is read while a helper is known to stand.
+    deliver: Deliver,
 }
 
 impl Transports {
     /// The production chain.
     ///
     /// The escape, the configured command, and the host's transports as the
-    /// environment names them.
+    /// environment names them, run in order under the attempt's fence.
     fn from_environment(custom: Option<&str>) -> Self {
+        let commands = transport_commands(configured_copy_command(custom));
+        let scheduled = !commands.is_empty() || cfg!(target_os = "macos");
         Self {
             osc52: osc52_write,
-            commands: transport_commands(configured_copy_command(custom)),
+            scheduled,
+            deliver: Box::new(move |attempt, attempts, text| {
+                fenced_process_writes(attempt, attempts, commands, text)
+            }),
         }
     }
 
     /// A pin's chain.
     ///
-    /// No escape leaves, and the commands it names alone: a unit-test run
-    /// writes nothing to the developer's terminal or clipboard.
+    /// No escape leaves, and the delivery it names alone: a unit-test run
+    /// writes nothing to the developer's terminal or clipboard, and the pin
+    /// holds the helper's completion in its own hands.
     #[cfg(test)]
-    pub(in crate::app) fn for_pin(commands: Vec<std::process::Command>) -> Self {
+    pub(in crate::app) fn for_pin(deliver: Deliver) -> Self {
         Self {
             osc52: |_| true,
-            commands,
+            scheduled: true,
+            deliver,
         }
     }
 }
@@ -225,11 +246,14 @@ pub(in crate::app) fn copy_through(
     outcomes: &CopyOutcomes,
     wake: &Arc<event_listener::Event>,
 ) -> CopyAnswer {
-    let Transports { osc52, commands } = transports;
+    let Transports {
+        osc52,
+        scheduled,
+        deliver,
+    } = transports;
     let escape_written = osc52(text);
-    let transports_scheduled = !commands.is_empty() || cfg!(target_os = "macos");
-    let answer = transport_answer(escape_written, transports_scheduled);
-    if !transports_scheduled {
+    let answer = transport_answer(escape_written, scheduled);
+    if !scheduled {
         return answer;
     }
     let outcomes = Arc::clone(outcomes);
@@ -238,7 +262,7 @@ pub(in crate::app) fn copy_through(
     let text = text.to_string();
     COPY_JOBS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let job = move || {
-        let verified = fenced_process_writes(attempt, &attempts, commands, &text);
+        let verified = deliver(attempt, &attempts, &text);
         let mut slot = outcomes.lock().unwrap_or_else(PoisonError::into_inner);
         slot.push(CopyVerdict {
             attempt,

@@ -146,6 +146,14 @@ pub(crate) struct Shared {
     /// leaves the delta path as it was.
     history_lost: AtomicBool,
 
+    /// The turn of the last `turn.history` every active sink has written.
+    ///
+    /// Set by the recorder as the history lands in all of them, and taken
+    /// by the observer at its next turn's end: the baseline that history
+    /// covered is confirmed by it, and only a confirmed baseline is a
+    /// delta's starting point.
+    history_delivered: std::sync::Mutex<Option<usize>>,
+
     /// The session the host keys its transcript by, when it differs from
     /// the engine's own.
     ///
@@ -258,6 +266,7 @@ impl Shared {
             closed: AtomicBool::new(false),
             lossy: AtomicBool::new(false),
             history_lost: AtomicBool::new(false),
+            history_delivered: std::sync::Mutex::new(None),
             session_override: Mutex::new(None),
             drops: std::array::from_fn(|_| AtomicU64::new(0)),
             langfuse_losses: AtomicU64::new(0),
@@ -559,6 +568,38 @@ impl Shared {
     /// when none did.
     pub(crate) fn take_history_lost(&self) -> bool {
         self.history_lost.swap(false, Ordering::SeqCst)
+    }
+
+    /// Note that every active sink has written the `turn.history` of `turn`.
+    ///
+    /// The observer's confirmation that the baseline the history covered is
+    /// on record in every sink it has.
+    pub(crate) fn note_history_delivered(&self, turn: usize) {
+        *self
+            .history_delivered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(turn);
+    }
+
+    /// The turn of the last `turn.history` every active sink wrote.
+    ///
+    /// Read without taking the note.
+    #[cfg(test)]
+    pub(crate) fn history_delivered_turn(&self) -> Option<usize> {
+        *self
+            .history_delivered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Take the note of the last `turn.history` every active sink wrote.
+    ///
+    /// `None` when none has since the last take, which this clears.
+    pub(crate) fn take_history_delivered(&self) -> Option<usize> {
+        self.history_delivered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     /// The reasons that moved since `last` read them, with their counts;
@@ -926,6 +967,29 @@ impl TelemetryHandle {
         self.inner
             .as_ref()
             .is_some_and(|inner| inner.shared.lossy.load(Ordering::Relaxed))
+    }
+
+    /// The turn of the last `turn.history` every active sink wrote, as it
+    /// stands.
+    ///
+    /// Read without taking it, for a pin waiting on a delivery; a disabled
+    /// handle has nothing to show.
+    #[cfg(test)]
+    pub(crate) fn history_delivered_turn(&self) -> Option<usize> {
+        self.inner
+            .as_ref()
+            .and_then(|inner| inner.shared.history_delivered_turn())
+    }
+
+    /// The turn of the last `turn.history` every active sink wrote, since
+    /// the observer last asked.
+    ///
+    /// The note is taken with the answer; a disabled handle has nothing to
+    /// note.
+    pub(crate) fn take_history_delivered(&self) -> Option<usize> {
+        self.inner
+            .as_ref()
+            .and_then(|inner| inner.shared.take_history_delivered())
     }
 
     /// Whether a `turn.history` reached no sink since the observer last

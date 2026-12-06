@@ -2272,7 +2272,9 @@ mod tests {
     fn a_request_cut_short_is_no_turn_for_the_latch_and_costs_no_scripted_answer() {
         // The server skips a connection whose request never arrived whole:
         // the latch counts nothing, no answer is spent on it, and the next
-        // whole request still takes the first.
+        // whole request still takes the first. Read once the whole
+        // request's answer is in — the one accept loop served the cut
+        // connection first — with no sleep standing in for the order.
         use std::io::Read as _;
         let latch = Latch::new();
         let server = CannedServer::sse_latched(
@@ -2290,12 +2292,6 @@ mod tests {
             )
             .expect("the cut-short request is written");
         drop(partial);
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        assert_eq!(latch.taken(), 0, "no turn was held");
-        assert!(
-            server.requests().is_empty(),
-            "and nothing was recorded as a turn"
-        );
         let body = r#"{"model":"test-model","messages":[]}"#;
         let mut stream = std::net::TcpStream::connect(("127.0.0.1", server.port()))
             .expect("the request connects");
@@ -2318,6 +2314,13 @@ mod tests {
             response.contains("first answer"),
             "the first scripted answer is still the first turn's: {response}"
         );
+        let requests = server.requests();
+        assert_eq!(
+            requests,
+            vec![body.to_owned()],
+            "the log holds the whole request alone: the cut-short one is no turn"
+        );
+        assert_eq!(latch.taken(), 1, "and the latch counted that one turn");
     }
 
     #[cfg(target_os = "linux")]

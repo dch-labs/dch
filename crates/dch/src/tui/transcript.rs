@@ -376,12 +376,15 @@ impl TranscriptHandle {
 
     /// End the naming call in flight, whatever session it was fired for.
     ///
-    /// A session boundary's call: the task is aborted, so no late answer
-    /// lands on a transcript that moved on, and no wire record of the
-    /// request is stamped under the session that followed. The in-flight
-    /// slot is cleared with it, so the boundary's own session owes a call
-    /// of its own.
-    pub(crate) fn reap_naming(&self) {
+    /// A session boundary's call: the task is aborted and its dropping
+    /// waited for, so no late answer lands on a transcript that moved on,
+    /// and no record of the call — the request's on the wire, a last word
+    /// said as the task is dropped — is stamped under the session that
+    /// followed. An abort alone is lazy: the task would be dropped at its
+    /// next poll, after the boundary moved on. The in-flight slot is
+    /// cleared with it, so the boundary's own session owes a call of its
+    /// own.
+    pub(crate) async fn reap_naming(&self) {
         let task = self
             .naming_task
             .lock()
@@ -389,6 +392,7 @@ impl TranscriptHandle {
             .take();
         if let Some(task) = task {
             task.abort();
+            drop(task.await);
         }
         *self
             .naming_in_flight
@@ -1517,12 +1521,11 @@ mod tests {
             "a call is fired"
         );
         assert!(transcript.hold_naming(task).is_none(), "the first call");
-        transcript.reap_naming();
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        transcript.reap_naming().await;
         assert_eq!(
             Arc::strong_count(&held),
             1,
-            "the task was aborted and its state released"
+            "the task was aborted and its state released before the reap returned"
         );
         assert!(
             transcript.arm_naming(uuid::Uuid::from_u128(2)),

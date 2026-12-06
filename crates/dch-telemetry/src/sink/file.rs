@@ -455,7 +455,9 @@ impl FileSink {
             (0, None)
         };
         let was_resumed = resumed.is_some();
-        let parts = parts_bytes(&target_dir);
+        // Nothing is known of the session yet, so a scan that cannot be
+        // completed leaves the cap counting what it can: the live file.
+        let parts = parts_bytes(&target_dir).unwrap_or(0);
         self.move_to(target_dir, target, resumed, prior, parts, staged_len);
         self.session = Some(session);
         self.staging_owner = None;
@@ -546,8 +548,11 @@ impl FileSink {
         };
         current.writer.flush()?;
         let live = current.writer.get_ref().metadata()?.len();
-        let parts = parts_bytes(&current.dir);
-        self.cap.set_written(parts.saturating_add(live));
+        // A failed scan would undercount to the live file alone and admit
+        // content past the limit: the last complete scan's count stands.
+        if let Some(parts) = parts_bytes(&current.dir) {
+            self.cap.set_written(parts.saturating_add(live));
+        }
         Ok(())
     }
 
@@ -1259,30 +1264,30 @@ fn is_directory_name(name: &str) -> bool {
 /// said at `debug`, since the cap is a bound on what a session may still
 /// write, and an unreadable part makes it looser by its size and nothing
 /// else.
-fn parts_bytes(dir: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .filter(|entry| {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            name.starts_with("events.") && name.ends_with(".jsonl") && name != EVENTS_FILE
-        })
-        .filter_map(|entry| match entry.metadata() {
-            Ok(meta) => Some(meta.len()),
-            Err(error) => {
+fn parts_bytes(dir: &Path) -> Option<u64> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut total = 0_u64;
+    for entry in entries {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with("events.") && name.ends_with(".jsonl") && name != EVENTS_FILE) {
+            continue;
+        }
+        let len = entry
+            .metadata()
+            .map_err(|error| {
                 tracing::debug!(
                     target: "dch::telemetry",
                     %error,
                     path = %entry.path().display(),
-                    "a rotated part's size could not be read; the cap does not count it"
+                    "a rotated part's size could not be read; the scan is incomplete"
                 );
-                None
-            }
-        })
-        .fold(0_u64, u64::saturating_add)
+            })
+            .ok()?;
+        total = total.saturating_add(len.len());
+    }
+    Some(total)
 }
 
 /// Copy `live` into a new part under the next free name in `dir`,
@@ -2174,6 +2179,59 @@ mod tests {
         assert!(
             sink.write_batch(&[record(3, Kind::TurnEnd)]).is_ok(),
             "metadata still flows"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_parts_scan_that_cannot_complete_keeps_the_cap_count_known() {
+        // A part of 600 KiB beside a live file of 300: the session is at
+        // 900 KiB of a mebibyte's cap. A scan that cannot be completed —
+        // the directory no longer lists — must not reset the count to the
+        // live file's 300 and admit a batch past the limit: the count from
+        // the last complete scan stands, and the batch is refused as it was
+        // before the directory closed.
+        use std::os::unix::fs::PermissionsExt as _;
+        if !permission_bits_enforced() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let mut sink = FileSink::new(&options(&root), dir.path()).expect("the sink opens");
+        sink.rekey(Some(SESSION_X)).expect("adopted");
+        sink.tighten_for_test(1024 * 1024, 600 * 1024);
+        for seq in 1..=150 {
+            sink.write_batch(&[bulky(seq, Kind::ToolResult)])
+                .expect("written");
+        }
+        sink.write_batch(
+            &(200..=273)
+                .map(|seq| bulky(seq, Kind::ToolResult))
+                .collect::<Vec<_>>(),
+        )
+        .expect("written");
+        let session = sink.session_dir(SESSION_X);
+        let parts: Vec<_> = std::fs::read_dir(&session)
+            .expect("lists")
+            .map(|entry| entry.expect("an entry").path())
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("events."))
+            })
+            .collect();
+        assert!(!parts.is_empty(), "a part was rotated: {parts:?}");
+        std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o300))
+            .expect("the directory no longer lists");
+        let refused = sink.write_batch(
+            &(300..=400)
+                .map(|seq| bulky(seq, Kind::ToolResult))
+                .collect::<Vec<_>>(),
+        );
+        std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o700))
+            .expect("listing again");
+        assert!(
+            matches!(refused, Err(SinkError::Full(_))),
+            "the known count stands: the batch past the limit is refused"
         );
     }
 

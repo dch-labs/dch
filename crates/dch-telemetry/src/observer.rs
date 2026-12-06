@@ -161,11 +161,22 @@ struct TurnState {
     /// model at all — never by the turn before's.
     model: Option<String>,
 
-    /// How much of the committed history has been recorded.
+    /// How much of the committed history the sinks have on record.
     ///
     /// What `turn.history` is written against: the next one carries only
-    /// what was added, or starts over when this cannot be trusted.
+    /// what was added, or starts over when this cannot be trusted. A
+    /// baseline enters it only once every active sink has written the
+    /// history that covered it — confirmed by the recorder, not by the
+    /// queue's taking the record.
     history: HistoryBaseline,
+
+    /// The last history queued, by its turn, with the baseline it would
+    /// cover.
+    ///
+    /// Pending until the recorder says the sinks have it: a history queued
+    /// behind an undelivered one is a delta over the confirmed baseline
+    /// alone, never over a prefix a file may not hold.
+    history_pending: Option<(usize, HistoryBaseline)>,
 }
 
 /// One kind's deltas gathered into a record.
@@ -940,6 +951,17 @@ impl TelemetryObserver {
     /// what the compare-and-write there guards against.
     fn gather_for_end(&self) -> (Option<String>, Option<String>, TurnSnapshot) {
         let mut state = self.state();
+        // A delivered history confirms its baseline, and any queued before it:
+        // deliveries are in order. Read under the lock the snapshot is taken under.
+        if let Some(delivered) = self.handle.take_history_delivered()
+            && let Some((pending_turn, pending)) = state.history_pending.take()
+        {
+            if pending_turn <= delivered {
+                state.history = pending;
+            } else {
+                state.history_pending = Some((pending_turn, pending));
+            }
+        }
         (
             std::mem::take(&mut state.text).into_gathered(),
             std::mem::take(&mut state.thinking).into_gathered(),
@@ -990,8 +1012,10 @@ impl TelemetryObserver {
         let queued = self.offer(Kind::TurnHistory, Some(end.turn), None, data);
         let mut state = self.state();
         if state.history == snapshot.history {
+            // Queued is not delivered: the baseline waits as pending. A record the
+            // queue turned away leaves the prefix unrecorded: untrusted.
             if queued {
-                state.history = baseline;
+                state.history_pending = Some((end.turn, baseline));
             } else {
                 state.history.valid = false;
             }
@@ -2012,6 +2036,23 @@ mod tests {
         success: bool,
         history: &[Message],
     ) {
+        // A turn ends as a real one would: after the recorder has said the sinks
+        // have the history the last turn queued. Bounded, and the pending turn read
+        // into a local first, so no state guard is held across the wait; a history
+        // no sink takes is never confirmed, and the turn ends over what stands.
+        let pending = observer
+            .state()
+            .history_pending
+            .as_ref()
+            .map(|(pending_turn, _)| *pending_turn);
+        if let Some(pending_turn) = pending {
+            wait_until(Duration::from_secs(5), || {
+                observer
+                    .handle
+                    .history_delivered_turn()
+                    .is_some_and(|delivered| delivered >= pending_turn)
+            });
+        }
         let end = observer.handle.records(Kind::TurnEnd);
         if !end && !observer.handle.records(Kind::TurnHistory) {
             return;
@@ -2028,6 +2069,21 @@ mod tests {
             thinking,
             &snapshot,
         );
+        // This turn's own history is left confirmed through the same gather.
+        let pending = observer
+            .state()
+            .history_pending
+            .as_ref()
+            .map(|(pending_turn, _)| *pending_turn);
+        if let Some(pending_turn) = pending {
+            wait_until(Duration::from_secs(5), || {
+                observer
+                    .handle
+                    .history_delivered_turn()
+                    .is_some_and(|delivered| delivered >= pending_turn)
+            });
+            let _ = observer.gather_for_end();
+        }
     }
 
     /// The `turn.end` data for a hand-driven turn end, shaped as the
@@ -2912,6 +2968,132 @@ mod tests {
     }
 
     #[test]
+    fn a_history_queued_but_not_delivered_leaves_the_next_a_reset() {
+        // The baseline advances on delivery, not on the queue's taking the
+        // record: a sink gated before its first write holds the first
+        // history in the recorder's queue, undelivered, and the next turn's
+        // history is a reset over the baseline that stands confirmed — none.
+        // Before, the queue's acceptance was the baseline, and the second
+        // history was a delta over a prefix no sink held. Let through, both
+        // histories land, the later baseline is confirmed, and the one after
+        // is a delta again.
+        let (clock, _control) = ManualClock::shared();
+        let inner = Arc::new(RecordingSink::new("gated"));
+        let gate = Arc::new(crate::test_support::Gate::default());
+        inner.set_behaviour(crate::test_support::Behaviour::Block(Arc::clone(&gate)));
+        let options = TelemetryOptions {
+            policy: ContentPolicy {
+                detail: Detail::Full,
+                capture: ALL.into_iter().collect(),
+            },
+            snapshot_secs: 0,
+            ..TelemetryOptions::defaults()
+        };
+        let (handle, join) = Recorder::spawn_for_test(
+            &options,
+            vec![Box::new(SharedSink(Arc::clone(&inner)))],
+            Arc::clone(&clock),
+            None,
+        );
+        let observer = TelemetryObserver::with_clock(handle.clone(), clock);
+        observer.on_turn_start(&turn_start());
+        turn_end_by_hand(&observer, 1, true, &history(2));
+        observer.on_turn_start(&turn_start());
+        // Driven without the kit's wait for a delivery: the gate holds this
+        // one back on purpose, and the kit's wait would spend the gate's
+        // own bound standing at it.
+        let (text, thinking, snapshot) = observer.gather_for_end();
+        observer.finish_turn(
+            &TurnEnd {
+                turn: 2,
+                success: true,
+                history: &history(3),
+            },
+            Some(turn_end_shaped(2, true, &snapshot)),
+            text,
+            thinking,
+            &snapshot,
+        );
+        assert_eq!(
+            handle.history_delivered_turn(),
+            None,
+            "the gate holds the histories undelivered: the recorder has confirmed none"
+        );
+        gate.open();
+        observer.on_turn_start(&turn_start());
+        turn_end_by_hand(&observer, 3, true, &history(4));
+        let records = recorded(&handle, &inner);
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+        let histories = of_kind(&records, Kind::TurnHistory);
+        assert_eq!(histories.len(), 3, "{records:?}");
+        assert_eq!(
+            histories[1].data["reset"],
+            json!(true),
+            "queued is not delivered: the second history is a reset: {histories:?}"
+        );
+        assert_eq!(
+            histories[1].data["messages"].as_array().map(Vec::len),
+            Some(3),
+            "over the whole history as it stood: {histories:?}"
+        );
+        assert_eq!(
+            histories[2].data["reset"],
+            json!(false),
+            "and once both landed, the delta path is back: {histories:?}"
+        );
+    }
+
+    #[test]
+    fn a_history_one_of_two_sinks_missed_makes_the_next_whole() {
+        // Two sinks take the run and one fails the first history: the other
+        // has the prefix, the first does not, and a delta over it would
+        // leave the first's file with a gap no reset marks. A history every
+        // sink offered it wrote confirms the baseline; one some sink missed
+        // is as lost as one none took, and the next history is whole.
+        let (clock, _control) = ManualClock::shared();
+        let whole = Arc::new(RecordingSink::new("whole"));
+        let fails = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let options = TelemetryOptions {
+            policy: ContentPolicy {
+                detail: Detail::Full,
+                capture: ALL.into_iter().collect(),
+            },
+            snapshot_secs: 0,
+            ..TelemetryOptions::defaults()
+        };
+        let (handle, join) = Recorder::spawn_for_test(
+            &options,
+            vec![
+                Box::new(FailsOnce {
+                    inner: SharedSink(Arc::new(RecordingSink::new("disk"))),
+                    fails: Arc::clone(&fails),
+                }),
+                Box::new(SharedSink(Arc::clone(&whole))),
+            ],
+            Arc::clone(&clock),
+            None,
+        );
+        let observer = TelemetryObserver::with_clock(handle.clone(), clock);
+        observer.on_turn_start(&turn_start());
+        turn_end_by_hand(&observer, 1, true, &history(2));
+        observer.on_turn_start(&turn_start());
+        turn_end_by_hand(&observer, 2, true, &history(3));
+        let records = recorded(&handle, &whole);
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+        let histories = of_kind(&records, Kind::TurnHistory);
+        assert_eq!(histories.len(), 2, "{records:?}");
+        assert_eq!(
+            histories[1].data["reset"],
+            json!(true),
+            "one sink's miss is the baseline's: the next history is whole: {histories:?}"
+        );
+    }
+
+    #[test]
     fn a_history_a_sink_failed_to_write_makes_the_next_history_whole() {
         // A file sink whose disk is gone fails the first history outright —
         // not a loss on its own time, a batch the recorder saw refused. The
@@ -2942,12 +3124,15 @@ mod tests {
         let observer = TelemetryObserver::with_clock(handle.clone(), clock);
         observer.on_turn_start(&turn_start());
         turn_end_by_hand(&observer, 1, true, &history(2));
-        // The sink took its one failure on the history, and a record queued
-        // behind it has reached the sink: the failed batch is dealt with
-        // and the note stands for the observer. The test must not take it.
-        wait_until(Duration::from_secs(5), || {
-            !fails.load(std::sync::atomic::Ordering::SeqCst)
-        });
+        // The sink took its one failure on the history, and a barrier — a
+        // `turn.end` no turn claims — has reached the sink behind it: the failed
+        // batch is dealt with and the note stands. The test must not take it.
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                !fails.load(std::sync::atomic::Ordering::SeqCst)
+            }),
+            "the sink took its one failure on the history"
+        );
         assert_eq!(
             handle.record(Parts {
                 kind: Kind::TurnEnd,
@@ -2959,12 +3144,20 @@ mod tests {
             crate::record::Recorded::Queued,
             "a barrier record"
         );
-        wait_until(Duration::from_secs(5), || {
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                inner
+                    .records()
+                    .iter()
+                    .any(|record| record.kind == Kind::TurnEnd && record.turn.is_none())
+            }),
+            "the barrier reached the sink: {:?}",
             inner
                 .records()
                 .iter()
-                .any(|record| record.kind == Kind::TurnEnd)
-        });
+                .map(|record| record.kind)
+                .collect::<Vec<_>>()
+        );
         observer.on_turn_start(&turn_start());
         turn_end_by_hand(&observer, 2, true, &history(3));
         wait_until(Duration::from_secs(5), || {
