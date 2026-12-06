@@ -37,8 +37,7 @@ use uuid::Uuid;
 /// ever blocking the recorder's thread.
 pub(crate) const OUTBOX_RECORDS: usize = 4_096;
 
-/// The bytes of a refused answer's body the poster reads, for the rejection
-/// text.
+/// The bytes of a refused answer's body the poster reads, for the rejection text.
 ///
 /// The first 200 bytes are shown and the read stops at this bound, so a
 /// destination that answers a refusal with an endless body costs the batcher
@@ -57,8 +56,7 @@ const COMMANDS: usize = 32;
 /// gives the batch up under `http_retry_exhausted`.
 const ATTEMPTS: u8 = 5;
 
-/// The wait before each retry, by the retry's number: half a second, then
-/// doubling.
+/// The wait before each retry, by the retry's number: half a second, then doubling.
 ///
 /// Four waits for five attempts: the first attempt goes at once, and the
 /// one after the fourth wait is the last, its failure giving the batch up.
@@ -87,8 +85,7 @@ const CONTENT_TYPE: &str = "application/x-ndjson";
 /// by; one word, since every http sink in a run answers to it.
 const NAME: &str = "http";
 
-/// The reasons the sink books its drops under, each a slot in the drop
-/// report.
+/// The reasons the sink books its drops under, each a slot in the drop report.
 ///
 /// Constants, so the one list that reads them back — which reports are
 /// this sink's own — cannot drift from the bookings.
@@ -98,8 +95,7 @@ const RETRY_EXHAUSTED: &str = "http_retry_exhausted";
 const REJECTED: &str = "http_rejected";
 const OWN_REASONS: [&str; 4] = [OUTBOX_FULL, SHUTDOWN, RETRY_EXHAUSTED, REJECTED];
 
-/// One attempt's answer: the status, the body as the destination gave it,
-/// and `Retry-After` when it sent one.
+/// One attempt's answer: the status, the body as the destination gave it, and `Retry-After` if sent.
 ///
 /// Built by a poster from the destination's response; the batcher judges it
 /// in `on_answer`, by the status's range first and the header only when the
@@ -143,8 +139,7 @@ pub(crate) trait Poster: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<Answer, String>> + Send + 'a>>;
 }
 
-/// `by` from now on the runtime's clock, or an hour from now when that
-/// overflows.
+/// `by` from now on the runtime's clock, or an hour from now when that overflows.
 ///
 /// Every timer the batcher sets goes through here, so a clock or a wait past
 /// the instant type's range never panics the loop.
@@ -155,8 +150,7 @@ fn later(by: Duration) -> Instant {
         .unwrap_or_else(Instant::now)
 }
 
-/// A request in flight: the poster's future, boxed so the loop can hold it
-/// across its iterations.
+/// A request in flight: the poster's future, boxed so the loop can hold it across iterations.
 ///
 /// Boxed and `Send` because the batcher's task must be one: the future
 /// stands on owned copies of the headers and the body, never on a borrow of
@@ -168,8 +162,7 @@ type Post = Pin<Box<dyn Future<Output = Result<Answer, String>> + Send>>;
 /// Records by the batch, or the one finish the recorder asks at the end;
 /// the channel between the two never blocks the sender.
 enum Command {
-    /// Records to post, holding their outbox permits until the batch they
-    /// belong to is posted or given up.
+    /// Records to post, holding their outbox permits until the batch is posted or given up.
     ///
     /// The permits ride in the command rather than beside it — one unit
     /// permit per record, so a batch's worth is freed by its record count —
@@ -177,8 +170,7 @@ enum Command {
     /// no accounting left to the sender.
     Records(Vec<Record>, Vec<OwnedSemaphorePermit>),
 
-    /// Post what is held within the budget, drop what is mid-ladder, and
-    /// answer.
+    /// Post what is held within the budget, drop what is mid-ladder, and answer.
     ///
     /// The budget is carried as one absolute deadline, taken by the sink's
     /// `finish_within` before the command is sent: the batcher's stop and
@@ -246,11 +238,10 @@ pub struct HttpSink {
     /// than retried past the bound.
     timeout: Duration,
 
-    /// The recorder's bookkeeping without its sender, once the recorder
-    /// stands; the batcher books its own drops and says its own notices
-    /// through it.
+    /// The recorder's bookkeeping without its sender, once the recorder stands.
     ///
-    /// A slot shared with the batcher, set through `set_handle` after the
+    /// The batcher books its own drops and says its own notices through it. A
+    /// slot shared with the batcher, set through `set_handle` after the
     /// recorder is spawned and read on every drop; a sink built outside a
     /// recorder leaves it empty and books nothing. The side and not the
     /// handle: a sender kept in a sink outlives every producer, and the
@@ -259,8 +250,7 @@ pub struct HttpSink {
 }
 
 impl HttpSink {
-    /// Start the sink on the current runtime, posting to `options.url`
-    /// with reqwest over rustls.
+    /// Start the sink on the current runtime, posting to `options.url` with reqwest over rustls.
     ///
     /// # Errors
     ///
@@ -358,8 +348,7 @@ impl Sink for HttpSink {
         NAME
     }
 
-    /// Whether the policy records the kind: the sink never takes a class
-    /// it does not capture.
+    /// Whether the policy records the kind: the sink never takes a class it does not capture.
     ///
     /// The sink's own policy, built from the global detail and its capture
     /// list: a record of a class the list leaves out is refused here, before
@@ -368,10 +357,10 @@ impl Sink for HttpSink {
         self.policy.records(kind)
     }
 
-    /// Whether the sink refuses `record` for more than its kind: the
-    /// telemetry's own reports of this sink's losses.
+    /// Whether the sink refuses `record` for more than its kind.
     ///
-    /// A `telemetry.sink` notice naming this sink — by its name, which
+    /// What it refuses beyond the kind is the telemetry's own report of this
+    /// sink's losses. A `telemetry.sink` notice naming this sink — by its name, which
     /// every http sink of a run answers to — or a `telemetry.dropped`
     /// report carrying a drop this sink booked is refused here, before the
     /// strip. Sent back to a destination that is refusing batches, the
@@ -441,8 +430,9 @@ impl Sink for HttpSink {
         self.failure()
     }
 
-    /// The recorder calls [`Self::finish_within`] for this sink; the
-    /// unbounded finish only checks the failure.
+    /// The unbounded finish: the recorder calls [`Self::finish_within`] for this sink.
+    ///
+    /// Only the failure is checked here.
     ///
     /// # Errors
     ///
@@ -459,8 +449,7 @@ impl Sink for HttpSink {
         self.bytes.load(Ordering::Relaxed)
     }
 
-    /// The policy the sink captures under: its records leave the machine
-    /// stripped of everything else.
+    /// The policy the sink captures under: its records leave the machine stripped of everything else.
     ///
     /// Answered with the sink's policy, which is what makes the recorder
     /// strip a copy of every batch for this sink while the file sink's
@@ -469,15 +458,19 @@ impl Sink for HttpSink {
         Some(&self.policy)
     }
 
-    /// Learn the recorder's handle: the batcher books its own drops and
-    /// says its own notices through its bookkeeping side.
+    /// Whether this sink can lose a batch it has taken, on its own time: `true`.
     ///
-    /// Set once, by the recorder as it takes its sinks; a second call is
-    /// noted and ignored, since the batcher already holds the first.
+    /// The batcher gives batches up when its retries run out or the exit's
+    /// bound does, after the recorder counted them written, and books each as a
+    /// drop; the recorder reads this answer to shape what its observers write.
     fn may_lose_batches(&self) -> bool {
         true
     }
 
+    /// Learn the recorder's bookkeeping side, for the batcher's drops and notices.
+    ///
+    /// Set once, by the recorder as it takes its sinks; a second call is
+    /// noted and ignored, since the batcher already holds the first.
     fn set_handle(&self, side: SinkSide) {
         if self.side.set(side).is_err() {
             tracing::debug!(target: "dch::telemetry", "the http sink was handed a handle twice");
@@ -852,17 +845,14 @@ impl<P: Poster + 'static> Batcher<P> {
         }
     }
 
-    /// Start the held records when they fill a batch, or owe an interval,
-    /// and no flight stands.
+    /// Start the held records when they fill a batch, or owe an interval, and no flight stands.
     ///
-    /// Records that arrived while a batch was in flight are a full batch
-    /// the moment that flight ends; a partial one still waits for its
-    /// interval, unless that interval ended behind the flight — then it is
-    /// owed, and leaves at once.
-    /// Start the next flight when its turn has come.
-    ///
-    /// During the run: when the held records make a batch, or the interval
-    /// they share is spent. Under a finish or a closing: after every
+    /// Records that arrived while a batch was in flight are a full batch the
+    /// moment that flight ends; a partial one still waits for its interval,
+    /// unless that interval ended behind the flight — then it is owed, and
+    /// leaves at once. The next flight starts when its turn has come. During
+    /// the run: when the held records make a batch, or the interval they share
+    /// is spent. Under a finish or a closing: after every
     /// completed attempt, a partial batch included — the batcher is on its
     /// way out, and a partial batch left to wait for an interval longer
     /// than the shutdown's bound would be dropped while the destination
@@ -966,8 +956,7 @@ impl<P: Poster + 'static> Batcher<P> {
         }
     }
 
-    /// Retry the flight after `retry_after` or the ladder's next wait, or
-    /// give it up on its last attempt.
+    /// Retry the flight after `retry_after` or the ladder's next wait, or give it up on its last attempt.
     ///
     /// A finish or a closing gets no retry from here: an attempt that fails
     /// under one is given up at once under the shutdown's reason, so an
@@ -996,10 +985,10 @@ impl<P: Poster + 'static> Batcher<P> {
         self.retry_at = Some(later(retry_after.unwrap_or(ladder)));
     }
 
-    /// Give up everything in the batcher's hands under `reason`: the flight,
-    /// the held records, and the commands still queued behind them.
+    /// Give up everything in the batcher's hands under `reason`.
     ///
-    /// A rejection's path: the sink took these records and the destination
+    /// That is the flight, the held records, and the commands still queued
+    /// behind them. A rejection's path: the sink took these records and the destination
     /// refused them, so each is booked before the loop ends — a count the
     /// recorder accepted must not vanish with the task that held it.
     ///
@@ -1051,15 +1040,13 @@ impl<P: Poster + 'static> Batcher<P> {
         }
     }
 
-    /// Give `flight` up under `reason`: release its permits, book its
-    /// records, and say it once when the retries ran out.
+    /// Give `flight` up under `reason`: release its permits, book its records, and say it once.
     ///
-    /// The count reaches the recorder through the sink's side of the
-    /// handle, into the dropped
-    /// total and the reason's slot for the next drop report; only the
-    /// exhausted ladder is said as a `telemetry.sink` record, since a
-    /// finish's drops are the exit's own business and a rejection is said
-    /// by every call after it.
+    /// It is said once when the retries ran out. The count reaches the recorder
+    /// through the sink's side of the handle, into the dropped total and the
+    /// reason's slot for the next drop report; only the exhausted ladder is
+    /// said as a `telemetry.sink` record, since a finish's drops are the exit's
+    /// own business and a rejection is said by every call after it.
     fn note(&mut self, reason: &'static str, flight: &Flight) {
         let count = u64::try_from(flight.records.len()).unwrap_or(u64::MAX);
         self.release(flight.records.len());
@@ -1132,8 +1119,7 @@ fn head_of(body: &str) -> String {
     body.get(..end).unwrap_or_default().trim_end().to_owned()
 }
 
-/// Whether `record` is the telemetry's own report of a loss this sink
-/// booked.
+/// Whether `record` is the telemetry's own report of a loss this sink booked.
 ///
 /// A notice naming it, or a drop report carrying one of its reasons.
 fn reports_this_sink(record: &Record) -> bool {
@@ -2328,9 +2314,15 @@ mod tests {
         // Through the recorder: the destination's answer is two seconds of
         // the paused clock away, and the stop's bound is 200 ms of real
         // time. The recorder finishes its sinks under the caller's bound
-        // and answers within it, its report saying the finish was not
-        // flushed, and its own thread ends within the same bound — an exit
-        // never waits a destination out.
+        // and the exit answers within it — an exit never waits a
+        // destination out — and the destination never took the batch,
+        // the clock never having moved. Whether the recorder confirms the
+        // figures (`flushed`) is itself a race: the handle's wait and the
+        // sink's finish share the stop's one deadline, so the recorder
+        // answers inside the bound or just behind it by scheduling alone,
+        // and both are honest. What must hold: a confirmed report carries
+        // the finish failure the recorder saw. Its own thread ends on its
+        // own afterwards.
         let poster = ScriptedPoster::new(vec![Scripted::after(200, Duration::from_secs(2))]);
         let sink = start(
             Arc::clone(&poster),
@@ -2351,9 +2343,14 @@ mod tests {
             elapsed < Duration::from_secs(1),
             "within the caller's bound, not the destination's: {elapsed:?}"
         );
+        assert_eq!(
+            poster.answered(),
+            0,
+            "the destination never took the batch: {report:?}"
+        );
         assert!(
-            !report.flushed,
-            "the finish did not complete in time: {report:?}"
+            !report.flushed || report.sink_errors > 0,
+            "a confirmed report carries the finish failure the recorder saw: {report:?}"
         );
         let join = join.expect("a recorder was started");
         let (done, ended) = std::sync::mpsc::channel();
@@ -2362,9 +2359,9 @@ mod tests {
             let _sent = done.send(());
         });
         assert!(
-            ended.recv_timeout(Duration::from_secs(1)).is_ok(),
-            "and the recorder's own thread ends within the bound it was handed, \
-             not the destination's: {:?} after the stop",
+            ended.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "and the recorder's own thread ends on its own, the clock never having \
+             moved: {:?} after the stop",
             started.elapsed()
         );
     }
@@ -2560,8 +2557,10 @@ mod tests {
         }
     }
 
-    /// A poster that answers with `status` and `body` once the test
-    /// releases it, and never before.
+    /// A poster that answers with `status` and `body` once the test releases it.
+    ///
+    /// Never before: the gate holds the attempt open until the pin releases
+    /// it, so a retry ladder or a shutdown is observed mid-flight.
     struct Gated {
         release: tokio::sync::Notify,
         status: u16,

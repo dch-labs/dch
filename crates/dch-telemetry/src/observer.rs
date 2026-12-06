@@ -37,8 +37,7 @@ use crate::record::{Kind, Parts, Recorded};
 use crate::recorder::SharedClock;
 use crate::redact::{FNV_OFFSET_BASIS, FNV_PRIME, fnv1a64};
 
-/// How long a kind's deltas gather into one record before a later delta
-/// closes the window.
+/// How long a kind's deltas gather into one record before a later delta closes the window.
 ///
 /// Checked only when a delta arrives: the first delta 250 ms or more after
 /// the window opened closes it with what was gathered, and itself starts
@@ -52,8 +51,7 @@ const DELTA_WINDOW: Duration = Duration::from_millis(250);
 /// bound a burst of large deltas is cut at whatever the window says.
 const DELTA_BYTES: usize = 4096;
 
-/// How dch-loop's permission layer begins a configured rule's denial, in
-/// the reason the observer reads.
+/// How dch-loop's permission layer begins a configured rule's denial, as the observer reads it.
 ///
 /// The prefix is shared with dch-loop by word of mouth — the crates may not
 /// depend on each other — and pinned on both sides: the layer spells the
@@ -97,8 +95,7 @@ pub struct TelemetryObserver {
     /// recorder's.
     clock: SharedClock,
 
-    /// What one turn accumulates: the timings, the gathered deltas, the
-    /// model to price by, and the history baseline.
+    /// What one turn accumulates: timings, gathered deltas, the model to price by, the history baseline.
     ///
     /// [`LoopObserver`]'s methods take `&self`, so the turn's state sits
     /// behind a lock. Each callback takes it once, for a single statement,
@@ -170,13 +167,15 @@ struct TurnState {
     /// queue's taking the record.
     history: HistoryBaseline,
 
-    /// The last history queued, by its turn, with the baseline it would
-    /// cover.
+    /// The last history queued, by its sequence number, with the baseline it would cover.
     ///
-    /// Pending until the recorder says the sinks have it: a history queued
-    /// behind an undelivered one is a delta over the confirmed baseline
-    /// alone, never over a prefix a file may not hold.
-    history_pending: Option<(usize, HistoryBaseline)>,
+    /// Pending until the recorder says the sinks have written that record: a
+    /// history queued behind an undelivered one is a delta over the confirmed
+    /// baseline alone, never over a prefix a file may not hold, and replaces
+    /// it in the slot — the earlier one's word, when it comes, matches
+    /// nothing and promotes nothing. Cleared by a compaction: a history
+    /// computed before it must not restore the baseline after.
+    history_pending: Option<(u64, HistoryBaseline)>,
 }
 
 /// One kind's deltas gathered into a record.
@@ -210,19 +209,18 @@ struct HistoryBaseline {
     /// The `from` of the next delta, when the prefix holds.
     len: usize,
 
-    /// Whether the recorded prefix can still be trusted: false until the
-    /// first `turn.history` is recorded, after a compaction, and after a
-    /// baseline that moved under a turn end.
+    /// Whether the recorded prefix can still be trusted.
     ///
-    /// The gate in [`history_delta`]: `false` makes the next record a reset
+    /// `false` until the first `turn.history` is recorded, after a compaction,
+    /// and after a baseline that moved under a turn end. The gate in
+    /// [`history_delta`]: `false` makes the next record a reset
     /// whatever the chain says, so a history a compaction shrank is never
     /// read as an addition. Only a `turn.history` that was recorded sets it
     /// back; [`TelemetryObserver::on_compaction`] clears it, as does a turn
     /// end that finds the baseline no longer the one its snapshot took.
     valid: bool,
 
-    /// The chain hash of the recorded messages, each folded over the ones
-    /// before it.
+    /// The chain hash of the recorded messages, each folded over the ones before it.
     ///
     /// [`chain_of`] over the first `len` messages as they were recorded. A
     /// change to any one of them — the first, the last, or one between —
@@ -288,8 +286,7 @@ impl TelemetryObserver {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Offer one record, after the policy's own check on its kind; whether
-    /// the queue took it.
+    /// Offer one record, after the policy's own check on its kind; whether the queue took it.
     ///
     /// The check every callback opens with, so an off or lower-detail policy
     /// costs one `Option` test and returns before any lock or clock. `false`
@@ -341,10 +338,10 @@ fn tokens(input: u64, output: u64, cached_input: u64, cache_write: u64, reasonin
     })
 }
 
-/// A value the configuration file's vocabulary can spell, spelled that way;
-/// anything that fails to serialize is its `Debug` string.
+/// A value the configuration file's vocabulary can spell, spelled that way.
 ///
-/// The serde spelling, where one is derived: a gate verdict, a budget
+/// Anything that fails to serialize is its `Debug` string. The serde
+/// spelling, where one is derived: a gate verdict, a budget
 /// dimension or a stop reason goes into the record under the name it has
 /// in the configuration file's vocabulary, not its `Debug` form. A value
 /// that derives no `Serialize` takes [`debugged`] instead; the fallback
@@ -822,16 +819,18 @@ impl TelemetryObserver {
     /// `on_compaction` once the engine's context is unpacked; a test drives
     /// it with no record to prove the invalidation.
     fn compaction_done(&self, record: Option<Value>) {
-        self.state().history.valid = false;
+        let mut state = self.state();
+        state.history.valid = false;
+        state.history_pending = None;
         if let Some(record) = record {
             self.offer(Kind::CompactionDone, None, None, record);
         }
     }
 
-    /// Write one tool result: the engine's figures, and the result's text
-    /// when the capture holds the call and the policy captures `tool_io`.
+    /// Write one tool result: the engine's figures, and the result's text when captured.
     ///
-    /// The body of `on_tool_post` once the engine's context is unpacked.
+    /// The text rides only when the capture holds the call and the policy
+    /// captures `tool_io`. The body of `on_tool_post` once the engine's context is unpacked.
     /// The capture is taken by the call id — once, so a result is written
     /// once — and never under the turn state's lock: the store has its own.
     /// With a capture, `result_bytes` is always written and `result` only
@@ -941,26 +940,21 @@ impl TelemetryObserver {
         }
     }
 
-    /// Read the turn state for its end, under one lock: the gathered deltas
-    /// and the snapshot the end's records are written against.
+    /// Read the turn state for its end, under one lock.
     ///
-    /// The turn end writes up to three records and updates the baseline;
+    /// The read yields the gathered deltas and the snapshot the end's records
+    /// are written against. The turn end writes up to three records and updates the baseline;
     /// reading the state once and releasing the lock before any `record`
     /// call is the lock discipline the observer promises. Whatever moves the
     /// state after this read and before [`TelemetryObserver::finish_turn`] is
     /// what the compare-and-write there guards against.
     fn gather_for_end(&self) -> (Option<String>, Option<String>, TurnSnapshot) {
         let mut state = self.state();
-        // A delivered history confirms its baseline, and any queued before it:
-        // deliveries are in order. Read under the lock the snapshot is taken under.
         if let Some(delivered) = self.handle.take_history_delivered()
-            && let Some((pending_turn, pending)) = state.history_pending.take()
+            && let Some((pending_seq, pending)) = state.history_pending.take()
+            && pending_seq == delivered
         {
-            if pending_turn <= delivered {
-                state.history = pending;
-            } else {
-                state.history_pending = Some((pending_turn, pending));
-            }
+            state.history = pending;
         }
         (
             std::mem::take(&mut state.text).into_gathered(),
@@ -972,10 +966,10 @@ impl TelemetryObserver {
         )
     }
 
-    /// Close a turn: its gathered deltas, its `turn.end`, and, for a
-    /// successful turn the policy records history for, its history delta.
+    /// Close a turn: its gathered deltas, its `turn.end`, and its history delta when recorded.
     ///
-    /// The body of [`TelemetryObserver::on_turn_end`] once the engine's
+    /// The history delta is written for a successful turn the policy records
+    /// history for. The body of [`TelemetryObserver::on_turn_end`] once the engine's
     /// context is unpacked and its record built, so a test that cannot run
     /// the engine drives this same path with a hand-built [`TurnEnd`]. The
     /// gathered deltas go first, so a reader meets them before the end they
@@ -1009,13 +1003,23 @@ impl TelemetryObserver {
             &self.policy,
             self.handle.lossy_sinks() || lost,
         );
-        let queued = self.offer(Kind::TurnHistory, Some(end.turn), None, data);
+        let queued = self
+            .handle
+            .records(Kind::TurnHistory)
+            .then(|| {
+                self.handle.record_seq(Parts {
+                    kind: Kind::TurnHistory,
+                    turn: Some(end.turn),
+                    call_id: None,
+                    span: None,
+                    data,
+                })
+            })
+            .flatten();
         let mut state = self.state();
         if state.history == snapshot.history {
-            // Queued is not delivered: the baseline waits as pending. A record the
-            // queue turned away leaves the prefix unrecorded: untrusted.
-            if queued {
-                state.history_pending = Some((end.turn, baseline));
+            if let Some(seq) = queued {
+                state.history_pending = Some((seq, baseline));
             } else {
                 state.history.valid = false;
             }
@@ -1051,8 +1055,7 @@ fn denies(verdict: GateVerdict) -> bool {
     )
 }
 
-/// What a tool result tells the observer, once the engine's context is
-/// unpacked.
+/// What a tool result tells the observer, once the engine's context is unpacked.
 ///
 /// The fields [`TelemetryObserver::tool_result`] reads off the engine's
 /// `ToolPostContext`, which is `#[non_exhaustive]` and built by the engine
@@ -1100,8 +1103,7 @@ struct ToolResultEnd<'a> {
     display_hint: Option<Value>,
 }
 
-/// What a turn end tells the observer, once the engine's context is
-/// unpacked.
+/// What a turn end tells the observer, once the engine's context is unpacked.
 ///
 /// The three fields [`TelemetryObserver::finish_turn`] reads off the
 /// engine's `TurnEndContext`; that type is `#[non_exhaustive]` with no
@@ -1135,10 +1137,10 @@ struct TurnSnapshot {
     history: HistoryBaseline,
 }
 
-/// The `turn.end` record: the turn's outcome, tokens, stop reason, context,
-/// and cost where the curated table prices the turn's model.
+/// The `turn.end` record: the turn's outcome, tokens, stop reason, context, and cost.
 ///
-/// The context supplies everything but the model, which the snapshot
+/// The cost is carried where the curated table prices the turn's model. The
+/// context supplies everything but the model, which the snapshot
 /// carries from the turn's last stream success; with no model, or no price
 /// for it in the table, the two cost fields are left out rather than
 /// estimated. The price is figured from the plain input and output counts,
@@ -1168,8 +1170,7 @@ fn turn_end_record(ctx: &TurnEndContext, snapshot: &TurnSnapshot) -> Value {
     data
 }
 
-/// What the turn's tokens cost at the snapshot's model, when the curated
-/// table prices it.
+/// What the turn's tokens cost at the snapshot's model, when the curated table prices it.
 ///
 /// `None` when the turn named no model — it streamed no success, or the one
 /// it named is priced nowhere — so the record carries no cost fields rather
@@ -1212,8 +1213,6 @@ fn history_delta(
         valid: true,
         chain: chain_of(&serialized),
     };
-    // The chain reads every message whole, so a change to any of them is
-    // seen; the record carries each part only under its own class.
     let shown: Vec<Value> = history
         .iter()
         .zip(&serialized)
@@ -1273,8 +1272,6 @@ fn parts_under(message: &Message, spelled: Value, policy: &ContentPolicy) -> Val
             MessagePart::Thinking { .. } => gate(slot, Capture::Responses, &["text", "redacted"]),
             MessagePart::ToolCall { .. } => gate(slot, Capture::ToolIo, &["input"]),
             MessagePart::ToolResult { .. } => gate(slot, Capture::ToolIo, &["output"]),
-            // A kind this crate does not know: it cannot say which class the
-            // part is, so the part stands in whole rather than passing ungated.
             _ => {
                 let bytes = slot.to_string().len();
                 *slot = json!({ "withheld": true, "bytes": bytes });
@@ -1284,8 +1281,7 @@ fn parts_under(message: &Message, spelled: Value, policy: &ContentPolicy) -> Val
     shown
 }
 
-/// The chain hash of `messages`: each one's own hash folded over the chain
-/// of the ones before it.
+/// The chain hash of `messages`: each one's own hash folded over the chain of the ones before.
 ///
 /// FNV-1a over the bytes of every message's hash in order, so the chain
 /// changes when any message changes, when one is inserted or removed, and
@@ -2037,20 +2033,20 @@ mod tests {
         history: &[Message],
     ) {
         // A turn ends as a real one would: after the recorder has said the sinks
-        // have the history the last turn queued. Bounded, and the pending turn read
+        // have the history the last turn queued, by its record. Bounded, and the pending record read
         // into a local first, so no state guard is held across the wait; a history
         // no sink takes is never confirmed, and the turn ends over what stands.
         let pending = observer
             .state()
             .history_pending
             .as_ref()
-            .map(|(pending_turn, _)| *pending_turn);
-        if let Some(pending_turn) = pending {
+            .map(|(pending_seq, _)| *pending_seq);
+        if let Some(pending_seq) = pending {
             wait_until(Duration::from_secs(5), || {
                 observer
                     .handle
-                    .history_delivered_turn()
-                    .is_some_and(|delivered| delivered >= pending_turn)
+                    .history_delivered_seq()
+                    .is_some_and(|delivered| delivered >= pending_seq)
             });
         }
         let end = observer.handle.records(Kind::TurnEnd);
@@ -2074,13 +2070,13 @@ mod tests {
             .state()
             .history_pending
             .as_ref()
-            .map(|(pending_turn, _)| *pending_turn);
-        if let Some(pending_turn) = pending {
+            .map(|(pending_seq, _)| *pending_seq);
+        if let Some(pending_seq) = pending {
             wait_until(Duration::from_secs(5), || {
                 observer
                     .handle
-                    .history_delivered_turn()
-                    .is_some_and(|delivered| delivered >= pending_turn)
+                    .history_delivered_seq()
+                    .is_some_and(|delivered| delivered >= pending_seq)
             });
             let _ = observer.gather_for_end();
         }
@@ -3015,7 +3011,7 @@ mod tests {
             &snapshot,
         );
         assert_eq!(
-            handle.history_delivered_turn(),
+            handle.history_delivered_seq(),
             None,
             "the gate holds the histories undelivered: the recorder has confirmed none"
         );
@@ -3043,6 +3039,231 @@ mod tests {
             json!(false),
             "and once both landed, the delta path is back: {histories:?}"
         );
+        assert_eq!(
+            histories[2].data["from"],
+            json!(3),
+            "a delta over the second's baseline, which covers all three: {histories:?}"
+        );
+    }
+
+    #[test]
+    fn another_historys_word_confirms_no_pending_baseline() {
+        // A reset is pending for a new run's turn 0, and the recorder's word
+        // that arrives is an older run's history, turn 5 — a record of
+        // another number, delivered. Keyed on the turn, 0 stood as no more
+        // than 5 and the pending was promoted by a word about another
+        // record; keyed on the record, the word matches nothing, and the
+        // next history is still a reset. The sink is gated so the pending
+        // record's own word never comes; the foreign word is the recorder's,
+        // noted as the recorder notes it.
+        let (clock, _control) = ManualClock::shared();
+        let inner = Arc::new(RecordingSink::new("kept"));
+        let gate = Arc::new(crate::test_support::Gate::default());
+        inner.set_behaviour(crate::test_support::Behaviour::Block(Arc::clone(&gate)));
+        let options = TelemetryOptions {
+            policy: ContentPolicy {
+                detail: Detail::Full,
+                capture: ALL.into_iter().collect(),
+            },
+            snapshot_secs: 0,
+            ..TelemetryOptions::defaults()
+        };
+        let (handle, join) = Recorder::spawn_for_test(
+            &options,
+            vec![Box::new(SharedSink(Arc::clone(&inner)))],
+            Arc::clone(&clock),
+            None,
+        );
+        let observer = TelemetryObserver::with_clock(handle.clone(), clock);
+        observer.on_turn_start(&turn_start());
+        let (text, thinking, snapshot) = observer.gather_for_end();
+        observer.finish_turn(
+            &TurnEnd {
+                turn: 0,
+                success: true,
+                history: &history(2),
+            },
+            Some(turn_end_shaped(0, true, &snapshot)),
+            text,
+            thinking,
+            &snapshot,
+        );
+        let pending = observer
+            .state()
+            .history_pending
+            .as_ref()
+            .map(|(seq, _)| *seq);
+        let pending = pending.expect("the reset is pending");
+        handle.note_history_delivered(pending.saturating_add(7));
+        observer.on_turn_start(&turn_start());
+        let (text, thinking, snapshot) = observer.gather_for_end();
+        observer.finish_turn(
+            &TurnEnd {
+                turn: 1,
+                success: true,
+                history: &history(3),
+            },
+            Some(turn_end_shaped(1, true, &snapshot)),
+            text,
+            thinking,
+            &snapshot,
+        );
+        gate.open();
+        let _report = handle.shutdown(Duration::from_secs(5));
+        drop(join);
+        assert!(
+            !observer.state().history.valid,
+            "nothing was confirmed by another record's word: the baseline stands unconfirmed"
+        );
+    }
+
+    #[test]
+    fn a_history_queued_before_a_compaction_is_not_confirmed_by_its_late_delivery() {
+        // A history is queued, and before the sinks have it a compaction
+        // rewrites the committed history: the baseline it would have
+        // covered describes a history that no longer exists, and its late
+        // delivery must not restore it. The compaction clears the pending
+        // candidate, and the next turn starts over.
+        let (clock, _control) = ManualClock::shared();
+        let inner = Arc::new(RecordingSink::new("kept"));
+        let gate = Arc::new(crate::test_support::Gate::default());
+        inner.set_behaviour(crate::test_support::Behaviour::Block(Arc::clone(&gate)));
+        let options = TelemetryOptions {
+            policy: ContentPolicy {
+                detail: Detail::Full,
+                capture: ALL.into_iter().collect(),
+            },
+            snapshot_secs: 0,
+            ..TelemetryOptions::defaults()
+        };
+        let (handle, join) = Recorder::spawn_for_test(
+            &options,
+            vec![Box::new(SharedSink(Arc::clone(&inner)))],
+            Arc::clone(&clock),
+            None,
+        );
+        let observer = TelemetryObserver::with_clock(handle.clone(), clock);
+        observer.on_turn_start(&turn_start());
+        let (text, thinking, snapshot) = observer.gather_for_end();
+        observer.finish_turn(
+            &TurnEnd {
+                turn: 1,
+                success: true,
+                history: &history(2),
+            },
+            Some(turn_end_shaped(1, true, &snapshot)),
+            text,
+            thinking,
+            &snapshot,
+        );
+        observer.compaction_done(None);
+        gate.open();
+        // The gated history lands now, and its word is said: the gather
+        // reads it, and finds no candidate it could confirm.
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                inner
+                    .records()
+                    .iter()
+                    .any(|record| record.kind == Kind::TurnHistory)
+            }),
+            "the history lands after the gate"
+        );
+        let (text, thinking, snapshot) = observer.gather_for_end();
+        observer.finish_turn(
+            &TurnEnd {
+                turn: 2,
+                success: true,
+                history: &history(3),
+            },
+            Some(turn_end_shaped(2, true, &snapshot)),
+            text,
+            thinking,
+            &snapshot,
+        );
+        let _report = handle.shutdown(Duration::from_secs(5));
+        drop(join);
+        let records = inner.records();
+        let histories = of_kind(&records, Kind::TurnHistory);
+        assert_eq!(histories.len(), 2, "{histories:?}");
+        assert_eq!(
+            histories[1].data["reset"],
+            json!(true),
+            "the late delivery confirmed nothing after the compaction: {histories:?}"
+        );
+    }
+
+    #[test]
+    fn a_history_written_under_a_session_the_sinks_are_not_keyed_to_is_not_confirmed() {
+        // A run names a new session, and a sink's first rekey fails: the
+        // history the recorder writes meanwhile lands under the sink's old
+        // key, in the previous session's file, and the new session's reader
+        // never gets it. Written is not delivered: the recorder confirms a
+        // history only when its session is the one the sinks are keyed to.
+        // Once the rekey takes, the next history is confirmed.
+        let disk = Arc::new(RecordingSink::failing_rekey(
+            "disk",
+            &["no staging for the new session"],
+        ));
+        let options = TelemetryOptions {
+            policy: ContentPolicy {
+                detail: Detail::Full,
+                capture: ALL.into_iter().collect(),
+            },
+            snapshot_secs: 0,
+            ..TelemetryOptions::defaults()
+        };
+        let (handle, join) =
+            Recorder::spawn(options, vec![Box::new(SharedSink(Arc::clone(&disk)))], None);
+        let observer = TelemetryObserver::new(handle.clone());
+        observer.on_run_start(&run_start());
+        observer.on_turn_start(&turn_start());
+        let (text, thinking, snapshot) = observer.gather_for_end();
+        observer.finish_turn(
+            &TurnEnd {
+                turn: 1,
+                success: true,
+                history: &history(2),
+            },
+            Some(turn_end_shaped(1, true, &snapshot)),
+            text,
+            thinking,
+            &snapshot,
+        );
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                disk.records()
+                    .iter()
+                    .any(|record| record.kind == Kind::TurnHistory)
+            }),
+            "the history was written under the old key"
+        );
+        assert_eq!(
+            handle.history_delivered_seq(),
+            None,
+            "and not confirmed: the sinks were not keyed to its session"
+        );
+        observer.on_turn_start(&turn_start());
+        let (text, thinking, snapshot) = observer.gather_for_end();
+        observer.finish_turn(
+            &TurnEnd {
+                turn: 2,
+                success: true,
+                history: &history(3),
+            },
+            Some(turn_end_shaped(2, true, &snapshot)),
+            text,
+            thinking,
+            &snapshot,
+        );
+        assert!(
+            wait_until(Duration::from_secs(5), || handle
+                .history_delivered_seq()
+                .is_some()),
+            "the rekey took, and the next history is confirmed"
+        );
+        let _report = handle.shutdown(Duration::from_secs(5));
+        drop(join);
     }
 
     #[test]
@@ -3195,8 +3416,11 @@ mod tests {
         );
     }
 
-    /// A sink whose first history fails outright, as a file sink's does
-    /// with its disk gone; every batch after is taken.
+    /// A sink whose first history fails outright; every batch after is taken.
+    ///
+    /// As a file sink's does with its disk gone: the failure is the first
+    /// `turn.history` alone, so the chain after it is tested against a
+    /// baseline that never landed.
     struct FailsOnce {
         inner: SharedSink,
         fails: Arc<std::sync::atomic::AtomicBool>,
@@ -3235,8 +3459,11 @@ mod tests {
         }
     }
 
-    /// A sink that says what the HTTP batcher would: it can lose a batch
-    /// on its own time.
+    /// A sink that says what the HTTP batcher would: it can lose a batch on its own time.
+    ///
+    /// Every other answer is the shared sink's own; only
+    /// [`Sink::may_lose_batches`] is `true`, so the observer writes every
+    /// history whole against it.
     struct Lossy(SharedSink);
 
     impl crate::sink::Sink for Lossy {
@@ -3484,6 +3711,10 @@ mod tests {
     }
 
     /// One step the property test takes.
+    ///
+    /// Each step is one move the generated run makes on the history — append a
+    /// message, rewrite one in place, or fail the turn — and the property reads
+    /// the records the observer produced for it.
     #[derive(Debug, Clone)]
     enum Step {
         Append(usize),

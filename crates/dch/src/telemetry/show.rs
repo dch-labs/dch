@@ -11,7 +11,7 @@
 //! text could carry anything. `--telemetry-full` adds what the file holds,
 //! as JSON, and the file holds only what the policy admitted.
 
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -86,10 +86,9 @@ fn shows(options: &ShowOptions, record: &Record) -> bool {
     }
 }
 
-/// The timeline: two header lines, one line per record, a gap marker where
-/// the sequence jumps, and each record's `data` under its line under
-/// `--telemetry-full`.
+/// The timeline: two header lines, one line per record, a gap marker where the sequence jumps.
 ///
+/// Under `--telemetry-full`, each record's `data` prints under its line.
 /// Offsets are seconds from the start of the record's own process, the
 /// clock restarting where a resumed file's second process begins (a `seq`
 /// that restarts, or a monotonic time that goes backwards), right-aligned
@@ -101,13 +100,12 @@ pub(crate) fn render(records: &[Record], options: &ShowOptions, about: &About) -
     out
 }
 
-/// The timeline as its lines: two header lines, a blank one, then one line
-/// per record with a gap marker where the sequence jumps, and — under
-/// `--telemetry-full` — each record's `data` as indented JSON under its line.
+/// The timeline as its lines: two header lines, a blank one, then one line per record.
 ///
-/// The page is the header, a blank line, and then one line per record; the
-/// tail prints the page once and the rest in stretches, so the lines are the
-/// unit, not the string.
+/// A gap marker stands where the sequence jumps, and under `--telemetry-full`
+/// each record's `data` is indented JSON under its line. The tail prints the
+/// page once and the rest in stretches, so the lines are the unit, not the
+/// string.
 pub(crate) fn render_lines(
     records: &[Record],
     options: &ShowOptions,
@@ -134,7 +132,8 @@ pub(crate) fn timeline_lines(
 ) -> Vec<String> {
     let mut columns = Columns::default();
     columns.ensure(records);
-    render_from(records, options, from, &columns, false)
+    let mut gaps = Gaps::new(records, epochs_of(records));
+    render_from(records, options, from, &columns, false, &mut gaps)
 }
 
 /// The timeline's lines from the `from`-th record on.
@@ -150,12 +149,12 @@ fn render_from(
     from: usize,
     columns: &Columns,
     live: bool,
+    gaps: &mut Gaps,
 ) -> Vec<String> {
     let kind_width = kind_width();
     let offset_width = columns.offset_width;
     let turn_width = columns.turn_width;
     let mut lines = Vec::new();
-    let mut gaps = Gaps::new(records, epochs_of(records));
     if live && from >= 2 {
         let gap = gaps.take(records, from.saturating_sub(2), from.saturating_sub(1));
         if gap > 0 {
@@ -218,8 +217,7 @@ struct Columns {
     /// `None` until the first record; set again when the clock restarts.
     base: Option<u64>,
 
-    /// The last producer record's `seq`, for the restart a resumed file
-    /// shows.
+    /// The last producer record's `seq`, for the restart a resumed file shows.
     ///
     /// A `seq` that goes back is a second process's; a recorder notice's
     /// number is not kept here, since it can stand for a stamp taken before
@@ -291,6 +289,17 @@ fn epochs_of(records: &[Record]) -> Vec<usize> {
 /// are kept as ranges per process, so two jumps that cover the same
 /// missing numbers — an out-of-order file's `1, 5, 2, 6` — report them
 /// once.
+/// The numbers of a sorted list strictly between `low` and `high`.
+///
+/// Two searches, no walk: the slice of the list the span holds.
+fn in_span(numbers: &[u64], low: u64, high: u64) -> &[u64] {
+    let from = numbers.partition_point(|seq| *seq <= low);
+    numbers
+        .get(from..numbers.partition_point(|seq| *seq < high))
+        .unwrap_or(&[])
+}
+
+#[derive(Default)]
 struct Gaps {
     /// The process each record's number was assigned by.
     ///
@@ -304,7 +313,8 @@ struct Gaps {
 
     /// The numbers each process has already reported missing.
     ///
-    /// Closed ranges in ascending order, none overlapping.
+    /// Closed ranges in ascending order, none overlapping; a number the file
+    /// holds is never among them, whatever jump it sat inside.
     counted: Vec<Vec<(u64, u64)>>,
 }
 
@@ -335,13 +345,36 @@ impl Gaps {
         }
     }
 
-    /// The records missing between `before` and `record` and not reported
-    /// before, by the numbers present in their own process.
+    /// Index `records` as [`Self::new`] does, keeping what was reported.
+    ///
+    /// A follow's records grow by a tick; the index follows them, and the
+    /// ranges already reported stay, so a deferred gap is not reported again
+    /// by the render that comes to judge it.
+    fn reindex(&mut self, records: &[Record], epochs: Vec<usize>) {
+        let mut fresh = Self::new(records, epochs);
+        fresh.counted = std::mem::take(&mut self.counted);
+        fresh.counted.resize(fresh.present.len(), Vec::new());
+        *self = fresh;
+    }
+
+    /// Mark every jump between neighbouring records as reported.
+    ///
+    /// What a page's one-shot render reports; the follow that takes its
+    /// records over starts with the same ranges counted.
+    fn mark_page_reported(&mut self, records: &[Record]) {
+        for before in 0..records.len().saturating_sub(1) {
+            self.take(records, before, before.saturating_add(1));
+        }
+    }
+
+    /// The records missing between `before` and `record`, by the numbers present in their process.
     ///
     /// Zero across two processes: a jump from one's numbers to the other's
-    /// is no drop. Counted from the index — the numbers strictly between
-    /// the two, by two searches — and less what an earlier jump already
-    /// reported, so a number is reported once however many jumps cover it.
+    /// is no drop. The jump's span is swept for what covers it — the
+    /// numbers the file holds, found by two searches, and the ranges an
+    /// earlier jump reported — and what remains is reported and kept, so a
+    /// number is reported once however many jumps cover it, and a number
+    /// the file holds is never kept as missing.
     fn take(&mut self, records: &[Record], before: usize, record: usize) -> usize {
         let (Some(&before_epoch), Some(&record_epoch)) =
             (self.epochs.get(before), self.epochs.get(record))
@@ -357,25 +390,39 @@ impl Gaps {
         if before_epoch != record_epoch || high <= low.saturating_add(1) {
             return 0;
         }
-        let span =
-            usize::try_from(high.saturating_sub(low).saturating_sub(1)).unwrap_or(usize::MAX);
-        let present = self.present.get(record_epoch).map_or(0, |numbers| {
-            numbers
-                .partition_point(|seq| *seq < high)
-                .saturating_sub(numbers.partition_point(|seq| *seq <= low))
-        });
         let (first, last) = (low.saturating_add(1), high.saturating_sub(1));
-        let counted = self.counted.get(record_epoch).map_or(0, |ranges| {
-            ranges
-                .iter()
-                .map(|&(lo, hi)| {
-                    usize::try_from(hi.min(last).saturating_sub(lo.max(first)).saturating_add(1))
-                        .unwrap_or(0)
-                })
-                .sum()
-        });
+        // What covers the span: each number present in it, and each range
+        // already reported that intersects it — disjoint starts and ends
+        // contribute nothing.
+        let present = self
+            .present
+            .get(record_epoch)
+            .map_or(&[][..], |numbers| in_span(numbers, low, high));
+        let mut covered: Vec<(u64, u64)> = present.iter().map(|seq| (*seq, *seq)).collect();
+        if let Some(ranges) = self.counted.get(record_epoch) {
+            covered.extend(ranges.iter().filter_map(|&(lo, hi)| {
+                let (start, end) = (lo.max(first), hi.min(last));
+                (start <= end).then_some((start, end))
+            }));
+        }
+        covered.sort_unstable();
+        let mut missing = Vec::new();
+        let mut at = first;
+        for &(start, end) in &covered {
+            if start > at {
+                missing.push((at, start.saturating_sub(1)));
+            }
+            at = at.max(end.saturating_add(1));
+        }
+        if at <= last {
+            missing.push((at, last));
+        }
+        let reported: u64 = missing
+            .iter()
+            .map(|&(lo, hi)| hi.saturating_sub(lo).saturating_add(1))
+            .fold(0, u64::saturating_add);
         if let Some(ranges) = self.counted.get_mut(record_epoch) {
-            ranges.push((first, last));
+            ranges.extend(missing);
             ranges.sort_unstable();
             let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
             for &(lo, hi) in ranges.iter() {
@@ -388,7 +435,7 @@ impl Gaps {
             }
             *ranges = merged;
         }
-        span.saturating_sub(present).saturating_sub(counted)
+        usize::try_from(reported).unwrap_or(usize::MAX)
     }
 }
 
@@ -622,8 +669,7 @@ fn run_line(kind: Kind, data: &Value) -> String {
     join(&parts)
 }
 
-/// The compactions' records: the reason and the token counts; the engine's
-/// error text is withheld.
+/// The compactions' records: the reason and the token counts.
 ///
 /// The reason is the engine's own fixed word; an error text is withheld on every compaction that carries one.
 fn compaction_line(kind: Kind, data: &Value) -> String {
@@ -889,8 +935,7 @@ fn tool_line(kind: Kind, data: &Value, call_id: Option<&str>) -> String {
     join(&parts)
 }
 
-/// The permission's records: tools, modes, verdicts and rules; the reason
-/// is prose and is withheld.
+/// The permission's records: tools, modes, verdicts and rules.
 ///
 /// The reason is prose and stays out; the rule names are the gate's own.
 fn permission_line(kind: Kind, data: &Value) -> String {
@@ -927,10 +972,9 @@ fn permission_line(kind: Kind, data: &Value) -> String {
     join(&parts)
 }
 
-/// The guards' and the queue's records: the queue's kinds and lengths, the
-/// guards' actions and targets — never the text.
+/// The guards' and the queue's records: the queue's kinds and lengths, the guards' actions and targets.
 ///
-/// The queue's `input` is the queued input's kind, never a tool's input; a guard's target is a path or a word its emitter chose to name.
+/// The text is never printed: the queue's `input` is the queued input's kind, never a tool's input; a guard's target is a path or a word its emitter chose to name.
 fn guard_line(kind: Kind, data: &Value) -> String {
     let mut parts = Vec::new();
     match kind {
@@ -975,8 +1019,7 @@ fn guard_line(kind: Kind, data: &Value) -> String {
     join(&parts)
 }
 
-/// The relay's records: a span's phase, name and duration; an event's level
-/// and target — the message and the fields are withheld.
+/// The relay's records: a span's phase, name and duration; an event's level and target.
 ///
 /// A span's `fields` and an event's message and fields stay out, since the relay lifts whatever the engine logged.
 fn trace_line(kind: Kind, data: &Value) -> String {
@@ -1086,10 +1129,10 @@ fn metrics_line(data: &Value) -> String {
     ])
 }
 
-/// A kind with no table entry: its numeric and boolean fields, and nothing
-/// else — a string the table does not name never prints.
+/// A kind with no table entry: its numeric and boolean fields, and nothing else.
 ///
-/// The net over a kind this build does not know yet: a new kind prints numbers until its row is written.
+/// A string the table does not name never prints. The net over a kind this
+/// build does not know yet: a new kind prints numbers until its row is written.
 fn default_line(data: &Value) -> String {
     let mut parts = Vec::new();
     if let Value::Object(fields) = data {
@@ -1118,13 +1161,12 @@ fn page(lines: &[String]) -> String {
     out
 }
 
-/// The totals as their lines: a block per subject, each omitted when its
-/// records are absent — records by kind, runs and turns with outcomes,
-/// tokens by direction and cost, the wall time, the terminal's own frames,
-/// the tools, the permissions, the telemetry's own. Percentiles are
-/// nearest-rank over the samples.
+/// The totals as their lines: a block per subject, each omitted when its records are absent.
 ///
-/// Lines, so the show and the tail share them; the verbs print them under
+/// The subjects are records by kind, runs and turns with outcomes, tokens by
+/// direction and cost, the wall time, the terminal's own frames, the tools,
+/// the permissions, and the telemetry's own; percentiles are nearest-rank
+/// over the samples. Lines, so the show and the tail share them; the verbs print them under
 /// the timeline, and the golden pins the shape.
 pub(crate) fn stats_lines(records: &[Record]) -> Vec<String> {
     let mut lines = records_block(records);
@@ -1629,11 +1671,11 @@ fn success(record: &Record) -> bool {
     record.data.get("success").and_then(Value::as_bool) != Some(false)
 }
 
-/// How the per-kind table spells `key`'s value: a string as itself, a
-/// number by its key's unit; nothing pushed when the field is absent or is
-/// neither — so a missing field omits its clause.
+/// How the per-kind table spells `key`'s value: a string as itself, a number by its key's unit.
 ///
-/// A bool prints as its key, except `success`, which prints as the outcome it names.
+/// Nothing is pushed when the field is absent or is neither, so a missing
+/// field omits its clause. A bool prints as its key, except `success`, which
+/// prints as the outcome it names.
 fn push_text(parts: &mut Vec<String>, data: &Value, key: &str) -> bool {
     let Some(value) = data.get(key) else {
         return false;
@@ -1709,10 +1751,10 @@ fn join(parts: &[String]) -> String {
     }
 }
 
-/// The complete lines of `text` after `seen` bytes, and the new `seen`: the
-/// offset after the last complete line, so a torn tail is read again.
+/// The complete lines of `text` after `seen` bytes, and the new `seen`.
 ///
-/// A `seen` past the file's end means the file was replaced by a shorter one
+/// The new `seen` is the offset after the last complete line, so a torn tail
+/// is read again. A `seen` past the file's end means the file was replaced by a shorter one
 /// — a rotation — and the whole of it is judged again.
 ///
 /// The tail's poller feeds each tick's file text through here: a line the
@@ -1731,8 +1773,7 @@ fn fresh(seen: usize, text: &str) -> (&str, usize) {
     }
 }
 
-/// The telemetry root: the flag's, else the `telemetry` directory under the
-/// configuration directory — the default file sink's root.
+/// The telemetry root: the flag's, else the `telemetry` directory under the configuration directory.
 ///
 /// The sink's own rule, reversed: the flag's directory when given, else the default sink's.
 pub(crate) fn telemetry_root(dir: Option<&Path>) -> PathBuf {
@@ -1779,10 +1820,10 @@ fn list_window(total: usize, limit: ListCount) -> (usize, usize) {
     (keep, total.saturating_sub(keep))
 }
 
-/// `--telemetry-list`: one line per session, newest first, the pending ones
-/// after them; exit 0 even when nothing has recorded.
+/// `--telemetry-list`: one line per session, newest first, the pending ones after them.
 ///
-/// An absent root is an empty list: nothing has recorded yet.
+/// The exit is 0 even when nothing has recorded: an absent root is an empty
+/// list.
 pub(crate) fn run_list(root: &Path, limit: ListCount) -> ! {
     let offset = local_offset();
     let entries = match read::sessions(root) {
@@ -1823,8 +1864,7 @@ pub(crate) fn run_list(root: &Path, limit: ListCount) -> ! {
     std::process::exit(0);
 }
 
-/// One listed pending entry's line: its listing line, or why it cannot be
-/// read.
+/// One listed pending entry's line: its listing line, or why it cannot be read.
 ///
 /// A staging file the reader refuses is listed unreadable with the reason,
 /// as an adopted session's is, and the rest of the listing stands.
@@ -1991,8 +2031,7 @@ fn events_paths(dir: &Path) -> Vec<PathBuf> {
     events_paths_checked(dir).unwrap_or_default()
 }
 
-/// The events files of `dir` by the sink's spelling, the live file last, or
-/// the listing's error.
+/// The events files of `dir` by the sink's spelling, the live file last.
 ///
 /// The distinction `find` needs: a session whose directory stands but
 /// cannot be listed is unreadable, not missing.
@@ -2091,8 +2130,7 @@ struct Follow {
     /// holds open until the file is quiet behind it.
     closed: bool,
 
-    /// Behind a forced close, the bytes shown and the ticks that passed
-    /// without more.
+    /// Behind a forced close, the bytes shown and the ticks that passed without more.
     ///
     /// `None` until a forced close is read. A forced close is written
     /// ahead of the drain that follows it — the signal event that caused
@@ -2132,9 +2170,19 @@ struct Follow {
     /// follow has a cursor.
     head: Option<String>,
 
-    /// Whether the last pass started over, its live file replaced under its
-    /// name between two of its reads.
+    /// Whether the last pass started over.
+    ///
+    /// Set when the live file is replaced under its name between two of its
+    /// reads, so the next pass judges the whole file again rather than resuming
+    /// a cursor that no longer belongs to it.
     relisted: bool,
+
+    /// The drops this follow has reported, by process.
+    ///
+    /// Kept across its renders, and seeded with the page's: a gap the page
+    /// reported is not reported again by the first tick, and a gap deferred
+    /// at a tick's last record is reported once, by the tick that judges it.
+    gaps: Gaps,
 }
 
 /// What one tick of the follow found.
@@ -2172,6 +2220,24 @@ enum Tick {
 /// that keeps being replaced is reported, not chased.
 const RELIST_RETRIES: u8 = 3;
 
+/// What a pass read of the live file before consuming it.
+///
+/// Judged against the bytes and the listing the consume reads: either
+/// moved, and the file is [`Consume::Replaced`].
+#[derive(Default, Clone, Copy)]
+struct Expect<'a> {
+    /// The head the pass read the file under.
+    ///
+    /// `None` when the pass read none — a cursor-less read from the start.
+    head: Option<&'a str>,
+
+    /// The listing the pass named the file by.
+    ///
+    /// `Some` only where a rotation under the pass could skip a part: the
+    /// live read that ends a rotation pass.
+    listing: Option<&'a [PathBuf]>,
+}
+
 /// What one consume of a file read.
 ///
 /// The caller judges a replacement against the head it read, and starts
@@ -2179,6 +2245,9 @@ const RELIST_RETRIES: u8 = 3;
 #[derive(Debug, PartialEq, Eq)]
 enum Consume {
     /// The file's bytes were consumed, and the cursor moved.
+    ///
+    /// Through the last complete line of what was read; the text after it
+    /// waits for the next tick.
     Read,
 
     /// The file was replaced under its name since the caller read its head.
@@ -2187,8 +2256,11 @@ enum Consume {
     Replaced,
 }
 
-/// What a pin runs on the live file between a tick's reading its head and
-/// its consuming it: the rotation's window.
+/// What a pin runs on the live file between a tick's reading its head and consuming it.
+///
+/// The rotation's window: a hook here can replace the live file under its
+/// name at the moment a real rotation would, which no tick schedule can be
+/// relied on to hit.
 #[cfg(test)]
 type LiveConsumeHook = Box<dyn FnMut(&Path)>;
 
@@ -2196,6 +2268,17 @@ type LiveConsumeHook = Box<dyn FnMut(&Path)>;
 thread_local! {
     static BEFORE_LIVE_CONSUME: std::cell::RefCell<Option<LiveConsumeHook>> =
         const { std::cell::RefCell::new(None) };
+    static UNDER_LIVE_LOCK: std::cell::RefCell<Option<LiveConsumeHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `hook` as the next live consume holds the rotation lock.
+///
+/// Once, under the lock: a pin parks the reader there and tries the writer's
+/// side of the lock.
+#[cfg(test)]
+fn under_live_lock(hook: impl FnMut(&Path) + 'static) {
+    UNDER_LIVE_LOCK.with_borrow_mut(|slot| *slot = Some(Box::new(hook)));
 }
 
 /// Run `hook` as the next tick consumes the live file it read the head of.
@@ -2274,21 +2357,27 @@ impl Follow {
         self.gone_for = 0;
         let Some(cursor) = self.head.clone() else {
             for part in earlier {
-                if let Err(tick) = self.consume(part, 0, None, options, out) {
+                if let Err(tick) = self.consume(part, 0, Expect::default(), options, out) {
                     return tick;
                 }
             }
-            if let Err(tick) = self.consume(live, self.shown_bytes, None, options, out) {
+            if let Err(tick) = self.consume(live, self.shown_bytes, Expect::default(), options, out)
+            {
                 return tick;
             }
             return self.stand();
         };
         if cursor == live_head {
-            #[cfg(test)]
-            if let Some(mut hook) = BEFORE_LIVE_CONSUME.with_borrow_mut(Option::take) {
-                hook(live);
-            }
-            match self.consume(live, self.shown_bytes, Some(&cursor), options, out) {
+            match self.consume(
+                live,
+                self.shown_bytes,
+                Expect {
+                    head: Some(&cursor),
+                    listing: None,
+                },
+                options,
+                out,
+            ) {
                 Ok(Consume::Read) => {}
                 Ok(Consume::Replaced) => {
                     *relists = relists.saturating_add(1);
@@ -2308,11 +2397,11 @@ impl Follow {
         }
         let Some(at) = heads.iter().position(|head| *head == cursor) else {
             for part in earlier {
-                if let Err(tick) = self.consume(part, 0, None, options, out) {
+                if let Err(tick) = self.consume(part, 0, Expect::default(), options, out) {
                     return tick;
                 }
             }
-            if let Err(tick) = self.consume(live, 0, None, options, out) {
+            if let Err(tick) = self.consume(live, 0, Expect::default(), options, out) {
                 return tick;
             }
             return self.stand();
@@ -2322,18 +2411,35 @@ impl Follow {
                 continue;
             }
             let from = if index == at { self.shown_bytes } else { 0 };
-            if let Err(tick) = self.consume(part, from, None, options, out) {
+            if let Err(tick) = self.consume(part, from, Expect::default(), options, out) {
                 return tick;
             }
         }
-        if let Err(tick) = self.consume(live, 0, None, options, out) {
-            return tick;
+        // The listing this pass named the files by: a rotation that moved
+        // it under the pass left a part unconsumed behind the cursor the
+        // live read would advance to — the consume judges the listing under
+        // its lock and starts over rather than skip it.
+        match self.consume(
+            live,
+            0,
+            Expect {
+                head: None,
+                listing: Some(&files),
+            },
+            options,
+            out,
+        ) {
+            Ok(Consume::Read) => {}
+            Ok(Consume::Replaced) => {
+                self.relisted = true;
+                return Tick::Open;
+            }
+            Err(tick) => return tick,
         }
         self.stand()
     }
 
-    /// Read `path` from `from` on, print what it holds, and move the cursor
-    /// there.
+    /// Read `path` from `from` on, print what it holds, and move the cursor there.
     ///
     /// Only the bytes past `from` are read. Through the last newline of
     /// what came, the lines are judged as the reader judges them; the text
@@ -2347,27 +2453,64 @@ impl Follow {
     /// [`Tick::Unreadable`] naming the file when it cannot be read or the
     /// reader refuses one of its lines; the tick fails with it.
     ///
-    /// With `expected`, the head the caller read `path` under: a file whose
-    /// head differs once its bytes arrive was replaced under the name, and
-    /// is [`Consume::Replaced`] — nothing consumed, the cursor untouched.
+    /// With an expectation, the live file is judged against what the pass
+    /// read before: its head, and the listing it was named by. A file
+    /// whose head differs once its bytes arrive was replaced under the name,
+    /// and a listing that moved under the pass rotated the generation —
+    /// either is [`Consume::Replaced`]: nothing consumed, the cursor
+    /// untouched, and the tick starts over.
+    ///
+    /// The live file's bytes and its listing are read under the writer's
+    /// rotation lock, so a rotation cannot land between them and mix two
+    /// generations in one buffer; a published part nothing rewrites, and is
+    /// read as it is.
     fn consume(
         &mut self,
         path: &Path,
         from: usize,
-        expected: Option<&str>,
+        expect: Expect<'_>,
         options: &ShowOptions,
         out: &mut Vec<String>,
     ) -> Result<Consume, Tick> {
         let unreadable =
             |error: std::io::Error| Tick::Unreadable(format!("{}: {error}", path.display()));
-        // One read, both answers: the head and the suffix come from the
-        // same bytes, and the caller's head, when it read one, is judged
-        // against them before anything is consumed.
-        let whole = std::fs::read(path).map_err(unreadable)?;
-        let head = head_of_bytes(&whole);
-        if expected.is_some_and(|expected| expected != head) {
+        #[cfg(test)]
+        if path.file_name().is_some_and(|name| name == "events.jsonl")
+            && let Some(mut hook) = BEFORE_LIVE_CONSUME.with_borrow_mut(Option::take)
+        {
+            hook(path);
+        }
+        let is_live = path.file_name().is_some_and(|name| name == "events.jsonl");
+        let mut file = is_live
+            .then(|| std::fs::File::open(path).map_err(unreadable))
+            .transpose()?;
+        let lock = file
+            .as_ref()
+            .and_then(|_| dch_telemetry::read::RotationLock::hold(path));
+        #[cfg(test)]
+        if lock.is_some()
+            && let Some(mut hook) = UNDER_LIVE_LOCK.with_borrow_mut(Option::take)
+        {
+            hook(path);
+        }
+        let whole = match &mut file {
+            Some(file) => {
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes).map_err(unreadable)?;
+                bytes
+            }
+            None => std::fs::read(path).map_err(unreadable)?,
+        };
+        if let (Some(listing), Some(_lock)) = (expect.listing, &lock)
+            && events_paths(&self.dir) != listing
+        {
             return Ok(Consume::Replaced);
         }
+        let head = head_of_bytes(&whole);
+        if expect.head.is_some_and(|expected| expected != head) {
+            return Ok(Consume::Replaced);
+        }
+        drop(lock);
         let start = resume_at(whole.len(), from);
         let bytes = whole.get(start..).unwrap_or(&[]);
         let judged = complete_len(bytes);
@@ -2442,10 +2585,10 @@ impl Follow {
         }
     }
 
-    /// A pending session's directory is gone: find the session a run adopted
-    /// it into and continue there past what was shown.
+    /// A pending session's directory is gone: find the session a run adopted it into.
     ///
-    /// Adoption renames the staged file into the session's directory or
+    /// The follow continues there past what was shown. Adoption renames the
+    /// staged file into the session's directory or
     /// appends its bytes to a resumed session's file, so the staged records
     /// are the first stretch of the new file or a stretch inside it; the
     /// session is found by the staged file's first record — `ts_us` and
@@ -2485,10 +2628,10 @@ impl Follow {
         self.stand()
     }
 
-    /// The session a run adopted the pending file into: its id, directory,
-    /// records as read now, and where the staged records begin in them.
+    /// The session a run adopted the pending file into: its id, directory, and records.
     ///
-    /// A staged file with a record is found by it, and by nothing else: a
+    /// The records are as read now, with the offset where the staged records
+    /// begin in them. A staged file with a record is found by it, and by nothing else: a
     /// process match instead could name an earlier session of the same
     /// process, and the follow would attach to a session that never took
     /// the file. A file still empty is found by its instance — the pid and
@@ -2547,12 +2690,14 @@ impl Follow {
     /// never one record less.
     fn print_from(&mut self, from: usize, options: &ShowOptions, out: &mut Vec<String>) {
         self.columns.ensure(&self.records);
+        self.gaps.reindex(&self.records, epochs_of(&self.records));
         out.extend(render_from(
             &self.records,
             options,
             from,
             &self.columns,
             true,
+            &mut self.gaps,
         ));
     }
 
@@ -2574,8 +2719,7 @@ impl Follow {
     }
 }
 
-/// Whether the records end closed: the last of the session's opens and
-/// closes is a close.
+/// Whether the records end closed: the last session open or close is a close.
 ///
 /// A resumed file holds two processes' records in one sequence — a close
 /// from the first, then the second's `session.open` — and the reader's
@@ -2602,15 +2746,14 @@ fn ends_closed(records: &[Record]) -> bool {
 /// as complete as it will be.
 const FORCED_QUIET_TICKS: usize = 10;
 
-/// How many ticks a gone staging directory is given before its session is
-/// declared lost: the 200 ms poll, times twenty-five — five seconds.
+/// The ticks a gone staging directory is given before its session is declared lost.
 ///
-/// An adoption's rename and its first write can straddle a tick or two; a
-/// reclamation never writes again.
+/// The 200 ms poll, times twenty-five — five seconds. An adoption's rename
+/// and its first write can straddle a tick or two; a reclamation never writes
+/// again.
 const ADOPTION_PATIENCE: usize = 25;
 
-/// The follow a tail starts from: the page's records and the page's own
-/// tail.
+/// The follow a tail starts from: the page's records and the page's own tail.
 ///
 /// The cursor is the tail of the very read that made the page — the live
 /// file's first line and the bytes of it the page judged — so a record the
@@ -2638,6 +2781,8 @@ fn follow_from_page(
         None => (None, 0),
     };
     let closed = ends_closed(&records);
+    let mut gaps = Gaps::new(&records, epochs_of(&records));
+    gaps.mark_page_reported(&records);
     Follow {
         dir,
         records,
@@ -2651,18 +2796,22 @@ fn follow_from_page(
         reference,
         head,
         relisted: false,
+        gaps,
     }
 }
 
-/// The pid a pending instance's name spells: `<pid>-<started-ms>`, with a
-/// session switch's `.<n>` behind it.
+/// The pid a pending instance's name spells.
+///
+/// The name is `<pid>-<started-ms>`, and a session switch's `.<n>` sits
+/// behind it, which the parse ignores.
 fn pid_of(name: &str) -> Option<u64> {
     name.split('-').next()?.parse().ok()
 }
 
-/// The instance a pending directory's name spells: `<pid>-<started-ms>`,
-/// with the sink's session counter of its own stripped — `<pid>-<ms>.1` is
-/// the same instance's later staging file.
+/// The instance a pending directory's name spells.
+///
+/// The name is `<pid>-<started-ms>`, with the sink's session counter of its
+/// own stripped — `<pid>-<ms>.1` is the same instance's later staging file.
 fn instance_of(name: &str) -> String {
     name.rsplit_once('.')
         .filter(|(_, counter)| {
@@ -2672,8 +2821,7 @@ fn instance_of(name: &str) -> String {
         .to_owned()
 }
 
-/// Where a read of a file `len` bytes long resumes given a cursor at
-/// `from`.
+/// Where a read of a file `len` bytes long resumes given a cursor at `from`.
 ///
 /// The cursor's own offset while the file is as long or longer; a shorter
 /// file has taken the old one's place, and the whole of it is new, read
@@ -2696,10 +2844,10 @@ fn head_of_bytes(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes.get(..end).unwrap_or(&[])).into_owned()
 }
 
-/// The first line of the file at `path`, without its newline, read no
-/// further than that line.
+/// The first line of the file at `path`, without its newline.
 ///
-/// A file with no newline yet answers what it holds: a first line the
+/// It is read no further than that line. A file with no newline yet answers
+/// what it holds: a first line the
 /// writer has not finished, which the next look finds changed.
 ///
 /// # Errors
@@ -2728,6 +2876,9 @@ fn head_of_file(path: &Path) -> std::io::Result<String> {
 }
 
 /// The bytes of `bytes` through its last newline.
+///
+/// The length a tail's cursor advances to: what lies past the last newline
+/// is a line the writer has not finished, and it is read again next pass.
 fn complete_len(bytes: &[u8]) -> usize {
     bytes
         .iter()
@@ -2735,10 +2886,10 @@ fn complete_len(bytes: &[u8]) -> usize {
         .map_or(0, |at| at.saturating_add(1))
 }
 
-/// `--telemetry-tail`: the timeline as it stands, then each new record as
-/// its line completes, every 200 ms, until the session closes or Ctrl+C.
+/// `--telemetry-tail`: the timeline as it stands, then each new record as its line completes.
 ///
-/// A pending session is followed through its adoption; the tick that sees
+/// The poll is every 200 ms, until the session closes or Ctrl+C. A pending
+/// session is followed through its adoption; the tick that sees
 /// the session end closed — a close with no later open, so a resumed file
 /// is followed through its second process — ends the follow. The Ctrl+C
 /// listener is built once and polled once before the page prints — the
@@ -2947,6 +3098,110 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
     }
 
     #[test]
+    fn the_interleaved_notices_report_the_one_missing_number() {
+        // One process, notices interleaved: 1, 6, 3, 8, 5. The jump 1→6
+        // reports 2 and 4 — 3 and 5 are in the file — and the jump 3→8
+        // covers 4 again and 7, which nothing holds: 7 is reported. The
+        // whole span of the first jump stored as missing would have taken
+        // 5 for missing too, and subtracted it twice from the second.
+        let records = [
+            at(1, 0, Kind::RunStart, json!({})),
+            at(6, 5, Kind::TurnEnd, json!({})),
+            at(3, 2, Kind::MetricsSnapshot, json!({})),
+            at(8, 7, Kind::SessionClose, json!({})),
+            at(5, 4, Kind::TelemetrySink, json!({})),
+        ];
+        let lines = timeline_lines(&records, &options(None, false), 0);
+        let gaps: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.contains("records dropped"))
+            .collect();
+        assert_eq!(
+            gaps,
+            vec![
+                &"… 2 records dropped …".to_string(),
+                &"… 1 records dropped …".to_string()
+            ],
+            "2 and 4 once, then 7: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_later_jump_disjoint_from_a_counted_range_is_counted_in_full() {
+        // 1→5 reports 2, 3 and 4; 6→12 misses 7 through 11, nowhere near
+        // them. The counted range contributes nothing to a span it does not
+        // touch: before, the subtraction's saturating difference read a
+        // one-number overlap into every disjoint range, and one of the five
+        // went unreported.
+        let records = [
+            at(1, 0, Kind::RunStart, json!({})),
+            at(5, 5, Kind::TurnEnd, json!({})),
+            at(6, 6, Kind::MetricsSnapshot, json!({})),
+            at(12, 11, Kind::SessionClose, json!({})),
+        ];
+        let lines = timeline_lines(&records, &options(None, false), 0);
+        let gaps: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.contains("records dropped"))
+            .collect();
+        assert_eq!(
+            gaps,
+            vec![
+                &"… 3 records dropped …".to_string(),
+                &"… 5 records dropped …".to_string()
+            ],
+            "the far jump's missing numbers in full: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_gap_the_page_reported_is_not_reported_again_by_the_follows_first_tick() {
+        // The page renders 1 and 3 with 2 missing, and says so. The follow
+        // takes the records over and its first tick gains 4: the jump into
+        // the record that was last on the page is the same 1→3, and a
+        // follow keeping its own count of what was reported says nothing;
+        // one starting empty said it twice.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let records = vec![
+            at(1, 0, Kind::RunStart, json!({})),
+            at(3, 2, Kind::TurnEnd, json!({})),
+        ];
+        let mut text = String::new();
+        for record in &records {
+            text.push_str(&serde_json::to_string(record).expect("serializes"));
+            text.push('\n');
+        }
+        std::fs::write(dir.path().join("events.jsonl"), &text).expect("the live file");
+        let mut follow = follow_from_page(
+            dir.path().to_path_buf(),
+            records,
+            SessionRef::Pending("7-1".to_owned()),
+            dir.path(),
+            Some(dch_telemetry::read::PageTail {
+                path: dir.path().join("events.jsonl"),
+                head: head_of_bytes(text.as_bytes()),
+                offset: text.len(),
+            }),
+        );
+        std::fs::write(
+            dir.path().join("events.jsonl"),
+            format!(
+                "{text}{}\n",
+                serde_json::to_string(&at(4, 3, Kind::RunEnd, json!({}))).unwrap()
+            ),
+        )
+        .expect("appended");
+        let options = options(None, false);
+        let mut out = Vec::new();
+        follow.tick(&options, &mut out);
+        assert!(
+            !out.iter().any(|line| line.contains("records dropped")),
+            "the page's gap is not the tick's: {out:?}"
+        );
+        assert_eq!(out.len(), 1, "only the gained record: {out:?}");
+    }
+
+    #[test]
     fn a_second_processs_number_fills_no_gap_of_the_first() {
         // The first process wrote 1 and 3, and its 2 is missing; a resumed
         // process wrote 1 and 2 of its own. One set of numbers for both
@@ -3001,6 +3256,7 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             reference: SessionRef::Session(uuid::Uuid::from_u128(9)),
             head: None,
             relisted: false,
+            gaps: Gaps::default(),
         };
         let options = options(None, false);
         let mut out = Vec::new();
@@ -3962,6 +4218,7 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             reference: SessionRef::Pending("42-7".to_owned()),
             head: head_of(&path),
             relisted: false,
+            gaps: Gaps::default(),
         };
         let options = options(None, false);
         let mut out = Vec::new();
@@ -4031,6 +4288,7 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             reference: SessionRef::Pending(name.to_owned()),
             head: head_of(&staged.join("events.jsonl")),
             relisted: false,
+            gaps: Gaps::default(),
         };
         let options = options(None, false);
         let mut out = Vec::new();
@@ -4103,6 +4361,7 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             reference: SessionRef::Pending(name.to_owned()),
             head: None,
             relisted: false,
+            gaps: Gaps::default(),
         }
     }
 
@@ -4259,6 +4518,7 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             reference: SessionRef::Pending("42-7".to_owned()),
             head: head_of(&staged.join("events.jsonl")),
             relisted: false,
+            gaps: Gaps::default(),
         };
         std::fs::remove_dir_all(&staged).expect("reclaimed");
         let options = options(None, false);
@@ -4305,6 +4565,7 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             reference: SessionRef::Pending("42-7".to_owned()),
             head: head_of(&path),
             relisted: false,
+            gaps: Gaps::default(),
         };
         std::fs::write(
             &path,
@@ -4370,6 +4631,7 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             reference: SessionRef::Session(uuid::Uuid::from_u128(1)),
             head: head_of(&live),
             relisted: false,
+            gaps: Gaps::default(),
         };
         std::fs::rename(&live, dir.path().join("events.0001.jsonl")).expect("rotated");
         std::fs::write(
@@ -4449,6 +4711,7 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             reference: SessionRef::Pending("42-7".to_owned()),
             head: head_of(&path),
             relisted: false,
+            gaps: Gaps::default(),
         };
         let mut text = std::fs::read_to_string(&path).unwrap();
         text.push_str("{\"kind\":\"run.start\",\"seq\":\"two\"}\n");
@@ -4572,6 +4835,7 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             reference,
             head: head_of(&live),
             relisted: false,
+            gaps: Gaps::default(),
         }
     }
 
@@ -4691,6 +4955,157 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
     }
 
     #[test]
+    fn a_rotation_under_a_rotation_pass_relists_before_the_live_read_advances() {
+        // The cursor sits on a part, and the pass listed the part and the
+        // live file; before the pass's live read, the writer rotates again:
+        // the live file is a newer part now, and a newer live file stands.
+        // Read blind, the pass would consume the newest live file and set
+        // the cursor on it, and the pass after would skip the part between
+        // as consumed — its records lost. The live read judges the listing
+        // under its lock, finds it moved, and the tick starts over: the
+        // newer part is read from its start, the newest live file after it.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let first = at(1, 0, Kind::RunStart, json!({}));
+        let mut follow = follow_over(
+            dir.path(),
+            std::slice::from_ref(&first),
+            SessionRef::Pending("7-1".to_owned()),
+        );
+        let live = dir.path().join("events.jsonl");
+        let spelled =
+            |record: &Record| format!("{}\n", serde_json::to_string(record).expect("serializes"));
+        std::fs::write(
+            &live,
+            format!(
+                "{}{}",
+                spelled(&first),
+                spelled(&at(2, 1, Kind::TurnEnd, json!({})))
+            ),
+        )
+        .expect("appended before the rotation");
+        std::fs::rename(&live, dir.path().join("events.0001.jsonl")).expect("rotated once");
+        let third = at(3, 2, Kind::TurnEnd, json!({}));
+        std::fs::write(&live, spelled(&third)).expect("the second live file");
+        let session_dir = dir.path().to_path_buf();
+        before_live_consume(move |live| {
+            std::fs::rename(live, session_dir.join("events.0002.jsonl"))
+                .expect("rotated under the pass");
+            std::fs::write(live, spelled(&at(5, 4, Kind::RunEnd, json!({})))).expect("the third");
+        });
+        let options = options(None, false);
+        let mut out = Vec::new();
+        for _ in 0..3 {
+            let _ = follow.tick(&options, &mut out);
+        }
+        let printed: Vec<String> = out
+            .iter()
+            .filter_map(|line| line.split_whitespace().nth(1).map(str::to_owned))
+            .collect();
+        assert_eq!(
+            printed,
+            vec!["turn.end", "turn.end", "run.end"],
+            "the part under the pass, the newer part, the newest live file: {out:?}"
+        );
+        assert_eq!(
+            follow
+                .records
+                .iter()
+                .map(|record| record.seq)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3, 5],
+            "every record once: {:?}",
+            follow
+                .records
+                .iter()
+                .map(|record| record.seq)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn the_live_read_holds_the_rotation_lock() {
+        // The follow's read of the live file runs under the writer's
+        // rotation lock: parked under it, a writer's take of the same lock
+        // waits — a rotation cannot land between the head and the suffix
+        // and mix two generations in one buffer — and takes it once the
+        // read lets go. The tick runs here, parked in the hook; a
+        // releaser judges the writer's state while the read holds the lock
+        // and then lets it go.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let mut follow = follow_over(
+            dir.path(),
+            &[at(1, 0, Kind::RunStart, json!({}))],
+            SessionRef::Pending("7-1".to_owned()),
+        );
+        let live = dir.path().join("events.jsonl");
+        std::fs::write(
+            &live,
+            format!(
+                "{}{}\n",
+                std::fs::read_to_string(&live).expect("the page"),
+                serde_json::to_string(&at(2, 1, Kind::TurnEnd, json!({}))).expect("serializes")
+            ),
+        )
+        .expect("appended");
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel::<()>();
+        let contender = live;
+        let verdict = dir.path().join("contender");
+        let waits = dir.path().join("waits");
+        let tries = verdict.clone();
+        under_live_lock(move |_live| {
+            let said = parked_tx.send(());
+            debug_assert!(said.is_ok(), "the pin is still listening");
+            let (contender, verdict) = (contender.clone(), tries.clone());
+            std::thread::spawn(move || {
+                let _ = std::fs::write(&verdict, "trying");
+                let taken = dch_telemetry::read::RotationLock::hold(&contender).is_some();
+                let _ = std::fs::write(&verdict, taken.to_string());
+            });
+            let let_go = go_rx.recv_timeout(std::time::Duration::from_secs(10));
+            debug_assert!(let_go.is_ok(), "the pin lets the read go");
+        });
+        let (judged_tx, judged_rx) = std::sync::mpsc::channel::<bool>();
+        let (read_verdict, read_waits) = (verdict.clone(), waits);
+        let releaser = std::thread::spawn(move || {
+            parked_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("the read is under the lock");
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let verdict = std::fs::read_to_string(&read_verdict).unwrap_or_default();
+            let _ = std::fs::write(&read_waits, (verdict == "trying").to_string());
+            let judged = judged_tx.send(verdict == "trying");
+            debug_assert!(judged.is_ok(), "the pin is still listening");
+            let let_go = go_tx.send(());
+            debug_assert!(let_go.is_ok(), "the read is still parked");
+        });
+        let options = options(None, false);
+        let mut out = Vec::new();
+        let _ = follow.tick(&options, &mut out);
+        releaser.join().expect("the releaser ends");
+        assert!(
+            judged_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap_or(false),
+            "a writer waits while the read holds the lock"
+        );
+        let deadline = std::time::Instant::now()
+            .checked_add(std::time::Duration::from_secs(5))
+            .expect("deadline");
+        while std::fs::read_to_string(&verdict).unwrap_or_default() != "true"
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&verdict).unwrap_or_default(),
+            "true",
+            "and takes it once the read lets go"
+        );
+        assert_eq!(out.len(), 1, "the gained record: {out:?}");
+    }
+
+    #[test]
     fn the_records_written_before_a_rotation_are_not_lost() {
         // Records land in the live file after the last tick; the writer then
         // rotates — the live file becomes the newest part — and goes on in a
@@ -4779,6 +5194,7 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             reference: SessionRef::Pending(name.to_owned()),
             head: head_of(&staged.join("events.jsonl")),
             relisted: false,
+            gaps: Gaps::default(),
         };
         let id = uuid::Uuid::from_u128(7);
         let session = root.join(id.to_string());
@@ -4907,6 +5323,7 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             reference: SessionRef::Pending(name.to_owned()),
             head: head_of(&staged.join("events.jsonl")),
             relisted: false,
+            gaps: Gaps::default(),
         };
         let id = uuid::Uuid::from_u128(7);
         let session = root.join(id.to_string());

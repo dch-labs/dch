@@ -26,10 +26,10 @@ use crate::recorder::{Item, SharedClock, ShutdownReport, StopRequest};
 /// The handle's own answer, before it is told to a producer as
 /// [`Recorded`].
 enum Sent {
-    /// The queue took it.
+    /// The queue took it, under this sequence number.
     ///
     /// It will be handed to the sinks unless the process ends first.
-    Queued,
+    Queued(u64),
 
     /// A full or closed queue turned it away.
     ///
@@ -70,15 +70,13 @@ pub(crate) struct Shared {
     /// A copy of the options' policy, read on every call without a lock.
     pub(crate) policy: ContentPolicy,
 
-    /// The longest string a field may carry, for the host that sizes its
-    /// own capture against it.
+    /// The longest string a field may carry, for the host that sizes its capture against it.
     ///
     /// The options' figure, kept as it was given so a handle can answer
     /// without reaching into the recorder thread.
     pub(crate) max_field_bytes: usize,
 
-    /// The session the following records belong to, published by the
-    /// producer that sends a `run.start` naming one.
+    /// The session the following records belong to, published by the `run.start` that names one.
     ///
     /// Read under a short mutex on every `record`; `None` until the first
     /// run, which the envelope carries as `null`.
@@ -90,8 +88,7 @@ pub(crate) struct Shared {
     /// monotonic one for `mono_ns`.
     pub(crate) clock: SharedClock,
 
-    /// Held across stamping and sending, so the queue's order is the
-    /// sequence's order.
+    /// Held across stamping and sending, so the queue's order is the sequence's order.
     ///
     /// A plain `Mutex<()>` rather than a sequence of atomics: the stamping
     /// reads two clocks and a session and then sends, and only a lock makes
@@ -105,11 +102,11 @@ pub(crate) struct Shared {
     /// The first figure of the shutdown report.
     queued: AtomicU64,
 
-    /// The records a full or closed queue turned away, every record a
-    /// sink gave up, and every record the exit found still in an open
-    /// queue after the sinks finished.
+    /// Every record dropped, by any path: a full or closed queue, a sink, or the exit.
     ///
-    /// Read again at shutdown for the report and the close; the drop
+    /// The paths are a full or closed queue's refusals, every record a sink
+    /// gave up, and every record the exit found still in an open queue after the
+    /// sinks finished. Read again at shutdown for the report and the close; the drop
     /// reports read the two halves below, each against its own last
     /// reading, so no figure of theirs is derived from two counters a
     /// sink's thread may move between, and the exit's own loss is in no
@@ -146,16 +143,17 @@ pub(crate) struct Shared {
     /// leaves the delta path as it was.
     history_lost: AtomicBool,
 
-    /// The turn of the last `turn.history` every active sink has written.
+    /// The sequence number of the last `turn.history` every active sink has written.
     ///
     /// Set by the recorder as the history lands in all of them, and taken
     /// by the observer at its next turn's end: the baseline that history
     /// covered is confirmed by it, and only a confirmed baseline is a
-    /// delta's starting point.
-    history_delivered: std::sync::Mutex<Option<usize>>,
+    /// delta's starting point. Keyed on the record — its sequence number is
+    /// the process's one — never on its turn, which another run of the same
+    /// session numbers alike.
+    history_delivered: std::sync::Mutex<Option<u64>>,
 
-    /// The session the host keys its transcript by, when it differs from
-    /// the engine's own.
+    /// The session the host keys its transcript by, when it differs from the engine's own.
     ///
     /// A resumed session's transcript keeps the restored id while the rebuilt
     /// engine mints another; the observer publishes this one in `run.start`
@@ -168,16 +166,14 @@ pub(crate) struct Shared {
     /// A fixed table, so a reason is an index and counting one needs no
     /// lock; the drop report reads the differences since its last reading.
     drops: [AtomicU64; DROP_REASONS.len()],
-    /// The batches the Langfuse ingest dropped without counting, as dch's
-    /// own layer saw the warnings.
+    /// The batches the Langfuse ingest dropped without counting, as dch's own layer saw it.
     ///
     /// Upstream counts evictions alone; a 4xx or an exhausted ladder is
     /// lost with a warning and no counter, and dch's log is off by default,
     /// so the binary's layer counts them here for the close.
     langfuse_losses: AtomicU64,
 
-    /// The exporter's guard, opaque to the crate, for the exit to flush and
-    /// drop off the runtime.
+    /// The exporter's guard, opaque to the crate, for the exit to flush and drop off the runtime.
     ///
     /// Set once by the binary as it builds an exporter whose guard must not
     /// be dropped on the runtime thread (the Langfuse flusher would be
@@ -283,8 +279,7 @@ impl Shared {
         }
     }
 
-    /// The same state, keeping loopctl's observer for the handle to hand
-    /// out.
+    /// The same state, keeping loopctl's observer for the handle to hand out.
     ///
     /// Called by the spawn that has the hooks, before the state is shared
     /// and the first handle cloned; `None` keeps what `new` made.
@@ -293,8 +288,7 @@ impl Shared {
         self
     }
 
-    /// The observer the recorder was spawned with, for a runner to
-    /// register.
+    /// The observer the recorder was spawned with, for a runner to register.
     ///
     /// A clone of the `Arc` the hooks hold, so one observer serves the
     /// process and its figures stay cumulative across its sessions.
@@ -302,8 +296,7 @@ impl Shared {
         self.metrics_observer.clone()
     }
 
-    /// Whether a kind is one of the recorder's self records, which the
-    /// totals leave out.
+    /// Whether a kind is one of the recorder's self records, which the totals leave out.
     ///
     /// A reader checks the totals against a file, and the notices and the
     /// snapshot a run's length decides would make the comparison depend on
@@ -321,8 +314,7 @@ impl Shared {
         )
     }
 
-    /// Count the records the sinks wrote, by kind, the self records
-    /// excepted.
+    /// Count the records the sinks wrote, by kind, the self records excepted.
     ///
     /// Called once per batch with the records some active sink wrote,
     /// whatever the number of sinks that wrote each, so a record counts once
@@ -361,10 +353,9 @@ impl Shared {
         }
     }
 
-    /// Stamp `parts` into a record: the next sequence number, both clocks,
-    /// and the session — everything but the queue.
+    /// Stamp `parts` into a record: the next sequence number, both clocks, and the session.
     ///
-    /// The stamp takes the sending lock, so a record the recorder stamps
+    /// Everything but the queue. The stamp takes the sending lock, so a record the recorder stamps
     /// for itself cannot take a number out of turn against the producers.
     pub(crate) fn stamp(&self, parts: Parts<'_>) -> Record {
         let _sending = self
@@ -484,8 +475,7 @@ impl Shared {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Count a record the queue took, after a successful `try_send` and
-    /// before the sending lock goes.
+    /// Count a record the queue took, after a successful `try_send` and before the lock goes.
     ///
     /// The first figure of the shutdown report; a record dropped for a full
     /// queue is counted elsewhere. Under the lock, so the recorder's exit
@@ -525,17 +515,16 @@ impl Shared {
         self.queue_dropped.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Count a record the exit lost: taken by an open queue, never
-    /// dispatched, found in it after the sinks finished.
+    /// Count a record the exit lost: taken by an open queue, never dispatched.
     ///
-    /// The total alone grows — no queue refused it, so the queue's half
+    /// It was found in the queue after the sinks finished. The total alone grows
+    /// — no queue refused it, so the queue's half
     /// stays where it is and no drop report reads it as a full queue's.
     pub(crate) fn count_late(&self) {
         self.dropped.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Count `n` records a sink gave up under `reason`, one of
-    /// [`DROP_REASONS`].
+    /// Count `n` records a sink gave up under `reason`, one of [`DROP_REASONS`].
     ///
     /// The total grows by `n` whatever the reason, so the close's figure
     /// counts every drop; the reason's own slot grows only when the table
@@ -570,42 +559,42 @@ impl Shared {
         self.history_lost.swap(false, Ordering::SeqCst)
     }
 
-    /// Note that every active sink has written the `turn.history` of `turn`.
+    /// Note that every active sink has written the history record `seq`.
     ///
     /// The observer's confirmation that the baseline the history covered is
     /// on record in every sink it has.
-    pub(crate) fn note_history_delivered(&self, turn: usize) {
+    pub(crate) fn note_history_delivered(&self, seq: u64) {
         *self
             .history_delivered
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(turn);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(seq);
     }
 
-    /// The turn of the last `turn.history` every active sink wrote.
+    /// The sequence number of the last history every active sink wrote.
     ///
     /// Read without taking the note.
     #[cfg(test)]
-    pub(crate) fn history_delivered_turn(&self) -> Option<usize> {
+    pub(crate) fn history_delivered_seq(&self) -> Option<u64> {
         *self
             .history_delivered
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Take the note of the last `turn.history` every active sink wrote.
+    /// Take the note of the last history every active sink wrote.
     ///
     /// `None` when none has since the last take, which this clears.
-    pub(crate) fn take_history_delivered(&self) -> Option<usize> {
+    pub(crate) fn take_history_delivered(&self) -> Option<u64> {
         self.history_delivered
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
     }
 
-    /// The reasons that moved since `last` read them, with their counts;
-    /// `last` is brought up to date.
+    /// The reasons that moved since `last` read them, with their counts.
     ///
-    /// In table order, and only the entries that grew: a report carries
+    /// `last` is brought up to date. In table order, and only the entries that
+    /// grew: a report carries
     /// what moved since the one before it, nothing else.
     pub(crate) fn drops_since(
         &self,
@@ -622,8 +611,7 @@ impl Shared {
         moved
     }
 
-    /// The counters as they stand, with `flushed` saying whether the
-    /// recorder itself confirmed them.
+    /// The counters as they stand, with `flushed` saying whether the recorder confirmed them.
     ///
     /// Every figure is a relaxed load of a counter the recorder or the
     /// handles kept as they went, so the report is consistent enough to
@@ -639,10 +627,10 @@ impl Shared {
     }
 }
 
-/// The exporters' flush: what an exit hands its bound to, run off the
-/// runtime, answering why the flush failed when it did.
+/// The exporters' flush: what an exit hands its bound to, run off the runtime.
 ///
-/// Behind an `Arc` because the handle, the recorder's shared state and the
+/// It answers why the flush failed when it did. Behind an `Arc` because the
+/// handle, the recorder's shared state and the
 /// exit's blocking task all hold it; a `String` rather than a sink error,
 /// since the exporters are no sink's.
 pub type ExportFlush = Arc<dyn Fn(Duration) -> Result<(), String> + Send + Sync>;
@@ -673,8 +661,7 @@ pub struct SinkSide {
 }
 
 impl SinkSide {
-    /// Count `n` records a sink gave up under `reason`, for a sink that
-    /// drops on its own time.
+    /// Count `n` records a sink gave up under `reason`, for a sink that drops on its own time.
     ///
     /// The http sink's batcher runs off the recorder thread and gives
     /// batches up there; the next drop report carries the reason — unless
@@ -739,11 +726,10 @@ impl Inner {
         self.shared.session()
     }
 
-    /// Stamp and send under one lock, so the queue's order is the
-    /// sequence's order; a full or closed queue consumes the number all
-    /// the same, which is the gap a drop leaves.
+    /// Stamp and send under one lock, so the queue's order is the sequence's order.
     ///
-    /// A `run.start` whose `data.session` names a session publishes that
+    /// A full or closed queue consumes the number all the same, which is the gap
+    /// a drop leaves. A `run.start` whose `data.session` names a session publishes that
     /// session first, still under the lock, so the record itself and every
     /// record stamped after it carry the new id: producers need not wait
     /// for the recorder to learn the switch. A record the queue takes is
@@ -770,10 +756,11 @@ impl Inner {
             self.shared.count_dropped();
             return Sent::Dropped;
         }
+        let seq = record.seq;
         match self.tx.try_send(Item::Record(record)) {
             Ok(()) => {
                 self.shared.count_queued();
-                Sent::Queued
+                Sent::Queued(seq)
             }
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
                 self.shared.count_dropped();
@@ -829,8 +816,7 @@ pub enum Closing {
     Forced,
 }
 
-/// The session's totals, as [`TelemetryHandle::totals`] answers them and
-/// `session.close` carries them.
+/// The session's totals, as [`TelemetryHandle::totals`] answers them and `session.close` carries them.
 ///
 /// The recorder's figures for the run so far: the records the producers
 /// queued, the ones dropped — a full or closed queue's refusals and every
@@ -848,11 +834,11 @@ pub struct Totals {
     /// `dropped`, not here.
     pub queued: u64,
 
-    /// Every record dropped: a full or closed queue's refusals, every
-    /// record a sink gave up, and every record the exit found still in an
-    /// open queue after the sinks finished.
+    /// Every record dropped, by any path, as the shutdown report and the close carry it.
     ///
-    /// The whole loss, as the shutdown report and the close carry it; the
+    /// The paths are a full or closed queue's refusals, every record a sink
+    /// gave up, and every record the exit found still in an open queue after the
+    /// sinks finished; the
     /// drop reports hold the split by reason, and the exit's own loss is
     /// in no report, since the thread ends before the next.
     pub dropped: u64,
@@ -914,8 +900,7 @@ impl TelemetryHandle {
         self.inner.is_some()
     }
 
-    /// Whether the policy records this kind — the check an emitter makes
-    /// before it builds a payload.
+    /// Whether the policy records this kind — the check an emitter makes before it builds a payload.
     ///
     /// A false here is the cheapest answer telemetry gives: the emitter
     /// spares itself the payload, and nothing reaches the recorder.
@@ -969,31 +954,39 @@ impl TelemetryHandle {
             .is_some_and(|inner| inner.shared.lossy.load(Ordering::Relaxed))
     }
 
-    /// The turn of the last `turn.history` every active sink wrote, as it
-    /// stands.
+    /// The sequence number of the last history every active sink wrote, as
+    /// it stands.
     ///
     /// Read without taking it, for a pin waiting on a delivery; a disabled
     /// handle has nothing to show.
     #[cfg(test)]
-    pub(crate) fn history_delivered_turn(&self) -> Option<usize> {
+    pub(crate) fn history_delivered_seq(&self) -> Option<u64> {
         self.inner
             .as_ref()
-            .and_then(|inner| inner.shared.history_delivered_turn())
+            .and_then(|inner| inner.shared.history_delivered_seq())
     }
 
-    /// The turn of the last `turn.history` every active sink wrote, since
-    /// the observer last asked.
+    /// Note that every active sink wrote the history record `seq`.
+    ///
+    /// The recorder's word, for a pin that stands in for a delivery.
+    #[cfg(test)]
+    pub(crate) fn note_history_delivered(&self, seq: u64) {
+        if let Some(inner) = &self.inner {
+            inner.shared.note_history_delivered(seq);
+        }
+    }
+
+    /// The sequence number of the last history every active sink wrote, since the observer last asked.
     ///
     /// The note is taken with the answer; a disabled handle has nothing to
     /// note.
-    pub(crate) fn take_history_delivered(&self) -> Option<usize> {
+    pub(crate) fn take_history_delivered(&self) -> Option<u64> {
         self.inner
             .as_ref()
             .and_then(|inner| inner.shared.take_history_delivered())
     }
 
-    /// Whether a `turn.history` reached no sink since the observer last
-    /// asked.
+    /// Whether a `turn.history` reached no sink since the observer last asked.
     ///
     /// The note is taken with the answer, so the next ask starts clear; a
     /// disabled handle has nothing to note.
@@ -1003,8 +996,7 @@ impl TelemetryHandle {
             .is_some_and(|inner| inner.shared.take_history_lost())
     }
 
-    /// Offer one record to the recorder: the policy check, the stamping,
-    /// and one non-blocking send.
+    /// Offer one record to the recorder: the policy check, the stamping, and one non-blocking send.
     ///
     /// A kind the policy does not record, a disabled handle, or a full or
     /// closed queue yields [`Recorded::Skipped`]; only the last is counted,
@@ -1022,13 +1014,31 @@ impl TelemetryHandle {
             return Recorded::Skipped;
         }
         match inner.stamp_and_send(parts) {
-            Sent::Queued => Recorded::Queued,
+            Sent::Queued(_) => Recorded::Queued,
             Sent::Dropped => Recorded::Skipped,
         }
     }
 
-    /// The session the following records belong to, once a `run.start`
-    /// has named it.
+    /// Record `parts` and answer the sequence number it was queued under.
+    ///
+    /// `None` when the policy skipped it or the queue turned it away. The
+    /// number is the record's identity for the process: a producer that
+    /// needs to know which of its records a later word is about — a
+    /// history's delivery — keeps this, never a turn, which another run of
+    /// the same session numbers alike.
+    #[must_use]
+    pub fn record_seq(&self, parts: Parts<'_>) -> Option<u64> {
+        let inner = self.inner.as_ref()?;
+        if !inner.shared.policy.records(parts.kind) {
+            return None;
+        }
+        match inner.stamp_and_send(parts) {
+            Sent::Queued(seq) => Some(seq),
+            Sent::Dropped => None,
+        }
+    }
+
+    /// The session the following records belong to, once a `run.start` has named it.
     ///
     /// `None` before the first run and on a disabled handle alike; a
     /// reader that needs the id before then asks the resume machinery,
@@ -1073,8 +1083,7 @@ impl TelemetryHandle {
         self.stop_with(bound, None)
     }
 
-    /// The handle's bookkeeping without its sender, for a sink that keeps
-    /// one.
+    /// The handle's bookkeeping without its sender, for a sink that keeps one.
     ///
     /// A sink lives in the recorder, outliving every producer: a handle kept
     /// there would keep the queue's sender alive past the last producer's
@@ -1266,8 +1275,7 @@ impl TelemetryHandle {
             .map_or(0, |inner| inner.shared.stops_queued.load(Ordering::Relaxed))
     }
 
-    /// The longest string a field may carry, for the host that sizes its
-    /// own capture against the recorder's cap.
+    /// The longest string a field may carry, for the host that sizes its capture against the recorder's cap.
     ///
     /// The options' figure; the default one for a disabled handle, which
     /// records nothing to cap.
@@ -1325,11 +1333,10 @@ impl TelemetryHandle {
     }
 }
 
-/// Hand the stop request to the queue, retrying while the queue is full
-/// and `expired` says the bound is not spent yet; `false` when the queue
-/// closed or the bound ran out.
+/// Hand the stop request to the queue, retrying while the queue is full and time is left.
 ///
-/// The queue may be full when `shutdown` is called — a busy recorder, a
+/// `false` when the queue closed or the bound ran out. The queue may be full
+/// when `shutdown` is called — a busy recorder, a
 /// slow sink — so one `try_send` is not enough. Each failed attempt sleeps
 /// a millisecond and tries again while `expired` says there is time; a
 /// closed queue ends it at once, since no recorder will ever read the

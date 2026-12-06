@@ -53,9 +53,10 @@ pub(crate) const PENDING_DIR: &str = "pending";
 pub(crate) struct FileLock(File);
 
 impl FileLock {
-    /// Hold a clone of `file`'s lock, blocking until it is free: the clone
-    /// shares the open file, so the lock is the file's, and the guard's
-    /// drop releases it.
+    /// Hold a clone of `file`'s lock, blocking until it is free.
+    ///
+    /// The clone shares the open file, so the lock is the file's, and the
+    /// guard's drop releases it.
     ///
     /// # Errors
     ///
@@ -79,8 +80,7 @@ impl Drop for FileLock {
     }
 }
 
-/// Set `file` back to `prior`, unless another writer appended after the
-/// bytes this one left.
+/// Set `file` back to `prior`, unless another writer appended after the bytes this one left.
 ///
 /// After a failed write the file's position is the end of what this
 /// writer put down; a length past it is another's, and a rollback to
@@ -114,8 +114,7 @@ fn roll_back_to(file: &mut File, prior: u64) {
 /// One at a time: the staging file, then the session's.
 #[derive(Debug)]
 struct SessionFile {
-    /// The directory the file is in: the staging directory, or the
-    /// session's own once the file has moved there.
+    /// The directory the file is in: the staging directory, or the session's own once it moved.
     ///
     /// Kept beside the path because rotation looks for parts beside the live
     /// file, and because the staging directory is removed once its file has
@@ -151,16 +150,14 @@ pub struct FileSink {
     /// Made private at open; the retention runs over it then too.
     root: PathBuf,
 
-    /// The staging name: the pid and the start time, with a suffix once a
-    /// second session has been staged in one process.
+    /// The staging name: the pid and the start time, with a suffix once a second session is staged.
     ///
     /// Named by the binary as the pid and the start time, so two processes
     /// never stage under one name; `staging_dir` adds `.<n>` for each
     /// session switch after the first.
     instance: String,
 
-    /// How many staging directories this process has opened after the
-    /// first.
+    /// How many staging directories this process has opened after the first.
     ///
     /// Zero for the process's first staging directory, which goes unnamed;
     /// one more for each session switch, which names the next
@@ -173,10 +170,10 @@ pub struct FileSink {
     /// The option in mebibytes, multiplied out once.
     rotate_at: u64,
 
-    /// The per-session cap: what the current session has written against
-    /// its limit, and which records that stops.
+    /// The per-session cap: what the current session has written against its limit.
     ///
-    /// Rebuilt at its limit on every switch to a new session, so one
+    /// It decides which records that stops. Rebuilt at its limit on every
+    /// switch to a new session, so one
     /// session's bulk never silences the next; a resumed session starts
     /// with the bytes its file already held counted against it.
     cap: SessionCap,
@@ -256,8 +253,7 @@ pub struct FileSink {
 }
 
 impl FileSink {
-    /// Open the file sink: validate the staging name, make the root, and
-    /// start the staging file.
+    /// Open the file sink: validate the staging name, make the root, and start the staging file.
     ///
     /// The root is `options.dir` when the configuration names one, else
     /// `telemetry` under `config_dir`, the directory the default root is
@@ -357,10 +353,10 @@ impl FileSink {
         self.root.join(PENDING_DIR).join(name)
     }
 
-    /// Make this process's staging directory and open its events file for
-    /// appending: the sink writes there from here on.
+    /// Make this process's staging directory and open its events file for appending.
     ///
-    /// Called once, from the constructor. A session switch opens its fresh
+    /// The sink writes there from here on. Called once, from the constructor. A
+    /// session switch opens its fresh
     /// staging file through [`Self::fresh_staging`] instead, before it sets
     /// the current file aside.
     ///
@@ -375,10 +371,10 @@ impl FileSink {
         Ok(())
     }
 
-    /// A fresh staging file in a directory named by `staging_dir`, made
-    /// private to the operator, opened for appending and still empty.
+    /// A fresh staging file in a directory named by `staging_dir`, opened empty for appending.
     ///
-    /// Nothing in the sink changes: each call is into a fresh directory,
+    /// The directory is made private to the operator. Nothing in the sink
+    /// changes: each call is into a fresh directory,
     /// and `rekey` opens the file for the session it switches to before it
     /// touches the current one, so a failure here leaves the sink exactly
     /// as it was. Nothing is written here — the first line lands with the
@@ -402,8 +398,7 @@ impl FileSink {
         })
     }
 
-    /// Move the live file into `session`'s directory, the first time a
-    /// session is named.
+    /// Move the live file into `session`'s directory, the first time a session is named.
     ///
     /// Two cases. A session directory the disk has never seen gets the
     /// staging directory renamed into place: the file and its bytes move
@@ -455,8 +450,6 @@ impl FileSink {
             (0, None)
         };
         let was_resumed = resumed.is_some();
-        // Nothing is known of the session yet, so a scan that cannot be
-        // completed leaves the cap counting what it can: the live file.
         let parts = parts_bytes(&target_dir).unwrap_or(0);
         self.move_to(target_dir, target, resumed, prior, parts, staged_len);
         self.session = Some(session);
@@ -482,8 +475,7 @@ impl FileSink {
         Ok(usize::try_from(len).unwrap_or(usize::MAX))
     }
 
-    /// The staged records as a reader over the staging file, the live
-    /// writer flushed first.
+    /// The staged records as a reader over the staging file, the live writer flushed first.
     ///
     /// Streamed into the resumed file, never read whole: a staging file
     /// that grew past the rotation size while adoption was blocked is
@@ -500,11 +492,10 @@ impl FileSink {
         Ok(Some(File::open(&current.path)?))
     }
 
-    /// Point the live file at the session's path with `prior` bytes
-    /// already behind it and `parts` in its rotated parts, counting both
-    /// toward the cap and the live bytes toward the rotation.
+    /// Point the live file at the session's path with `prior` bytes behind it and `parts` parts.
     ///
-    /// A fresh session has both zero; a resumed one carries what its file
+    /// Both count toward the cap, and the live bytes toward the rotation. A
+    /// fresh session has both zero; a resumed one carries what its file
     /// already held, so the rotation threshold is measured from the live
     /// file's real size and the cap from the session's real use across
     /// every part it ever wrote.
@@ -548,10 +539,9 @@ impl FileSink {
         };
         current.writer.flush()?;
         let live = current.writer.get_ref().metadata()?.len();
-        // A failed scan would undercount to the live file alone and admit
-        // content past the limit: the last complete scan's count stands.
-        if let Some(parts) = parts_bytes(&current.dir) {
-            self.cap.set_written(parts.saturating_add(live));
+        match parts_bytes(&current.dir) {
+            Some(parts) => self.cap.set_written(parts.saturating_add(live)),
+            None => self.cap.withhold(),
         }
         Ok(())
     }
@@ -585,8 +575,7 @@ impl FileSink {
         }
     }
 
-    /// Make the staging file set aside for `session` current again, when
-    /// one was.
+    /// Make the staging file set aside for `session` current again, when one was.
     ///
     /// The file is opened again before anything changes, so `false` — no
     /// staging file was set aside for the session, or its file cannot be
@@ -670,12 +659,11 @@ impl FileSink {
         self.rotate_between(|_| {})
     }
 
-    /// [`Self::rotate`] with `between` run on the live file's path after the part
-    /// is written and the tail read, before the live file is emptied — the
-    /// pin's seam for the gap, which the lock keeps closed to a writer that
-    /// takes it.
+    /// [`Self::rotate`] with `between` run on the live file's path after the part is written.
     ///
-    /// The caller holds the live file's lock.
+    /// It runs after the tail is read and before the live file is emptied — the
+    /// pin's seam for the gap, which the lock keeps closed to a writer that
+    /// takes it. The caller holds the live file's lock.
     ///
     /// # Errors
     ///
@@ -684,9 +672,10 @@ impl FileSink {
         self.rotate_with(claim_part, between)
     }
 
-    /// [`Self::rotate_between`] over the `claim` that copies the live file into
-    /// its part: the pin's seam for a copy another writer's line lands in
-    /// the middle of, which the tail must keep.
+    /// [`Self::rotate_between`] over the `claim` that copies the live file into its part.
+    ///
+    /// The pin's seam for a copy another writer's line lands in the middle of,
+    /// which the tail must keep.
     ///
     /// # Errors
     ///
@@ -710,8 +699,9 @@ impl FileSink {
         Ok(())
     }
 
-    /// One record's line: its JSON and a newline, built before anything is
-    /// written so its length is known first.
+    /// One record's line: its JSON and a newline, built before anything is written.
+    ///
+    /// Its length is known first.
     ///
     /// # Errors
     ///
@@ -736,8 +726,7 @@ impl FileSink {
         Self::line_of(&copy)
     }
 
-    /// Whether a line of `line_len` bytes rotates the live file first,
-    /// with `pending` bytes of the batch already buffered for it.
+    /// Whether a line of `line_len` bytes rotates the live file first, with `pending` bytes buffered.
     ///
     /// A line that would carry the file past the rotation size rotates
     /// first — the file's bytes and the batch's buffered ones both count,
@@ -782,8 +771,7 @@ impl FileSink {
         self.rotate_at = rotate_at;
     }
 
-    /// Write `lines` to the live file as one step that either holds or is
-    /// rolled back.
+    /// Write `lines` to the live file as one step that either holds or is rolled back.
     ///
     /// The lines land through one write, under the lock the caller holds;
     /// when it fails partway the file is set back to the length it had
@@ -865,8 +853,7 @@ impl Sink for FileSink {
         true
     }
 
-    /// Append a batch, one line per record, rotating before a line would
-    /// carry the live file past `rotate_mb`.
+    /// Append a batch, one line per record, rotating before a line would cross `rotate_mb`.
     ///
     /// Each record is serialized to its line before anything is written, so
     /// a record that cannot be serialized fails the batch before any line
@@ -1132,9 +1119,9 @@ impl From<std::io::Error> for SinkError {
     }
 }
 
-/// Append the staged bytes to a resumed session's file, on a fresh line,
-/// rolling the file back to its prior length if the append fails partway.
+/// Append the staged bytes to a resumed session's file, on a fresh line.
 ///
+/// The file is rolled back to its prior length if the append fails partway.
 /// The target's last byte is read first: a hard crash mid-flush can leave
 /// a partial trailing line, and a newline is put down before the staged
 /// bytes unless the file already ends on one, so every staged line still
@@ -1165,8 +1152,7 @@ fn resume_into(
     resume_into_with(target, &mut staged, append_and_sync)
 }
 
-/// [`resume_into`] over an `append` the caller names, answering the bytes
-/// it copied.
+/// [`resume_into`] over an `append` the caller names, answering the bytes it copied.
 ///
 /// The production `append` copies and syncs; a test's fails partway, so
 /// the rollback after a partial write is reached by a pin.
@@ -1216,8 +1202,7 @@ fn resume_into_with(
     Ok((prior, BufWriter::new(resumed)))
 }
 
-/// Copy `staged` into the file and make it durable, as one step that
-/// either holds or is rolled back.
+/// Copy `staged` into the file and make it durable, as one step that either holds or rolls back.
 ///
 /// # Errors
 ///
@@ -1257,8 +1242,7 @@ fn is_directory_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\'])
 }
 
-/// The bytes of the rotated parts under `dir`, a resumed session's
-/// earlier writing.
+/// The bytes of the rotated parts under `dir`, a resumed session's earlier writing.
 ///
 /// Summed best effort: a part whose size cannot be read is skipped and
 /// said at `debug`, since the cap is a bound on what a session may still
@@ -1290,8 +1274,7 @@ fn parts_bytes(dir: &Path) -> Option<u64> {
     Some(total)
 }
 
-/// Copy `live` into a new part under the next free name in `dir`,
-/// claiming the name exclusively.
+/// Copy `live` into a new part under the next free name in `dir`, claiming the name exclusively.
 ///
 /// The copy lands in a private temporary beside the part and is synced;
 /// the temporary is then published under the part's name by a link, which
@@ -1330,8 +1313,7 @@ fn claim_part_with(
     claim_part_copying(live, dir, between, std::io::copy)
 }
 
-/// [`claim_part`] over a `between` run between the listing and the
-/// creation and a `copy` of the live file's bytes.
+/// [`claim_part`] over a `between` run in the listing gap and a `copy` of the live file's bytes.
 ///
 /// The pin's seams: another writer's part is put under the offered name
 /// in that gap, the interleave a listing alone cannot see, and a copy
@@ -1384,8 +1366,7 @@ fn claim_part_copying(
     ))
 }
 
-/// The bytes of `live` past its first `copied` ones, as written to the
-/// part.
+/// The bytes of `live` past its first `copied` ones, as written to the part.
 ///
 /// What another process appended while the copy ran, kept for the emptied
 /// live file's head; nothing when the file grew by none.
@@ -1406,8 +1387,7 @@ fn tail_of(live: &Path, copied: u64) -> Result<Vec<u8>, SinkError> {
     Ok(tail)
 }
 
-/// The next rotation part's name in `dir`: one past the highest
-/// `events.NNNN.jsonl` there.
+/// The next rotation part's name in `dir`: one past the highest `events.NNNN.jsonl` there.
 ///
 /// Only names of exactly that shape count, so a stray file beside the
 /// parts never changes the sequence; with no part yet, the first is
@@ -1451,11 +1431,10 @@ fn next_part(dir: &Path) -> Result<String, SinkError> {
 /// into the unlinked file until its next rotation fails.
 const RECENT_SESSION: Duration = Duration::from_hours(24);
 
-/// Apply the retention to `root`: keep the `keep` newest session
-/// directories other than `live`, delete the rest, and reclaim stale
-/// staging directories — all as well as may be.
+/// Apply the retention to `root`: keep the `keep` newest sessions other than `live`.
 ///
-/// Newest by the last write to the session's events files, which every
+/// The rest are deleted and stale staging directories reclaimed, all as
+/// well as may be. Newest by the last write to the session's events files, which every
 /// append refreshes; the directory's own time would only move on a
 /// structural change and would rank a long session by the hour it began.
 /// A session written to within [`RECENT_SESSION`] is spared whatever the
@@ -1511,10 +1490,10 @@ fn retain_newest(root: &Path, keep: usize, live: Uuid, now: SystemTime) {
     reclaim_stale_pending(&root.join(PENDING_DIR), now);
 }
 
-/// The last write into `dir`: the newest of its events files' times, or
-/// `None` when it holds none and is no session of this sink's.
+/// The last write into `dir`: the newest of its events files' times, or `None` for none.
 ///
-/// The directory's own time is deliberately not consulted: it moves on any
+/// A directory with none is no session of this sink's. The directory's own
+/// time is deliberately not consulted: it moves on any
 /// structural change, and a directory another tool fills would have one.
 ///
 /// # Errors
@@ -1541,8 +1520,7 @@ fn last_write(dir: &Path) -> std::io::Result<Option<SystemTime>> {
     Ok(newest)
 }
 
-/// Whether `name` is an events file: the live `events.jsonl`, or a rotated
-/// `events.NNNN.jsonl` part.
+/// Whether `name` is an events file: the live `events.jsonl`, or a rotated `events.NNNN.jsonl` part.
 ///
 /// The one signature a directory is a session's, or a staging directory's,
 /// by; anything else in it is no business of the sink's.
@@ -1591,8 +1569,7 @@ fn open_staging_file(
     }
 }
 
-/// Remove every staging directory under `pending` that nothing has
-/// written to for the recent window.
+/// Remove every staging directory under `pending` that nothing has written to for the recent window.
 ///
 /// A process that died before its first rekey leaves one behind; one still
 /// being written is another process's live staging, and stays — its file is
@@ -2227,11 +2204,96 @@ mod tests {
                 .map(|seq| bulky(seq, Kind::ToolResult))
                 .collect::<Vec<_>>(),
         );
-        std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o700))
-            .expect("listing again");
         assert!(
             matches!(refused, Err(SinkError::Full(_))),
             "the known count stands: the batch past the limit is refused"
+        );
+        std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o700))
+            .expect("listing again");
+        sink.write_batch(&[record(600, Kind::TurnEnd)])
+            .expect("metadata flows through it all");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_scan_mid_session_withholds_content_whatever_the_count() {
+        // A session far under its cap, and a scan that cannot complete: the
+        // count would admit, and content is refused all the same — the
+        // session's use is unknown, not small. Metadata flows, and the
+        // first complete scan restores admission.
+        use std::os::unix::fs::PermissionsExt as _;
+        if !permission_bits_enforced() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let mut sink = FileSink::new(&options(&root), dir.path()).expect("the sink opens");
+        sink.rekey(Some(SESSION_X)).expect("adopted");
+        for seq in 1..=10 {
+            sink.write_batch(&[bulky(seq, Kind::ToolResult)])
+                .expect("written");
+        }
+        let session = sink.session_dir(SESSION_X);
+        std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o300))
+            .expect("the directory no longer lists");
+        assert!(
+            matches!(
+                sink.write_batch(&[bulky(11, Kind::ToolResult)]),
+                Err(SinkError::Full(_))
+            ),
+            "the count would admit; the unknown use withholds"
+        );
+        sink.write_batch(&[record(12, Kind::TurnEnd)])
+            .expect("metadata flows");
+        std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o700))
+            .expect("listing again");
+        sink.write_batch(&[bulky(13, Kind::ToolResult)])
+            .expect("a complete scan restores admission");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_adoption_whose_scan_cannot_complete_withholds_content_until_one_does() {
+        // A session whose directory cannot be listed is adopted whole — the
+        // staged append lands in its file, nothing is replayed — but its use
+        // cannot be read, and a count of zero would admit content into a
+        // session that may be at its cap. Content is refused from the
+        // adoption on, metadata still flows, and the first complete scan
+        // restores admission.
+        use std::os::unix::fs::PermissionsExt as _;
+        if !permission_bits_enforced() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let mut sink = FileSink::new(&options(&root), dir.path()).expect("the sink opens");
+        let session = root.join(SESSION_X.to_string());
+        std::fs::create_dir_all(&session).expect("the session directory");
+        std::fs::write(session.join(EVENTS_FILE), "a line\n").expect("an events file");
+        sink.write_batch(&[record(1, Kind::RunStart)])
+            .expect("staged");
+        std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o300))
+            .expect("the directory no longer lists");
+        sink.rekey(Some(SESSION_X))
+            .expect("the adoption completes without the listing");
+        assert_eq!(sink.session(), Some(SESSION_X), "adopted");
+        sink.write_batch(&[record(2, Kind::TurnEnd)])
+            .expect("metadata flows");
+        assert!(
+            matches!(
+                sink.write_batch(&[bulky(3, Kind::ToolResult)]),
+                Err(SinkError::Full(_))
+            ),
+            "content waits for a complete scan"
+        );
+        std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o700))
+            .expect("listing again");
+        sink.write_batch(&[bulky(4, Kind::ToolResult)])
+            .expect("a complete scan restores admission");
+        let text = std::fs::read_to_string(session.join(EVENTS_FILE)).expect("the file");
+        assert!(
+            text.lines().any(|line| line.contains("\"run.start\"")),
+            "the staged append landed once: {text}"
         );
     }
 
@@ -3540,8 +3602,11 @@ mod tests {
         assert!(!staging(&root).exists(), "the staging directory is gone");
     }
 
-    /// A reader over fixed bytes that notes the largest read asked of it
-    /// and how many reads came.
+    /// A reader over fixed bytes that notes the largest read asked of it and how many reads came.
+    ///
+    /// The pins over the bounded copy read both figures back: no read may
+    /// exceed the bound, and a copy of a given size takes a countable number
+    /// of reads.
     struct Probed<'a> {
         bytes: &'a [u8],
         max_asked: usize,

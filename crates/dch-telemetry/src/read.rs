@@ -69,8 +69,7 @@ pub struct PendingEntry {
     /// What the retention judges a staging directory stale by.
     pub modified: SystemTime,
 
-    /// The staged records, read as any session's are, or why they cannot
-    /// be.
+    /// The staged records, read as any session's are, or why they cannot be.
     ///
     /// The same parser and the same torn-line rule as an adopted session's.
     /// A file the reader refuses is kept as its error, so a listing says
@@ -311,10 +310,10 @@ pub fn read_session(dir: &Path) -> Result<ReadOutcome, ReadError> {
     read_session_with(dir, &mut || {})
 }
 
-/// [`read_session`] with `on_parse` run once as the parsing starts, the
-/// rotation lock released.
+/// [`read_session`] with `on_parse` run once as the parsing starts.
 ///
-/// A pin's entrance, handed to the one read it means to park: no hook
+/// The rotation lock is released before the hook runs. A pin's entrance,
+/// handed to the one read it means to park: no hook
 /// stands process-wide for a parallel reader to take.
 ///
 /// # Errors
@@ -480,8 +479,33 @@ const MAX_PART_HINT: usize = 64 * 1024 * 1024;
 /// without the lock rather than not at all — the re-listing below still
 /// catches a rotation that moved under the read.
 fn lock_live(dir: &Path) -> Option<FileLock> {
-    let live = std::fs::File::open(dir.join(EVENTS_FILE)).ok()?;
-    FileLock::hold(&live).ok()
+    std::fs::File::open(dir.join(EVENTS_FILE))
+        .ok()
+        .and_then(|live| FileLock::hold(&live).ok())
+}
+
+/// A hold on a session's rotation lock, for a reader outside this crate.
+///
+/// The lock the file sink takes to write or rotate a session's live file;
+/// held, the file's bytes and its directory's listing are one generation,
+/// and a rotation waits for the hold to end. Dropped, the writer goes on.
+pub struct RotationLock {
+    /// The writer's lock on the live file.
+    ///
+    /// Released when the hold drops; nothing else is asked of it.
+    _lock: FileLock,
+}
+
+impl RotationLock {
+    /// Take the lock on the live file `path`, when it can be opened and locked.
+    ///
+    /// `None` when it cannot: a reader takes that as it takes a session
+    /// with no live file, and judges the listing itself.
+    #[must_use]
+    pub fn hold(path: &Path) -> Option<Self> {
+        let live = std::fs::File::open(path).ok()?;
+        FileLock::hold(&live).ok().map(|lock| Self { _lock: lock })
+    }
 }
 
 /// How many times a read straddling a rotation starts over.
@@ -598,8 +622,7 @@ pub fn parse_bytes(path: &Path, complete: &[u8]) -> Result<Parsed, ReadError> {
     Ok(parsed)
 }
 
-/// The file's bytes split at its last newline: the complete part, and the
-/// bytes after it.
+/// The file's bytes split at its last newline: the complete part, and the bytes after it.
 ///
 /// The complete part ends on the newline when there is one; the rest is the
 /// writer's unfinished line whatever its bytes — a cut that lands inside a

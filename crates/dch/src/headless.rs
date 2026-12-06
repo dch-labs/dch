@@ -49,8 +49,7 @@ const FORCE_CANCEL_MESSAGE: &str = "cancelled by a repeated interrupt";
 /// from the run-phase cancellations.
 const STARTUP_CANCEL_MESSAGE: &str = "cancelled during startup";
 
-/// The outcome of a headless run: the process exit code and any status
-/// message for the done-file.
+/// The outcome of a headless run: the exit code and the done-file's status message.
 ///
 /// Both variants carry the same fields so the done-file writer can treat
 /// them uniformly: counts appear only when a run completed — the engine's
@@ -234,12 +233,11 @@ pub async fn run_headless(
     )
 }
 
-/// Run the headless pipeline with the session transcript rooted at
-/// `saver_root` instead of the user's sessions directory.
+/// Run the headless pipeline with the transcript rooted at `saver_root`.
 ///
-/// The in-process test entry: every path that resolves a run —
-/// cancelled runs included — would otherwise write a transcript into
-/// a real home.
+/// The root stands in for the user's sessions directory. This is the
+/// in-process test entry: every path that resolves a run — cancelled runs
+/// included — would otherwise write a transcript into a real home.
 #[cfg(test)]
 pub(crate) async fn run_headless_rooted(
     args: &Args,
@@ -557,11 +555,10 @@ fn session_notice(session_id: uuid::Uuid) -> String {
     format!("dch: session {session_id}")
 }
 
-/// Persist the run's transcript, the engine's committed history,
-/// and the loop's context estimate as the run left it; a failed save
-/// never fails the run.
+/// Persist the run's transcript, the engine's history, and the context estimate.
 ///
-/// The machine history lands first, so a crash between the two writes
+/// Both are written as the run left it, and a failed save never fails the
+/// run. The machine history lands first, so a crash between the two writes
 /// leaves the older display file beside it — the stale-pair rule then
 /// degrades a resume to the derive walk instead of trusting a
 /// snapshot that predates the transcript. The transcript is the
@@ -591,8 +588,7 @@ fn save_transcript(
     }
 }
 
-/// Flush the exporters within their bound, then drop the recorder off the
-/// runtime.
+/// Flush the exporters within their bound, then drop the recorder off the runtime.
 ///
 /// The exporters' last batches go out before the recorder is dropped, and
 /// the drop — the sinks' finishes among it — runs on the blocking pool so
@@ -604,8 +600,7 @@ async fn flush_and_drop_recorder(telemetry: crate::telemetry::Recorder) {
         .ok();
 }
 
-/// Write the run's outcome and begin finalization, under the outcome's
-/// lock.
+/// Write the run's outcome and begin finalization, under the outcome's lock.
 ///
 /// The write and the finalization it begins share one lock with the force
 /// hook's marker: the hook's check and rename cannot straddle them and
@@ -663,10 +658,10 @@ fn claim_force(recorded: &AtomicBool, finalizing: &AtomicBool) -> Option<ForceCl
 /// hook's check and its write.
 static OUTCOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// The force hook headless arms against the live runner: the done-file
-/// marker, then the session's close — unless the run is finalizing.
+/// The force hook headless arms: the done-file marker, then the session's close.
 ///
-/// No guard drops on a forced exit — the process leaves through
+/// Armed against the live runner, it writes both unless the run is
+/// finalizing. No guard drops on a forced exit — the process leaves through
 /// `process::exit` — so the close is the hook's to write, and it goes after
 /// the marker: the durable state first, as on every terminal path. Once
 /// finalization begins the bridge defers an interrupt's exit until the
@@ -699,8 +694,7 @@ fn forced_exit_hook(
     )
 }
 
-/// [`forced_exit_hook`] with `passed_guard` run once the hook is past its
-/// first finalization check and about to claim the outcome.
+/// [`forced_exit_hook`] with a guard the pin runs past the hook's first finalization check.
 ///
 /// A pin's seam: it waits for that word before it changes what the claim
 /// reads, so the hook it parks is one already past the unlocked check —
@@ -735,9 +729,10 @@ fn forced_exit_hook_with(
     }
 }
 
-/// The force hook over a lock the pin holds, as the normal path would
-/// mid-write: with the recorder the close would land in, and a word for
-/// the pin when the hook is past its first check.
+/// The force hook over a lock the pin holds, as the normal path would mid-write.
+///
+/// `telemetry` is the recorder the close would land in, and `passed_guard`
+/// is the word for the pin once the hook is past its first check.
 #[cfg(test)]
 fn hook_for_pin(
     args: Args,
@@ -969,10 +964,10 @@ async fn construct_run(
     })
 }
 
-/// Write the done-file for an interrupt that lands before the runner
-/// exists — the startup bridge's hook.
+/// Write the done-file for an interrupt that lands before the runner exists.
 ///
-/// Public to `main` so the handler can be armed the moment the runtime is
+/// This is the startup bridge's hook. Public to `main` so the handler can be
+/// armed the moment the runtime is
 /// up, ahead of prompt resolution and agent construction. The mode
 /// captured before the bridge was armed is applied to the replacement
 /// atomically: the stale marker this write replaces was cleared while the
@@ -1015,8 +1010,7 @@ async fn abandon_construction(
     outcome
 }
 
-/// Resolve the prompt from the parsed arguments without blocking the
-/// runtime thread.
+/// Resolve the prompt from the parsed arguments without blocking the runtime thread.
 ///
 /// A terminal stdin resolves synchronously — the task argument alone
 /// or the usage error, nothing to read. A piped stdin is read to EOF
@@ -1232,10 +1226,10 @@ pub(crate) fn apply_non_model_overrides(config: &mut dch_config::DchConfig, args
     }
 }
 
-/// Resolve the session's (live, base, file) config triple: the shared
-/// override order both run modes stand on.
+/// Resolve the session's (live, base, file) config triple.
 ///
-/// The live config is the file with every CLI override applied and the
+/// The override order is the one both run modes stand on. The live config
+/// is the file with every CLI override applied and the
 /// boot model selection made; the base is the same file with every
 /// override *except* that selection; the file element is the file as
 /// loaded — no overrides, no selection — the panel's write-through
@@ -1286,8 +1280,7 @@ pub(crate) fn resolve_session_config_pair(
     Ok((config, base, file))
 }
 
-/// Re-apply the flag overrides the config's own selection steps may
-/// have displaced.
+/// Re-apply the flag overrides the config's own selection steps may have displaced.
 ///
 /// The reasoning-effort dial is the one flag those steps can overwrite
 /// after the flag first landed: a `[[models]]` entry may state its own
@@ -1351,8 +1344,7 @@ fn console_use_color(detected: bool, config: &dch_config::DchConfig) -> bool {
     detected && !config.display.no_color
 }
 
-/// Print the run's final answer to stdout when the observer did not
-/// stream it.
+/// Print the run's final answer to stdout when the observer did not stream it.
 ///
 /// The quiet default leaves the observer's stdout empty, so the answer —
 /// and only the answer — arrives here, once, at run end. The real
@@ -1406,8 +1398,7 @@ fn outcome_after_delivery(run: &Run, delivery: std::io::Result<()>) -> HeadlessO
     }
 }
 
-/// The resumed session's remembered permissions, as the headless host
-/// installs them on the runner.
+/// The resumed session's remembered permissions, as the headless host installs them.
 ///
 /// The TUI resume path's equal: without them a headless continuation
 /// would start from an empty memory and re-run exactly the work the
@@ -2199,6 +2190,7 @@ mod tests {
             handle: telemetry,
             kept,
             join,
+            marker_at_close: _,
         } = recorder_for_pin();
         let (passed_tx, passed_rx) = std::sync::mpsc::channel::<()>();
         let hook = hook_for_pin(
@@ -2272,7 +2264,8 @@ mod tests {
             handle: telemetry,
             kept,
             join,
-        } = recorder_for_pin();
+            marker_at_close,
+        } = recorder_watching(Some(path.clone()));
         let with_file = hook_for_pin(
             args,
             uuid::Uuid::nil(),
@@ -2295,14 +2288,40 @@ mod tests {
             .collect();
         assert_eq!(closes.len(), 1, "one forced close behind it");
         assert_eq!(closes[0].data["exit"], serde_json::json!("forced"));
+        assert_eq!(
+            *marker_at_close
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            Some(true),
+            "the marker stood when the sink received the close: marker first"
+        );
         if let Some(join) = join {
             join.join().expect("the telemetry exits");
         }
     }
 
-    /// A sink that keeps every record it is handed, for a pin that reads
-    /// what a forced close reached.
-    struct Keeping(Arc<std::sync::Mutex<Vec<dch_telemetry::Record>>>);
+    /// A sink that keeps every record it is handed.
+    ///
+    /// A pin reads what a forced close reached through it, and whether a
+    /// done-file stood when the close arrived — the two facts the recorder's
+    /// close path is pinned on.
+    struct Keeping {
+        /// Every record the sink was handed.
+        ///
+        /// Read by the pin once the close has been forced through the
+        /// recorder, in the order the sink saw them.
+        kept: Arc<std::sync::Mutex<Vec<dch_telemetry::Record>>>,
+        /// The done-file whose existence is noted as the close arrives.
+        ///
+        /// `None` leaves the fact unrecorded: a recorder watching no file
+        /// reports `marker_at_close` as `None`.
+        marker: Option<std::path::PathBuf>,
+        /// Whether the marker stood when the close arrived.
+        ///
+        /// Shared with the pin once it has: the sink notes it as the close
+        /// arrives, and the pin reads it after the recorder's thread is joined.
+        marker_at_close: Arc<std::sync::Mutex<Option<bool>>>,
+    }
 
     impl dch_telemetry::sink::Sink for Keeping {
         fn name(&self) -> &'static str {
@@ -2315,7 +2334,16 @@ mod tests {
             &mut self,
             records: &[dch_telemetry::Record],
         ) -> Result<(), dch_telemetry::SinkError> {
-            self.0
+            if let Some(marker) = &self.marker
+                && let Ok(mut seen) = self.marker_at_close.lock()
+                && seen.is_none()
+                && records
+                    .iter()
+                    .any(|record| record.kind == dch_telemetry::Kind::SessionClose)
+            {
+                *seen = Some(marker.exists());
+            }
+            self.kept
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .extend_from_slice(records);
@@ -2338,31 +2366,61 @@ mod tests {
         }
     }
 
-    /// A live recorder over a keeping sink, for a pin that reads what a
-    /// forced close reached.
+    /// A live recorder over a keeping sink.
+    ///
+    /// For a pin that reads what a forced close reached: the recorder is
+    /// real, so the close runs the production drop path against the sink.
     struct PinRecorder {
-        /// The recorder's handle, the close would be forced through.
+        /// The recorder's handle.
+        ///
+        /// The close is forced through it, so the pin drives the production entry
+        /// point rather than the sink directly.
         handle: dch_telemetry::TelemetryHandle,
         /// Every record the sink was handed.
+        ///
+        /// The sink's own list, shared with it: what the forced close reached is
+        /// read from here after the join.
         kept: Arc<std::sync::Mutex<Vec<dch_telemetry::Record>>>,
-        /// The recorder's thread, joined once the pin is done reading.
+        /// The recorder's thread.
+        ///
+        /// Joined once the pin is done reading, so the thread's exit cannot race
+        /// the assertions over `kept`.
         join: Option<std::thread::JoinHandle<()>>,
+        /// Whether the done-file stood when the close arrived.
+        ///
+        /// `None` until the close has noted it; the pin reads it after the join.
+        marker_at_close: Arc<std::sync::Mutex<Option<bool>>>,
     }
 
-    /// Start a [`PinRecorder`], recording everything.
+    /// Start a [`PinRecorder`], recording everything and watching no file.
     fn recorder_for_pin() -> PinRecorder {
+        recorder_watching(None)
+    }
+
+    /// Start a [`PinRecorder`] that notes whether `marker` stands at the close.
+    ///
+    /// The marker is watched from the start; the fact is noted only as the
+    /// close arrives, into the recorder's `marker_at_close`.
+    fn recorder_watching(marker: Option<std::path::PathBuf>) -> PinRecorder {
         let options = dch_telemetry::TelemetryOptions {
             policy: dch_telemetry::ContentPolicy::with_default_capture(dch_telemetry::Detail::Full),
             flush_ms: 1,
             ..dch_telemetry::TelemetryOptions::defaults()
         };
         let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (handle, join) = dch_telemetry::Recorder::spawn(
-            options,
-            vec![Box::new(Keeping(Arc::clone(&kept)))],
-            None,
-        );
-        PinRecorder { handle, kept, join }
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let sink = Keeping {
+            kept: Arc::clone(&kept),
+            marker,
+            marker_at_close: Arc::clone(&seen),
+        };
+        let (handle, join) = dch_telemetry::Recorder::spawn(options, vec![Box::new(sink)], None);
+        PinRecorder {
+            handle,
+            kept,
+            join,
+            marker_at_close: seen,
+        }
     }
 
     #[test]
@@ -2973,10 +3031,9 @@ mod tests {
         );
     }
 
-    /// A local server that answers the agent's request with one streamed
-    /// text delta and then holds the connection open, so the run is still
-    /// mid-stream when the test delivers its signal.
+    /// A local server that holds the connection open after one streamed text delta.
     ///
+    /// The run is then still mid-stream when the test delivers its signal.
     /// Unix-only like the mid-run signal tests it serves: the armed
     /// signal is delivered with `libc::kill`, which does not exist on
     /// other targets.
@@ -3285,9 +3342,9 @@ mod tests {
         );
     }
 
-    /// A local server answering every connection with one complete
-    /// streamed text turn, so any number of successive runs each
-    /// resolve successfully.
+    /// A local server answering every connection with one complete streamed text turn.
+    ///
+    /// Any number of successive runs each resolve successfully against it.
     struct TurnServer {
         /// The ephemeral port the agent's requests arrive on.
         ///

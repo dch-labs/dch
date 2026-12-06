@@ -38,8 +38,7 @@ pub(crate) fn snapshot_tokens(
 /// snapshots up behind it. Publishing is all the hook does — cheap
 /// enough to run inline on the render task.
 pub(crate) struct TranscriptHandle {
-    /// The one-slot mailbox this handle publishes into, shared with
-    /// the writer.
+    /// The one-slot mailbox this handle publishes into, shared with the writer.
     ///
     /// Holds the newest waiting snapshot of each half — display and
     /// machine — under one lock; a publish overwrites the waiting
@@ -410,8 +409,7 @@ impl TranscriptHandle {
         }
     }
 
-    /// Record the session's name on the save target, if it still is
-    /// that session.
+    /// Record the session's name on the save target, if it still is that session.
     ///
     /// The naming task calls this when its one-shot call answers —
     /// usually mid-run, between two publishes — with the identity it
@@ -512,8 +510,7 @@ pub(crate) struct MachineSnapshot {
     /// Carried through to the file's `saved_at` unchanged.
     pub(crate) saved_at: chrono::DateTime<chrono::Utc>,
 
-    /// How many compaction passes the conversation had recorded when
-    /// this snapshot was published.
+    /// How many compaction passes the conversation had recorded at this publish.
     ///
     /// Counted from the display transcript's Compacted rows — the
     /// TUI transcript carries them, so the count and the rows agree;
@@ -654,8 +651,7 @@ pub(crate) struct QueuedForResume {
     /// than restarting from the older file's.
     pub(crate) tokens: crate::session::SessionTokens,
 
-    /// The engine's committed history at the newest waiting publish,
-    /// when one waits.
+    /// The engine's committed history at the newest waiting publish, when one waits.
     ///
     /// The history rides with the compaction count its snapshot
     /// recorded, so the resumed runner continues process-identically
@@ -902,8 +898,7 @@ impl TranscriptWorker {
         )
     }
 
-    /// Store the shutdown flag under the slot lock and wake the
-    /// writer.
+    /// Store the shutdown flag under the slot lock and wake the writer.
     ///
     /// The store must hold the lock — a notification fired between
     /// the writer's predicate check and its wait would otherwise be
@@ -1528,9 +1523,10 @@ mod tests {
             "the task was aborted and its state released before the reap returned"
         );
         assert!(
-            transcript.arm_naming(uuid::Uuid::from_u128(2)),
-            "and the slot is clear, so the boundary's session owes its own call"
+            transcript.arm_naming(uuid::Uuid::from_u128(1)),
+            "and the slot is clear, so the same session can name itself again"
         );
+        transcript.reap_naming().await;
     }
 
     #[test]

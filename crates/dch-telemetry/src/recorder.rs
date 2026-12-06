@@ -28,8 +28,7 @@ use crate::record::{Kind, Parts, Record, strip_for};
 use crate::redact::Redactor;
 use crate::sink::{Sink, SinkError};
 
-/// How long one wait on the queue lasts when nothing arrives; every
-/// timer is checked once per tick.
+/// How long one wait on the queue lasts when nothing arrives; every timer is checked per tick.
 ///
 /// The granularity of everything timed: a batch is dispatched as soon
 /// as it arrives, since the wait ends on the first record, and the
@@ -55,11 +54,10 @@ const MAX_BATCH: usize = 1_024;
 /// What `ps` and a debugger show.
 const THREAD_NAME: &str = "dch-telemetry";
 
-/// The most of the recorder's own records a sink may have waiting: a sink
-/// that fails every write keeps the newest of what was said about it, and
-/// no more.
+/// The most of the recorder's own records a sink may have waiting.
 ///
-/// Sixty-four is far more than a healthy run ever queues and small
+/// A sink that fails every write keeps the newest of what was said about
+/// it, and no more. Sixty-four is far more than a healthy run ever queues and small
 /// enough that a dead sink's backlog costs nothing; the oldest go first,
 /// since the newest reports say the most about now.
 const MAX_PENDING_NOTICES: usize = 64;
@@ -165,19 +163,18 @@ pub struct ShutdownReport {
     /// Stamped and sent, whether or not a sink took them.
     pub queued: u64,
 
-    /// The records the queue delivered to the sinks; the recorder's own
-    /// notices are not counted.
+    /// The records the queue delivered to the sinks; the recorder's own notices are not counted.
     ///
     /// Counted as records leave the queue for the sinks, whichever sinks take
     /// them; a record every sink refuses is still written, in this sense,
     /// because the recorder did its part.
     pub written: u64,
 
-    /// Every record dropped: a full or closed queue's refusals, every
-    /// record a sink gave up, and every record found still in the queue
-    /// after the sinks finished.
+    /// Every record dropped, by the queue, by a sink, or found still queued at the exit.
     ///
-    /// The queue's part is a gap in the sequence; the whole is a drop
+    /// The paths are a full or closed queue's refusals, every record a sink
+    /// gave up, and every record found still in the queue after the sinks
+    /// finished. The queue's part is a gap in the sequence; the whole is a drop
     /// report's `queue_full` and `drops` figures summed over the run, what
     /// a sink gives up at its finish, and the exit's own loss — the last
     /// two after the last report. A cap's refusals are reported under
@@ -193,11 +190,11 @@ pub struct ShutdownReport {
     /// a retry, not counted again.
     pub sink_errors: u64,
 
-    /// Whether the recorder itself confirmed these numbers; `false` when
-    /// it did not answer `shutdown` in time, or when its thread was already
-    /// gone and the queue closed behind it.
+    /// Whether the recorder itself confirmed these numbers.
     ///
-    /// True only when the recorder itself answered the stop request with
+    /// `false` when it did not answer `shutdown` in time, or when its thread
+    /// was already gone and the queue closed behind it. True only when the
+    /// recorder itself answered the stop request with
     /// these numbers; `false` means the handle read its counters while
     /// the recorder was still finishing — a stuck sink, usually — and the
     /// figures are as good as the last moment the recorder updated them.
@@ -221,8 +218,7 @@ pub(crate) enum Item {
     Stop(StopRequest),
 }
 
-/// A stop request: where the shutdown report goes, and whether the
-/// session closes around the drain.
+/// A stop request: where the shutdown report goes, and whether the session closes around the drain.
 ///
 /// What [`Item::Stop`] carries. The first request received sets the
 /// recorder's course; every later one is kept and answered with the same
@@ -240,8 +236,7 @@ pub(crate) struct StopRequest {
     /// The first request's closing is the one honoured.
     pub(crate) closing: Option<Closing>,
 
-    /// When the caller's whole budget runs out: one absolute deadline,
-    /// set as the stop starts.
+    /// When the caller's whole budget runs out: one absolute deadline, set as the stop starts.
     ///
     /// The queue's wait, the drain, the final flushes and every sink's
     /// finish all spend the same budget — each `finish_within` gets only
@@ -260,8 +255,7 @@ pub(crate) struct StopRequest {
 /// retried until it can, and said once.
 pub type SinkReporter = Arc<dyn Fn(&str) + Send + Sync>;
 
-/// loopctl's metrics, handed to the recorder so a snapshot can carry
-/// them.
+/// loopctl's metrics, handed to the recorder so a snapshot can carry them.
 ///
 /// The binary creates the observer and the registry when telemetry is on
 /// and hooks both in here; every `metrics.snapshot` then carries loopctl's
@@ -310,8 +304,7 @@ impl Hooks {
 pub struct Recorder;
 
 impl Recorder {
-    /// Start the recorder thread behind a handle, or return the disabled
-    /// handle when there is nothing to do.
+    /// Start the recorder thread behind a handle, or return the disabled handle when there is nothing to do.
     ///
     /// `Detail::Off` means no recorder whatever the sinks: the policy
     /// records no kind, so there is nothing for a thread to write, and the
@@ -471,8 +464,7 @@ fn settle_spawn(
     }
 }
 
-/// What the thread takes from the options, as the shared state takes the
-/// rest.
+/// What the thread takes from the options, as the shared state takes the rest.
 ///
 /// Built in `spawn_with_clock` from the destructured options and moved
 /// into the thread with the sinks; the shared state takes the policy and
@@ -488,16 +480,14 @@ struct RunnerSettings {
     /// Checked once per tick against the monotonic clock.
     flush_every: u64,
 
-    /// The snapshot interval in nanoseconds; zero switches it off, which
-    /// the configuration never asks for.
+    /// The snapshot interval in nanoseconds; zero switches it off, which the configuration never asks for.
     ///
     /// Checked once per tick against the monotonic clock, after the flush.
     snapshot_every: u64,
 
-    /// Where the recorder says what it cannot do: a sink that cannot be
-    /// keyed to its session, once, and a sink taken out of the run, once.
+    /// Where the recorder says what it cannot do: an unkeyable sink, a sink taken out of the run.
     ///
-    /// The binary's line to the operator; `None` when the caller gave none.
+    /// Each is said once. The binary's line to the operator; `None` when the caller gave none.
     reporter: Option<SinkReporter>,
 }
 
@@ -515,8 +505,7 @@ struct SinkState {
     /// An I/O error leaves it in: a flaky disk may come back.
     active: bool,
 
-    /// The last error text reported for this sink, so a repeated failure
-    /// is reported once.
+    /// The last error text reported for this sink, so a repeated failure is reported once.
     ///
     /// The error's `Display` text, compared as a string: the same failure
     /// twice is reported once, a different one is reported again. Never
@@ -624,8 +613,7 @@ struct Runner {
     /// counter; the sinks' drops are kept apart, per reason, below.
     reported_queue_dropped: u64,
 
-    /// The per-reason drop counts as the last drop report read them, by
-    /// [`DROP_REASONS`] entry.
+    /// The per-reason drop counts as the last drop report read them, by [`DROP_REASONS`] entry.
     ///
     /// The differences since this reading are what the next report's
     /// `drops` list carries, so each reason is reported once and the two
@@ -668,18 +656,17 @@ struct Runner {
     /// emits the `run.start`.
     keyed: Option<Uuid>,
 
-    /// When a rekey a sink could not make is next tried, in monotonic
-    /// nanoseconds.
+    /// When a rekey a sink could not make is next tried, in monotonic nanoseconds.
     ///
     /// Zero until the first retry has run, so the first retry waits for no
     /// tick beyond the one that follows the failure; one tick past each
     /// retry after that, whatever arrives in between.
     next_rekey_try: u64,
 
-    /// The sequence numbers of the notices already counted into the
-    /// by-kind totals, whichever sink took them.
+    /// The sequence numbers of the notices already counted into the by-kind totals.
     ///
-    /// A sink that refuses a delivery keeps its list and is asked again on
+    /// They are counted whichever sink took them. A sink that refuses a delivery
+    /// keeps its list and is asked again on
     /// a later one; without this set the second delivery would count the
     /// batch a second time. Cleared when the session is rekeyed, since no
     /// notice queued before a switch is delivered after it.
@@ -692,10 +679,9 @@ struct Runner {
     /// record, whatever a sink's wording after it.
     closed: bool,
 
-    /// Where the recorder says what it cannot do: a sink that cannot be
-    /// keyed to its session, once, and a sink taken out of the run, once.
+    /// Where the recorder says what it cannot do: an unkeyable sink, a sink taken out of the run.
     ///
-    /// The binary's line to the operator; `None` when the caller gave none.
+    /// Each is said once. The binary's line to the operator; `None` when the caller gave none.
     reporter: Option<SinkReporter>,
 }
 
@@ -750,8 +736,7 @@ impl Runner {
         }
     }
 
-    /// The loop: wait, drain, dispatch, tick — until a stop request or
-    /// the last handle's departure.
+    /// The loop: wait, drain, dispatch, tick — until a stop request or the last handle's departure.
     ///
     /// Each pass waits up to [`TICK`] for the queue. A record starts a
     /// batch that `drain` tops up; a stop request is kept for the loop's
@@ -821,8 +806,7 @@ impl Runner {
         }
     }
 
-    /// Book the records producers sent while the sinks were finishing,
-    /// and keep the stops sent then.
+    /// Book the records producers sent while the sinks were finishing, and keep the stops sent then.
     ///
     /// The queue stays open until this thread returns, and a frame lane or
     /// a late callback can land a record in the time the sinks take to
@@ -848,8 +832,7 @@ impl Runner {
         }
     }
 
-    /// Keep a stop request: the first one for the loop to act on, every
-    /// later one to be answered with the final report once it has.
+    /// Keep a stop request: the first for the loop to act on, every later one answered at the end.
     ///
     /// Two handles may ask the recorder to stop at once, and both replies
     /// deserve the same truth; a later request never displaces the one
@@ -930,8 +913,7 @@ impl Runner {
         }
     }
 
-    /// Everything still queued, dispatched in bounded batches until the
-    /// queue is observed empty.
+    /// Everything still queued, dispatched in bounded batches until the queue is observed empty.
     ///
     /// The shutdown's drain, after admission has closed: what the queue
     /// holds is finite then, and all of it is written. The loop's own
@@ -1041,8 +1023,7 @@ impl Runner {
         self.deliver_pending();
     }
 
-    /// Write a segment's records to the sinks, a snapshot after each
-    /// `run.end`.
+    /// Write a segment's records to the sinks, a snapshot after each `run.end`.
     ///
     /// Split at every `run.end`: the records through it are written, and
     /// that run's snapshot is taken then — queued under the session the
@@ -1092,8 +1073,7 @@ impl Runner {
         Some((from, learned))
     }
 
-    /// Write a switch between two known sessions as the recorder's own
-    /// notice.
+    /// Write a switch between two known sessions as the recorder's own notice.
     ///
     /// Queued beside the drop report and delivered before
     /// [`rekey_sinks`](Self::rekey_sinks), so it is the last line of the
@@ -1268,8 +1248,8 @@ impl Runner {
             }
             if offered == 0 || writers < offered {
                 self.shared.note_history_lost();
-            } else if let Some(turn) = record.turn {
-                self.shared.note_history_delivered(turn);
+            } else if self.keyed == record.session {
+                self.shared.note_history_delivered(record.seq);
             }
         }
         let written_records = records
@@ -1338,8 +1318,7 @@ impl Runner {
         self.distribute(&said);
     }
 
-    /// Key the recorder's own records to `session` once every active sink
-    /// is keyed there.
+    /// Key the recorder's own records to `session` once every active sink is keyed there.
     ///
     /// Decided from the sinks' state, not from this call's luck: a sink a
     /// failed rekey took out of the run owes nothing and is keyed nowhere,
@@ -1559,8 +1538,7 @@ impl Runner {
         });
     }
 
-    /// Queue the recorder's own records on every active sink, scrubbed and
-    /// capped like any other.
+    /// Queue the recorder's own records on every active sink, scrubbed and capped like any other.
     ///
     /// Each sink keeps at most the newest [`MAX_PENDING_NOTICES`] of them:
     /// a sink that fails every write would otherwise accumulate the whole
@@ -1620,8 +1598,7 @@ impl Runner {
         }
     }
 
-    /// Check the timers once per pass of the loop, after draining the
-    /// queue.
+    /// Check the timers once per pass of the loop, after draining the queue.
     ///
     /// A rekey a sink owes is retried first, then on the flush interval
     /// the drops since the last report are reported and every sink is
@@ -1651,8 +1628,7 @@ impl Runner {
         }
     }
 
-    /// Report what was dropped since the last report, as one
-    /// `telemetry.dropped` record.
+    /// Report what was dropped since the last report, as one `telemetry.dropped` record.
     ///
     /// Queue-full drops come from the handles' own counter for them, cap
     /// refusals from each sink's, a sink's from the reason table; each is
@@ -1747,10 +1723,10 @@ impl Runner {
         self.distribute(std::slice::from_ref(&notice));
     }
 
-    /// Set each active sink's lifetime bytes in the store, and spell them
-    /// as the `{sink, bytes}` array a snapshot carries.
+    /// Set each active sink's lifetime bytes in the store, and spell them as a snapshot's array.
     ///
-    /// Read from the sinks, not counted by the recorder: a sink alone knows
+    /// The array is the `{sink, bytes}` one a snapshot carries. Read from the
+    /// sinks, not counted by the recorder: a sink alone knows
     /// what it wrote, and a sink taken out of the run is not asked. The
     /// store's figure is set rather than grown, so the next snapshot reads
     /// the lifetime total as it stood. The close sets the store the same
@@ -1801,8 +1777,7 @@ impl Runner {
         self.distribute(&said);
     }
 
-    /// Finish every active sink before `deadline`: the last call each one
-    /// gets.
+    /// Finish every active sink before `deadline`: the last call each one gets.
     ///
     /// A sink's `finish_within` makes what it wrote durable, waiting at
     /// most the time left before the deadline — the whole stop's, spent
@@ -1849,8 +1824,7 @@ fn session_named(data: &Value) -> Option<Uuid> {
         .and_then(|text| Uuid::parse_str(text).ok())
 }
 
-/// Scrub and cap one record in place: its payload and its envelope
-/// strings.
+/// Scrub and cap one record in place: its payload and its envelope strings.
 ///
 /// The one pass every record goes through before a sink sees it — on
 /// `dispatch`'s path for the producers' records and on `distribute`'s for
@@ -2770,9 +2744,11 @@ mod tests {
         }
     }
 
-    /// A sink with one more word as it finishes: a producer's record in
-    /// the exit's window, made through the side the recorder handed it, and
-    /// the answer the side gave, kept for the pin.
+    /// A sink with one more word as it finishes: a producer's record in the exit's window.
+    ///
+    /// The record is made through the side the recorder handed the sink during
+    /// its finish, and the side's answer is kept for the pin — the record the
+    /// exit must book as its own loss, never lose uncounted.
     struct LateWord {
         inner: SharedSink,
         side: Arc<Mutex<Option<crate::handle::SinkSide>>>,
@@ -2927,6 +2903,10 @@ mod tests {
     }
 
     /// A sink that notes the bound its `finish_within` was given.
+    ///
+    /// Each bound goes into `seen`, so a pin reads what was left of the stop's
+    /// deadline when this sink's turn came — the bound handed down, never the
+    /// whole budget again.
     struct BoundCatcher {
         inner: SharedSink,
         seen: Arc<Mutex<Vec<Duration>>>,
@@ -3056,6 +3036,10 @@ mod tests {
     }
 
     /// A sink that takes its time over every batch.
+    ///
+    /// It sleeps ten milliseconds over each one — a destination slower than a
+    /// tick — for pins that need a batch still being written when something
+    /// else happens.
     struct SlowSink(SharedSink);
 
     impl Sink for SlowSink {
@@ -3969,12 +3953,18 @@ mod tests {
         lines_of(&session_dir.join("events.jsonl"))
     }
 
-    /// A sink that holds its first batch until a gate opens, fails that
-    /// batch, and keeps every one after it.
+    /// A sink that holds its first batch until a gate opens, fails it, and keeps every one after.
+    ///
+    /// A pin opens the gate once the recorder is in the state it wants to see
+    /// — mid-retry, or at a finish — and reads what the recorder does with a
+    /// failure that lands then.
     struct StumblingSink {
         gate: Arc<Gate>,
         records: Arc<std::sync::Mutex<Vec<Record>>>,
         /// Counted as a batch enters `write_batch`, before the gate.
+        ///
+        /// The count is how a pin knows the first batch is held in the gate
+        /// before it opens it.
         batches: Arc<std::sync::atomic::AtomicUsize>,
         stumbled: std::sync::atomic::AtomicBool,
     }
@@ -5287,8 +5277,11 @@ mod tests {
         );
     }
 
-    /// A sink that takes two kinds only and refuses the content it took as
-    /// a session cap would, naming positions in the batch it was given.
+    /// A sink that takes two kinds only and refuses the content it took as a session cap would.
+    ///
+    /// It names the positions in the batch it was given, so the recorder books
+    /// the refusal as a cap's and counts the other records of the batch as
+    /// written.
     struct PickyCappedSink {
         records: Arc<Mutex<Vec<Record>>>,
     }
@@ -6443,6 +6436,9 @@ mod tests {
     }
 
     /// A sink that reports a fixed byte count under a fixed name.
+    ///
+    /// Two of them under one name each answer their count, and a pin reads
+    /// their sum in the store, as the snapshot's `{sink, bytes}` array spells it.
     struct Counted(&'static str, u64);
 
     impl Sink for Counted {

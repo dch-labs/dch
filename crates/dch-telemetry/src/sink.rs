@@ -45,8 +45,7 @@ pub trait Sink: Send {
         false
     }
 
-    /// Whether the sink takes `record`: its kind accepted, and nothing
-    /// else refusing it.
+    /// Whether the sink takes `record`: its kind accepted, and nothing else refusing it.
     ///
     /// What the recorder asks of every record in every batch.
     fn takes(&self, record: &Record) -> bool {
@@ -82,8 +81,7 @@ pub trait Sink: Send {
     /// The destination's error.
     fn flush(&mut self) -> Result<(), SinkError>;
 
-    /// Learn the session the following records belong to; `None` keeps
-    /// the current one.
+    /// Learn the session the following records belong to; `None` keeps the current one.
     ///
     /// Called when a record names a session different from the one the
     /// recorder last passed — a `run.start`, or any record's envelope —
@@ -97,8 +95,7 @@ pub trait Sink: Send {
     /// The destination's error — a file that cannot be moved or opened.
     fn rekey(&mut self, session: Option<Uuid>) -> Result<(), SinkError>;
 
-    /// Flush and make everything written durable: what [`Self::finish_within`]
-    /// asks by default.
+    /// Flush and make everything written durable: what [`Self::finish_within`] asks by default.
     ///
     /// The last call the sink receives when it keeps that default, after a
     /// final flush. A sink that overrides `finish_within` runs its own end
@@ -131,10 +128,10 @@ pub trait Sink: Send {
         self.finish()
     }
 
-    /// The records the sink's own cap refused since the current session
-    /// began, for the drop report; a sink without a cap refuses nothing.
+    /// The records the sink's own cap refused since the current session began.
     ///
-    /// The recorder reports the difference between two readings as the
+    /// Read for the drop report; a sink without a cap refuses nothing. The
+    /// recorder reports the difference between two readings as the
     /// `session_cap` figure of a drop report, and takes a reading before
     /// every rekey: a sink that starts its counter over with a session has
     /// the session before reported first, so no refusal is lost to the
@@ -150,8 +147,7 @@ pub trait Sink: Send {
         0
     }
 
-    /// The policy an export sink records under, or `None` for a sink that
-    /// keeps its records on the machine.
+    /// The policy an export sink records under, or `None` for a sink that keeps records on the machine.
     ///
     /// A sink that answers with a policy sends its records off the machine,
     /// and the recorder hands it a copy of every batch with the content that
@@ -200,10 +196,10 @@ pub enum SinkError {
     #[error("{0}")]
     Io(String),
 
-    /// The sink's byte cap for the session is reached: content records
-    /// were refused and counted, everything else was written.
+    /// The sink's byte cap for the session is reached: content records were refused and counted.
     ///
-    /// The payload names the refused records by their positions in the
+    /// Everything else was written. The payload names the refused records by
+    /// their positions in the
     /// batch as the sink was given it, so the recorder's count of what was
     /// written holds record by record. Refusals are counted on the sink
     /// (`Sink::refused`) and reported by the recorder as the `session_cap`
@@ -212,11 +208,10 @@ pub enum SinkError {
     #[error("the session reached its byte cap")]
     Full(Vec<usize>),
 
-    /// The destination failed partway through a batch: the first
-    /// `written` records it was asked for are on the destination —
-    /// counting past the positions in `refused` — and the rest are not.
+    /// The destination failed partway through a batch: the first `written` records are on it.
     ///
-    /// Counted over the records the sink accepts, as the sink saw them.
+    /// The rest are not, counting past the positions in `refused`. Counted over
+    /// the records the sink accepts, as the sink saw them.
     /// `refused` names the positions a session cap turned away before the
     /// write, as [`Self::Full`] would name them alone: the recorder books
     /// them as that error's and never retries them, counts the written
@@ -232,18 +227,16 @@ pub enum SinkError {
         error: String,
     },
 
-    /// The sink took itself out of the run — a configuration the
-    /// destination rejected, or a failure it will not recover from. The
-    /// recorder writes nothing more to it.
+    /// The sink took itself out of the run.
     ///
-    /// The recorder marks the sink inactive and writes nothing more to it,
-    /// not even the notice that says so; the other sinks carry on. The
+    /// The cause is a configuration the destination rejected or a failure it
+    /// will not recover from. The recorder marks the sink inactive and writes
+    /// nothing more to it, not even the notice that says so; the other sinks carry on. The
     /// text names the reason, as the destination gave it.
     #[error("{0}")]
     Disabled(String),
 
-    /// The sink gave the batch up: nothing of it was written, and the sink
-    /// stays in the run.
+    /// The sink gave the batch up: nothing of it was written, and the sink stays in the run.
     ///
     /// A full outbox, a destination that failed every attempt, or a batch
     /// set aside at shutdown: the payload names the reason with one of the
@@ -255,10 +248,10 @@ pub enum SinkError {
     Dropped { reason: &'static str },
 }
 
-/// The per-session byte cap: what a session has written so far against
-/// its limit, and which records that stops.
+/// The per-session byte cap: what a session has written so far against its limit.
 ///
-/// Only content-bearing records — a record-level content class or a gated
+/// The cap decides which records that stops: only content-bearing records —
+/// a record-level content class or a gated
 /// field — are refused once the cap is reached; metadata keeps flowing so
 /// the session's shape survives in the file even when its bulk does not.
 /// The session's own files hold the full text of a tool result in any
@@ -280,11 +273,17 @@ pub struct SessionCap {
     ///
     /// Reported as the `session_cap` figure of a drop report.
     refused: u64,
+
+    /// Whether the session's use is known from a complete read of its files.
+    ///
+    /// `false` after a scan that could not be completed: the count in
+    /// `written` is then no measure of the session, and content is refused
+    /// — metadata still flows — until a complete scan establishes it.
+    established: bool,
 }
 
 impl SessionCap {
-    /// A cap of `limit_bytes`; a limit of zero refuses content from the
-    /// first record.
+    /// A cap of `limit_bytes`; a limit of zero refuses content from the first record.
     ///
     /// The sink converts its mebibyte option into bytes once and hands the
     /// number here; nothing is refused until the sink itself has written past
@@ -295,6 +294,7 @@ impl SessionCap {
             limit: limit_bytes,
             written: 0,
             refused: 0,
+            established: true,
         }
     }
 
@@ -309,6 +309,7 @@ impl SessionCap {
             limit: limit_bytes,
             written,
             refused: 0,
+            established: true,
         }
     }
 
@@ -330,10 +331,10 @@ impl SessionCap {
         self.admits_pending(kind, 0)
     }
 
-    /// Whether this record may be written with `pending` bytes of its
-    /// group buffered ahead of it, read by its payload as well as its kind.
+    /// Whether this record may be written with `pending` bytes of its group buffered ahead.
     ///
-    /// A `turn.start` that carries no query is a boundary, not content, and
+    /// The record is read by its payload as well as its kind. A `turn.start`
+    /// that carries no query is a boundary, not content, and
     /// is admitted past the limit as any metadata is — the timeline keeps
     /// its start beside the `turn.end` that always reaches the file. A
     /// `run.end` past the limit is admitted for its counters, on the
@@ -357,11 +358,10 @@ impl SessionCap {
     /// limit is written without its prompt text.
     #[must_use]
     pub fn has_room(&self, pending: u64) -> bool {
-        self.written.saturating_add(pending) < self.limit
+        self.established && self.written.saturating_add(pending) < self.limit
     }
 
-    /// Whether a record may be written with `pending` bytes of its group
-    /// buffered ahead of it.
+    /// Whether a record may be written with `pending` bytes of its group buffered ahead.
     ///
     /// The limit reads the committed bytes and the buffered ones together,
     /// so a group in flight refuses what a committed one would.
@@ -378,6 +378,14 @@ impl SessionCap {
     /// already reached.
     pub fn set_written(&mut self, written: u64) {
         self.written = written;
+        self.established = true;
+    }
+
+    /// Withhold content until a complete scan establishes the session's use.
+    ///
+    /// The count known so far stands, and metadata keeps flowing.
+    pub fn withhold(&mut self) {
+        self.established = false;
     }
 
     /// Count one refused content record.
