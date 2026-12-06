@@ -1114,7 +1114,7 @@ fn find(name: &str) -> Option<&'static Spec> {
 
 /// Find the [`Spec`] and the exact spelling matched (primary or alias).
 ///
-/// [`detail_for`](crate::commands::detail_for)'s companion: the second
+/// [`detail_for`]'s companion: the second
 /// half is what the user typed, so an explanation reached through an
 /// alias can name the alias.
 fn find_pair(name: &str) -> Option<(&'static Spec, &'static str)> {

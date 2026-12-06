@@ -161,10 +161,16 @@ pub(crate) fn launch_saver(
 /// and none at all on a fresh start without the flag. Returns the
 /// saver, the id the status bar shows, and the machine snapshot the
 /// engine seeding consumes later.
+/// Resolve the session the transcript is keyed by and start saving it.
+///
+/// The id also becomes telemetry's session for the run: a resumed
+/// session keeps the restored id while the rebuilt engine mints its own,
+/// and the recorder must file the continuation under the restored
+/// session's name, not the engine's.
 pub(crate) fn launch_identity(
     app: &mut TuiApp,
     control: ResumeControl,
-    runner: &dch_loop::Runner,
+    built: (&dch_loop::Runner, &dch_telemetry::TelemetryHandle),
     args: &Args,
     flag_mode: dch_config::PermissionMode,
     model: String,
@@ -174,6 +180,7 @@ pub(crate) fn launch_identity(
     uuid::Uuid,
     Option<Vec<loopctl::message::Message>>,
 ) {
+    let (runner, telemetry) = built;
     let mut resumed_machine: Option<Vec<loopctl::message::Message>> = None;
     let mut resumed_title: Option<String> = None;
     let mut resumed_permission_mode: Option<dch_config::PermissionMode> = None;
@@ -191,6 +198,7 @@ pub(crate) fn launch_identity(
         }
     };
     app.set_session_id(session_id.to_string());
+    telemetry.set_session_override(Some(session_id));
     let permission_override = if args.permission_mode.is_some() {
         Some(flag_mode)
     } else {
@@ -270,10 +278,39 @@ async fn build_launch_runner(
 /// own exit. The bridge relays through the shared cancel-signal cell,
 /// so a press always reaches the CURRENT runner — whoever adoption
 /// last named.
-fn arm_interrupt_bridge(state: &TuiObserverState) -> crate::signals::CancelBridge {
-    crate::signals::install_live_cancel_handler(Arc::clone(&state.cancel_signal), || {
-        let _restored = dch_tui::restore_terminal();
-    })
+fn arm_interrupt_bridge(
+    state: &TuiObserverState,
+    telemetry: dch_telemetry::TelemetryHandle,
+) -> crate::signals::CancelBridge {
+    crate::signals::install_live_cancel_handler(
+        Arc::clone(&state.cancel_signal),
+        forced_exit_hook(
+            || {
+                let _restored = dch_tui::restore_terminal();
+            },
+            telemetry,
+        ),
+    )
+}
+
+/// The force hook the TUI arms against the live runner: the terminal back,
+/// then the session's close.
+///
+/// No guard drops on a forced exit — the process leaves through
+/// `process::exit` once the bridge has run the hook — so the close is the
+/// hook's to write, and it goes after the restore: the operator's screen is
+/// the durable state here, as the done-file is in headless, and the recorder
+/// is stopped first so the close is written before the exit. The restore is
+/// a parameter so the order is pinnable without a terminal; the bridge
+/// passes a closure over [`dch_tui::restore_terminal`].
+fn forced_exit_hook(
+    restore: impl Fn() + Send + 'static,
+    telemetry: dch_telemetry::TelemetryHandle,
+) -> impl Fn() + Send + 'static {
+    move || {
+        restore();
+        crate::telemetry::forced(&telemetry);
+    }
 }
 
 /// Wire the display whole, and open the run's channels.
@@ -480,19 +517,70 @@ async fn close_the_session_run(
 ///
 /// Returns a human-readable message when terminal initialization
 /// fails or the session's runner cannot be constructed.
-pub(crate) async fn run_tui_session(args: &Args, control: ResumeControl) -> Result<(), String> {
+pub(crate) async fn run_tui_session(
+    args: &Args,
+    control: ResumeControl,
+    install: &crate::telemetry::TracingInstall,
+) -> Result<(), String> {
     report_startup_warn(&control);
     let (config, config_base, config_file) = resolve_session_config_pair(args, &control)?;
+    let notices = crate::telemetry::OperatorNotices::default();
+    let telemetry = crate::telemetry::Recorder(crate::telemetry::configure(
+        install,
+        &config,
+        args,
+        &crate::telemetry::Instance::now(crate::telemetry::Mode::Tui),
+        notices.reporter(),
+        &control,
+    ));
+    let outcome = Box::pin(session_under_recorder(
+        args,
+        control,
+        config,
+        config_base,
+        config_file,
+        &notices,
+        &telemetry,
+    ))
+    .await;
+    crate::telemetry::flush_exporters(&telemetry.0, std::time::Duration::from_secs(2)).await;
+    tokio::task::spawn_blocking(move || drop(telemetry))
+        .await
+        .ok();
+    outcome
+}
+
+/// The session, under a recorder that stands.
+///
+/// Everything from the cwd on: the display state, the runner, the signal
+/// bridge, the driver and the terminal, to the exit lines. The recorder's
+/// flush and drop are the caller's, [`run_tui_session`]'s, so an error
+/// here is reported as soon as it is known.
+///
+/// # Errors
+///
+/// A human-readable message when the cwd cannot be read, the session's
+/// runner cannot be constructed, or the terminal fails.
+async fn session_under_recorder(
+    args: &Args,
+    control: ResumeControl,
+    config: dch_config::DchConfig,
+    config_base: dch_config::DchConfig,
+    config_file: dch_config::DchConfig,
+    notices: &crate::telemetry::OperatorNotices,
+    telemetry: &crate::telemetry::Recorder,
+) -> Result<(), String> {
     let flag_mode = config.runner.permission_mode;
     let workdir = std::env::current_dir().map_err(|err| format!("cannot determine cwd: {err}"))?;
     let state = new_display_state(config.security.redact_secrets);
     seed_resumed_tokens(&state, &control);
-    let (lanes, permission_rx, prompt_rx, permission_memory) = InteractiveLanes::bridges(&config);
+    let (lanes, permission_rx, prompt_rx, permission_memory) =
+        InteractiveLanes::bridges(&config, &telemetry.0);
     let shutting_down = Arc::new(AtomicBool::new(false));
     let runner = build_launch_runner(&config, &workdir, &state, &lanes, &shutting_down, &control)
         .await
         .map_err(|err| format!("agent construction: {err}"))?;
-    let signal_bridge = arm_interrupt_bridge(&state);
+    let signal_bridge = arm_interrupt_bridge(&state, telemetry.0.clone());
     let guidance = adopt_live_runner(&state, &runner);
     let questions = lanes.open(&runner);
     let model = config.api.model.clone();
@@ -510,8 +598,28 @@ pub(crate) async fn run_tui_session(args: &Args, control: ResumeControl) -> Resu
         &lanes,
         &workdir,
     );
-    let (saver, _session_id, resumed_machine) =
-        launch_identity(&mut app, control, &runner, args, flag_mode, model, &workdir);
+    // Every line the lane is handed is kept beside it: if the display
+    // never stands to drain the channel, the startup's failure says them
+    // on the terminal line, which is the operator's again.
+    let queued_notices = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let notice_lane = session_tx.clone();
+    let queued = Arc::clone(&queued_notices);
+    notices.open(move |text| {
+        queued
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(text.to_owned());
+        post_session_notice(&notice_lane, text.to_owned());
+    });
+    let (saver, _session_id, resumed_machine) = launch_identity(
+        &mut app,
+        control,
+        (&runner, &telemetry.0),
+        args,
+        flag_mode,
+        model,
+        &workdir,
+    );
     let (initial_transcript, transcript_worker, exit_saver) = stage_transcript_worker(
         &mut app,
         &mut driver_config,
@@ -522,7 +630,22 @@ pub(crate) async fn run_tui_session(args: &Args, control: ResumeControl) -> Resu
         &permission_memory,
     );
     let (guard, mut terminal) =
-        open_session_terminal(&mut app, driver_config.display.mouse_capture)?;
+        match open_session_terminal(&mut app, driver_config.display.mouse_capture) {
+            Ok(opened) => opened,
+            Err(error) => {
+                // The display never stood, and the recorder's lane had
+                // opened onto it: a notice queued for the display would
+                // die with the channel, un-drained, and the operator would
+                // learn only the terminal's error. Said on the terminal
+                // line, which is theirs again, before that error.
+                say_queued_notices(
+                    &queued_notices
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+                return Err(error);
+            }
+        };
 
     arm_run_cancellation(&mut app, &runner, &shutting_down);
     seed_resumed_machine(
@@ -568,8 +691,6 @@ pub(crate) async fn run_tui_session(args: &Args, control: ResumeControl) -> Resu
     session.map_err(|err| format!("terminal error: {err}"))
 }
 
-/// Assemble the driver's context from the session's resolved pieces.
-///
 /// Assemble the driver's context from the session's resolved pieces.
 ///
 /// The session builder hands over its live and base configs, its
@@ -655,7 +776,10 @@ fn restore_and_print_exit(
 /// still in flight. A quit that races between the predicate's
 /// acceptance and its own cancel may still pay for a reminder turn
 /// the teardown then stops — the accepted residual of checking a
-/// flag beside any engine turn.
+/// flag beside any engine turn. Last, when the telemetry handle is
+/// live, [`crate::telemetry::attach`] joins the telemetry observer and
+/// the tool capture — a no-op over a disabled handle, and the one place
+/// a TUI runner gets them.
 pub(crate) fn assemble_runner_builder<'a>(
     config: &'a dch_config::DchConfig,
     workdir: &std::path::Path,
@@ -666,29 +790,32 @@ pub(crate) fn assemble_runner_builder<'a>(
 ) -> dch_loop::RunnerBuilder<'a> {
     let nudge_gate = Arc::clone(shutting_down);
     let retirements = retirement_publisher(state);
-    dch_loop::Runner::builder(config, workdir)
-        .with_observer(Arc::new(observer) as Arc<dyn loopctl::observer::LoopObserver>)
-        .with_middleware(Arc::new(
-            dch_tui::CapturingMiddleware::new_with_input_redaction(
-                Arc::clone(&state.tool_captures),
-                config.security.redact_secrets,
+    crate::telemetry::attach(
+        dch_loop::Runner::builder(config, workdir)
+            .with_observer(Arc::new(observer) as Arc<dyn loopctl::observer::LoopObserver>)
+            .with_middleware(Arc::new(
+                dch_tui::CapturingMiddleware::new_with_input_redaction(
+                    Arc::clone(&state.tool_captures),
+                    config.security.redact_secrets,
+                ),
+            ))
+            .with_permission_resolver(Arc::clone(&lanes.permission))
+            .with_permission_mode_cell(Arc::clone(&lanes.mode_cell))
+            .with_permission_config_rules(lanes.config_rules_view())
+            .with_permission_memory(lanes.memory_snapshot())
+            .with_retirement_sink(retirements)
+            .with_todo_nudge(
+                move |_reminder| {
+                    // No row: the reminder must not surface as the user's
+                    // words anywhere a user reads — not the transcript, not
+                    // the saved files, not the listing. The turn itself is
+                    // the engine's to run; its answer lands in the
+                    // transcript on its own.
+                },
+                move || !nudge_gate.load(Ordering::SeqCst),
             ),
-        ))
-        .with_permission_resolver(Arc::clone(&lanes.permission))
-        .with_permission_mode_cell(Arc::clone(&lanes.mode_cell))
-        .with_permission_config_rules(lanes.config_rules_view())
-        .with_permission_memory(lanes.memory_snapshot())
-        .with_retirement_sink(retirements)
-        .with_todo_nudge(
-            move |_reminder| {
-                // No row: the reminder must not surface as the user's
-                // words anywhere a user reads — not the transcript, not
-                // the saved files, not the listing. The turn itself is
-                // the engine's to run; its answer lands in the
-                // transcript on its own.
-            },
-            move || !nudge_gate.load(Ordering::SeqCst),
-        )
+        &lanes.telemetry,
+    )
 }
 
 /// The machine history a resumed launch seeds the engine with.
@@ -1207,8 +1334,13 @@ pub(crate) async fn resume_into_session(
     let mut config = resumed_run_config(context, &outcome);
     let (standing_mode, recorded_mode) = resumed_modes(context, &outcome);
     config.runner.permission_mode = standing_mode;
+    let previous = context.lanes.telemetry.session();
+    quiesce_naming_then_adopt(transcript, &context.lanes.telemetry, outcome.session_id).await;
     let Some(built) = adopt_resumed_runner(context, &config, &machine, &id, session_tx).await
     else {
+        if let Some(previous) = previous {
+            context.lanes.telemetry.adopt_session(previous);
+        }
         return false;
     };
     record_resumed_reads(&built, &outcome).await;
@@ -1229,6 +1361,10 @@ pub(crate) async fn resume_into_session(
         outcome.title.clone(),
         recorded_mode,
     );
+    context
+        .lanes
+        .telemetry
+        .set_session_override(Some(outcome.session_id));
     let enforced_mode = enforce_resumed_permissions(transcript, context, standing_mode, session_tx);
     transcript.send_machine(machine_snapshot(
         adopted,
@@ -1241,8 +1377,142 @@ pub(crate) async fn resume_into_session(
     true
 }
 
+/// End the naming call in flight, then move telemetry to `session`.
+///
+/// The naming task's last records — a word said as it is dropped — keep
+/// the session they were fired under: the reap, which waits for the drop,
+/// comes first, so nothing of the session being left is stamped with the
+/// one adopted.
+async fn quiesce_naming_then_adopt(
+    transcript: &TranscriptHandle,
+    telemetry: &dch_telemetry::TelemetryHandle,
+    session: uuid::Uuid,
+) {
+    transcript.reap_naming().await;
+    telemetry.adopt_session(session);
+}
+
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a_naming_call_reaped_before_the_adoption_keeps_its_session() {
+        // A naming call is in flight for session A when the resume adopts
+        // B: the call is reaped first, and the record it leaves as it is
+        // dropped — the wire's last word of the ended session — is stamped
+        // with A. Adopted first, the drop's record would carry B, a record
+        // of A's title request filed under the resumed session.
+        struct LastWord(dch_telemetry::TelemetryHandle);
+        impl Drop for LastWord {
+            fn drop(&mut self) {
+                let _ = self.0.record(dch_telemetry::Parts {
+                    kind: dch_telemetry::Kind::TurnEnd,
+                    turn: None,
+                    call_id: None,
+                    span: None,
+                    data: serde_json::json!({ "last word": true }),
+                });
+            }
+        }
+
+        let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let options = dch_telemetry::TelemetryOptions {
+            policy: dch_telemetry::ContentPolicy::with_default_capture(dch_telemetry::Detail::Full),
+            flush_ms: 1,
+            ..dch_telemetry::TelemetryOptions::defaults()
+        };
+        let (handle, join) = dch_telemetry::Recorder::spawn(
+            options,
+            vec![Box::new(Keeping(Arc::clone(&kept)))],
+            None,
+        );
+        let (transcript, _worker) = TranscriptWorker::spawn(Arc::new(
+            crate::session::SessionSaver::with_model(uuid::Uuid::from_u128(1), "m".to_string()),
+        ));
+        let a = uuid::Uuid::from_u128(0xA);
+        let b = uuid::Uuid::from_u128(0xB);
+        handle.adopt_session(a);
+        let firing = handle.clone();
+        let task = tokio::spawn(async move {
+            let _last_word = LastWord(firing);
+            std::future::pending::<()>().await;
+        });
+        assert!(
+            transcript.hold_naming(task).is_none(),
+            "the call is in flight"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        super::quiesce_naming_then_adopt(&transcript, &handle, b).await;
+        assert_eq!(handle.session(), Some(b), "adopted");
+        for _ in 0..200 {
+            if kept
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|record| record.data["last word"] == serde_json::json!(true))
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let _ = handle.shutdown(std::time::Duration::from_secs(5));
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+        let records = kept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let last: Vec<_> = records
+            .iter()
+            .filter(|record| record.data["last word"] == serde_json::json!(true))
+            .collect();
+        assert_eq!(
+            last.len(),
+            1,
+            "the dropped call's last word reached the sink: {records:?}"
+        );
+        assert_eq!(
+            last[0].session,
+            Some(a),
+            "stamped with the session it was fired under, not the one adopted"
+        );
+    }
+
+    /// A sink that keeps every record it is handed.
+    struct Keeping(Arc<std::sync::Mutex<Vec<dch_telemetry::Record>>>);
+
+    impl dch_telemetry::sink::Sink for Keeping {
+        fn name(&self) -> &'static str {
+            "keeping"
+        }
+        fn accepts(&self, _kind: dch_telemetry::Kind) -> bool {
+            true
+        }
+        fn write_batch(
+            &mut self,
+            records: &[dch_telemetry::Record],
+        ) -> Result<(), dch_telemetry::SinkError> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(records);
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<(), dch_telemetry::SinkError> {
+            Ok(())
+        }
+        fn rekey(&mut self, _session: Option<uuid::Uuid>) -> Result<(), dch_telemetry::SinkError> {
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), dch_telemetry::SinkError> {
+            Ok(())
+        }
+        fn refused(&self) -> u64 {
+            0
+        }
+        fn export(&self) -> Option<&dch_telemetry::ContentPolicy> {
+            None
+        }
+    }
     use super::*;
     use crate::tui::transcript::TranscriptWorker;
     use clap::Parser as _;
@@ -1624,5 +1894,108 @@ mod tests {
             }
             _ => panic!("a resume posts exactly one update"),
         }
+    }
+
+    #[test]
+    fn the_tui_force_hook_restores_the_terminal_then_closes_the_session() {
+        // The restore goes first and the close second, proven by what the
+        // restore sees: it records a probe through the handle it was given,
+        // and the probe is queued before the close is stamped — `seq` is
+        // assigned as a record is queued, so the probe's is the lower. The
+        // file cannot tell: a forced close is written ahead of every record
+        // not yet dispatched, by its own rule, so the probe follows the
+        // close in the file. A close run first would stop the recorder
+        // before the probe arrived, and a stopped recorder takes nothing.
+        let dir = tempfile::tempdir().expect("a temp home");
+        let mut file = dch_telemetry::config::FileSinkOptions::new("tui-force".to_string());
+        file.dir = Some(dir.path().join("telemetry"));
+        let sink = dch_telemetry::FileSink::new(&file, dir.path()).expect("the file sink opens");
+        let options = dch_telemetry::TelemetryOptions {
+            policy: dch_telemetry::ContentPolicy::with_default_capture(dch_telemetry::Detail::Full),
+            flush_ms: 60_000,
+            snapshot_secs: 0,
+            ..dch_telemetry::TelemetryOptions::defaults()
+        };
+        let (handle, _join) = dch_telemetry::Recorder::spawn(options, vec![Box::new(sink)], None);
+        let probe = handle.clone();
+        let hook = forced_exit_hook(
+            move || {
+                let _taken = probe.record(dch_telemetry::Parts {
+                    kind: dch_telemetry::Kind::ToolCall,
+                    turn: None,
+                    call_id: None,
+                    span: None,
+                    data: serde_json::json!({}),
+                });
+            },
+            handle,
+        );
+        hook();
+        let path = dir
+            .path()
+            .join("telemetry")
+            .join("pending")
+            .join("tui-force")
+            .join("events.jsonl");
+        let text = std::fs::read_to_string(&path).expect("the staged file reads");
+        let records: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a record per line"))
+            .collect();
+        let probe = records
+            .iter()
+            .find(|record| record["kind"] == serde_json::json!("tool.call"))
+            .expect("the probe the restore recorded landed");
+        let close = records
+            .iter()
+            .find(|record| record["kind"] == serde_json::json!("session.close"))
+            .expect("the close landed");
+        assert!(
+            probe["seq"].as_u64().expect("a seq") < close["seq"].as_u64().expect("a seq"),
+            "the probe was queued before the close was stamped, so the restore ran first: {records:?}"
+        );
+        assert_eq!(
+            close["data"]["exit"],
+            serde_json::json!("forced"),
+            "and the close says forced: {close:?}"
+        );
+    }
+}
+
+/// Say the notices the display's lane was handed, on the terminal line.
+///
+/// For the startup whose display never stands: the lane had opened onto
+/// the session channel, and nothing will drain it. The terminal is the
+/// operator's again, so the lines go there, before the terminal's error.
+fn say_queued_notices(queued: &[String]) {
+    for notice in queued {
+        crate::signals::report(&format!("dch: {notice}"));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod notice_tests {
+    use super::say_queued_notices;
+
+    #[test]
+    fn the_notices_the_lane_was_handed_are_said_on_the_terminal_when_the_display_never_stands() {
+        // Two recorder notices reached the display's lane before the
+        // terminal failed to open: said on the terminal line, each once,
+        // oldest first — not lost with the channel nobody drained.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let said = dir.path().join("stderr");
+        let stderr = crate::telemetry::test_support::stderr_to(&said);
+        say_queued_notices(&[
+            "the http sink was taken out".to_owned(),
+            "disk gone".to_owned(),
+        ]);
+        drop(stderr);
+        let text = std::fs::read_to_string(&said).expect("the terminal line's file");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines,
+            vec!["dch: the http sink was taken out", "dch: disk gone"],
+            "each notice, in order, on the terminal"
+        );
     }
 }

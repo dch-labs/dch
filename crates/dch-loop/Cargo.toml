@@ -9,9 +9,12 @@ readme.workspace = true
 authors.workspace = true
 description = "Composition layer for dch: loop, provider factory, system prompt, observers"
 
+[features]
+testing = []
+
 [dependencies]
 dch-permissions = { workspace = true }
-loopctl = { workspace = true, features = ["ollama", "openai", "anthropic", "gemini", "redaction", "bedrock", "mcp", "self_hosted"] }
+loopctl = { workspace = true, features = ["ollama", "openai", "anthropic", "gemini", "redaction", "bedrock", "mcp", "self_hosted", "wire-tap"] }
 dch-tools = { workspace = true }
 dch-config = { workspace = true }
 futures = { workspace = true }
@@ -27,6 +30,7 @@ reqwest = { version = "0.13", default-features = false, features = ["json"] }
 libc = "0.2"
 
 [dev-dependencies]
+dch-test-support = { path = "../dch-test-support" }
 proptest = { workspace = true }
 rmcp = { version = "3", default-features = false, features = ["server", "macros"] }
 tempfile = { workspace = true }

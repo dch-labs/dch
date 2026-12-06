@@ -12,7 +12,9 @@ readme = "README.md"
 authors = ["dch"]
 
 [workspace.dependencies]
-loopctl = { git = "https://github.com/dch-labs/loopctl.git", branch = "master", version = "0.6.0", features = ["openai", "anthropic", "hooks", "testing", "ollama", "deepseek", "grok", "azure", "moonshot", "zai", "fs_tools"] }
+loopctl = { git = "https://github.com/dch-labs/loopctl.git", branch = "master", version = "0.7.0", features = ["openai", "anthropic", "hooks", "testing", "ollama", "deepseek", "grok", "azure", "moonshot", "zai", "fs_tools"] }
+loopctl-otel = { git = "https://github.com/dch-labs/loopctl.git", branch = "master", version = "0.7.0" }
+loopctl-langfuse = { git = "https://github.com/dch-labs/loopctl.git", branch = "master", version = "0.7.0" }
 
 tokio       = { version = "1.52.3", features = ["sync", "macros", "time", "rt-multi-thread"] }
 serde       = { version = "1", features = ["derive"] }
@@ -20,7 +22,7 @@ serde_json  = "1"
 proptest    = "1.5"
 thiserror   = "2"
 tracing     = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 futures     = "0.3"
 uuid        = { version = "1", features = ["v4", "serde"] }
 
@@ -42,6 +44,8 @@ ignore     = "0.4"
 regex      = "1"
 globset    = "0.4"
 lru        = "0.18.2"
+opentelemetry = "0.33"
+opentelemetry-otlp = { version = "0.33", features = ["reqwest-rustls"] }
 portable-pty = "0.9"
 
 dch-loop    = { path = "crates/dch-loop" }
@@ -49,6 +53,7 @@ dch-tools  = { path = "crates/dch-tools" }
 dch-tui    = { path = "crates/dch-tui" }
 dch-config = { path = "crates/dch-config" }
 dch-permissions = { path = "crates/dch-permissions" }
+dch-telemetry = { path = "crates/dch-telemetry" }
 
 [workspace.lints.clippy]
 pedantic            = { level = "warn", priority = -1 }

@@ -21,9 +21,10 @@ use loopctl::cancel::CancelSignal;
 #[cfg(any(unix, windows))]
 use tokio::signal;
 
-/// Serializes tests that deliver real process signals: every installed
-/// handler hears every signal, so concurrent signal tests would cancel
-/// each other's runs.
+/// Serializes tests that deliver real process signals.
+///
+/// Every installed handler hears every signal, so concurrent signal tests
+/// would cancel each other's runs.
 #[cfg(test)]
 pub(crate) static SIGNAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -159,23 +160,26 @@ impl InterruptListeners {
     /// Waits on Ctrl-C, and additionally on SIGTERM on Unix so a
     /// supervisor's graceful-shutdown request takes the same cooperative
     /// path. The listeners persist across calls, so no interrupt is lost
-    /// to a re-registration gap.
+    /// to a re-registration gap. The wait answers with the name of the
+    /// signal that arrived, for the record of it.
     #[cfg(unix)]
-    async fn wait(&mut self) {
+    async fn wait(&mut self) -> &'static str {
         match (self.interrupt.as_mut(), self.terminate.as_mut()) {
             (Some(interrupt), Some(terminate)) => {
                 tokio::select! {
-                    _ = interrupt.recv() => {}
-                    _ = terminate.recv() => {}
+                    _ = interrupt.recv() => "SIGINT",
+                    _ = terminate.recv() => "SIGTERM",
                 }
             }
             (Some(interrupt), None) => {
                 interrupt.recv().await;
+                "SIGINT"
             }
             (None, Some(terminate)) => {
                 terminate.recv().await;
+                "SIGTERM"
             }
-            (None, None) => std::future::pending::<()>().await,
+            (None, None) => std::future::pending().await,
         }
     }
 
@@ -186,24 +190,25 @@ impl InterruptListeners {
     /// or disarmed here; the registration the runtime made is the
     /// whole of the platform wiring.
     #[cfg(windows)]
-    async fn wait(&mut self) {
+    async fn wait(&mut self) -> &'static str {
         match self.interrupt.as_mut() {
             Some(interrupt) => {
                 interrupt.recv().await;
+                "CTRL_C"
             }
-            None => std::future::pending::<()>().await,
+            None => std::future::pending().await,
         }
     }
 
     /// Platforms with neither persistent pair nor console stream cannot
     /// listen; the wait parks forever and says so.
     #[cfg(not(any(unix, windows)))]
-    async fn wait(&mut self) {
+    async fn wait(&mut self) -> &'static str {
         report(
             "dch: this platform cannot listen for interrupts — the current \
              run cannot be cancelled",
         );
-        std::future::pending::<()>().await;
+        std::future::pending().await
     }
 }
 
@@ -228,20 +233,20 @@ enum InterruptSource {
 }
 
 impl InterruptSource {
-    /// Block until this source's next interrupt.
+    /// Block until this source's next interrupt, and name it.
     ///
     /// Dispatches to the variant's concrete wait, which for the real
-    /// listeners selects across both registered signals. The returned
-    /// future is `Send` because the bridge runs on a spawned task.
-    async fn wait(&mut self) {
+    /// listeners selects across both registered signals; the answer is the
+    /// signal's own name, for the record of it. The returned future is
+    /// `Send` because the bridge runs on a spawned task.
+    async fn wait(&mut self) -> &'static str {
         match self {
             Self::Listeners(listeners) => listeners.wait().await,
             #[cfg(test)]
-            Self::Channel(channel) => {
-                if channel.rx.recv().await.is_none() {
-                    std::future::pending::<()>().await;
-                }
-            }
+            Self::Channel(channel) => match channel.rx.recv().await {
+                Some(name) => name,
+                None => std::future::pending().await,
+            },
         }
     }
 }
@@ -257,11 +262,11 @@ impl InterruptSource {
 /// or pin the classification through [`classify_interrupt`] directly.
 #[cfg(test)]
 struct ChannelSource {
-    /// One item is received per simulated interrupt.
+    /// One name is received per simulated interrupt.
     ///
-    /// The loop's wait resolves each time the test sends across the
-    /// paired sender, standing in for the OS signal stream.
-    rx: tokio::sync::mpsc::UnboundedReceiver<()>,
+    /// The loop's wait resolves with the name each time the test sends
+    /// across the paired sender, standing in for the OS signal stream.
+    rx: tokio::sync::mpsc::UnboundedReceiver<&'static str>,
 }
 
 /// How a bridge task ended.
@@ -304,6 +309,23 @@ pub(crate) fn report(message: &str) {
     drop(writeln!(std::io::stderr(), "{message}"));
 }
 
+/// Record an interrupt: which signal, in which phase, and whether it is
+/// the one forcing the process out.
+///
+/// A `tracing` event the telemetry relay lifts into `process.signal`. It
+/// goes out before the bridge acts — the cancel, or the hook and the exit —
+/// so the record is queued ahead of whatever the action writes; on a forced
+/// exit the close still leads it in the file, by the close's own rule.
+fn signal_arrived(signal: &'static str, phase: &str, forced: bool) {
+    tracing::info!(
+        target: "dch::signal",
+        kind = "process.signal",
+        signal,
+        phase,
+        forced,
+    );
+}
+
 /// Run a host hook so its panic cannot void the terminal action.
 ///
 /// The hook writes durable state on the way out; whatever it leaves
@@ -337,13 +359,13 @@ async fn bridge_loop(
     source: &mut InterruptSource,
     stop: &mut tokio::sync::watch::Receiver<bool>,
     fire: impl Fn(),
-    on_force: impl Fn(),
+    on_force: impl Fn() + Send + 'static,
     finalizing: &AtomicBool,
     pending_force: &AtomicBool,
 ) -> BridgeOutcome {
     let mut previous: Option<Instant> = None;
     loop {
-        if let Some(then) = previous {
+        let name = if let Some(then) = previous {
             let window = tokio::time::sleep(
                 then.checked_add(DOUBLE_CTRL_C_WINDOW)
                     .map_or(DOUBLE_CTRL_C_WINDOW, |deadline| {
@@ -354,7 +376,7 @@ async fn bridge_loop(
                 biased;
 
                 _ = stop.changed() => return BridgeOutcome::Stopped,
-                () = source.wait() => {}
+                name = source.wait() => name,
                 () = window => {
                     previous = None;
                     continue;
@@ -365,12 +387,18 @@ async fn bridge_loop(
                 biased;
 
                 _ = stop.changed() => return BridgeOutcome::Stopped,
-                () = source.wait() => {}
+                name = source.wait() => name,
             }
-        }
+        };
         let now = Instant::now();
+        let phase = if finalizing.load(Ordering::SeqCst) {
+            "finalize"
+        } else {
+            "run"
+        };
         match classify_interrupt(previous, now) {
             InterruptDecision::Cancel => {
+                signal_arrived(name, phase, false);
                 fire();
                 report(
                     "dch: interrupt received — cancelling the current turn \
@@ -379,7 +407,16 @@ async fn bridge_loop(
                 previous = Some(now);
             }
             InterruptDecision::Force => {
-                run_hook_guarded(on_force);
+                signal_arrived(name, phase, true);
+                // The hook runs on the blocking pool, and the loop awaits
+                // it: its telemetry shutdown waits on the HTTP batcher, a
+                // task of this runtime, which could never answer while the
+                // hook held the only thread that polls it — a healthy
+                // collector lost its tail to that. The runtime polls on.
+                let hooked = tokio::task::spawn_blocking(move || run_hook_guarded(on_force)).await;
+                if hooked.is_err() {
+                    report("dch: the forced-exit hook never ran: the blocking pool was gone");
+                }
                 if finalizing.load(Ordering::SeqCst) {
                     report(
                         "dch: second interrupt received — exit deferred \
@@ -428,11 +465,18 @@ async fn bridge_loop(
 /// bridge against its own runner's signal; a session that swaps
 /// runners mid-life installs [`install_live_cancel_handler`]
 /// instead, against the shared cell the swap rewrites.
+///
+/// `finalizing` is the caller's own flag, the one
+/// [`CancelBridge::begin_finalization`] sets: a hook that must know
+/// whether a repeat's exit will be deferred reads the same flag the loop
+/// does — a telemetry close leaves a finalizing run to its guard, since
+/// the process is not leaving yet.
 pub fn install_cancel_handler(
     cancel: Arc<CancelSignal>,
+    finalizing: Arc<AtomicBool>,
     on_force: impl Fn() + Send + 'static,
 ) -> CancelBridge {
-    spawn_bridge(move || cancel.cancel(), on_force)
+    spawn_bridge(move || cancel.cancel(), on_force, finalizing)
 }
 
 /// Install the SIGINT/SIGTERM bridge against a swapped signal cell.
@@ -456,6 +500,7 @@ pub fn install_live_cancel_handler(
                 .cancel();
         },
         on_force,
+        std::sync::Arc::new(AtomicBool::new(false)),
     )
 }
 
@@ -464,13 +509,15 @@ pub fn install_live_cancel_handler(
 /// The two installers' shared body: the source is installed, the loop
 /// runs to its outcome, and a forced outcome exits the process with
 /// the interrupt status. What differs between the installers is only
-/// the fire — which signal a cooperative stop trips.
+/// the fire — which signal a cooperative stop trips. The finalizing flag
+/// is the caller's, shared with its hook; the live installer's is its own,
+/// since a TUI session never finalizes a run through this bridge.
 fn spawn_bridge(
     fire: impl Fn() + Send + 'static,
     on_force: impl Fn() + Send + 'static,
+    finalizing: std::sync::Arc<AtomicBool>,
 ) -> CancelBridge {
     let (stop, mut stop_rx) = tokio::sync::watch::channel(false);
-    let finalizing = std::sync::Arc::new(AtomicBool::new(false));
     let pending_force = std::sync::Arc::new(AtomicBool::new(false));
     let loop_finalizing = std::sync::Arc::clone(&finalizing);
     let loop_pending_force = std::sync::Arc::clone(&pending_force);
@@ -541,8 +588,9 @@ async fn construction_loop(
 ) -> bool {
     tokio::select! {
         _ = stop.changed() => false,
-        () = source.wait() => {
+        name = source.wait() => {
             report("dch: interrupt received during startup — exiting (130)");
+            signal_arrived(name, "construction", true);
             run_hook_guarded(on_interrupt);
             true
         }
@@ -590,14 +638,22 @@ pub struct CancelBridge {
     /// Whether a repeat interrupt landed during finalization.
     ///
     /// Set by the bridge task when a `Force` decision defers; read by the
-    /// host after its writes land, through
-    /// [`pending_force`](Self::pending_force), to honor the interrupt's
-    /// exit status on its own return path.
+    /// host after its writes land, as [`stop`](Self::stop) answers it once
+    /// the task has finished, to honor the interrupt's exit status on its
+    /// own return path. Read before that, it can still be `false` while the
+    /// task sits in its force hook, about to set it.
     pending_force: std::sync::Arc<AtomicBool>,
 }
 
 impl CancelBridge {
-    /// Stop the bridge and wait for its task to finish.
+    /// Stop the bridge, wait for its task to finish, and answer whether a
+    /// repeat interrupt landed during finalization.
+    ///
+    /// The status is read after the task is joined, so a force the task was
+    /// recording as it finished — its hook awaited while the host read the
+    /// flag — is in the answer: before, the host read the flag first and
+    /// the task set it after, and a deferred forced exit returned the run's
+    /// own code instead of 130.
     ///
     /// Only a forced exit skips the wait — by definition the process is
     /// already terminating. A failed send just means the task is already
@@ -605,13 +661,14 @@ impl CancelBridge {
     /// realistic case, leaving the process alive with the force path
     /// dead — is logged to stderr rather than propagated, so a failed
     /// forced shutdown is at least observable during teardown.
-    pub async fn stop(self) {
+    pub async fn stop(self) -> bool {
         self.stop.send(true).ok();
         if let Err(err) = self.task.await {
             report(&format!(
                 "dch: the signal bridge task ended abnormally: {err}"
             ));
         }
+        self.pending_force.load(Ordering::SeqCst)
     }
 
     /// Arm finalization: repeat interrupts defer from this point.
@@ -630,16 +687,6 @@ impl CancelBridge {
     /// hangs.
     pub fn begin_finalization(&self) {
         self.finalizing.store(true, Ordering::SeqCst);
-    }
-
-    /// Whether a repeat interrupt was recorded during finalization.
-    ///
-    /// True once a `Force` decision deferred — exactly one repeat is
-    /// recorded, for the bridge stops listening after deferring. The
-    /// host reads this after persisting its durable state and exits with
-    /// the interrupt's status on its own return path when set.
-    pub fn pending_force(&self) -> bool {
-        self.pending_force.load(Ordering::SeqCst)
     }
 }
 
@@ -721,7 +768,7 @@ mod tests {
         ///
         /// One queued item models one delivered interrupt; sending is
         /// the test's only way to advance the loop.
-        interrupts: tokio::sync::mpsc::UnboundedSender<()>,
+        interrupts: tokio::sync::mpsc::UnboundedSender<&'static str>,
 
         /// The shared cancel signal the first interrupt trips.
         ///
@@ -767,7 +814,7 @@ mod tests {
     /// channel pair, cancel signal, hook-flag plumbing, watch channel, and
     /// task spawn live here.
     fn spawn_bridge_loop() -> BridgeHarness {
-        let (interrupts, received) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (interrupts, received) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
         let cancel = Arc::new(CancelSignal::new());
         let hook_cancel = Arc::clone(&cancel);
         let hook_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -819,7 +866,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_dropped_channel_sender_parks_the_source_instead_of_interrupting() {
-        let (interrupts, received) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (interrupts, received) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
         let mut source = InterruptSource::Channel(ChannelSource { rx: received });
         drop(interrupts);
         let decided = tokio::time::timeout(Duration::from_millis(150), source.wait()).await;
@@ -836,8 +883,8 @@ mod tests {
         // Both interrupts are queued before any waiting: the bridge
         // classifies them back-to-back, so the repeat lands inside the
         // window no matter how the scheduler interleaves the tasks.
-        let _sent = harness.interrupts.send(());
-        let _sent = harness.interrupts.send(());
+        let _sent = harness.interrupts.send("SIGINT");
+        let _sent = harness.interrupts.send("SIGINT");
         until_cancelled(&harness.cancel).await;
 
         let outcome = tokio::time::timeout(Duration::from_secs(5), harness.bridge)
@@ -867,8 +914,8 @@ mod tests {
 
         // Both interrupts queued before any waiting: the repeat lands
         // inside the window no matter how the scheduler interleaves.
-        let _sent = harness.interrupts.send(());
-        let _sent = harness.interrupts.send(());
+        let _sent = harness.interrupts.send("SIGINT");
+        let _sent = harness.interrupts.send("SIGINT");
         until_cancelled(&harness.cancel).await;
 
         let outcome = tokio::time::timeout(Duration::from_secs(5), harness.bridge)
@@ -894,7 +941,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_panicking_force_hook_still_yields_the_forced_outcome() {
-        let (interrupts, received) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (interrupts, received) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
         let cancel = Arc::new(CancelSignal::new());
         let mut source = InterruptSource::Channel(ChannelSource { rx: received });
         let (_keep_open, mut stop_rx) = tokio::sync::watch::channel(false);
@@ -913,8 +960,8 @@ mod tests {
             )
             .await
         });
-        let _sent = interrupts.send(());
-        let _sent = interrupts.send(());
+        let _sent = interrupts.send("SIGINT");
+        let _sent = interrupts.send("SIGINT");
         let outcome = tokio::time::timeout(Duration::from_secs(5), bridge)
             .await
             .expect("the bridge must decide within the test timeout")
@@ -928,10 +975,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_panicking_construction_hook_still_reports_the_interrupt() {
-        let (interrupts, received) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (interrupts, received) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
         let mut source = InterruptSource::Channel(ChannelSource { rx: received });
         let (_keep_open, mut stop_rx) = tokio::sync::watch::channel(false);
-        let _sent = interrupts.send(());
+        let _sent = interrupts.send("SIGINT");
         let interrupted =
             construction_loop(&mut source, &mut stop_rx, || panic!("the hook failed")).await;
         assert!(
@@ -944,7 +991,7 @@ mod tests {
     async fn a_stop_request_stops_the_bridge_without_forcing() {
         let harness = spawn_bridge_loop();
 
-        let _sent = harness.interrupts.send(());
+        let _sent = harness.interrupts.send("SIGINT");
         until_cancelled(&harness.cancel).await;
 
         harness.stop.send(true).ok();
@@ -972,8 +1019,8 @@ mod tests {
         // to end the loop — the stop must win, or an interrupt landing
         // during the host's finalization would exit(130) over the outcome
         // the host just recorded.
-        let _sent = harness.interrupts.send(());
-        let _sent = harness.interrupts.send(());
+        let _sent = harness.interrupts.send("SIGINT");
+        let _sent = harness.interrupts.send("SIGINT");
         harness.stop.send(true).ok();
 
         let outcome = tokio::time::timeout(Duration::from_secs(5), harness.bridge)
@@ -994,7 +1041,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_stop_request_ends_the_construction_loop_without_running_the_hook() {
-        let (_interrupts, received) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (_interrupts, received) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
         let mut source = InterruptSource::Channel(ChannelSource { rx: received });
         let (stop, mut stop_rx) = tokio::sync::watch::channel(false);
         let hook_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1023,7 +1070,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_interrupt_runs_the_construction_hook_and_reports_the_exit() {
-        let (interrupts, received) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (interrupts, received) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
         let mut source = InterruptSource::Channel(ChannelSource { rx: received });
         let (_stop, mut stop_rx) = tokio::sync::watch::channel(false);
         let hook_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1035,7 +1082,7 @@ mod tests {
             .await
         });
 
-        let _sent = interrupts.send(());
+        let _sent = interrupts.send("SIGINT");
         let interrupted = tokio::time::timeout(Duration::from_secs(5), run)
             .await
             .expect("the loop must end within the test timeout")
@@ -1062,10 +1109,14 @@ mod tests {
         let hook_cancel = Arc::clone(&cancel);
         let hook_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let hook_flag = Arc::clone(&hook_fired);
-        let bridge = install_cancel_handler(Arc::clone(&cancel), move || {
-            hook_cancel.cancel();
-            hook_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-        });
+        let bridge = install_cancel_handler(
+            Arc::clone(&cancel),
+            Arc::new(AtomicBool::new(false)),
+            move || {
+                hook_cancel.cancel();
+                hook_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            },
+        );
 
         unsafe { libc::kill(libc::getpid(), libc::SIGINT) };
         let cancelled = tokio::time::timeout(Duration::from_secs(5), cancel.notified()).await;
@@ -1127,7 +1178,11 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_listeners_install();
-        let bridge = install_cancel_handler(Arc::new(CancelSignal::new()), || {});
+        let bridge = install_cancel_handler(
+            Arc::new(CancelSignal::new()),
+            Arc::new(AtomicBool::new(false)),
+            || {},
+        );
         bridge.stop().await;
         // The registration outlives the bridge: the platform handler is
         // never uninstalled once installed, so a signal arriving after
@@ -1159,6 +1214,114 @@ mod tests {
         assert!(
             second.is_ok(),
             "a signal arriving right after a wait returns must not be lost"
+        );
+    }
+
+    #[tokio::test]
+    async fn each_signal_is_recorded_with_its_name_and_phase() {
+        // Every interrupt the bridge classifies is one `process.signal`
+        // naming the signal, the phase it arrived in, and whether it is the
+        // forcing one: the first press cancels in the run, the repeat forces
+        // in the run, under a finalization both the cancel and the deferred
+        // force are recorded in the finalization, and the construction
+        // loop's one interrupt forces during construction.
+        let (recorder, _guard) = crate::telemetry::event_capture::capture();
+        let harness = spawn_bridge_loop();
+        let _sent = harness.interrupts.send("SIGINT");
+        let _sent = harness.interrupts.send("SIGINT");
+        until_cancelled(&harness.cancel).await;
+        let outcome = tokio::time::timeout(Duration::from_secs(5), harness.bridge)
+            .await
+            .expect("the bridge must decide within the test timeout")
+            .unwrap();
+        assert_eq!(outcome, BridgeOutcome::Forced, "{outcome:?}");
+        let events = recorder.of_kind("process.signal");
+        assert_eq!(events.len(), 2, "one per press: {events:?}");
+        assert_eq!(events[0].target(), "dch::signal", "{events:?}");
+        assert_eq!(events[0].field("signal"), Some("SIGINT"), "{events:?}");
+        assert_eq!(events[0].field("phase"), Some("run"), "{events:?}");
+        assert_eq!(events[0].field("forced"), Some("false"), "{events:?}");
+        assert_eq!(events[1].field("phase"), Some("run"), "{events:?}");
+        assert_eq!(events[1].field("forced"), Some("true"), "{events:?}");
+
+        let (recorder, _guard) = crate::telemetry::event_capture::capture();
+        let harness = spawn_bridge_loop();
+        harness.finalizing.store(true, Ordering::SeqCst);
+        let _sent = harness.interrupts.send("SIGTERM");
+        until_cancelled(&harness.cancel).await;
+        let _sent = harness.interrupts.send("SIGTERM");
+        let outcome = tokio::time::timeout(Duration::from_secs(5), harness.bridge)
+            .await
+            .expect("the bridge must decide within the test timeout")
+            .unwrap();
+        assert_eq!(outcome, BridgeOutcome::Deferred, "{outcome:?}");
+        let events = recorder.of_kind("process.signal");
+        assert_eq!(
+            events.len(),
+            2,
+            "the cancel, then the deferred force: {events:?}"
+        );
+        assert_eq!(events[0].field("signal"), Some("SIGTERM"), "{events:?}");
+        assert_eq!(
+            events[0].field("phase"),
+            Some("finalize"),
+            "the cooperative interrupt arrived under finalization too: {events:?}"
+        );
+        assert_eq!(events[0].field("forced"), Some("false"), "{events:?}");
+        assert_eq!(events[1].field("phase"), Some("finalize"), "{events:?}");
+        assert_eq!(events[1].field("forced"), Some("true"), "{events:?}");
+
+        let (recorder, _guard) = crate::telemetry::event_capture::capture();
+        let (interrupts, received) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
+        let (_stop, mut stop_rx) = tokio::sync::watch::channel(false);
+        let mut source = InterruptSource::Channel(ChannelSource { rx: received });
+        let forced =
+            tokio::spawn(async move { construction_loop(&mut source, &mut stop_rx, || {}).await });
+        let _sent = interrupts.send("SIGINT");
+        assert!(forced.await.expect("the loop ends"), "construction forces");
+        let events = recorder.of_kind("process.signal");
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].field("phase"), Some("construction"), "{events:?}");
+        assert_eq!(events[0].field("forced"), Some("true"), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn a_stopped_bridge_answers_whether_a_force_was_recorded_once_its_task_has_finished() {
+        // The host reads the deferred force after the bridge's task is
+        // joined: a force the task records as it finishes — after `stop`
+        // asked it to, while `stop` is waiting on it — is in the answer.
+        // Before, the host read the flag before the join, and the task set
+        // it after — a deferred forced exit returned the run's own code
+        // instead of 130. The flag starts clear in both cases, so the
+        // answer is the task's doing and not the fixture's.
+        let bridge = |force_while_waiting: bool| {
+            let pending_force = std::sync::Arc::new(AtomicBool::new(false));
+            let recorded = std::sync::Arc::clone(&pending_force);
+            let (stop, mut asked) = tokio::sync::watch::channel(false);
+            let task = tokio::spawn(async move {
+                while !*asked.borrow_and_update() {
+                    if asked.changed().await.is_err() {
+                        return;
+                    }
+                }
+                if force_while_waiting {
+                    recorded.store(true, Ordering::SeqCst);
+                }
+            });
+            CancelBridge {
+                stop,
+                task,
+                finalizing: std::sync::Arc::new(AtomicBool::new(true)),
+                pending_force,
+            }
+        };
+        assert!(
+            !bridge(false).stop().await,
+            "no repeat interrupt: the run's own exit"
+        );
+        assert!(
+            bridge(true).stop().await,
+            "a force recorded while stop waited: the run exits 130 after its writes"
         );
     }
 }

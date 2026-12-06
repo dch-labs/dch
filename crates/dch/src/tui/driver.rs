@@ -296,7 +296,7 @@ pub(crate) struct DriverContext {
 /// later claim.
 pub(crate) fn name_session_if_owed(
     transcript: &TranscriptHandle,
-    api: &dch_config::ApiConfig,
+    context: &DriverContext,
     naming_prompt: &str,
 ) {
     let id = transcript.current_session_id();
@@ -304,12 +304,14 @@ pub(crate) fn name_session_if_owed(
         return;
     }
     let transcript = transcript.clone();
-    let api = api.clone();
+    let holder = transcript.clone();
+    let api = context.config.api.clone();
+    let tap = crate::telemetry::wire_tap(&context.lanes.telemetry);
     let prompt = naming_prompt.to_string();
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let title = tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            dch_loop::session_title(&api, &prompt),
+            dch_loop::session_title_with(&api, &prompt, tap),
         )
         .await
         .unwrap_or_default();
@@ -318,6 +320,9 @@ pub(crate) fn name_session_if_owed(
         }
         transcript.settle_naming(id);
     });
+    if let Some(stale) = holder.hold_naming(task) {
+        stale.abort();
+    }
 }
 
 /// The claim-edge publisher that carries retired plan entries to
@@ -512,7 +517,7 @@ pub(crate) async fn run_driver_loop(
             }
         };
         let naming_prompt = crate::messages::naming_subject(&runner.committed_history(), &text);
-        name_session_if_owed(&transcript, &context.config.api, &naming_prompt);
+        name_session_if_owed(&transcript, &context, &naming_prompt);
         context.state.mark_run_started();
         context.state.push_sent(text.clone());
         context
@@ -1274,6 +1279,115 @@ mod tests {
             ["the cancel's record"],
             "the in-flight publication landed before the teardown returned"
         );
+    }
+
+    #[tokio::test]
+    async fn the_title_request_carries_the_tap_when_the_lanes_capture_the_wire() {
+        // The TUI's naming call is an exchange like the run's when the
+        // session's handle captures the wire class: the tap built from the
+        // lanes' handle rides `session_title_with`, and the request reaches
+        // the file as a `model.wire_request` carrying the naming prompt, its
+        // head and body beside it under the one exchange. With the disabled
+        // handle in the lanes — the shape every other driver test builds —
+        // the same call still fires its naming request, which is all this
+        // half checks: a disabled handle records nothing whatever the site
+        // does, so the gate itself is the positive half's evidence.
+        let server =
+            SseServer::start_with_naming_delay(Vec::new(), std::time::Duration::ZERO).await;
+        let dir = tempfile::tempdir().expect("a config dir");
+        let mut policy =
+            dch_telemetry::ContentPolicy::with_default_capture(dch_telemetry::Detail::Full);
+        policy.capture.insert(dch_telemetry::Capture::Wire);
+        let (handle, file) = crate::telemetry::fixtures::recorder_under_policy(dir.path(), policy);
+        let mut config = sse_config(server.port);
+        config.api.context_window = Some(200_000);
+        let lanes = InteractiveLanes::detached().with_telemetry(handle.clone());
+        let context = DriverContext {
+            config: config.clone(),
+            config_base: Arc::new(config.clone()),
+            workdir: std::path::PathBuf::from("."),
+            sessions_root: crate::session::sessions_dir(),
+            state: TuiObserverState::new().into_observer().1,
+            shutting_down: shutdown_flag(false),
+            lanes,
+            overrides: RunOverrides::default(),
+        };
+        let untitled = parked_transcript();
+        name_session_if_owed(&untitled, &context, "name this session");
+        wait_until(|| server.naming_bodies().len() == 1).await;
+        wait_until(|| {
+            let records = crate::telemetry::fixtures::every_record(&file);
+            let Some(title) = records.iter().find(|record| {
+                record["kind"] == "model.wire_request"
+                    && record["data"]["body"]
+                        .as_str()
+                        .is_some_and(|body| body.contains(dch_loop::NAME_SYSTEM_PROMPT))
+            }) else {
+                return false;
+            };
+            let Some(exchange) = title["data"]["exchange"].as_u64() else {
+                return false;
+            };
+            records.iter().any(|record| {
+                record["kind"] == "model.wire_response" && record["data"]["exchange"] == exchange
+            }) && records.iter().any(|record| {
+                record["kind"] == "model.wire_chunk" && record["data"]["exchange"] == exchange
+            })
+        })
+        .await;
+        let _report = handle.shutdown(std::time::Duration::from_secs(5));
+        let records = crate::telemetry::fixtures::every_record(&file);
+        let title_requests: Vec<&serde_json::Value> = records
+            .iter()
+            .filter(|record| record["kind"] == "model.wire_request")
+            .filter(|record| {
+                record["data"]["body"]
+                    .as_str()
+                    .is_some_and(|body| body.contains(dch_loop::NAME_SYSTEM_PROMPT))
+            })
+            .collect();
+        let [title] = title_requests.as_slice() else {
+            panic!("one title request on the wire: {records:#?}")
+        };
+        let exchange = title["data"]["exchange"].as_u64().unwrap_or_else(|| {
+            panic!("the title request carries a numeric exchange id: {records:#?}")
+        });
+        assert!(
+            records.iter().any(|record| {
+                record["kind"] == "model.wire_chunk" && record["data"]["exchange"] == exchange
+            }),
+            "and its answer's body: {records:#?}"
+        );
+
+        let detached = DriverContext {
+            lanes: InteractiveLanes::detached(),
+            ..context
+        };
+        let untitled = parked_transcript();
+        name_session_if_owed(&untitled, &detached, "name this one too");
+        wait_until(|| server.naming_bodies().len() == 2).await;
+        let after = crate::telemetry::fixtures::every_record(&file);
+        assert_eq!(
+            after
+                .iter()
+                .filter(|record| record["kind"] == "model.wire_request")
+                .count(),
+            1,
+            "the disabled lanes write no second request: {after:#?}"
+        );
+    }
+
+    /// Wait for `condition`, failing the test if it does not hold within
+    /// five seconds.
+    async fn wait_until(mut condition: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !condition() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the condition never held"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     #[test]

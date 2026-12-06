@@ -82,7 +82,10 @@ fn is_dch_crate(dep: &str) -> bool {
 /// dependency it exists to redirect; a new foreign path dep fails the
 /// rule bridged or not.
 fn is_bridge_family(name: &str) -> bool {
-    name == "loopctl" || name == "loopctl-derive"
+    name == "loopctl"
+        || name == "loopctl-derive"
+        || name == "loopctl-otel"
+        || name == "loopctl-langfuse"
 }
 
 /// The git URL the bridge redirects.
@@ -97,10 +100,11 @@ const LOOPCTL_GIT_URL: &str = "https://github.com/dch-labs/loopctl.git";
 /// Rule 4 enforces this set against `cargo metadata`, and the tests
 /// hold the binary's own manifest to it — a widening edits this list
 /// and every check reads the same names.
-const BINARY_DCH_DEPS: [&str; 5] = [
+const BINARY_DCH_DEPS: [&str; 6] = [
     "dch-config",
     "dch-loop",
     "dch-permissions",
+    "dch-telemetry",
     "dch-tools",
     "dch-tui",
 ];
@@ -187,7 +191,7 @@ impl<'a> Checker<'a> {
         Self { pkgs }
     }
 
-    /// Run the six manifest rules, collecting every violation.
+    /// Run the manifest rules, collecting every violation.
     ///
     /// The rules are independent, so one pass reports every boundary
     /// problem in the manifest rather than stopping at the first; an
@@ -205,18 +209,58 @@ impl<'a> Checker<'a> {
     /// uncommitted sibling `loopctl` work through this workspace: an
     /// uncommitted `.cargo/config.toml` `[patch]` redirects the git
     /// dependency to the sibling checkout. Under that declaration rule 5
-    /// spares path-resolved `loopctl`/`loopctl-derive` — every other
+    /// spares path-resolved `loopctl`, `loopctl-derive`, `loopctl-otel` and
+    /// `loopctl-langfuse` — every other
     /// foreign path dependency still violates, so the carve-out cannot
     /// launder a new one — and `run_check` prints a notice for each
     /// spared crate so a bridged run never reads as a clean-graph pass.
     pub fn check_with_local_bridge(&self, local_bridge: bool) -> Vec<Violation> {
         let mut out = Vec::new();
         out.extend(self.rule_dch_tools_loopctl_only());
+        out.extend(self.rule_dch_telemetry_loopctl_only());
         out.extend(self.rule_dch_permissions_no_dch());
+        out.extend(self.rule_dch_config_permissions_only());
         out.extend(self.rule_dch_tui_exact_deps());
         out.extend(self.rule_loopctl_no_dch());
         out.extend(self.rule_exact_dch_dep_sets());
         out.extend(self.rule_no_foreign_path_deps(local_bridge));
+        out
+    }
+
+    /// Rule 1a: `dch-telemetry` depends on `loopctl` and on no `dch-*`
+    /// crate.
+    ///
+    /// The flight recorder scrubs and persists what the other crates emit
+    /// as `tracing` events, so it must not reach back into configuration,
+    /// the loop, or the UI: a `dch-*` edge there would let a sink read
+    /// the run it is meant only to observe, and the boundary section in
+    /// `README.md` would no longer describe the graph. The framework edge
+    /// is the other half of the rule and is checked like any other: a
+    /// recorder without `loopctl` would have nothing to scrub with.
+    fn rule_dch_telemetry_loopctl_only(&self) -> Vec<Violation> {
+        let Some(pkg) = find(self.pkgs, "dch-telemetry") else {
+            return vec![Violation {
+                crate_name: "dch-telemetry".into(),
+                detail: "package not present in cargo metadata".into(),
+            }];
+        };
+        let mut out = Vec::new();
+        if !pkg.deps.iter().any(|dep| dep == "loopctl") {
+            out.push(Violation {
+                crate_name: "dch-telemetry".into(),
+                detail: "must depend on loopctl, but does not declare it".to_string(),
+            });
+        }
+        let dch_deps = dch_deps_of(pkg);
+        if !dch_deps.is_empty() {
+            out.push(Violation {
+                crate_name: "dch-telemetry".into(),
+                detail: format!(
+                    "must depend on loopctl and no dch-* crate, but declares dch-* dep(s): {}",
+                    dch_deps.join(", ")
+                ),
+            });
+        }
         out
     }
 
@@ -252,7 +296,9 @@ impl<'a> Checker<'a> {
     /// The tool layer is the crate meant to be reusable beyond this
     /// product, so it may not reach back into configuration or the loop
     /// wiring — any `dch-*` edge there turns a library-shaped crate into a
-    /// component of one binary.
+    /// component of one binary. The framework edge is checked too, as the
+    /// TUI's exact set is: losing it is as wrong as gaining an unlisted
+    /// crate.
     fn rule_dch_tools_loopctl_only(&self) -> Vec<Violation> {
         let Some(pkg) = find(self.pkgs, "dch-tools") else {
             return vec![Violation {
@@ -260,15 +306,50 @@ impl<'a> Checker<'a> {
                 detail: "package not present in cargo metadata".into(),
             }];
         };
+        let mut out = Vec::new();
+        if !pkg.deps.iter().any(|dep| dep == "loopctl") {
+            out.push(Violation {
+                crate_name: "dch-tools".into(),
+                detail: "must depend on loopctl, but does not declare it".to_string(),
+            });
+        }
         let dch_deps = dch_deps_of(pkg);
-        if dch_deps.is_empty() {
+        if !dch_deps.is_empty() {
+            out.push(Violation {
+                crate_name: "dch-tools".into(),
+                detail: format!(
+                    "must depend on loopctl and no dch-* crate, but declares dch-* dep(s): {}",
+                    dch_deps.join(", ")
+                ),
+            });
+        }
+        out
+    }
+
+    /// Rule 1c: `dch-config`'s `dch-*` dependencies are exactly
+    /// `dch-permissions`.
+    ///
+    /// The configuration re-exports the permission mode and rules schema
+    /// and reaches nothing else in the workspace: an edge to the tools or
+    /// the loop would let the configuration reach the run it configures,
+    /// and rules 1 to 4 select none of `dch-config`'s edges to catch it.
+    fn rule_dch_config_permissions_only(&self) -> Vec<Violation> {
+        let Some(pkg) = find(self.pkgs, "dch-config") else {
+            return vec![Violation {
+                crate_name: "dch-config".into(),
+                detail: "package not present in cargo metadata".into(),
+            }];
+        };
+        let actual = dch_deps_of(pkg);
+        let expected = vec!["dch-permissions".to_string()];
+        if actual == expected {
             return vec![];
         }
         vec![Violation {
-            crate_name: "dch-tools".into(),
+            crate_name: "dch-config".into(),
             detail: format!(
-                "must depend only on loopctl, but declares dch-* dep(s): {}",
-                dch_deps.join(", ")
+                "dch-* deps must be exactly {{dch-permissions}}, but are {{{}}}",
+                actual.join(", ")
             ),
         }]
     }
@@ -312,7 +393,7 @@ impl<'a> Checker<'a> {
             // whatever its source. Absence is a separate problem.
             return vec![Violation {
                 crate_name: "loopctl".into(),
-                detail: "package not present in cargo metadata (one-way rule P1 unverifiable)"
+                detail: "package not present in cargo metadata (the framework-never-depends-on-the-product rule is unverifiable)"
                     .into(),
             }];
         };
@@ -323,7 +404,7 @@ impl<'a> Checker<'a> {
         vec![Violation {
             crate_name: "loopctl".into(),
             detail: format!(
-                "must depend on no dch-* crate (one-way P1), but declares: {}",
+                "must depend on no dch-* crate (the framework never depends on the product), but declares: {}",
                 dch_deps.join(", ")
             ),
         }]
@@ -332,9 +413,10 @@ impl<'a> Checker<'a> {
     /// Rule 4: the exact `dch-*` dependency sets of `dch-loop` and `dch`.
     ///
     /// These two are the composition points, so their edges are fixed
-    /// rather than merely constrained — configuration and tools beneath
-    /// the loop, the three assembled crates beneath the binary. Anything
-    /// else violates this rule even where rules 1 to 3 would allow it.
+    /// rather than merely constrained — configuration, permissions and
+    /// tools beneath the loop; the six crates beneath the binary, the
+    /// recorder among them. Anything else violates this rule even where
+    /// rules 1 to 3 would allow it.
     fn rule_exact_dch_dep_sets(&self) -> Vec<Violation> {
         let mut out = Vec::new();
         let dch_loop_expected = vec![
@@ -393,8 +475,9 @@ impl<'a> Checker<'a> {
     /// reproducible record of what was built. The sole exception is the
     /// declared local bridge
     /// ([`check_with_local_bridge`](Checker::check_with_local_bridge)):
-    /// when one is active, path-resolved `loopctl`/`loopctl-derive`
-    /// are the sanctioned sibling-patch workflow and pass — nothing
+    /// when one is active, path-resolved `loopctl`, `loopctl-derive`,
+    /// `loopctl-otel` and `loopctl-langfuse` are the sanctioned
+    /// sibling-patch workflow and pass — nothing
     /// else ever does.
     fn rule_no_foreign_path_deps(&self, local_bridge: bool) -> Vec<Violation> {
         self.pkgs
@@ -560,7 +643,7 @@ struct MetadataDep {
 /// build-dependencies.
 ///
 /// The view is the whole rule surface: names, runtime edges, source,
-/// and membership — everything the six manifest rules read — while
+/// and membership — everything the manifest rules read — while
 /// the dev- and build-only edges a document also carries never ship
 /// in a built binary and are dropped here so no rule can count them
 /// as a coupling.
@@ -652,7 +735,7 @@ pub fn run_check() -> ExitCode {
         }
     }
     if violations.is_empty() {
-        println!("xtask: boundary check passed (7 rules, 0 violations)");
+        println!("xtask: boundary check passed (9 rules, 0 violations)");
         ExitCode::SUCCESS
     } else {
         eprintln!(
@@ -778,6 +861,7 @@ mod tests {
                     "dch-config",
                     "dch-loop",
                     "dch-permissions",
+                    "dch-telemetry",
                     "dch-tools",
                     "dch-tui",
                     "loopctl",
@@ -785,6 +869,18 @@ mod tests {
                 ],
             ),
             pkg("dch-config", &["dch-permissions", "loopctl", "serde"]),
+            pkg(
+                "dch-telemetry",
+                &[
+                    "loopctl",
+                    "regex",
+                    "serde",
+                    "serde_json",
+                    "thiserror",
+                    "tracing",
+                    "uuid",
+                ],
+            ),
             pkg(
                 "dch-loop",
                 &[
@@ -845,7 +941,7 @@ mod tests {
         );
         assert!(
             !bridge_declared_in(
-                "note = \"the header [patch.\"https://github.com/dch-labs/loopctl.git\"] is retired\""
+                "note = 'the header [patch.\"https://github.com/dch-labs/loopctl.git\"] is retired'"
             ),
             "the header's text inside a string value is not a declaration"
         );
@@ -915,6 +1011,14 @@ mod tests {
             &path_pkg("loopctl", &["serde", "tokio"]),
         );
         ws.push(path_pkg("loopctl-derive", &["syn"]));
+        ws.push(path_pkg(
+            "loopctl-otel",
+            &["loopctl", "opentelemetry", "tracing-opentelemetry"],
+        ));
+        ws.push(path_pkg(
+            "loopctl-langfuse",
+            &["loopctl", "reqwest", "tracing-subscriber"],
+        ));
         let bridged = Checker::new(&ws).check_with_local_bridge(true);
         assert!(
             bridged.is_empty(),
@@ -924,8 +1028,10 @@ mod tests {
         let unbridged = Checker::new(&ws).check_with_local_bridge(false);
         assert!(
             has_violation(&unbridged, "loopctl", "outside the workspace")
-                && has_violation(&unbridged, "loopctl-derive", "outside the workspace"),
-            "without the declaration the same graph violates rule 5 for both: \
+                && has_violation(&unbridged, "loopctl-derive", "outside the workspace")
+                && has_violation(&unbridged, "loopctl-otel", "outside the workspace")
+                && has_violation(&unbridged, "loopctl-langfuse", "outside the workspace"),
+            "without the declaration the same graph violates rule 5 for all four: \
              {unbridged:?}"
         );
     }
@@ -955,7 +1061,48 @@ mod tests {
         let bad = pkg("dch-tools", &["loopctl", "serde_json", "syn", "dch-config"]);
         let ws = with_pkg(&good_workspace(), "dch-tools", &bad);
         let v = Checker::new(&ws).check();
-        assert!(has_violation(&v, "dch-tools", "dch-config"));
+        assert!(
+            has_violation(&v, "dch-tools", "dch-config"),
+            "the checker names the dch-tools → dch-config edge"
+        );
+    }
+
+    #[test]
+    fn rule1a_catches_dch_telemetry_losing_loopctl() {
+        // The framework edge is half the rule: a recorder that dropped it
+        // would have nothing to scrub with, and the check should say so.
+        let bad = pkg("dch-telemetry", &["serde", "serde_json"]);
+        let ws = with_pkg(&good_workspace(), "dch-telemetry", &bad);
+        let v = Checker::new(&ws).check();
+        assert!(
+            has_violation(&v, "dch-telemetry", "loopctl"),
+            "the checker names the dch-telemetry → loopctl edge"
+        );
+    }
+
+    #[test]
+    fn rule1_catches_dch_tools_losing_loopctl() {
+        let bad = pkg("dch-tools", &[]);
+        let ws = with_pkg(&good_workspace(), "dch-tools", &bad);
+        let v = Checker::new(&ws).check();
+        assert!(
+            has_violation(&v, "dch-tools", "loopctl"),
+            "the checker names the dch-tools → loopctl edge"
+        );
+    }
+
+    #[test]
+    fn rule1a_catches_dch_telemetry_gaining_dch_dep() {
+        // The recorder observes; it never reaches back into the run it
+        // records — a configuration edge would let a sink read the
+        // config it is meant only to carry records about.
+        let bad = pkg("dch-telemetry", &["loopctl", "serde_json", "dch-config"]);
+        let ws = with_pkg(&good_workspace(), "dch-telemetry", &bad);
+        let v = Checker::new(&ws).check();
+        assert!(
+            has_violation(&v, "dch-telemetry", "dch-config"),
+            "the checker names the dch-telemetry → dch-config edge"
+        );
     }
 
     #[test]
@@ -965,7 +1112,35 @@ mod tests {
         let bad = pkg("dch-permissions", &["serde", "globset", "dch-config"]);
         let ws = with_pkg(&good_workspace(), "dch-permissions", &bad);
         let v = Checker::new(&ws).check();
-        assert!(has_violation(&v, "dch-permissions", "dch-config"));
+        assert!(
+            has_violation(&v, "dch-permissions", "dch-config"),
+            "the checker names the dch-permissions → dch-config edge"
+        );
+    }
+
+    #[test]
+    fn rule1c_catches_dch_config_gaining_dch_dep() {
+        // The configuration re-exports the permissions schema and reaches
+        // nothing else of the workspace; before this rule an edge from it
+        // to the tools passed every check, since no rule selected it.
+        let bad = pkg("dch-config", &["dch-permissions", "dch-tools", "serde"]);
+        let ws = with_pkg(&good_workspace(), "dch-config", &bad);
+        let v = Checker::new(&ws).check();
+        assert!(
+            has_violation(&v, "dch-config", "dch-tools"),
+            "the checker names the dch-config → dch-tools edge"
+        );
+    }
+
+    #[test]
+    fn rule1c_catches_dch_config_losing_dch_permissions() {
+        let bad = pkg("dch-config", &["serde"]);
+        let ws = with_pkg(&good_workspace(), "dch-config", &bad);
+        let v = Checker::new(&ws).check();
+        assert!(
+            has_violation(&v, "dch-config", "dch-permissions"),
+            "the checker names the dch-config → dch-permissions edge as missing"
+        );
     }
 
     #[test]
@@ -976,7 +1151,10 @@ mod tests {
         let bad = pkg("dch-tui", &["dch-config", "loopctl", "ratatui"]);
         let ws = with_pkg(&good_workspace(), "dch-tui", &bad);
         let v = Checker::new(&ws).check();
-        assert!(has_violation(&v, "dch-tui", "dch-permissions"));
+        assert!(
+            has_violation(&v, "dch-tui", "dch-permissions"),
+            "the checker names the dch-tui → dch-permissions edge"
+        );
     }
 
     #[test]
@@ -987,7 +1165,10 @@ mod tests {
         );
         let ws = with_pkg(&good_workspace(), "dch-tui", &bad);
         let v = Checker::new(&ws).check();
-        assert!(has_violation(&v, "dch-tui", "dch-tools"));
+        assert!(
+            has_violation(&v, "dch-tui", "dch-tools"),
+            "the checker names the dch-tui → dch-tools edge"
+        );
     }
 
     #[test]
@@ -995,7 +1176,10 @@ mod tests {
         let bad = pkg("dch-tui", &["loopctl", "ratatui"]);
         let ws = with_pkg(&good_workspace(), "dch-tui", &bad);
         let v = Checker::new(&ws).check();
-        assert!(has_violation(&v, "dch-tui", "dch-config"));
+        assert!(
+            has_violation(&v, "dch-tui", "dch-config"),
+            "the checker names the dch-tui → dch-config edge"
+        );
     }
 
     #[test]
@@ -1003,7 +1187,10 @@ mod tests {
         let bad = pkg("loopctl", &["serde", "tokio", "dch-tools"]);
         let ws = with_pkg(&good_workspace(), "loopctl", &bad);
         let v = Checker::new(&ws).check();
-        assert!(has_violation(&v, "loopctl", "one-way"));
+        assert!(
+            has_violation(&v, "loopctl", "never depends on the product"),
+            "the checker names the loopctl → dch-tools edge"
+        );
     }
 
     #[test]
@@ -1014,7 +1201,10 @@ mod tests {
         );
         let ws = with_pkg(&good_workspace(), "dch-loop", &bad);
         let v = Checker::new(&ws).check();
-        assert!(has_violation(&v, "dch-loop", "dch-tui"));
+        assert!(
+            has_violation(&v, "dch-loop", "dch-tui"),
+            "the checker names the dch-loop → dch-tui edge"
+        );
     }
 
     #[test]
@@ -1033,7 +1223,10 @@ mod tests {
         );
         let ws = with_pkg(&good_workspace(), "dch", &bad);
         let v = Checker::new(&ws).check();
-        assert!(has_violation(&v, "dch", "dch-mcp"));
+        assert!(
+            has_violation(&v, "dch", "dch-mcp"),
+            "the checker names the dch → dch-mcp edge"
+        );
     }
 
     #[test]
@@ -1064,7 +1257,8 @@ mod tests {
                 deps: vec!["dch-config".to_string()],
                 source: None,
                 workspace_member: false,
-            }]
+            }],
+            "the normal dependencies alone: dev- and build-dependencies are filtered out"
         );
         Ok(())
     }
@@ -1108,8 +1302,8 @@ mod tests {
 
     #[test]
     fn the_exemptions_compare_as_paths_not_bytes() {
-        // Finding D: the exemption must hold however the host's
-        // walker spells a separator. Path equality compares
+        // The exemption must hold however the host's walker spells a
+        // separator. Path equality compares
         // components — repeated separators collapse, and on Windows
         // the native backslash form equals this constant's forward
         // slashes — where the old byte comparison flagged the

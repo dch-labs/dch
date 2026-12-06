@@ -24,7 +24,10 @@
 pub mod console_observer;
 pub mod context_probe;
 pub mod error;
+#[cfg(test)]
+pub(crate) use dch_test_support::event_capture;
 pub mod known_windows;
+pub(crate) mod model_events;
 pub mod permission;
 pub mod project;
 pub mod prompt;
@@ -34,12 +37,15 @@ pub mod redaction_guard;
 pub mod runner;
 pub mod title;
 pub(crate) mod todo_nudge;
+#[cfg(test)]
+mod wire_test_support;
 pub(crate) mod write_target_gate;
 
 pub use console_observer::ConsoleObserver;
 pub use dch_config::Verbosity;
 pub use dch_config::{ApiConfig, ApiType, DchConfigError, TechProfile};
 pub use error::RunnerError;
+pub use model_events::base_url_host;
 pub use permission::MemorySnapshot;
 pub use permission::RememberRules;
 pub use permission::config_rules;
@@ -56,11 +62,15 @@ pub use prompt::with_context;
 pub use prompt::with_role;
 pub use provider::DchClient;
 pub use provider::create_client;
+pub use provider::create_client_with;
+pub use provider::create_compactor_client;
+pub use provider::create_compactor_client_with;
 pub use question_bridge::QuestionPath;
 pub use question_bridge::{PromptOption, PromptedQuestion, spawn_question_bridge};
 pub use runner::Runner;
 pub use runner::RunnerBuilder;
 pub use title::NAME_SYSTEM_PROMPT;
 pub use title::session_title;
+pub use title::session_title_with;
 pub use todo_nudge::history_without_nudge;
 pub use todo_nudge::is_nudge_wording;

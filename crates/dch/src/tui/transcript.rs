@@ -78,6 +78,16 @@ pub(crate) struct TranscriptHandle {
     /// session's naming. Shared by every clone — the spawned task
     /// settles it through its own handle.
     naming_in_flight: Arc<std::sync::Mutex<Option<uuid::Uuid>>>,
+
+    /// The naming call's task, while it runs.
+    ///
+    /// Held so a session boundary can end it: a title request that outlives
+    /// its session — the response arriving after a `/clear` or a resume
+    /// moved the transcript on — would be recorded by the tap under the
+    /// session the recorder is keyed to by then, in another session's file
+    /// than the transcript it still updates. A boundary reaps the task
+    /// before the new session stands.
+    naming_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
 impl Clone for TranscriptHandle {
@@ -92,6 +102,7 @@ impl Clone for TranscriptHandle {
             signal: Arc::clone(&self.signal),
             saver: Arc::clone(&self.saver),
             naming_in_flight: Arc::clone(&self.naming_in_flight),
+            naming_task: Arc::clone(&self.naming_task),
         }
     }
 }
@@ -216,6 +227,7 @@ impl TranscriptHandle {
             signal: Arc::new(std::sync::Condvar::new()),
             saver: Arc::new(std::sync::Mutex::new(saver)),
             naming_in_flight: Arc::new(std::sync::Mutex::new(None)),
+            naming_task: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -351,6 +363,43 @@ impl TranscriptHandle {
     /// session swapped in meanwhile owns the slot now, and disarming
     /// its in-flight call is not the stale task's to do — its own
     /// settle must leave that session's naming armed.
+    /// Hold the running naming call's task, handing back any it replaces.
+    pub(crate) fn hold_naming(
+        &self,
+        task: tokio::task::JoinHandle<()>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        self.naming_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(task)
+    }
+
+    /// End the naming call in flight, whatever session it was fired for.
+    ///
+    /// A session boundary's call: the task is aborted and its dropping
+    /// waited for, so no late answer lands on a transcript that moved on,
+    /// and no record of the call — the request's on the wire, a last word
+    /// said as the task is dropped — is stamped under the session that
+    /// followed. An abort alone is lazy: the task would be dropped at its
+    /// next poll, after the boundary moved on. The in-flight slot is
+    /// cleared with it, so the boundary's own session owes a call of its
+    /// own.
+    pub(crate) async fn reap_naming(&self) {
+        let task = self
+            .naming_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(task) = task {
+            task.abort();
+            drop(task.await);
+        }
+        *self
+            .naming_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
     pub(crate) fn settle_naming(&self, id: uuid::Uuid) {
         let mut slot = self
             .naming_in_flight
@@ -842,6 +891,7 @@ impl TranscriptWorker {
                 signal: Arc::clone(&signal),
                 saver: saver_cell,
                 naming_in_flight: Arc::new(std::sync::Mutex::new(None)),
+                naming_task: Arc::new(std::sync::Mutex::new(None)),
             },
             TranscriptWorker {
                 pending: worker_pending,
@@ -1124,6 +1174,7 @@ mod tests {
             signal: Arc::new(std::sync::Condvar::new()),
             saver: Arc::new(std::sync::Mutex::new(saver)),
             naming_in_flight: Arc::new(std::sync::Mutex::new(None)),
+            naming_task: Arc::new(std::sync::Mutex::new(None)),
         };
         handle.send(
             vec![dch_tui::TuiMessage::User {
@@ -1182,6 +1233,7 @@ mod tests {
             signal: Arc::new(std::sync::Condvar::new()),
             saver: Arc::new(std::sync::Mutex::new(saver)),
             naming_in_flight: Arc::new(std::sync::Mutex::new(None)),
+            naming_task: Arc::new(std::sync::Mutex::new(None)),
         };
         handle.send(
             vec![dch_tui::TuiMessage::User {
@@ -1275,6 +1327,7 @@ mod tests {
             signal: Arc::new(std::sync::Condvar::new()),
             saver: Arc::new(std::sync::Mutex::new(saver)),
             naming_in_flight: Arc::new(std::sync::Mutex::new(None)),
+            naming_task: Arc::new(std::sync::Mutex::new(None)),
         };
         handle.send(
             vec![dch_tui::TuiMessage::User {
@@ -1439,6 +1492,44 @@ mod tests {
         assert!(
             rotated_save.contains("the fresh session's first turn"),
             "got {rotated_save}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reaped_naming_call_ends_before_the_new_session_stands() {
+        // The naming call in flight is the ended session's: a boundary — a
+        // `/clear`, a resume — reaps it before the fresh session stands,
+        // so its late answer lands on no transcript that moved on and no
+        // wire record of it is stamped under the session that followed.
+        // The task is aborted and its state released — read off the one
+        // `Arc` it holds, released with it — and the in-flight slot clears.
+        let saver = Arc::new(crate::session::SessionSaver::with_model(
+            uuid::Uuid::from_u128(0x6000_0000_0000_0000_0000_0000_0000_0001),
+            "m".to_string(),
+        ));
+        let (transcript, _worker) = TranscriptWorker::spawn(saver);
+        let held = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&held);
+        let task = tokio::spawn(async move {
+            let held_flag = flag;
+            std::future::pending::<()>().await;
+            drop(held_flag);
+        });
+        assert_eq!(Arc::strong_count(&held), 2, "the task holds the one arc");
+        assert!(
+            transcript.arm_naming(uuid::Uuid::from_u128(1)),
+            "a call is fired"
+        );
+        assert!(transcript.hold_naming(task).is_none(), "the first call");
+        transcript.reap_naming().await;
+        assert_eq!(
+            Arc::strong_count(&held),
+            1,
+            "the task was aborted and its state released before the reap returned"
+        );
+        assert!(
+            transcript.arm_naming(uuid::Uuid::from_u128(2)),
+            "and the slot is clear, so the boundary's session owes its own call"
         );
     }
 

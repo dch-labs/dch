@@ -185,7 +185,9 @@ pub struct DchConfig {
 
     /// Telemetry / logging settings.
     ///
-    /// Log level and output format. See [`TelemetryConfig`].
+    /// Log level and output format, the recorder's detail, content
+    /// classes, buffers and timers, and its sinks. See
+    /// [`TelemetryConfig`].
     #[serde(default)]
     pub telemetry: TelemetryConfig,
 
@@ -318,9 +320,10 @@ impl DchConfig {
     /// scannable range, when the read ceiling exceeds the
     /// dispatch output cap, when `reasoning_effort` is not a rung of the
     /// ladder, when a model entry names no model or repeats a name
-    /// ([`validate_models`](Self::validate_models)), or when a permission
-    /// rule is malformed
-    /// ([`validate_permissions`](Self::validate_permissions)).
+    /// ([`validate_models`](Self::validate_models)), when a permission
+    /// rule is malformed ([`validate_permissions`](Self::validate_permissions)),
+    /// or when a telemetry level, buffer, timer or sink is refused
+    /// ([`TelemetryConfig::validate`]).
     fn validate(&self) -> Result<(), DchConfigError> {
         if self.runner.turn_timeout_secs < TURN_TIMEOUT_FLOOR_SECS {
             return Err(DchConfigError::Invalid(format!(
@@ -360,6 +363,7 @@ impl DchConfig {
         }
         self.validate_models()?;
         self.validate_permissions()?;
+        self.telemetry.validate()?;
         Ok(())
     }
 
@@ -651,7 +655,10 @@ redact_secrets = false
         assert_eq!(c.api.base_url, "");
         assert_eq!(c.display.theme, "dch");
         assert_eq!(c.runner.permission_mode, PermissionMode::Auto);
-        assert_eq!(c.telemetry.level, "info");
+        assert_eq!(
+            c.telemetry.level, "off",
+            "telemetry's level is off until asked"
+        );
     }
 
     #[test]

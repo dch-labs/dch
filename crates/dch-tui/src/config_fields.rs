@@ -20,12 +20,16 @@
 //! leaves are deliberately absent too: `[runner] role` (edited beside its
 //! overrides block), `[api] azure_resource` (part of the provider's own
 //! block), and `[runner] unsafe_paths` (the operator-only containment
-//! opt-out, fixed at runner construction) — the table here is exhaustive
-//! over the keys the surface takes, not over the file's every leaf.
+//! opt-out, fixed at runner construction) — as are the `[telemetry]`
+//! recorder's tuning leaves (`max_field_bytes`, `queue`, `flush_ms`,
+//! `snapshot_secs`), its `capture` list and its `[[telemetry.sinks]]`
+//! tables, which the file edits as a block; only the detail level is
+//! settable here. The table is exhaustive over the keys the surface
+//! takes, not over the file's every leaf.
 
 use dch_config::{
-    ApiType, CaretDisplay, CompactorSelection, DchConfig, DiffLayout, DiffPalette, PathStyle,
-    PermissionMode, StripPosition, StripStyle, TURN_TIMEOUT_FLOOR_SECS, Verbosity,
+    ApiType, CaretDisplay, CompactorSelection, DchConfig, DetailConfig, DiffLayout, DiffPalette,
+    PathStyle, PermissionMode, StripPosition, StripStyle, TURN_TIMEOUT_FLOOR_SECS, Verbosity,
 };
 
 /// How a changed value takes effect, so the command can tell the user
@@ -92,6 +96,7 @@ pub const KEYS: &[&str] = &[
     "max_tool_output_chars",
     "log_level",
     "json_logs",
+    "telemetry_detail",
     "redact_secrets",
 ];
 
@@ -152,6 +157,8 @@ pub fn value_candidates(key: &str) -> Option<&'static [&'static str]> {
             "self_hosted",
         ],
         "verbosity" => &["quiet", "normal", "verbose"],
+        "log_level" => &dch_config::LOG_LEVEL_NAMES,
+        "telemetry_detail" => &["off", "lifecycle", "full", "trace"],
         "strip_position" => &["composer", "top"],
         "strip_style" => &[
             "breathe",
@@ -169,7 +176,13 @@ pub fn value_candidates(key: &str) -> Option<&'static [&'static str]> {
         "diff_palette" => &["classic", "soft", "blue-orange"],
         "compactor" => &["truncating", "qa", "structured", "rolling"],
         "permission_mode" => &["auto", "read_only", "interactive"],
-        "no_color" | "mouse_capture" | "auto_compact" => &["true", "false"],
+        "no_color"
+        | "mouse_capture"
+        | "auto_compact"
+        | "prompt_cache"
+        | "parallel_tool_dispatch"
+        | "json_logs"
+        | "redact_secrets" => &["true", "false"],
         _ => return None,
     })
 }
@@ -217,6 +230,7 @@ pub fn get(config: &DchConfig, key: &str) -> Option<String> {
         "read_max_bytes" => config.runner.read_max_bytes.to_string(),
         "max_tool_output_chars" => config.runner.max_tool_output_chars.to_string(),
         "log_level" => config.telemetry.level.clone(),
+        "telemetry_detail" => name_of(&config.telemetry.detail),
         "json_logs" => config.telemetry.json_logs.to_string(),
         "redact_secrets" => config.security.redact_secrets.to_string(),
         _ => return None,
@@ -231,16 +245,17 @@ pub fn get(config: &DchConfig, key: &str) -> Option<String> {
 /// the reason, leaving `config` untouched. The bounds split by who else
 /// enforces them: the loader-refused ones — the `turn_timeout_secs` floor,
 /// the `read_max_bytes` / `max_tool_output_chars` relation, the
-/// reasoning-effort ladder — are enforced identically here because a value
-/// the next load would reject may never be written (persisting it would
-/// brick the next start until a hand edit undid the write), while the ones
-/// the loader would only quietly rewrite — an out-of-range
-/// `compact_threshold` clamps, an unresolvable theme spelling falls back —
-/// are refused here so a write cannot land a value the next start would
-/// silently substitute away. The optional string keys refuse the literal
-/// word `unset`: it is [`get`]'s display spelling for absence, and storing
-/// it would both render identically to absence and shadow whatever the
-/// absence stood for; `/unset` is the command that clears.
+/// reasoning-effort ladder and the `log_level` vocabulary — are enforced
+/// identically here because a value the next load would reject may never
+/// be written (persisting it would brick the next start until a hand edit
+/// undid the write), while the ones the loader would only quietly
+/// rewrite — an out-of-range `compact_threshold` clamps, an unresolvable
+/// theme spelling falls back — are refused here so a write cannot land a
+/// value the next start would silently substitute away. The optional
+/// string keys refuse the literal word `unset`: it is [`get`]'s display
+/// spelling for absence, and storing it would both render identically to
+/// absence and shadow whatever the absence stood for; `/unset` is the
+/// command that clears.
 ///
 /// # Errors
 ///
@@ -356,7 +371,16 @@ pub fn set(config: &mut DchConfig, key: &str, value: &str) -> Result<(), String>
             }
             config.runner.max_tool_output_chars = cap;
         }
-        "log_level" => config.telemetry.level = value.to_string(),
+        "log_level" => {
+            if !dch_config::is_log_level(value) {
+                return Err(format!(
+                    "log_level must be one of {}, not {value:?}",
+                    dch_config::LOG_LEVEL_NAMES.join(", ")
+                ));
+            }
+            config.telemetry.level = value.to_string();
+        }
+        "telemetry_detail" => config.telemetry.detail = parse::<DetailConfig>(key, value)?,
         "json_logs" => config.telemetry.json_logs = parse::<bool>(key, value)?,
         "redact_secrets" => config.security.redact_secrets = parse::<bool>(key, value)?,
         _ => return Err(format!("no such setting: {key}")),
@@ -517,6 +541,48 @@ mod tests {
                 "{key} should render a current value"
             );
         }
+    }
+
+    #[test]
+    fn the_settings_screen_reads_and_writes_the_detail_setting() {
+        let mut config = DchConfig::default();
+        assert_eq!(
+            get(&config, "telemetry_detail").as_deref(),
+            Some("off"),
+            "the default detail reads as off"
+        );
+        set(&mut config, "telemetry_detail", "full").expect("full is a level");
+        assert_eq!(
+            config.telemetry.detail,
+            DetailConfig::Full,
+            "the setter writes the level the loader would have read"
+        );
+        assert_eq!(
+            get(&config, "telemetry_detail").as_deref(),
+            Some("full"),
+            "and the getter reads it back"
+        );
+        let err = set(&mut config, "telemetry_detail", "everything")
+            .expect_err("an unknown level is refused");
+        assert!(
+            err.contains("everything"),
+            "the refusal names the value: {err}"
+        );
+        assert_eq!(
+            config.telemetry.detail,
+            DetailConfig::Full,
+            "and leaves the setting alone"
+        );
+        assert_eq!(
+            value_candidates("telemetry_detail"),
+            Some(&["off", "lifecycle", "full", "trace"][..]),
+            "the screen offers every level the file accepts"
+        );
+        assert_eq!(
+            live("telemetry_detail"),
+            Some(Live::Restart),
+            "the detail takes effect on the next start"
+        );
     }
 
     #[test]
@@ -686,6 +752,29 @@ mod tests {
     }
 
     #[test]
+    fn every_boolean_key_offers_its_two_words() {
+        // The keys whose `set` arm parses a bool: a completion for any of
+        // them offers exactly the two spellings the arm accepts, so the
+        // table and the setter cannot drift apart one key at a time.
+        for key in [
+            "no_color",
+            "mouse_capture",
+            "auto_compact",
+            "prompt_cache",
+            "parallel_tool_dispatch",
+            "json_logs",
+            "redact_secrets",
+        ] {
+            assert!(KEYS.contains(&key), "{key} is a settable key");
+            assert_eq!(
+                value_candidates(key),
+                Some(&["true", "false"][..]),
+                "{key} offers its two words"
+            );
+        }
+    }
+
+    #[test]
     fn every_offered_value_candidate_is_accepted() {
         // The completion tables promise pasteable spellings; this pins
         // the promise against the one authority — the setter itself —
@@ -724,6 +813,35 @@ mod tests {
     fn threshold_over_one_hundred_is_refused() {
         let mut config = DchConfig::default();
         assert!(set(&mut config, "compact_threshold", "150").is_err());
+    }
+
+    #[test]
+    fn a_log_level_the_loader_refuses_is_refused_here_too() {
+        // `level` became a loader-refused bound: `/set log_level infoo`
+        // used to persist, announce "saved", and the next start then failed
+        // validation over it. The gate shares the loader's own vocabulary.
+        let mut config = DchConfig::default();
+        let refused = set(&mut config, "log_level", "infoo")
+            .expect_err("the loader refuses this spelling; /set must refuse it here");
+        assert!(
+            refused.contains("log_level")
+                && refused.contains("off, trace, debug, info, warn, error"),
+            "the refusal names the field and the spellings: {refused}"
+        );
+        assert_eq!(
+            get(&config, "log_level").as_deref(),
+            Some("off"),
+            "untouched"
+        );
+        for level in dch_config::LOG_LEVEL_NAMES {
+            set(&mut config, "log_level", level)
+                .expect("every spelling the loader takes, /set takes");
+        }
+        assert_eq!(
+            value_candidates("log_level"),
+            Some(dch_config::LOG_LEVEL_NAMES.as_slice()),
+            "and the screen offers the same vocabulary"
+        );
     }
 
     #[test]

@@ -707,7 +707,7 @@ pub(crate) enum Stick {
     ///
     /// The resting posture: every layout re-anchors the view to the
     /// newest line, so streamed growth and new turns arrive into
-    /// view. A scroll up leaves it for [`Hold`], and the stick
+    /// view. A scroll up leaves it for [`Hold`](Self::Hold), and the stick
     /// tolerance — or End, or a submit — returns to it.
     #[default]
     Follow,
@@ -718,7 +718,7 @@ pub(crate) enum Stick {
     /// grows beneath it, so the lines being read never move; only a
     /// deliberate act — scrolling back within [`STICK_TOLERANCE`]
     /// lines of the bottom, pressing End, or submitting — re-arms
-    /// [`Follow`].
+    /// [`Follow`](Self::Follow).
     Hold,
 }
 

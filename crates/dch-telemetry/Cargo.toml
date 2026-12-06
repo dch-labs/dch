@@ -1,0 +1,35 @@
+[package]
+name = "dch-telemetry"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+authors.workspace = true
+description = "The flight recorder for dch: records, the recorder, and the sinks"
+
+[dependencies]
+loopctl     = { workspace = true, features = ["redaction", "metrics", "wire-tap"] }
+serde       = { workspace = true }
+serde_json  = { workspace = true }
+thiserror   = { workspace = true }
+regex       = { workspace = true }
+tracing     = { workspace = true }
+tracing-subscriber = { workspace = true }
+chrono      = { workspace = true }
+uuid        = { workspace = true }
+reqwest     = { version = "0.13", default-features = false, features = ["rustls"], optional = true }
+tokio       = { workspace = true, optional = true }
+
+[features]
+http-sink = ["dep:reqwest", "dep:tokio"]
+
+[dev-dependencies]
+loopctl     = { workspace = true, features = ["testing"] }
+proptest    = { workspace = true }
+tempfile    = { workspace = true }
+tokio       = { workspace = true, features = ["net", "io-util", "test-util"] }
+
+[lints]
+workspace = true

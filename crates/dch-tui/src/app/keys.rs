@@ -46,7 +46,16 @@ impl TuiApp {
                 self.retire_theme_browse_if_gone();
                 true
             }
-            Event::Resize(_, _) => true,
+            Event::Resize(cols, rows) => {
+                tracing::debug!(
+                    target: "dch::tui",
+                    kind = "tui.resize",
+                    cols,
+                    rows,
+                    "terminal resized"
+                );
+                true
+            }
             Event::FocusGained => {
                 self.pacing.full_repaint_due = Some(Instant::now());
                 true
@@ -234,7 +243,8 @@ impl TuiApp {
 
     /// Apply one mouse event.
     ///
-    /// The wheel scrolls by [`WHEEL_SCROLL_LINES`]; a press-drag-
+    /// The wheel scrolls by [`WHEEL_SCROLL_LINES`](super::selection::WHEEL_SCROLL_LINES); a
+    /// press-drag-
     /// release over the conversation pane selects rendered
     /// characters — inside the app — and the release hands the
     /// covered text to the clipboard, confirmed on the notice row,

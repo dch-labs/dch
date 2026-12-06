@@ -6849,6 +6849,7 @@ fn permission_app(
     for (tool, prompt) in requests {
         let (reply, reply_rx) = tokio::sync::oneshot::channel();
         tx.send(dch_tui::PermissionRequest {
+            asked_at: std::time::Instant::now(),
             tool_name: (*tool).to_string(),
             prompt: (*prompt).to_string(),
             input: serde_json::Value::Null,
@@ -6949,6 +6950,7 @@ fn a_permission_sheet_strips_the_clusters_the_screen_cannot_size() {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let (reply, _reply_rx) = tokio::sync::oneshot::channel();
     tx.send(dch_tui::PermissionRequest {
+        asked_at: std::time::Instant::now(),
         tool_name: "Bash".to_string(),
         prompt: "allow this \u{2714}\u{fe0f}?".to_string(),
         input: serde_json::json!({
@@ -6990,6 +6992,7 @@ fn a_sheet_tells_selector_differing_commands_apart() {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let (reply, _reply_rx) = tokio::sync::oneshot::channel();
     tx.send(dch_tui::PermissionRequest {
+        asked_at: std::time::Instant::now(),
         tool_name: "Bash".to_string(),
         prompt: "allow this?".to_string(),
         input: serde_json::json!({ "command": "echo '\u{2714}\u{fe0f}'" }),
@@ -7221,6 +7224,7 @@ fn other_keys_are_inert_while_a_request_is_pending() {
     let (reply, mut reply_rx) = tokio::sync::oneshot::channel();
     requests_tx
         .send(dch_tui::PermissionRequest {
+            asked_at: std::time::Instant::now(),
             tool_name: "Bash".to_string(),
             prompt: "allow bash?".to_string(),
             input: serde_json::Value::Null,
@@ -7274,6 +7278,7 @@ fn a_burst_of_ready_requests_lands_together() {
         let (reply, _reply_rx) = tokio::sync::oneshot::channel();
         requests_tx
             .send(dch_tui::PermissionRequest {
+                asked_at: std::time::Instant::now(),
                 tool_name: tool.to_string(),
                 prompt: prompt.to_string(),
                 input: serde_json::Value::Null,
@@ -8925,6 +8930,7 @@ fn a_click_behind_a_pending_prompt_leaves_the_hidden_caret_alone() {
     let (reply, reply_rx) = tokio::sync::oneshot::channel();
     requests_tx
         .send(dch_tui::PermissionRequest {
+            asked_at: std::time::Instant::now(),
             tool_name: "Bash".to_string(),
             prompt: "allow bash?".to_string(),
             input: serde_json::Value::Null,
@@ -8995,6 +9001,7 @@ fn a_parked_drag_does_not_scroll_behind_a_pending_prompt() {
     let (reply, _reply_rx) = tokio::sync::oneshot::channel();
     requests_tx
         .send(dch_tui::PermissionRequest {
+            asked_at: std::time::Instant::now(),
             tool_name: "Bash".to_string(),
             prompt: "allow bash?".to_string(),
             input: serde_json::Value::Null,
@@ -9035,6 +9042,7 @@ fn control_chords_stay_inert_behind_a_pending_prompt() {
     let (reply, reply_rx) = tokio::sync::oneshot::channel();
     requests_tx
         .send(dch_tui::PermissionRequest {
+            asked_at: std::time::Instant::now(),
             tool_name: "Bash".to_string(),
             prompt: "allow bash?".to_string(),
             input: serde_json::Value::Null,
@@ -9114,6 +9122,7 @@ fn ctrl_c_ctrl_c_under_a_pending_prompt_is_one_action_as_ever() {
     let (reply, mut reply_rx) = tokio::sync::oneshot::channel();
     requests_tx
         .send(dch_tui::PermissionRequest {
+            asked_at: std::time::Instant::now(),
             tool_name: "Bash".to_string(),
             prompt: "allow bash?".to_string(),
             input: serde_json::Value::Null,
@@ -10274,6 +10283,7 @@ fn page_keys_page_the_transcript_behind_a_permission_ask() {
     let (reply, mut reply_rx) = tokio::sync::oneshot::channel();
     requests_tx
         .send(dch_tui::PermissionRequest {
+            asked_at: std::time::Instant::now(),
             tool_name: "Bash".to_string(),
             prompt: "allow bash?".to_string(),
             input: serde_json::Value::Null,
@@ -10312,6 +10322,7 @@ fn a_click_behind_the_permission_sheet_moves_nothing() {
         let (reply, _reply_rx) = tokio::sync::oneshot::channel();
         requests_tx
             .send(dch_tui::PermissionRequest {
+                asked_at: std::time::Instant::now(),
                 tool_name: "Bash".to_string(),
                 prompt: "allow bash?".to_string(),
                 input: serde_json::Value::Null,
@@ -14479,6 +14490,7 @@ fn the_permission_hint_names_esc_as_a_cancel_and_esc_denies() {
     let (reply, mut reply_rx) = tokio::sync::oneshot::channel();
     requests_tx
         .send(dch_tui::PermissionRequest {
+            asked_at: std::time::Instant::now(),
             tool_name: "Bash".to_string(),
             prompt: "allow bash?".to_string(),
             input: serde_json::Value::Null,
@@ -14519,7 +14531,7 @@ fn a_forget_all_sweeps_every_remembered_rule() {
     let memory = dch_tui::queue::PermissionMemory::default();
     let writes: std::sync::Arc<std::sync::Mutex<Vec<(usize, usize)>>> =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    memory.remember_rules(&[
+    let _gained = memory.remember_rules(&[
         dch_tui::queue::PermissionRule::ShellPrefix {
             prefix: "cargo test".to_string(),
         },
@@ -14527,7 +14539,7 @@ fn a_forget_all_sweeps_every_remembered_rule() {
             prefix: "cargo build".to_string(),
         },
     ]);
-    memory.remember_deny(&[dch_tui::queue::PermissionRule::ShellPrefix {
+    let _gained = memory.remember_deny(&[dch_tui::queue::PermissionRule::ShellPrefix {
         prefix: "cargo publish".to_string(),
     }]);
     // The sink installs after the seeding remembers, so only the
@@ -14914,6 +14926,7 @@ fn an_expanded_permission_sheet_shows_the_command_s_tail() {
         let (reply, _reply_rx) = tokio::sync::oneshot::channel();
         let command = format!("{}&& rm -rf /important", "filler-word ".repeat(40));
         tx.send(dch_tui::PermissionRequest {
+            asked_at: std::time::Instant::now(),
             tool_name: "Bash".to_string(),
             prompt: "allow bash?".to_string(),
             input: serde_json::json!({ "command": command }),

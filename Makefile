@@ -8,7 +8,7 @@ BUILD_DIR_MACOS := target/$(TARGET_MACOS)/release
 ZIG            ?= zig
 MACOS_SDK_PATH ?= /home/dch/MacOSX-SDKs/MacOSX14.5.sdk
 
-.PHONY: build check test clippy fmt run lint docs boundary nodefault release-check smoke ci help static macos strip macos-strip install check-zig check-target check-macos-target check-macos-sdk check-openssl
+.PHONY: build check test clippy fmt run lint docs boundary nodefault test-nodefault test-default release-check smoke ci help static macos strip macos-strip install check-zig check-target check-macos-target check-macos-sdk check-openssl
 
 ## build: Build the whole workspace (debug, all features)
 build:
@@ -40,7 +40,7 @@ run:
 
 ## docs: Build rustdoc, treating warnings as errors (matches CI)
 docs:
-	RUSTDOCFLAGS="-D warnings" $(CARGO) doc --no-deps $(ALL_FEATURES)
+	RUSTDOCFLAGS="-D warnings" $(CARGO) doc --no-deps --document-private-items $(ALL_FEATURES)
 
 ## boundary: Enforce the crate-boundary rules
 boundary:
@@ -49,6 +49,16 @@ boundary:
 ## nodefault: Prove the workspace compiles without default features
 nodefault:
 	$(CARGO) check --no-default-features
+
+## test-nodefault: Run the telemetry tests without default features, where the http sink's off arm lives
+test-nodefault:
+	$(CARGO) test --no-default-features -p dch --bin dch -- telemetry
+	$(CARGO) test --no-default-features -p dch --test telemetry
+
+## test-default: Run the telemetry tests with the default features alone, where the grpc refusal lives
+test-default:
+	$(CARGO) test -p dch --bin dch -- telemetry
+	$(CARGO) test -p dch --test telemetry
 
 ## release-check: Run the automatable acceptance suite against a release build
 release-check:
@@ -131,8 +141,8 @@ check-openssl:
 	fi
 	@echo "✅ no openssl-sys in the dependency graph"
 
-## ci: Run the full local CI gate (fmt, clippy, test, docs, boundary, nodefault, openssl)
-ci: fmt clippy test docs boundary nodefault check-openssl
+## ci: Run the full local CI gate (fmt, clippy, test, docs, boundary, nodefault, test-nodefault, test-default, openssl)
+ci: fmt clippy test docs boundary nodefault test-nodefault test-default check-openssl
 	@echo "✅ CI passed locally"
 
 ## help: Show this help

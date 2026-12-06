@@ -3,6 +3,7 @@
 //! section's scroll geometry, and the tool-detail expansion state.
 
 use super::TuiApp;
+use super::caches::BakeCause;
 use super::selection::Stick;
 use std::collections::HashMap;
 
@@ -248,7 +249,7 @@ impl TuiApp {
             self.scroll.stick = Stick::Hold;
         }
         note(self);
-        self.bake.rebake_whole();
+        self.bake.rebake_whole(BakeCause::Fold);
         self.pointer.selection = None;
         self.pointer.drag_position = None;
     }
@@ -279,7 +280,7 @@ impl TuiApp {
             self.expansion.auto_expanded_todo = None;
             if folded {
                 self.note_call_reshape(&id);
-                self.bake.rebake_whole();
+                self.bake.rebake_whole(BakeCause::Fold);
             }
         }
     }
@@ -290,7 +291,7 @@ impl TuiApp {
     /// renders, so the rows the layout reserves are the rows the
     /// frame sees — no blank beneath the plan, no row it cannot pay
     /// for. The folded posture is one row: the marker
-    /// [`todo_view::folded_hint`] leaves, cheaper than the list and
+    /// `todo_view::folded_hint` leaves, cheaper than the list and
     /// louder than nothing.
     pub(crate) fn todo_section_height(&self, width: u16, screen: u16) -> u16 {
         if self.plan.plan_view == PlanView::Hidden {
@@ -370,7 +371,7 @@ impl TuiApp {
             self.tools.tool_details.remove(&retired);
             if self.expansion.expanded_tools.remove(&retired) {
                 self.note_call_reshape(&retired);
-                self.bake.rebake_whole();
+                self.bake.rebake_whole(BakeCause::Fold);
             }
         }
         self.tools.tool_details.insert(
@@ -779,7 +780,7 @@ pub(crate) enum PlanView {
 
     /// Folded away: the conversation takes the rows back, one dim
     /// marker row left standing in the section's place — see
-    /// [`folded_hint`](crate::todo_view::folded_hint).
+    /// `todo_view::folded_hint`.
     Hidden,
 }
 

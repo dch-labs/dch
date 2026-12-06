@@ -87,4 +87,5 @@ syntax-highlight = [
 workspace = true
 
 [dev-dependencies]
+dch-test-support = { path = "../dch-test-support" }
 tempfile = { workspace = true }

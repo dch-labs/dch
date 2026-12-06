@@ -10,6 +10,13 @@ authors.workspace = true
 description = "A terminal-based agentic coding assistant built on loopctl"
 autotests = false
 
+[features]
+default = ["telemetry-http", "telemetry-otel", "telemetry-langfuse"]
+telemetry-http = ["dch-telemetry/http-sink"]
+telemetry-otel = ["dep:loopctl-otel", "dep:opentelemetry", "dep:opentelemetry-otlp"]
+telemetry-langfuse = ["dep:loopctl-langfuse"]
+telemetry-otel-grpc = ["telemetry-otel", "loopctl-otel/grpc"]
+
 [[bin]]
 name = "dch"
 path = "src/main.rs"
@@ -28,6 +35,9 @@ name = "smoke"
 
 [[test]]
 name = "stdin_task_combine"
+
+[[test]]
+name = "telemetry"
 
 [[test]]
 name = "tui_signal_restore"
@@ -68,7 +78,12 @@ dch-loop = { workspace = true }
 dch-tui = { workspace = true }
 dch-config = { workspace = true }
 dch-tools   = { workspace = true }
-loopctl    = { workspace = true }
+dch-telemetry = { workspace = true }
+loopctl    = { workspace = true, features = ["metrics"] }
+loopctl-otel     = { workspace = true, optional = true }
+loopctl-langfuse = { workspace = true, optional = true }
+opentelemetry     = { workspace = true, optional = true }
+opentelemetry-otlp = { workspace = true, optional = true }
 clap       = { workspace = true }
 tokio      = { workspace = true, features = ["signal", "net", "io-util"] }
 serde       = { workspace = true }
@@ -80,10 +95,12 @@ thiserror  = { workspace = true }
 tracing    = { workspace = true }
 tracing-subscriber = { workspace = true }
 tempfile   = { workspace = true }
+libc       = { workspace = true }
 
 [dev-dependencies]
+dch-test-support = { path = "../dch-test-support" }
 crossterm    = { workspace = true }
-libc        = { workspace = true }
+dch-loop     = { workspace = true, features = ["testing"] }
 portable-pty = { workspace = true }
 ratatui      = { workspace = true }
 

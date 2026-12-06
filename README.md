@@ -54,18 +54,26 @@ A terminal-based agentic coding assistant written in Rust, built on the
 
 ```text
 crates/
-├── dch/         # Binary crate — CLI entrypoint, TUI/single-run dispatch, signals
-├── dch-loop/    # Agent-loop wiring: runner, provider, prompt, MCP, console observer
-├── dch-tools/   # Tool implementations (read, write, edit, bash, grep, todo, …)
-├── dch-tui/     # Terminal UI (ratatui) — app loop, markdown pipeline, theming
-└── dch-config/  # Configuration loading (TOML)
-xtask/           # Workspace automation (crate-boundary checks)
+├── dch/            # Binary crate — CLI entrypoint, TUI/single-run dispatch, signals
+├── dch-loop/       # Agent-loop wiring: runner, provider, prompt, MCP, console observer
+├── dch-tools/      # Tool implementations (read, write, edit, bash, grep, todo, …)
+├── dch-tui/        # Terminal UI (ratatui) — app loop, markdown pipeline, theming
+├── dch-config/     # Configuration loading (TOML)
+├── dch-permissions/ # The permission domain: modes, rules, engine, memory, policy seam
+├── dch-telemetry/  # The flight recorder: records, the recorder thread, the sinks
+└── dch-test-support/ # The test harness the crates share: the event capture (dev-only)
+xtask/              # Workspace automation (crate-boundary checks)
 ```
 
 The dependency graph is strictly layered and enforced in CI
-(`make boundary`): `dch-tools` depends on no workspace crate,
-`dch-tui` on `dch-config` only, `dch-loop` on `dch-config` +
-`dch-tools`, and the `dch` binary on all three.
+(`make boundary`): `dch-permissions`, `dch-tools` and `dch-telemetry`
+depend on no workspace crate (`dch-tools` and `dch-telemetry` on `loopctl`
+alone), `dch-config` on `dch-permissions`, `dch-tui` on `dch-config` and
+`dch-permissions`, `dch-loop` on `dch-config`, `dch-permissions` and
+`dch-tools`, and the `dch` binary on `dch-config`, `dch-loop`,
+`dch-permissions`, `dch-telemetry`, `dch-tools` and `dch-tui`. The rules read
+runtime dependencies alone: `dch-test-support`, the event capture the pins
+read telemetry through, is a dev-dependency wherever it appears.
 
 ## Installation
 
@@ -192,6 +200,13 @@ Common options:
 | `--reasoning-effort LEVEL` | Override the configured thinking budget for this run |
 | `--no-redact` | Disable secrets redaction for this run |
 | `--done-file PATH` | Write a JSON completion status to PATH (single-run mode) |
+| `--telemetry[=DETAIL]` | Record this run with the flight recorder: `full` alone, or `lifecycle`, `full` or `trace` named; into a file under the telemetry directory when the configuration lists no sink |
+| `--telemetry-list [COUNT\|all]` | List the recorded telemetry sessions, newest first, and exit — the ten most recent alone, more by a count, `all` for every one; sessions still staged under `pending/` follow |
+| `--telemetry-show SESSION` | Print one recorded session's timeline and totals, and exit — one line per record with its offset, kind, turn and numbers, never content; the session by its id or by a `pending` name |
+| `--telemetry-tail SESSION` | Follow one recorded session as it is written — the timeline as it stands, then each new record — until it closes or Ctrl+C; through a `pending` session's adoption too |
+| `--telemetry-kind KIND` | Show only these record kinds in a timeline; repeatable — the totals still cover the whole session |
+| `--telemetry-full` | Add each shown record's `data` as JSON under its line: what the file holds, scrubbed and capped as it was written |
+| `--telemetry-dir PATH` | The telemetry root to read, when the file sink was not the default one |
 | `-v, --verbose` / `-q, --quiet` | Adjust verbosity — repeat `-v` to step up (`-v` narrates a single run, `-vv` adds token and duration detail; in the TUI the flags set the initial tool-line verbosity). A single-run invocation is quiet by default |
 
 Themes: `dch` (the house palette and the default — an
@@ -634,7 +649,27 @@ and listing (`--resume` / `--list-sessions`), single-run
 mode with exit codes and done-files, the tool set above, MCP
 attachment, roles, fallback models, permission gating (mode ×
 category enforcement with the TUI approval overlay and
-`--permission-mode`), signal handling.
+`--permission-mode`), signal handling, and the flight recorder:
+`--telemetry` or `[telemetry] detail` records, into a private JSONL
+file under `~/.dch/telemetry/`: from `lifecycle` up, the `tracing` events
+at `info` or louder on the `dch::*`, `dch_loop::*`, `dch_tools::*` and
+`dch_tui::*` targets and on loopctl's `engine` and `compact` targets; and
+— at `full` or `trace` — the engine's own spans (`agent.run`,
+`agent.turn`, `agent.tool`), the provider's rate-limit forensics, and the
+`debug` events on those same targets; the detail level is editable from
+the settings screen, and `[telemetry] level` installs a
+log when `RUST_LOG` names none (an `http` sink, an `otlp` sink and a
+`langfuse` sink are built in the default build: the first posts its
+records as NDJSON to its URL, stripped of every class its `capture` line
+does not list; the second exports the run's spans and metrics over OTLP;
+the third, the run as a Langfuse trace with its scores — metadata only,
+the native route carrying no content by construction); a TUI on a terminal
+whose log file cannot be
+opened logs nothing rather than into the drawing, and says so on start.
+The reader reads it back without a run: `--telemetry-list`,
+`--telemetry-show <session>` and `--telemetry-tail <session>` — one line
+per record, numbers and identifiers only, content under `--telemetry-full`
+and only as the file holds it.
 
 ## License
 

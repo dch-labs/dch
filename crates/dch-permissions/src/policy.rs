@@ -234,7 +234,7 @@ mod tests {
         // from the shape itself — no dispatch context needed — and the
         // policy honors what its own memory records.
         let memory = PermissionMemory::default();
-        memory.remember_rules(&[PermissionRule::ShellPrefix {
+        let _gained = memory.remember_rules(&[PermissionRule::ShellPrefix {
             prefix: "cargo test".to_string(),
         }]);
         let subject = RulesPolicy::new(

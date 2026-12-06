@@ -18,6 +18,11 @@ pub struct SecurityConfig {
     /// redaction middleware that replaces detected secrets with
     /// `[REDACTED:<kind>]` markers. Disable only for trusted, isolated
     /// environments where raw output must be preserved verbatim.
+    ///
+    /// The telemetry records' scrubbing follows the same setting; the
+    /// telemetry's copy of the configuration (`session.config`) is scrubbed
+    /// whatever it is — a value under a secret-naming key a fingerprint, a
+    /// secret-shaped string masked.
     pub redact_secrets: bool,
 }
 

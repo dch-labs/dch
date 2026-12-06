@@ -107,6 +107,11 @@ pub fn spawn_question_bridge(
     let (prompts_tx, prompts_rx) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Some(request) = requests.recv().await {
+            tracing::debug!(
+                target: "dch::question",
+                kind = "question.asked",
+                count = request.questions.len(),
+            );
             let mut awaiting = Vec::with_capacity(request.questions.len());
             for question in request.questions {
                 let (reply_tx, reply_rx) = oneshot::channel();
@@ -607,5 +612,32 @@ mod tests {
             recv_answer(second_answer).await.answers,
             vec!["ok".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn an_asked_question_is_counted_once() {
+        // One `question.asked` per request the bridge forwards, counting its
+        // questions — two here — whatever the number of prompts it becomes.
+        let (recorder, _guard) = crate::event_capture::capture();
+        let (requests_tx, requests_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut prompts = spawn_question_bridge(requests_rx);
+        let questions = (0..2)
+            .map(|_| Question {
+                question: "Deploy now?".to_string(),
+                header: None,
+                options: Vec::new(),
+                multi_select: false,
+                response_tx: oneshot::channel().0,
+            })
+            .collect();
+        requests_tx
+            .send(QuestionRequest { questions })
+            .expect("the bridge is alive");
+        let _first = recv_prompt(&mut prompts).await;
+        let _second = recv_prompt(&mut prompts).await;
+        let events = recorder.of_kind("question.asked");
+        assert_eq!(events.len(), 1, "one event for the request: {events:?}");
+        assert_eq!(events[0].target(), "dch::question", "{events:?}");
+        assert_eq!(events[0].field("count"), Some("2"), "{events:?}");
     }
 }

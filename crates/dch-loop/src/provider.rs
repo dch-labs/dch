@@ -17,11 +17,18 @@ use loopctl::api::StreamRequest;
 use loopctl::api::error::ApiError;
 use loopctl::message::Message;
 use loopctl::provider::AnthropicClient;
+use loopctl::provider::AnthropicClientBuilder;
 use loopctl::provider::BedrockClient;
 use loopctl::provider::GeminiClient;
 use loopctl::provider::OpenAiClient;
+use loopctl::provider::OpenAiClientBuilder;
+use loopctl::provider::bedrock::BedrockClientBuilder;
+use loopctl::provider::gemini::GeminiClientBuilder;
+use loopctl::provider::wire::WireTap;
 use loopctl::stream::StreamEvent;
 use loopctl::structured::ThinkingEffort;
+
+use std::sync::Arc;
 
 use crate::error::RunnerError;
 
@@ -199,6 +206,22 @@ impl ApiClient for DchClient {
 ///   profiled fact is invalid (for example a malformed Azure resource
 ///   name), or the underlying HTTP client cannot be constructed.
 pub fn create_client(config: &ApiConfig) -> Result<DchClient, RunnerError> {
+    create_client_with(config, None)
+}
+
+/// Build the provider client for `config`, every exchange reported to `tap`.
+///
+/// [`create_client`] with a wire tap on the client: the same arms, each
+/// builder handed the tap before it builds, so the tap sees exactly what
+/// leaves and arrives. `None` builds the client [`create_client`] does.
+///
+/// # Errors
+///
+/// As [`create_client`].
+pub fn create_client_with(
+    config: &ApiConfig,
+    tap: Option<Arc<dyn WireTap>>,
+) -> Result<DchClient, RunnerError> {
     let timeout = Duration::from_secs(config.request_timeout_secs);
     let client_error = |error: ApiError| RunnerError::Client(error.to_string());
     let effort = effort_from_config(config)?;
@@ -216,7 +239,7 @@ pub fn create_client(config: &ApiConfig) -> Result<DchClient, RunnerError> {
             if let Some(effort) = effort {
                 builder = builder.thinking_effort(effort);
             }
-            DchClient::OpenAi(builder.build().map_err(client_error)?)
+            DchClient::OpenAi(tapped(builder, tap).build().map_err(client_error)?)
         }
         ApiType::Anthropic => {
             let base_url = effective_base_url(config)?;
@@ -232,7 +255,7 @@ pub fn create_client(config: &ApiConfig) -> Result<DchClient, RunnerError> {
             if let Some(effort) = effort {
                 builder = builder.thinking_effort(effort);
             }
-            DchClient::Anthropic(builder.build().map_err(client_error)?)
+            DchClient::Anthropic(tapped(builder, tap).build().map_err(client_error)?)
         }
         ApiType::Gemini => {
             let base_url = effective_base_url(config)?;
@@ -245,22 +268,28 @@ pub fn create_client(config: &ApiConfig) -> Result<DchClient, RunnerError> {
             if let Some(effort) = effort {
                 builder = builder.thinking_effort(effort);
             }
-            DchClient::Gemini(builder.build().map_err(client_error)?)
+            DchClient::Gemini(tapped(builder, tap).build().map_err(client_error)?)
         }
         ApiType::Ollama => DchClient::OpenAi(
-            profiled(
-                loopctl::provider::ollama_builder(config.model.as_str()),
-                config,
-                effort,
+            tapped(
+                profiled(
+                    loopctl::provider::ollama_builder(config.model.as_str()),
+                    config,
+                    effort,
+                ),
+                tap,
             )
             .build()
             .map_err(client_error)?,
         ),
         ApiType::SelfHosted => DchClient::OpenAi(
-            profiled(
-                loopctl::provider::self_hosted_builder(config.model.as_str()),
-                config,
-                effort,
+            tapped(
+                profiled(
+                    loopctl::provider::self_hosted_builder(config.model.as_str()),
+                    config,
+                    effort,
+                ),
+                tap,
             )
             .with_timeout(timeout)
             .with_stream_usage(true)
@@ -268,34 +297,94 @@ pub fn create_client(config: &ApiConfig) -> Result<DchClient, RunnerError> {
             .map_err(client_error)?,
         ),
         ApiType::DeepSeek => DchClient::OpenAi(
-            profiled(loopctl::provider::deepseek_builder(), config, effort)
-                .build()
-                .map_err(client_error)?,
+            tapped(
+                profiled(loopctl::provider::deepseek_builder(), config, effort),
+                tap,
+            )
+            .build()
+            .map_err(client_error)?,
         ),
         ApiType::Grok => DchClient::OpenAi(
-            profiled(loopctl::provider::grok_builder(), config, effort)
-                .build()
-                .map_err(client_error)?,
+            tapped(
+                profiled(loopctl::provider::grok_builder(), config, effort),
+                tap,
+            )
+            .build()
+            .map_err(client_error)?,
         ),
         ApiType::Azure => DchClient::OpenAi(
-            profiled(azure_seeded_builder(config)?, config, effort)
+            tapped(profiled(azure_seeded_builder(config)?, config, effort), tap)
                 .build()
                 .map_err(client_error)?,
         ),
         ApiType::Moonshot => DchClient::OpenAi(
-            profiled(loopctl::provider::moonshot_builder(), config, effort)
-                .build()
-                .map_err(client_error)?,
+            tapped(
+                profiled(loopctl::provider::moonshot_builder(), config, effort),
+                tap,
+            )
+            .build()
+            .map_err(client_error)?,
         ),
         ApiType::Zai => DchClient::Anthropic(
-            profiled(loopctl::provider::zai_builder(), config, effort)
-                .prompt_caching(config.prompt_cache)
-                .build()
-                .map_err(client_error)?,
+            tapped(
+                profiled(loopctl::provider::zai_builder(), config, effort)
+                    .prompt_caching(config.prompt_cache),
+                tap,
+            )
+            .build()
+            .map_err(client_error)?,
         ),
-        ApiType::Bedrock => DchClient::Bedrock(build_bedrock(config)?),
+        ApiType::Bedrock => DchClient::Bedrock(build_bedrock(config, tap)?),
     };
     Ok(client)
+}
+
+/// A client builder that carries a wire tap.
+///
+/// The four builders dch builds clients through, each with loopctl's
+/// `with_wire_tap`; a private seam so [`create_client_with`] hands the tap
+/// to every arm the same way.
+trait WireTappable {
+    /// The builder with the tap on it.
+    ///
+    /// Each builder's own `with_wire_tap`, by the one name [`tapped`] hands
+    /// every arm through.
+    fn tapped(self, tap: Arc<dyn WireTap>) -> Self;
+}
+
+impl WireTappable for OpenAiClientBuilder {
+    fn tapped(self, tap: Arc<dyn WireTap>) -> Self {
+        self.with_wire_tap(tap)
+    }
+}
+
+impl WireTappable for AnthropicClientBuilder {
+    fn tapped(self, tap: Arc<dyn WireTap>) -> Self {
+        self.with_wire_tap(tap)
+    }
+}
+
+impl WireTappable for GeminiClientBuilder {
+    fn tapped(self, tap: Arc<dyn WireTap>) -> Self {
+        self.with_wire_tap(tap)
+    }
+}
+
+impl WireTappable for BedrockClientBuilder {
+    fn tapped(self, tap: Arc<dyn WireTap>) -> Self {
+        self.with_wire_tap(tap)
+    }
+}
+
+/// `builder` with the tap on it when one stands, as it is otherwise.
+///
+/// The one place an arm hands its builder over, so no arm can forget the
+/// tap or apply it twice.
+fn tapped<B: WireTappable>(builder: B, tap: Option<Arc<dyn WireTap>>) -> B {
+    match tap {
+        Some(tap) => builder.tapped(tap),
+        None => builder,
+    }
 }
 
 /// Build the compaction chain's client: the session provider with the
@@ -313,9 +402,26 @@ pub fn create_client(config: &ApiConfig) -> Result<DchClient, RunnerError> {
 ///
 /// Same failure surface as [`create_client`] on the same config.
 pub fn create_compactor_client(config: &ApiConfig) -> Result<DchClient, RunnerError> {
+    create_compactor_client_with(config, None)
+}
+
+/// Build the compaction chain's client for `config`, its exchanges reported
+/// to `tap`.
+///
+/// [`create_compactor_client`] with the tap handed through to
+/// [`create_client_with`]: the compaction requests appear on the wire
+/// beside the run's.
+///
+/// # Errors
+///
+/// As [`create_client`].
+pub fn create_compactor_client_with(
+    config: &ApiConfig,
+    tap: Option<Arc<dyn WireTap>>,
+) -> Result<DchClient, RunnerError> {
     let mut stripped = config.clone();
     stripped.reasoning_effort = None;
-    create_client(&stripped)
+    create_client_with(&stripped, tap)
 }
 
 /// Resource-name seed for gateway deployments that set `base_url` explicitly.
@@ -575,7 +681,10 @@ fn effort_from_config(config: &ApiConfig) -> Result<Option<ThinkingEffort>, Runn
 ///
 /// Returns [`RunnerError::Client`] when the `AWS_*` environment is incomplete,
 /// `api_key`/`base_url` are set, or `model` is empty.
-fn build_bedrock(config: &ApiConfig) -> Result<BedrockClient, RunnerError> {
+fn build_bedrock(
+    config: &ApiConfig,
+    tap: Option<Arc<dyn WireTap>>,
+) -> Result<BedrockClient, RunnerError> {
     if config.api_key.is_some() {
         return Err(RunnerError::Client(
             "bedrock: api_key does not apply; authentication is SigV4 via AWS_* env vars"
@@ -592,7 +701,19 @@ fn build_bedrock(config: &ApiConfig) -> Result<BedrockClient, RunnerError> {
             "bedrock: api.model must name the model or inference-profile id".to_string(),
         ));
     }
-    BedrockClient::from_env()
+    let variable = |name: &str| {
+        std::env::var(name).map_err(|_| RunnerError::Client(format!("bedrock: {name} is not set")))
+    };
+    let mut builder = BedrockClient::builder()
+        .region(variable("AWS_REGION")?)
+        .access_key_id(variable("AWS_ACCESS_KEY_ID")?)
+        .secret_access_key(variable("AWS_SECRET_ACCESS_KEY")?)
+        .model(config.model.clone());
+    if let Ok(token) = std::env::var("AWS_SESSION_TOKEN") {
+        builder = builder.session_token(token);
+    }
+    tapped(builder, tap)
+        .build()
         .map_err(|e| RunnerError::Client(e.to_string()))
         .and_then(|client| {
             client
@@ -708,6 +829,89 @@ mod tests {
             max_tokens: 1024,
             ..ApiConfig::default()
         }
+    }
+
+    #[tokio::test]
+    async fn a_tapped_client_reports_its_request_before_the_send() {
+        // Every family dch builds a client for, and the compactor's client
+        // over the same config: a client built with a tap reports its request
+        // to the tap before the send — seen here against a port that refuses
+        // the connection, where nothing ever answers, every family pointed at
+        // it by its explicit endpoint. Bedrock's endpoint is AWS's own, so
+        // its send is never driven from a test: its builder is proven to
+        // carry the tap and to build with it.
+        let request = StreamRequest::new(vec![Message::user("hi")]);
+        let _environment = loopctl::testing::EnvGuard::acquire(&[
+            "OLLAMA_BASE_URL",
+            "OLLAMA_API_KEY",
+            "AZURE_OPENAI_RESOURCE",
+            "AZURE_OPENAI_API_KEY",
+        ]);
+        let refused = "http://127.0.0.1:1";
+        let families = [
+            (ApiType::OpenAi, refused, Some("k")),
+            (ApiType::Anthropic, refused, Some("k")),
+            (ApiType::Gemini, refused, Some("k")),
+            (ApiType::Ollama, refused, None),
+            (ApiType::SelfHosted, refused, None),
+            (ApiType::DeepSeek, refused, Some("k")),
+            (ApiType::Grok, refused, Some("k")),
+            (ApiType::Moonshot, refused, Some("k")),
+            (ApiType::Zai, refused, Some("k")),
+            (ApiType::Azure, refused, Some("k")),
+        ];
+        for (api_type, base_url, key) in families {
+            let config = cfg(api_type, base_url, key);
+            let tap = Arc::new(crate::wire_test_support::RecordingTap::default());
+            let client = create_client_with(&config, Some(Arc::clone(&tap) as Arc<dyn WireTap>))
+                .expect("the tapped client builds");
+            assert!(
+                client.create_message(&request).await.is_err(),
+                "{api_type:?}: the port refuses"
+            );
+            let seen = tap.requests.lock().expect("the log").clone();
+            assert_eq!(
+                seen.len(),
+                1,
+                "{api_type:?}: one request, before the send: {seen:?}"
+            );
+            assert_eq!(seen[0].1, "POST", "{api_type:?}: {seen:?}");
+            assert!(
+                seen[0].2.starts_with("http://127.0.0.1:1"),
+                "{api_type:?}: the url as sent: {seen:?}"
+            );
+            assert!(
+                !seen[0].3.is_empty(),
+                "{api_type:?}: the body's bytes: {seen:?}"
+            );
+            let compactor_tap = Arc::new(crate::wire_test_support::RecordingTap::default());
+            let compactor = create_compactor_client_with(
+                &config,
+                Some(Arc::clone(&compactor_tap) as Arc<dyn WireTap>),
+            )
+            .expect("the compactor's client builds");
+            assert!(compactor.create_message(&request).await.is_err());
+            assert_eq!(
+                compactor_tap.requests.lock().expect("the log").len(),
+                1,
+                "{api_type:?}: the compactor's client is tapped too"
+            );
+        }
+        let tap = Arc::new(crate::wire_test_support::RecordingTap::default());
+        tapped(
+            BedrockClient::builder()
+                .region("us-east-1")
+                .access_key_id("key")
+                .secret_access_key("secret")
+                .model("anthropic.claude-sonnet-4-5-20250929-v1:0"),
+            Some(Arc::clone(&tap) as Arc<dyn WireTap>),
+        )
+        .build()
+        .expect("the tapped Bedrock builder builds");
+        assert!(
+            tap.requests.lock().expect("the log").is_empty(),
+            "built, nothing sent: the tap has seen no exchange"
+        );
     }
 
     #[test]

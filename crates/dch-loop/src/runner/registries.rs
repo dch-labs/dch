@@ -208,7 +208,8 @@ pub(super) fn compose_twin_registries(
 
 /// The read-family window ceilings the config's `[runner]` section selects.
 ///
-/// Maps the config fields straight onto dch-tools' [`ReadWindows`], keeping
+/// Maps the config fields straight onto dch-tools'
+/// [`ReadWindows`](dch_tools::ReadWindows), keeping
 /// the runner the only place config becomes tool construction. The
 /// conversation's ceiling on one tool result doubles as the `ReadFiles`
 /// batch budget, so the per-file ceiling, the batch budget, and the

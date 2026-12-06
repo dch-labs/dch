@@ -59,6 +59,55 @@ pub type MemorySnapshot = dch_permissions::MemorySnapshot;
 /// build, and the closure is consulted once per dispatch.
 pub type ConfigRulesView = std::sync::Arc<dyn Fn() -> Vec<EngineRule> + Send + Sync>;
 
+/// How a configured rule's denial begins, in the reason the model reads.
+///
+/// The telemetry's observer reads the rule's id off the reason through this
+/// prefix; the two crates may not depend on each other, so the spelling is
+/// shared by word of mouth and pinned on both sides.
+pub const CONFIG_RULE_DENIAL: &str = "denied by configured rule ";
+
+/// The reason a blocked call carries: the configured rule, a remembered
+/// refusal, or the mode and the tool's category.
+///
+/// The reason reaches the model as the error it reads and the telemetry as
+/// the decision record's `reason`; a configured rule's id rides after the
+/// shared prefix, so the observer can name it under its own key.
+fn denial_reason(rule_id: &str, mode: PermissionMode, category: ToolCategory) -> String {
+    if let Some(id) = rule_id.strip_prefix("config:") {
+        format!("{CONFIG_RULE_DENIAL}{id}")
+    } else if rule_id == "remembered:deny" {
+        "denied by a remembered refusal (deny always)".to_string()
+    } else {
+        format!("denied by {mode:?} mode ({category:?} tool)")
+    }
+}
+
+/// Say an ask is going out to the host: the tool, its category, the mode
+/// and the input's field names — never a value.
+///
+/// A `tracing` event the telemetry relay lifts into `permission.ask`. The
+/// field names are joined by commas, and read only when something listens
+/// for the target (`tracing::enabled!`): with telemetry installed the relay
+/// answers `sometimes` for every callsite, so they are read and the relay's
+/// own admission decides; with nothing listening an ask costs the check and
+/// nothing else.
+fn ask_event(mode: PermissionMode, ctx: &ToolDispatchContext, shape: &CallShape) {
+    if !tracing::enabled!(target: "dch::permission", tracing::Level::DEBUG) {
+        return;
+    }
+    let fields = ctx.input.as_object().map_or(String::new(), |input| {
+        input.keys().cloned().collect::<Vec<_>>().join(",")
+    });
+    tracing::debug!(
+        target: "dch::permission",
+        kind = "permission.ask",
+        tool = %ctx.tool_name,
+        category = ?shape.category,
+        mode = mode.as_str(),
+        fields = %fields,
+    );
+}
+
 /// The gate's check closure, shared by every builder spelling.
 ///
 /// One pass: read the mode, reduce the dispatch to its [`CallShape`],
@@ -75,6 +124,7 @@ fn permission_gate(
     config_rules: ConfigRulesView,
     memory: MemorySnapshot,
 ) -> PermissionMiddleware {
+    let asks = resolver.is_some();
     let middleware =
         PermissionMiddleware::from_context().with_named_check("dch-permission-gate", move |ctx| {
             let mode = mode_source();
@@ -88,17 +138,15 @@ fn permission_gate(
             );
             match decision.outcome {
                 PermissionOutcome::Allow => PermissionCheck::Allow,
-                PermissionOutcome::Block => {
-                    let reason = if let Some(id) = decision.rule_id.strip_prefix("config:") {
-                        format!("denied by configured rule {id}")
-                    } else if decision.rule_id == "remembered:deny" {
-                        "denied by a remembered refusal (deny always)".to_string()
-                    } else {
-                        format!("denied by {mode:?} mode ({:?} tool)", shape.category)
-                    };
-                    PermissionCheck::Deny { reason }
+                PermissionOutcome::Block => PermissionCheck::Deny {
+                    reason: denial_reason(&decision.rule_id, mode, shape.category),
+                },
+                PermissionOutcome::Ask => {
+                    if asks {
+                        ask_event(mode, ctx, &shape);
+                    }
+                    ask_check(mode, ctx, shape.category)
                 }
-                PermissionOutcome::Ask => ask_check(mode, ctx, shape.category),
             }
         });
     match resolver {
@@ -471,6 +519,74 @@ mod tests {
         assert_eq!(
             std::mem::discriminant(&dch_config::PermissionMode::ReadOnly),
             std::mem::discriminant(&PermissionMode::ReadOnly),
+        );
+    }
+
+    #[test]
+    fn a_configured_rule_s_denial_names_the_rule_after_the_shared_prefix() {
+        // A configured rule's id rides in the reason the model reads, after
+        // the prefix the observer reads it by; a remembered refusal and a
+        // mode's own block are spelled as before.
+        let denied = denial_reason(
+            "config:no-bash",
+            PermissionMode::Auto,
+            ToolCategory::ShellExecute,
+        );
+        // The prefix spelled in full, not through the constant: the
+        // observer in dch-telemetry reads it by the same literal, by word
+        // of mouth, so a change here must break this pin, not pass silently.
+        assert_eq!(
+            denied, "denied by configured rule no-bash",
+            "the id after the prefix, as the observer reads it"
+        );
+        assert_eq!(
+            denied.strip_prefix("denied by configured rule "),
+            Some("no-bash"),
+            "the observer's reading"
+        );
+        assert_eq!(
+            denial_reason(
+                "remembered:deny",
+                PermissionMode::Auto,
+                ToolCategory::ShellExecute
+            ),
+            "denied by a remembered refusal (deny always)",
+            "a remembered refusal is spelled as before"
+        );
+        assert_eq!(
+            denial_reason("mode", PermissionMode::ReadOnly, ToolCategory::FileWrite),
+            "denied by ReadOnly mode (FileWrite tool)",
+            "a mode's own block is spelled as before"
+        );
+    }
+
+    #[test]
+    fn an_ask_names_the_mode_the_category_and_the_field_names_only() {
+        // The ask names the tool, its category, the mode and the input's
+        // field names — and no value: a secret-shaped one is in no recorded
+        // value.
+        let (recorder, _guard) = crate::event_capture::capture();
+        let ctx = dispatch(
+            "Bash",
+            serde_json::json!({"command": "echo sk-super-secret-value", "timeout": 5}),
+        );
+        let shape = call_shape(&ctx);
+        ask_event(PermissionMode::Interactive, &ctx, &shape);
+        let events = recorder.of_kind("permission.ask");
+        assert_eq!(events.len(), 1, "{events:?}");
+        let ask = &events[0];
+        assert_eq!(ask.target(), "dch::permission", "{ask:?}");
+        assert_eq!(ask.field("tool"), Some("Bash"), "{ask:?}");
+        assert_eq!(ask.field("mode"), Some("interactive"), "{ask:?}");
+        assert_eq!(ask.field("fields"), Some("command,timeout"), "{ask:?}");
+        assert!(
+            ask.field("category").is_some(),
+            "the category rides: {ask:?}"
+        );
+        assert!(
+            ask.values()
+                .all(|value| !value.contains("sk-super-secret-value")),
+            "no value among the names: {ask:?}"
         );
     }
 }
