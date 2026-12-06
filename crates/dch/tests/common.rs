@@ -422,14 +422,13 @@ impl CannedServer {
                 let Ok(mut stream) = stream else {
                     break;
                 };
-                let mut logged = String::new();
-                let mut naming = false;
-                if let Some(request) = read_request(&mut stream) {
-                    logged.clone_from(&request);
-                    naming = request.contains(dch_loop::NAME_SYSTEM_PROMPT);
-                    if !naming && let Ok(mut log) = recorded.lock() {
-                        log.push(request);
-                    }
+                let Some(request) = read_request(&mut stream) else {
+                    continue;
+                };
+                let logged = request;
+                let naming = logged.contains(dch_loop::NAME_SYSTEM_PROMPT);
+                if !naming && let Ok(mut log) = recorded.lock() {
+                    log.push(logged.clone());
                 }
                 if naming {
                     let body = serde_json::json!({
@@ -945,21 +944,15 @@ impl Sandbox {
         extra: &[(&str, &str)],
         bound: std::time::Duration,
     ) -> std::io::Result<Output> {
-        use std::io::{Read as _, Seek as _};
+        use std::io::Read as _;
         let mut command = self.command(args, false, extra);
-        // Captured into files, not pipes: a child can exit while a
-        // descendant it spawned still holds its stdout or stderr, and a
-        // pipe's reader would then wait for an EOF that is not the child's
-        // to send. A file has no EOF to wait for, and nothing to fill that
-        // could block the child. The command's own piped settings are
-        // replaced here, for this call alone.
-        let out_file = tempfile::tempfile().expect("a capture file");
-        let err_file = tempfile::tempfile().expect("a capture file");
+        let out_file = tempfile::NamedTempFile::new().expect("a capture file");
+        let err_file = tempfile::NamedTempFile::new().expect("a capture file");
         command.stdout(std::process::Stdio::from(
-            out_file.try_clone().expect("cloned"),
+            out_file.as_file().try_clone().expect("cloned"),
         ));
         command.stderr(std::process::Stdio::from(
-            err_file.try_clone().expect("cloned"),
+            err_file.as_file().try_clone().expect("cloned"),
         ));
         command.stdin(std::process::Stdio::null());
         let mut child = command.spawn().expect("dch spawns");
@@ -983,14 +976,16 @@ impl Sandbox {
                 Err(error) => return Err(error),
             }
         };
-        let read = |mut file: std::fs::File| {
-            let _seek = file.rewind();
+        let read = |capture: &tempfile::NamedTempFile| -> std::io::Result<Vec<u8>> {
+            let len = capture.as_file().metadata()?.len();
             let mut bytes = Vec::new();
-            let _read = file.read_to_end(&mut bytes);
-            bytes
+            std::fs::File::open(capture.path())?
+                .take(len)
+                .read_to_end(&mut bytes)?;
+            Ok(bytes)
         };
-        let stdout = read(out_file);
-        let stderr = read(err_file);
+        let stdout = read(&out_file)?;
+        let stderr = read(&err_file)?;
         Ok(Output {
             status,
             stdout,
@@ -2270,6 +2265,58 @@ mod tests {
         assert!(
             response.starts_with("HTTP/1.1 201"),
             "the first answer is still the first request's: {response}"
+        );
+    }
+
+    #[test]
+    fn a_request_cut_short_is_no_turn_for_the_latch_and_costs_no_scripted_answer() {
+        // The server skips a connection whose request never arrived whole:
+        // the latch counts nothing, no answer is spent on it, and the next
+        // whole request still takes the first.
+        use std::io::Read as _;
+        let latch = Latch::new();
+        let server = CannedServer::sse_latched(
+            vec![
+                sse_text_turn("first answer"),
+                sse_text_turn("second answer"),
+            ],
+            latch.clone(),
+        );
+        let mut partial =
+            std::net::TcpStream::connect(("127.0.0.1", server.port())).expect("the probe connects");
+        partial
+            .write_all(
+                b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 400\r\n\r\n{\"partial",
+            )
+            .expect("the cut-short request is written");
+        drop(partial);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(latch.taken(), 0, "no turn was held");
+        assert!(
+            server.requests().is_empty(),
+            "and nothing was recorded as a turn"
+        );
+        let body = r#"{"model":"test-model","messages":[]}"#;
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", server.port()))
+            .expect("the request connects");
+        write!(
+            stream,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .expect("the whole request is written");
+        assert!(
+            latch.wait_taken(1, std::time::Duration::from_secs(5)),
+            "the whole request is the turn the latch holds"
+        );
+        latch.open();
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .expect("the answer is read");
+        assert!(
+            response.contains("first answer"),
+            "the first scripted answer is still the first turn's: {response}"
         );
     }
 

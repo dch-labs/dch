@@ -232,6 +232,14 @@ pub struct FileSink {
     /// The figure the metrics snapshot reports.
     bytes_written: u64,
 
+    /// Whether the live file holds writes no sync has made durable.
+    ///
+    /// Set as a group lands, cleared as the file is synced — by a finish,
+    /// or the flush before a rekey. A finish with no budget left reads it:
+    /// success means durable, and with writes unsynced it answers the
+    /// error the recorder counts, rather than a success the exit believes.
+    unsynced: bool,
+
     /// The pin's seam: a group write fails partway `n` groups from now.
     ///
     /// `Some(0)` is the next group and `None` is never; a group that lands
@@ -294,6 +302,7 @@ impl FileSink {
             staging_owner: None,
             orphans: Vec::new(),
             bytes_written: 0,
+            unsynced: false,
             #[cfg(test)]
             fail_group_after: None,
             #[cfg(test)]
@@ -516,6 +525,30 @@ impl FileSink {
         current.path = target;
         current.bytes = prior.saturating_add(u64::try_from(staged).unwrap_or(u64::MAX));
         self.cap.add(prior.saturating_add(parts));
+    }
+
+    /// Read the session's committed bytes again from its files.
+    ///
+    /// Under the write lock, before a batch is admitted: two processes
+    /// resuming one session append to one file, and a count kept from this
+    /// process's own writes alone would admit content past the limit the
+    /// other has reached. This process's buffered bytes go to the file
+    /// first, so the files' lengths are all that is committed — the
+    /// session's parts and its live file — and the batch's own bytes stay
+    /// counted as pending beside them.
+    ///
+    /// # Errors
+    ///
+    /// The writer's flush, or the live file's metadata.
+    fn refresh_cap(&mut self) -> Result<(), SinkError> {
+        let Some(current) = self.writer.as_mut() else {
+            return Ok(());
+        };
+        current.writer.flush()?;
+        let live = current.writer.get_ref().metadata()?.len();
+        let parts = parts_bytes(&current.dir);
+        self.cap.set_written(parts.saturating_add(live));
+        Ok(())
     }
 
     /// Apply the retention once the live session is known, sparing it.
@@ -797,6 +830,7 @@ impl FileSink {
                 let length = u64::try_from(written.len()).unwrap_or(u64::MAX);
                 current.bytes = current.bytes.saturating_add(length);
                 self.bytes_written = self.bytes_written.saturating_add(length);
+                self.unsynced = true;
                 Ok(())
             }
             Err(error) => {
@@ -848,6 +882,7 @@ impl Sink for FileSink {
             .map(|current| FileLock::hold(current.writer.get_ref()))
             .transpose()
             .map_err(SinkError::from)?;
+        self.refresh_cap()?;
         let mut refused = Vec::new();
         let mut lines: Vec<Vec<u8>> = Vec::new();
         let mut pending = 0_u64;
@@ -970,9 +1005,16 @@ impl Sink for FileSink {
         if self.session == Some(session) {
             return Ok(());
         }
-        if let Some(current) = self.writer.as_mut() {
-            current.writer.flush()?;
-            current.writer.get_ref().sync_all()?;
+        let synced = match self.writer.as_mut() {
+            Some(current) => {
+                current.writer.flush()?;
+                current.writer.get_ref().sync_all()?;
+                true
+            }
+            None => false,
+        };
+        if synced {
+            self.unsynced = false;
         }
         if self.take_orphan(session) {
             let staged = self.writer.as_ref().map_or(0, |current| current.bytes);
@@ -1021,6 +1063,7 @@ impl Sink for FileSink {
         if let Some(current) = self.writer.as_mut() {
             current.writer.flush()?;
             current.writer.get_ref().sync_all()?;
+            self.unsynced = false;
         }
         Ok(())
     }
@@ -1041,9 +1084,17 @@ impl Sink for FileSink {
     fn finish_within(&mut self, bound: std::time::Duration) -> Result<(), SinkError> {
         if let Some(current) = self.writer.as_mut() {
             current.writer.flush()?;
-            if !bound.is_zero() {
-                current.writer.get_ref().sync_all()?;
+            if bound.is_zero() {
+                if self.unsynced {
+                    return Err(SinkError::Io(
+                        "the finish's budget was spent before the file could be made durable"
+                            .to_string(),
+                    ));
+                }
+                return Ok(());
             }
+            current.writer.get_ref().sync_all()?;
+            self.unsynced = false;
         }
         Ok(())
     }
@@ -2085,6 +2136,48 @@ mod tests {
     }
 
     #[test]
+    fn a_second_writers_appends_count_before_the_next_batch_is_admitted() {
+        // Two processes resume one session; the first wrote its share and
+        // the second appends a mebibyte to the same live file under the
+        // lock's turn-taking. The first's own count knows nothing of it,
+        // and would admit a batch past the limit. The count is read again
+        // from the files before each batch: the other's bytes count, and
+        // the content is refused as the session's own would have been.
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let capped = FileSinkOptions {
+            max_session_mb: 1,
+            ..options(&root)
+        };
+        let mut sink = FileSink::new(&capped, dir.path()).expect("the sink opens");
+        sink.rekey(Some(SESSION_X)).expect("rekeyed");
+        sink.write_batch(&[record(1, Kind::TurnEnd)])
+            .expect("a first line of its own");
+        let live = root.join(SESSION_X.to_string()).join(EVENTS_FILE);
+        let mut other = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&live)
+            .expect("the other process opens the live file");
+        other
+            .write_all(&vec![b'x'; 1024 * 1024])
+            .expect("the other process appends a mebibyte");
+        drop(other);
+        assert!(
+            matches!(
+                sink.write_batch(&[bulky(2, Kind::ToolResult)]),
+                Err(SinkError::Full(_))
+            ),
+            "the other writer's bytes count against the cap"
+        );
+        assert_eq!(sink.refused(), 1, "the content record refused once");
+        assert!(
+            sink.write_batch(&[record(3, Kind::TurnEnd)]).is_ok(),
+            "metadata still flows"
+        );
+    }
+
+    #[test]
     fn a_resumed_sessions_rotated_parts_count_toward_its_cap() {
         // The session wrote past its rotation before the resume: a part of
         // a mebibyte sits beside a live file of a few bytes. The cap counts
@@ -2576,23 +2669,37 @@ mod tests {
     }
 
     #[test]
-    fn a_finish_with_no_bound_left_still_writes_what_was_buffered() {
+    fn a_finish_with_no_bound_left_writes_the_buffer_and_refuses_success_it_cannot_mean() {
         // The recorder's finish with a spent budget: the buffered lines go
         // out — that is the write's own cost — and the sync, the device's
         // to take as long as it takes, is the step skipped. Before, the
-        // default ran the whole of `finish`, sync included, past the bound.
+        // default ran the whole of `finish`, sync included, past the bound;
+        // and then the skip answered success, which the contract reads as
+        // durable and the recorder counted as no error. With writes
+        // unsynced the finish answers the error; with nothing left to sync,
+        // success.
         let dir = tempfile::tempdir().expect("a tempdir");
         let mut sink = FileSink::new(&options(dir.path()), dir.path()).expect("the sink opens");
         sink.write_batch(&[record(1, Kind::RunStart)])
             .expect("buffered");
-        sink.finish_within(std::time::Duration::ZERO)
-            .expect("no bound, no refusal");
+        let spent = sink.finish_within(std::time::Duration::ZERO);
+        assert!(
+            matches!(&spent, Err(SinkError::Io(text)) if text.contains("durable")),
+            "writes unsynced are no success: {spent:?}"
+        );
         let text = std::fs::read_to_string(staging(dir.path()).join(EVENTS_FILE))
             .expect("the staging file");
         assert!(
             text.contains("\"run.start\""),
-            "the buffered line is in the file: {text}"
+            "the buffered line is in the file all the same: {text}"
         );
+        sink.finish_within(std::time::Duration::from_secs(5))
+            .expect("a bound syncs what was written");
+        sink.write_batch(&[record(2, Kind::TurnEnd)])
+            .expect("buffered again");
+        sink.finish().expect("the unbounded finish syncs");
+        sink.finish_within(std::time::Duration::ZERO)
+            .expect("and a spent budget over nothing unsynced is success");
     }
 
     #[test]

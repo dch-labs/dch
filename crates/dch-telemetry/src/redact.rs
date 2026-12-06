@@ -422,16 +422,33 @@ const SECRET_KEY_NAMES: [&str; 12] = [
 /// The names in [`SECRET_KEY_NAMES`] are matched anywhere in the key,
 /// case-insensitively; `token` must end the key, so `max_tokens` and
 /// `tokenizer` pass while `auth_token` and `session_token` qualify. The
-/// plural `api_tokens` names a list of credentials by position, as the
-/// singular does one. A false is a decision too: a value under a key that
-/// does not qualify is left to the pattern scrub alone.
+/// plurals in [`PLURAL_SECRET_KEY_SUFFIXES`] name lists of credentials by
+/// position, as their singulars do one; a bare `tokens` is not among them,
+/// since `max_tokens` is a count. A false is a decision too: a value under a
+/// key that does not qualify is left to the pattern scrub alone.
 #[must_use]
 fn is_secret_key(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
     key.ends_with("token")
-        || key.ends_with("api_tokens")
+        || PLURAL_SECRET_KEY_SUFFIXES
+            .iter()
+            .any(|suffix| key.ends_with(suffix))
         || SECRET_KEY_NAMES.iter().any(|name| key.contains(name))
 }
+
+/// The plural spellings of credential keys: a list of credentials by
+/// position, redacted as the singular of each names one.
+///
+/// Explicit, since a suffix rule for `tokens` would take `max_tokens` —
+/// a count — with it.
+const PLURAL_SECRET_KEY_SUFFIXES: [&str; 6] = [
+    "api_tokens",
+    "session_tokens",
+    "auth_tokens",
+    "access_tokens",
+    "refresh_tokens",
+    "secret_tokens",
+];
 
 /// The process's hash key, drawn by the standard library from the
 /// operating system the first time a fingerprint is asked for.
@@ -592,6 +609,8 @@ mod tests {
         // `max_tokens` stays a count.
         let mut data = serde_json::json!({
             "api_tokens": ["gh-1", "gh-2"],
+            "session_tokens": ["s-1"],
+            "auth_tokens": ["a-1", "a-2"],
             "max_tokens": 512
         });
         Redactor::new(Redaction::Common, 65_536).scrub_and_cap(&mut data);
@@ -601,6 +620,26 @@ mod tests {
             "each of the list's strings, by position: {data}"
         );
         assert_eq!(data["api_tokens"][1], Value::String(fingerprint("gh-2")));
+        assert_eq!(
+            data["session_tokens"][0],
+            Value::String(fingerprint("s-1")),
+            "the plural of any credential key, by position: {data}"
+        );
+        assert_eq!(
+            data["auth_tokens"][1],
+            Value::String(fingerprint("a-2")),
+            "and of a list: {data}"
+        );
+        assert_eq!(
+            data["session_tokens"][0],
+            Value::String(fingerprint("s-1")),
+            "the plural of any credential key, by position: {data}"
+        );
+        assert_eq!(
+            data["auth_tokens"][1],
+            Value::String(fingerprint("a-2")),
+            "and of a list: {data}"
+        );
         assert_eq!(
             data["max_tokens"],
             serde_json::json!(512),

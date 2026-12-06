@@ -224,6 +224,85 @@ pub(crate) mod test_support {
     /// off. One at a time, each rebuild sees its own subscriber alone.
     pub(crate) static CAPTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// Serializes the tests that write or read loopctl's process-wide
+    /// prompt switch.
+    ///
+    /// Every `configure` sets the switch from its policy — a file sink
+    /// alone, telemetry off, all of them — and an exporter's build sets it
+    /// too; a test reading the switch between two builds would otherwise
+    /// read another test's. Reentrant, since a test holds it across a
+    /// configuration whose test wrapper takes it too.
+    /// The prompt switch's lock for tests: the writers take it in turn,
+    /// and a test that reads the switch between two of them holds it across
+    /// both. Reentrant on the holding thread, since the writers take it
+    /// under a pin that holds it across its reads. Taken at the switch's
+    /// every write — the configuration's and the exporter's build's — and
+    /// by the pins that read it between two.
+    #[cfg(test)]
+    pub(crate) fn lock_prompt_switch() -> prompt_switch::SwitchGuard {
+        prompt_switch::SwitchLock::lock()
+    }
+
+    // How many guards this thread holds: the lock is taken at the first and
+    // released at the last.
+    #[cfg(test)]
+    thread_local! {
+        static SWITCH_HELD: std::cell::RefCell<usize> = const { std::cell::RefCell::new(0) };
+    }
+
+    #[cfg(test)]
+    mod prompt_switch {
+        /// The lock itself.
+        ///
+        /// Taken by the first guard on a thread, released by its last.
+        static HELD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+        /// A lock reentrant on its holding thread.
+        ///
+        /// Counted per thread: the first guard takes [`HELD`], the last
+        /// releases it, and the guards between hold nothing.
+        pub(crate) struct SwitchLock;
+
+        impl SwitchLock {
+            /// Take the switch's lock, or count one more holder on this
+            /// thread if it is already taken here.
+            pub(crate) fn lock() -> SwitchGuard {
+                super::SWITCH_HELD.with_borrow_mut(|held| {
+                    if *held == 0 {
+                        let guard = HELD
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        HELD_SLOT.with_borrow_mut(|slot| *slot = Some(guard));
+                    }
+                    *held = held.saturating_add(1);
+                });
+                SwitchGuard
+            }
+        }
+
+        /// A hold on the switch's lock.
+        ///
+        /// The lock is released when the last guard on the thread drops.
+        #[derive(Debug)]
+        pub(crate) struct SwitchGuard;
+
+        impl Drop for SwitchGuard {
+            fn drop(&mut self) {
+                super::SWITCH_HELD.with_borrow_mut(|held| {
+                    *held = held.saturating_sub(1);
+                    if *held == 0 {
+                        HELD_SLOT.with_borrow_mut(Option::take);
+                    }
+                });
+            }
+        }
+
+        thread_local! {
+            static HELD_SLOT: std::cell::RefCell<Option<std::sync::MutexGuard<'static, ()>>> =
+                const { std::cell::RefCell::new(None) };
+        }
+    }
+
     /// The test process's global default: a subscriber that answers
     /// `sometimes` to every callsite and records nothing.
     ///

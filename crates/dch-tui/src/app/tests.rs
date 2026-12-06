@@ -7159,12 +7159,17 @@ async fn the_exit_settles_the_clipboard_helpers_under_a_bound() {
     // runtime is shut down in the background, and a helper that hangs
     // costs the exit the bound and no more.
     use super::clipboard::{CopyOutcomes, CopyVerdict};
-    use super::copies::{copy_via_transports, settle_copies};
+    use super::copies::{Transports, copy_through, settle_copies};
     let outcomes: CopyOutcomes = Arc::new(std::sync::Mutex::new(Vec::new()));
     let attempts = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let wake = Arc::new(event_listener::Event::new());
-    copy_via_transports(
-        Some("sleep 0.3"),
+    // The pin's own chain: a helper that takes a while, and no escape
+    // to the terminal or the host's clipboard — a unit-test run must not
+    // write the developer's clipboard over.
+    let mut slow = std::process::Command::new("sleep");
+    slow.arg("0.3");
+    copy_through(
+        Transports::for_pin(vec![slow]),
         1,
         "the answer",
         &attempts,
@@ -7181,8 +7186,10 @@ async fn the_exit_settles_the_clipboard_helpers_under_a_bound() {
         "and the settle waited for it: {:?}",
         started.elapsed()
     );
-    copy_via_transports(
-        Some("sleep 0.5"),
+    let mut longer = std::process::Command::new("sleep");
+    longer.arg("0.5");
+    copy_through(
+        Transports::for_pin(vec![longer]),
         2,
         "the answer",
         &attempts,

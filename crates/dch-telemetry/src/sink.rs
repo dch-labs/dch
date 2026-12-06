@@ -220,9 +220,11 @@ pub enum SinkError {
     /// `refused` names the positions a session cap turned away before the
     /// write, as [`Self::Full`] would name them alone: the recorder books
     /// them as that error's and never retries them, counts the written
-    /// ones, and retries only the tail — a notice batch keeps its
-    /// unwritten records pending, and none lands twice. The words are the
-    /// destination's own.
+    /// ones, and writes nothing more of the rest — the unwritten tail of
+    /// an ordinary batch is neither queued nor retried, and what says it
+    /// was lost is the failure's own notice. Only a batch of the recorder's
+    /// notices keeps its unwritten records pending for the next delivery,
+    /// and none lands twice. The words are the destination's own.
     #[error("{error} (the first {written} records were written, {refused:?} refused)")]
     Partial {
         written: usize,
@@ -366,6 +368,16 @@ impl SessionCap {
     #[must_use]
     pub fn admits_pending(&self, kind: Kind, pending: u64) -> bool {
         self.has_room(pending) || !kind.is_content_bearing()
+    }
+
+    /// Set the committed bytes to what the session's files hold.
+    ///
+    /// Read again under the write lock before a batch is admitted: two
+    /// processes resuming one session each keep a count of their own
+    /// writes, and one would admit content past the limit the other has
+    /// already reached.
+    pub fn set_written(&mut self, written: u64) {
+        self.written = written;
     }
 
     /// Count one refused content record.

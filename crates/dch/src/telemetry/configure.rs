@@ -707,6 +707,8 @@ fn langfuse_config_of(host: Option<&str>, lookup: EnvLookup<'_>) -> Result<Langf
 /// it further when it is built. A run that captures no prompts leaves the
 /// switch off, and a `DEBUG` log of those targets carries none.
 fn set_prompt_switch(policy: &dch_telemetry::ContentPolicy) {
+    #[cfg(test)]
+    let _switch = crate::telemetry::test_support::lock_prompt_switch();
     loopctl::tracing_spans::set_prompt_capture(
         policy.detail != Detail::Off && policy.captures(dch_telemetry::Capture::Prompts),
     );
@@ -1447,11 +1449,10 @@ mod tests {
         // The switch is process-wide and read by emitters that share their
         // event with the plain log, so it follows the session's policy as
         // the recorder is configured — a file sink alone, which no
-        // exporter would have set it for, included. The lock: the switch is
-        // one for the process, and this test reads it between builds.
-        let _capture = CAPTURE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // exporter would have set it for, included. The switch's lock: the
+        // switch is one for the process, every configuration writes it, and
+        // this test reads it between builds.
+        let _switch = crate::telemetry::test_support::lock_prompt_switch();
         loopctl::tracing_spans::set_prompt_capture(true);
         let dir = tempfile::tempdir().expect("a config dir");
         let instance = instance_under(dir.path());
@@ -2164,11 +2165,12 @@ mod tests {
         // one narrowed to the table's list — captures `prompts`. A table
         // the exporter cannot be built from leaves the switch where it
         // was. The exporter is shut down after, its worker with it. The
-        // switch is the process's, so the suite's lock keeps the other
-        // tests that set it out until this one is done.
+        // switch is the process's, so its own lock keeps every other writer
+        // — each configuration's among them — out until this one is done.
         let _environment = CAPTURE_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _switch = crate::telemetry::test_support::lock_prompt_switch();
         let full = ContentPolicy::with_default_capture(Detail::Full);
         let lifecycle = ContentPolicy::with_default_capture(Detail::Lifecycle);
         let otlp = |capture: &[Capture]| OtlpSinkOptions {
@@ -2614,6 +2616,7 @@ mod tests {
         instance: &Instance,
         lookup: EnvLookup<'_>,
     ) -> (TelemetryHandle, TracingInstall, String) {
+        let _switch = crate::telemetry::test_support::lock_prompt_switch();
         ensure_benign_global();
         let buffer = Buffer::default();
         let capture = tracing_subscriber::fmt()

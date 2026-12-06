@@ -980,19 +980,16 @@ impl TelemetryObserver {
         if !end.success || !self.handle.records(Kind::TurnHistory) {
             return;
         }
+        let lost = self.handle.take_history_lost();
         let (data, baseline) = history_delta(
             end.history,
             &snapshot.history,
             &self.policy,
-            self.handle.lossy_sinks(),
+            self.handle.lossy_sinks() || lost,
         );
         let queued = self.offer(Kind::TurnHistory, Some(end.turn), None, data);
         let mut state = self.state();
         if state.history == snapshot.history {
-            // The baseline claims the history's prefix is on record; a
-            // record the queue turned away leaves the prefix unrecorded,
-            // so the baseline is marked untrusted instead of advanced, and
-            // the next turn writes the whole history again.
             if queued {
                 state.history = baseline;
             } else {
@@ -2911,6 +2908,137 @@ mod tests {
                 Some(at + 2),
                 "the whole history as it stood: {histories:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_history_a_sink_failed_to_write_makes_the_next_history_whole() {
+        // A file sink whose disk is gone fails the first history outright —
+        // not a loss on its own time, a batch the recorder saw refused. The
+        // observer's baseline had advanced on the queue's acceptance of
+        // that record; the next turn would write a delta over a prefix no
+        // file holds. The recorder says what reached no sink, and the next
+        // history is whole; once a history lands, the delta path is back.
+        let (clock, _control) = ManualClock::shared();
+        let inner = Arc::new(RecordingSink::new("disk"));
+        let fails = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let options = TelemetryOptions {
+            policy: ContentPolicy {
+                detail: Detail::Full,
+                capture: ALL.into_iter().collect(),
+            },
+            snapshot_secs: 0,
+            ..TelemetryOptions::defaults()
+        };
+        let (handle, join) = Recorder::spawn_for_test(
+            &options,
+            vec![Box::new(FailsOnce {
+                inner: SharedSink(Arc::clone(&inner)),
+                fails: Arc::clone(&fails),
+            })],
+            Arc::clone(&clock),
+            None,
+        );
+        let observer = TelemetryObserver::with_clock(handle.clone(), clock);
+        observer.on_turn_start(&turn_start());
+        turn_end_by_hand(&observer, 1, true, &history(2));
+        // The sink took its one failure on the history, and a record queued
+        // behind it has reached the sink: the failed batch is dealt with
+        // and the note stands for the observer. The test must not take it.
+        wait_until(Duration::from_secs(5), || {
+            !fails.load(std::sync::atomic::Ordering::SeqCst)
+        });
+        assert_eq!(
+            handle.record(Parts {
+                kind: Kind::TurnEnd,
+                turn: None,
+                call_id: None,
+                span: None,
+                data: json!({}),
+            }),
+            crate::record::Recorded::Queued,
+            "a barrier record"
+        );
+        wait_until(Duration::from_secs(5), || {
+            inner
+                .records()
+                .iter()
+                .any(|record| record.kind == Kind::TurnEnd)
+        });
+        observer.on_turn_start(&turn_start());
+        turn_end_by_hand(&observer, 2, true, &history(3));
+        wait_until(Duration::from_secs(5), || {
+            inner
+                .records()
+                .iter()
+                .any(|record| record.kind == Kind::TurnHistory)
+        });
+        observer.on_turn_start(&turn_start());
+        turn_end_by_hand(&observer, 3, true, &history(4));
+        let records = recorded(&handle, &inner);
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+        let histories = of_kind(&records, Kind::TurnHistory);
+        assert_eq!(
+            histories.len(),
+            2,
+            "the first was lost, two landed: {records:?}"
+        );
+        assert_eq!(
+            histories[0].data["reset"],
+            json!(true),
+            "the history after the loss is whole: {histories:?}"
+        );
+        assert_eq!(
+            histories[0].data["messages"].as_array().map(Vec::len),
+            Some(3),
+            "the whole history as it stood: {histories:?}"
+        );
+        assert_eq!(
+            histories[1].data["reset"],
+            json!(false),
+            "and the delta path is back once one landed: {histories:?}"
+        );
+    }
+
+    /// A sink whose first history fails outright, as a file sink's does
+    /// with its disk gone; every batch after is taken.
+    struct FailsOnce {
+        inner: SharedSink,
+        fails: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl crate::sink::Sink for FailsOnce {
+        fn name(&self) -> &'static str {
+            self.inner.name()
+        }
+        fn accepts(&self, kind: Kind) -> bool {
+            self.inner.accepts(kind)
+        }
+        fn write_batch(&mut self, records: &[Record]) -> Result<(), crate::sink::SinkError> {
+            let a_history = records
+                .iter()
+                .any(|record| record.kind == Kind::TurnHistory);
+            if a_history && self.fails.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return Err(crate::sink::SinkError::Io("disk gone".to_string()));
+            }
+            self.inner.write_batch(records)
+        }
+        fn flush(&mut self) -> Result<(), crate::sink::SinkError> {
+            self.inner.flush()
+        }
+        fn rekey(&mut self, session: Option<uuid::Uuid>) -> Result<(), crate::sink::SinkError> {
+            self.inner.rekey(session)
+        }
+        fn finish(&mut self) -> Result<(), crate::sink::SinkError> {
+            self.inner.finish()
+        }
+        fn refused(&self) -> u64 {
+            self.inner.refused()
+        }
+        fn export(&self) -> Option<&ContentPolicy> {
+            self.inner.export()
         }
     }
 

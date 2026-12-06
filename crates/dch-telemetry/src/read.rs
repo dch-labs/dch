@@ -288,6 +288,13 @@ pub fn sessions(root: &Path) -> Result<Vec<SessionEntry>, ReadError> {
 /// parts exist reads as its parts — what a live file removed by hand, or
 /// not yet recreated after its removal, leaves.
 ///
+/// The writer's rotation lock is held over the snapshot alone — the bytes
+/// of every file, the listing taken again, the live file's identity — and
+/// released before a line is parsed: a page can cover hundreds of `MiB` of
+/// parts, and the recorder, which takes the same lock to write, must wait
+/// out a read's file reads and not its parsing, or its queue fills behind
+/// a `show`.
+///
 /// # Errors
 ///
 /// [`ReadError::Io`] when the directory cannot be listed, holds no events
@@ -304,18 +311,10 @@ pub fn read_session(dir: &Path) -> Result<ReadOutcome, ReadError> {
     let mut retried = false;
     let mut rotations = 0_u8;
     'files: loop {
-        // The writer's rotation lock, held over the listing and the live
-        // file's read: a rotation publishes a copied part before it
-        // truncates the live file, and a read between the two would list
-        // the part and read the old live records under it as well — the
-        // same records twice, under two identities the re-listing cannot
-        // tell apart. Under the lock the writer waits, or the read does.
-        let _rotation = lock_live(dir);
+        let rotation = lock_live(dir);
         let last = files.len().saturating_sub(1);
-        outcome = ReadOutcome::default();
-        let mut page_tail = None;
-        let mut live_before = None;
-        for (index, path) in files.iter().enumerate() {
+        let mut snapshot = Vec::with_capacity(files.len());
+        for path in &files {
             #[cfg(test)]
             if is_live(path) {
                 // Once: a pin's replacement is an event, not a habit, and
@@ -338,6 +337,38 @@ pub fn read_session(dir: &Path) -> Result<ReadOutcome, ReadError> {
                     return Err(ReadError::Io(format!("{}: {error}", path.display())));
                 }
             };
+            snapshot.push(bytes);
+        }
+        let live_before = files.get(last).and_then(|path| identity(path).ok());
+        let listed_again = events_files(dir)?;
+        let stands = listed_again == files
+            && files.get(last).and_then(|path| identity(path).ok()) == live_before;
+        drop(rotation);
+        if !stands {
+            if rotations < ROTATION_RETRIES {
+                rotations = rotations.saturating_add(1);
+                files = listed_again;
+                if files.is_empty() {
+                    return Err(ReadError::Io(format!("{}: no events file", dir.display())));
+                }
+                continue 'files;
+            }
+            return Err(ReadError::Io(format!(
+                "{}: the live file kept rotating under the read",
+                dir.display()
+            )));
+        }
+        outcome = ReadOutcome::default();
+        let mut page_tail = None;
+        #[cfg(test)]
+        if let Some(hook) = ON_PARSE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            hook();
+        }
+        for (index, (path, bytes)) in files.iter().zip(snapshot).enumerate() {
             let (complete, rest) = split_last_newline(&bytes);
             let newlines = complete.split_inclusive(|&byte| byte == b'\n').count();
             let mut parsed = parse_bytes(path, complete)?;
@@ -360,36 +391,11 @@ pub fn read_session(dir: &Path) -> Result<ReadOutcome, ReadError> {
             outcome.unknown_kinds = outcome.unknown_kinds.saturating_add(parsed.unknown_kinds);
             outcome.torn_lines = outcome.torn_lines.saturating_add(parsed.torn_lines);
             if index == last {
-                live_before = identity(path).ok();
                 page_tail = Some(PageTail {
                     path: path.clone(),
                     head: first_line(&bytes),
                     offset: complete.len(),
                 });
-            }
-        }
-        // The listing and the live file's identity are taken again once every
-        // file is read. A writer that rotated in the meantime — a new part in
-        // the listing, or a live file replaced under its name — left this
-        // read straddling two states, its old live file a part the listing
-        // never named; the read starts over, a few times at most. An append
-        // to the same live file changes neither, and is no reason to retry.
-        if let Some(tail) = &page_tail {
-            let listed_again = events_files(dir)?;
-            let stands = listed_again == files && identity(&tail.path).ok() == live_before;
-            if !stands {
-                if rotations < ROTATION_RETRIES {
-                    rotations = rotations.saturating_add(1);
-                    files = listed_again;
-                    if files.is_empty() {
-                        return Err(ReadError::Io(format!("{}: no events file", dir.display())));
-                    }
-                    continue 'files;
-                }
-                return Err(ReadError::Io(format!(
-                    "{}: the live file kept rotating under the read",
-                    dir.display()
-                )));
             }
         }
         outcome.tail = page_tail;
@@ -469,6 +475,26 @@ fn identity(path: &Path) -> std::io::Result<FileId> {
         #[cfg(not(unix))]
         created: meta.created().ok(),
     })
+}
+
+/// What a pin runs as the parsing starts, the rotation lock released.
+///
+/// Set with [`on_parse`], and run once.
+#[cfg(test)]
+type ParseHook = Box<dyn FnOnce() + Send>;
+
+/// Process-wide, unlike [`ON_LIVE_READ`]: the pin that uses it reads on a
+/// thread of its own, parked in the hook while a writer takes the lock.
+#[cfg(test)]
+static ON_PARSE: std::sync::Mutex<Option<ParseHook>> = std::sync::Mutex::new(None);
+
+/// Run `hook` as [`read_session`] starts parsing its snapshot, after the
+/// rotation lock is released.
+#[cfg(test)]
+pub(crate) fn on_parse(hook: impl FnOnce() + Send + 'static) {
+    *ON_PARSE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(hook));
 }
 
 /// What a pin runs on the live file just before it is read.
@@ -1067,13 +1093,73 @@ mod tests {
             sessions(&root).expect("lists").is_empty(),
             "no spelling but the canonical is a session to the listing"
         );
+        // The canonical spelling on a root of its own: on a case-insensitive
+        // filesystem, writing it under the first root would reopen the
+        // directory the upper-case fixture made, and the listing — reading
+        // the directory's own spelling back — would skip it.
+        let positive = dir.path().join("positive");
         write_lines(
-            &root.join(id.to_string()).join(EVENTS_FILE),
+            &positive.join(id.to_string()).join(EVENTS_FILE),
             &[line_of(&record(1, Kind::RunStart))],
         );
-        let listed = sessions(&root).expect("lists");
+        let listed = sessions(&positive).expect("lists");
         assert_eq!(listed.len(), 1, "the canonical directory alone: {listed:?}");
         assert_eq!(listed[0].id, id);
+    }
+
+    #[test]
+    fn the_rotation_lock_is_released_before_the_page_is_parsed() {
+        // The lock covers the snapshot — the files' bytes, the listing
+        // again, the live file's identity — and no more. A page can cover
+        // hundreds of `MiB` of parts, and the recorder takes the same lock to
+        // write: held through the parsing, a `show` would stall it behind
+        // JSON and its queue could fill. The pin parks the read at the
+        // parse's start, and a writer takes the lock meanwhile; before, the
+        // writer waited for the whole page to parse, and with the read
+        // parked on the pin, for ever.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let session = dir.path().join("telemetry");
+        write_lines(
+            &session.join(EVENTS_FILE),
+            &[line_of(&record(1, Kind::RunStart))],
+        );
+        let (parsing_tx, parsing_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        on_parse(move || {
+            if parsing_tx.send(()).is_err() {
+                return;
+            }
+            if go_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .is_err()
+            {
+                // The pin let go, or timed out: the read goes on either way.
+            }
+        });
+        let reader_session = session.clone();
+        let reader = std::thread::spawn(move || {
+            read_session(&reader_session).map(|page| page.records.len())
+        });
+        parsing_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the read reached its parsing");
+        let writer = std::thread::spawn(move || {
+            let live = std::fs::File::open(session.join(EVENTS_FILE)).expect("the live file");
+            let took = FileLock::hold(&live);
+            drop(live);
+            took.is_ok()
+        });
+        let writer_took = matches!(writer.join(), Ok(true));
+        drop(go_tx);
+        let records = reader
+            .join()
+            .expect("the reader thread ends")
+            .expect("reads");
+        assert!(
+            writer_took,
+            "a writer takes the rotation lock while the page is being parsed"
+        );
+        assert_eq!(records, 1);
     }
 
     #[test]

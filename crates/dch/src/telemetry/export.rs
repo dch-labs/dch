@@ -122,6 +122,8 @@ pub(crate) fn build(
         registry: Some(registry),
     };
     let layer = loopctl_otel::otel_layer(&config).map_err(|error| error.to_string())?;
+    #[cfg(test)]
+    let _switch = crate::telemetry::test_support::lock_prompt_switch();
     loopctl::tracing_spans::set_prompt_capture(policy.captures(Capture::Prompts));
     let content = [Capture::Prompts, Capture::Responses, Capture::ToolIo]
         .into_iter()

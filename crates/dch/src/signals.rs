@@ -638,14 +638,22 @@ pub struct CancelBridge {
     /// Whether a repeat interrupt landed during finalization.
     ///
     /// Set by the bridge task when a `Force` decision defers; read by the
-    /// host after its writes land, through
-    /// [`pending_force`](Self::pending_force), to honor the interrupt's
-    /// exit status on its own return path.
+    /// host after its writes land, as [`stop`](Self::stop) answers it once
+    /// the task has finished, to honor the interrupt's exit status on its
+    /// own return path. Read before that, it can still be `false` while the
+    /// task sits in its force hook, about to set it.
     pending_force: std::sync::Arc<AtomicBool>,
 }
 
 impl CancelBridge {
-    /// Stop the bridge and wait for its task to finish.
+    /// Stop the bridge, wait for its task to finish, and answer whether a
+    /// repeat interrupt landed during finalization.
+    ///
+    /// The status is read after the task is joined, so a force the task was
+    /// recording as it finished — its hook awaited while the host read the
+    /// flag — is in the answer: before, the host read the flag first and
+    /// the task set it after, and a deferred forced exit returned the run's
+    /// own code instead of 130.
     ///
     /// Only a forced exit skips the wait — by definition the process is
     /// already terminating. A failed send just means the task is already
@@ -653,13 +661,14 @@ impl CancelBridge {
     /// realistic case, leaving the process alive with the force path
     /// dead — is logged to stderr rather than propagated, so a failed
     /// forced shutdown is at least observable during teardown.
-    pub async fn stop(self) {
+    pub async fn stop(self) -> bool {
         self.stop.send(true).ok();
         if let Err(err) = self.task.await {
             report(&format!(
                 "dch: the signal bridge task ended abnormally: {err}"
             ));
         }
+        self.pending_force.load(Ordering::SeqCst)
     }
 
     /// Arm finalization: repeat interrupts defer from this point.
@@ -678,16 +687,6 @@ impl CancelBridge {
     /// hangs.
     pub fn begin_finalization(&self) {
         self.finalizing.store(true, Ordering::SeqCst);
-    }
-
-    /// Whether a repeat interrupt was recorded during finalization.
-    ///
-    /// True once a `Force` decision deferred — exactly one repeat is
-    /// recorded, for the bridge stops listening after deferring. The
-    /// host reads this after persisting its durable state and exits with
-    /// the interrupt's status on its own return path when set.
-    pub fn pending_force(&self) -> bool {
-        self.pending_force.load(Ordering::SeqCst)
     }
 }
 
@@ -1284,5 +1283,30 @@ mod tests {
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].field("phase"), Some("construction"), "{events:?}");
         assert_eq!(events[0].field("forced"), Some("true"), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn a_stopped_bridge_answers_whether_a_force_was_recorded_once_its_task_has_finished() {
+        // The host reads the deferred force after the bridge's task is
+        // joined: a force the task recorded as it finished is in the
+        // answer. Before, the host read the flag before the join, and the
+        // task set it after — a deferred forced exit returned the run's own
+        // code instead of 130.
+        let bridge = |pending: bool| CancelBridge {
+            stop: tokio::sync::watch::channel(false).0,
+            task: tokio::spawn(async {
+                tokio::task::yield_now().await;
+            }),
+            finalizing: std::sync::Arc::new(AtomicBool::new(true)),
+            pending_force: std::sync::Arc::new(AtomicBool::new(pending)),
+        };
+        assert!(
+            !bridge(false).stop().await,
+            "no repeat interrupt: the run's own exit"
+        );
+        assert!(
+            bridge(true).stop().await,
+            "a deferred force: the run exits 130 after its writes"
+        );
     }
 }

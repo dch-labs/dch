@@ -555,9 +555,12 @@ impl TranscriptBake {
     /// `cause` is why, kept for the pass that bakes next to report with
     /// the duration only that pass can know.
     pub(super) fn rebake_whole(&mut self, cause: BakeCause) {
-        let baked_prefix =
-            self.conversation_baked_through > 0 || !self.conversation_bake.is_empty();
-        self.pending_cause = baked_prefix.then_some(cause);
+        let owed = self.conversation_baked_through > 0
+            || !self.conversation_bake.is_empty()
+            || self.pending_cause.is_some();
+        if owed && self.pending_cause.is_none() {
+            self.pending_cause = Some(cause);
+        }
         self.bump_generation();
         self.conversation_bake.clear();
         self.conversation_bake_meta = BakeMeta::default();
@@ -597,10 +600,12 @@ impl TranscriptBake {
         rows
     }
 
-    /// The row the pin's identity names under the current bake, after a
-    /// rewrap moved every unit's rows: the unit opens at its new start,
-    /// and the offset scales by the unit's new row count over the old —
-    /// under uniform wrapping the same source line, give or take a row.
+    /// The row the pin's identity names under the current bake.
+    ///
+    /// After a rewrap moved every unit's rows: the unit opens at its new
+    /// start, and the offset scales by the unit's new row count over the
+    /// old — under uniform wrapping the same source line, give or take a
+    /// row.
     pub(super) fn pin_row_after_rewrap(&self, identity: PinIdentity) -> Option<usize> {
         let range = self.message_ranges.get(identity.message)?;
         let blocks = self.message_units.get(identity.message)?;
@@ -1701,6 +1706,61 @@ mod tests {
             baked[3].field("cause"),
             Some("resume"),
             "a replaced transcript names the resume"
+        );
+    }
+
+    #[test]
+    fn a_cause_survives_a_second_invalidation_before_the_draw() {
+        // A verbosity switch and then a theme switch, both before the next
+        // draw: the first clears the baked prefix and records its cause;
+        // the second finds no prefix, and before, replaced the cause with
+        // none — the next bake reported the stream, and a full re-render
+        // went unexplained. The first cause stands until the bake consumes
+        // it.
+        let (recorder, _guard) = crate::event_capture::capture();
+        let mut subject = TuiApp::new(dch_config::DchConfig::default());
+        let now = chrono::Utc::now();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("a terminal");
+        subject.push_message(TuiMessage::User {
+            text: "the first prompt".to_string(),
+            timestamp: now,
+            steered: false,
+            unsent: false,
+        });
+        subject.push_message(TuiMessage::Assistant {
+            blocks: vec![ContentBlock::Text {
+                text: "## the first answer\n\nwith a line".to_string(),
+            }],
+            timestamp: now,
+            duration_ms: Some(1),
+        });
+        terminal
+            .draw(|frame| subject.render(frame))
+            .expect("a frame over the answer");
+        assert_eq!(
+            recorder.of_kind("tui.bake").len(),
+            1,
+            "the first bake is the stream's"
+        );
+        subject.set_verbosity(dch_config::Verbosity::Quiet);
+        subject.set_theme(crate::theme::Theme::default());
+        subject.push_message(TuiMessage::Assistant {
+            blocks: vec![ContentBlock::Text {
+                text: "## the second answer\n\nwith a line".to_string(),
+            }],
+            timestamp: now,
+            duration_ms: Some(1),
+        });
+        terminal
+            .draw(|frame| subject.render(frame))
+            .expect("a frame after both switches");
+        let baked = recorder.of_kind("tui.bake");
+        let last = baked.last().expect("a second bake");
+        assert_eq!(
+            last.field("cause"),
+            Some("verbosity"),
+            "the first invalidation's cause, kept through the second: {baked:?}"
         );
     }
 

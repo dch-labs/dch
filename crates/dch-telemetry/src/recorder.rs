@@ -524,6 +524,15 @@ struct SinkState {
     /// failed the same way.
     last_error: Option<String>,
 
+    /// Whether what the sink holds pending was already tried and refused.
+    ///
+    /// Set when a notice delivery fails and its unwritten records stay
+    /// pending; taken when the next delivery of that sink begins. The
+    /// delivery that lands after a refusal is the recovery: the error's
+    /// text, deduped for the notice until then, is forgotten with it, so
+    /// the next failure in the same words is counted and said as a new one.
+    delivery_is_retry: bool,
+
     /// The refusals already counted in a drop report.
     ///
     /// The next report counts the difference.
@@ -715,6 +724,7 @@ impl Runner {
                     sink,
                     active: true,
                     last_error: None,
+                    delivery_is_retry: false,
                     reported_refused: 0,
                     pending: Vec::new(),
                     keyed: None,
@@ -1237,6 +1247,11 @@ impl Runner {
                 }
             }
         }
+        for (record, &took) in records.iter().zip(&written) {
+            if record.kind == Kind::TurnHistory && !took {
+                self.shared.note_history_lost();
+            }
+        }
         let written_records = records
             .iter()
             .zip(&written)
@@ -1424,8 +1439,12 @@ impl Runner {
                     record.session = state.keyed;
                 }
             }
+            let retried = std::mem::take(&mut state.delivery_is_retry);
             match state.sink.write_batch(&pending) {
                 Ok(()) => {
+                    if retried {
+                        state.last_error = None;
+                    }
                     count_delivered(&self.shared, &mut self.counted_notices, &pending);
                 }
                 Err(error) if matches!(error, SinkError::Disabled(_)) => {
@@ -1443,7 +1462,11 @@ impl Runner {
                     );
                 }
                 Err(SinkError::Dropped { reason }) => {
-                    self.shared.note_drop(reason, 1);
+                    // Every notice of the batch, not the batch: two pending
+                    // refused together are two drops in the reason's total and
+                    // the shutdown's, as two records refused together are.
+                    let dropped = u64::try_from(pending.len()).unwrap_or(u64::MAX);
+                    self.shared.note_drop(reason, dropped);
                 }
                 Err(error) => {
                     let text = error.to_string();
@@ -1490,6 +1513,9 @@ impl Runner {
                         }
                         _ => pending,
                     };
+                    // What stays pending is a retry next time; a delivery
+                    // refused whole leaves nothing, and the next one is fresh.
+                    state.delivery_is_retry = !unwritten.is_empty();
                     state.pending = unwritten;
                 }
             }
@@ -2467,6 +2493,77 @@ mod tests {
     }
 
     #[test]
+    fn snapshots_are_stamped_one_interval_apart_under_the_controlled_clock() {
+        // The timer's cadence is the controlled clock's to show: a second
+        // of it between ticks, and the snapshots' monotonic stamps a second
+        // apart, exactly. An integration run cannot read the cadence off
+        // its snapshots' stamps: a tick's own work delays the stamp it
+        // takes, and two eligible ticks a second apart can stamp 860 ms
+        // apart — valid, and no measure of the timer.
+        let (clock, control) = ManualClock::shared();
+        let sink = Arc::new(RecordingSink::new("clocked"));
+        let options = TelemetryOptions {
+            flush_ms: 1,
+            snapshot_secs: 1,
+            ..on_options()
+        };
+        let (handle, join) = Recorder::spawn_for_test(
+            &options,
+            vec![Box::new(SharedSink(Arc::clone(&sink)))],
+            clock,
+            None,
+        );
+        assert_eq!(
+            handle.record(one(Kind::TurnEnd)),
+            Recorded::Queued,
+            "the record is queued"
+        );
+        wait_until(Duration::from_secs(5), || {
+            sink.records()
+                .iter()
+                .any(|record| record.kind == Kind::TurnEnd)
+        });
+        let snapshots = || {
+            sink.records()
+                .iter()
+                .filter(|record| record.kind == Kind::MetricsSnapshot)
+                .count()
+        };
+        // A second of the clock at a time, and the recorder's tick for
+        // each seen before the next: a tick's stamp is the clock at its
+        // processing, and three ticks processed a second apart stamp a
+        // second apart.
+        for seen in 1..=3 {
+            control.advance_nanos(NANOS_PER_SEC);
+            wait_until(Duration::from_secs(5), || snapshots() >= seen);
+            assert_eq!(
+                snapshots(),
+                seen,
+                "one snapshot per tick: {:?}",
+                sink.records()
+                    .iter()
+                    .map(|record| record.kind)
+                    .collect::<Vec<_>>()
+            );
+        }
+        let stamps: Vec<u64> = sink
+            .records()
+            .iter()
+            .filter(|record| record.kind == Kind::MetricsSnapshot)
+            .map(|record| record.mono_ns)
+            .collect();
+        for pair in stamps.windows(2) {
+            assert_eq!(
+                pair[1].saturating_sub(pair[0]),
+                NANOS_PER_SEC,
+                "one interval between stamps, exactly: {stamps:?}"
+            );
+        }
+        let _report = handle.shutdown(Duration::from_secs(5));
+        drop(join);
+    }
+
+    #[test]
     fn a_metrics_snapshot_is_emitted_on_its_timer() {
         let (clock, control) = ManualClock::shared();
         let fixed = chrono::DateTime::parse_from_rfc3339("2026-11-28T10:00:00+00:00")
@@ -2616,6 +2713,41 @@ mod tests {
             call_id, other,
             "so a result's id still matches its own call and no other"
         );
+    }
+
+    /// A sink that takes the recorder's notices alone.
+    ///
+    /// An observer for a pin that needs to see what the recorder says about
+    /// its sinks, without becoming a second writer of the records under
+    /// test: an ordinary record it is offered is not accepted, so the
+    /// recorder's written figures stay the file sink's own.
+    struct NoticesOnly(SharedSink);
+
+    impl Sink for NoticesOnly {
+        fn name(&self) -> &'static str {
+            self.0.name()
+        }
+        fn accepts(&self, kind: Kind) -> bool {
+            kind.is_recorder_notice() && self.0.accepts(kind)
+        }
+        fn write_batch(&mut self, records: &[Record]) -> Result<(), SinkError> {
+            self.0.write_batch(records)
+        }
+        fn flush(&mut self) -> Result<(), SinkError> {
+            self.0.flush()
+        }
+        fn rekey(&mut self, session: Option<Uuid>) -> Result<(), SinkError> {
+            self.0.rekey(session)
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            self.0.finish()
+        }
+        fn refused(&self) -> u64 {
+            self.0.refused()
+        }
+        fn export(&self) -> Option<&ContentPolicy> {
+            self.0.export()
+        }
     }
 
     /// A sink with one more word as it finishes: a producer's record in
@@ -2990,8 +3122,9 @@ mod tests {
         // is full, each refusal a failure counted and a notice queued in
         // its turn. Four records are dropped by the sink, and every report
         // about them that it drops in its turn: the reason's total across
-        // the reports the steady sink holds is more than the four, and no
-        // failure was counted.
+        // the reports the steady sink holds is every record the sink
+        // refused, notices included — the sink's own count of what it was
+        // handed and refused — and no failure was counted.
         let (clock, control) = ManualClock::shared();
         let dropping = Arc::new(RecordingSink::with_behaviour(
             "dropping",
@@ -3047,6 +3180,59 @@ mod tests {
         assert!(
             outbox > 4,
             "the four records and the notices the sink dropped in their turn, all under its reason: {outbox}"
+        );
+        assert_eq!(
+            report.dropped,
+            dropping.refused(),
+            "every record and notice the sink refused is booked under its reason, each once — \
+             the reports about the drops among them, so each figure the shutdown carries is \
+             accounted for by something the sink was handed: {report:?}"
+        );
+    }
+
+    #[test]
+    fn two_notices_dropped_in_one_delivery_are_two_drops() {
+        // Two sinks fail the same dispatch, and a third drops it: the two
+        // failures' notices are queued together for the dropping sink and
+        // delivered in one batch. Dropped together, they are two drops
+        // under its reason, not one batch's: before, the delivery booked
+        // one whatever it held, and a notice vanished from every total.
+        // The record, the two notices, and the report about that delivery
+        // — dropped in its turn, and booked, which ends the chain at the
+        // final figures — make four.
+        let dropping = Arc::new(RecordingSink::with_behaviour(
+            "dropping",
+            Behaviour::Dropped("http_outbox"),
+        ));
+        let steady = Arc::new(RecordingSink::new("steady"));
+        let (handle, join) = spawn(
+            on_options(),
+            vec![
+                Box::new(SharedSink(Arc::new(RecordingSink::with_behaviour(
+                    "failing",
+                    Behaviour::Fail("disk gone"),
+                )))),
+                Box::new(SharedSink(Arc::new(RecordingSink::with_behaviour(
+                    "crowded",
+                    Behaviour::Fail("no room"),
+                )))),
+                Box::new(SharedSink(Arc::clone(&dropping))),
+                Box::new(SharedSink(Arc::clone(&steady))),
+            ],
+        );
+        let _taken = handle.record(one(Kind::TurnEnd));
+        assert!(
+            wait_until(Duration::from_secs(5), || dropping.batches() >= 2),
+            "the record, then the two notices in one delivery"
+        );
+        let report = handle.shutdown(Duration::from_secs(5));
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+        assert_eq!(
+            report.dropped, 4,
+            "the record, the two notices it dropped in one delivery, and the report about \
+             them: {report:?}"
         );
     }
 
@@ -4898,6 +5084,83 @@ mod tests {
     }
 
     #[test]
+    fn a_notice_failure_after_a_recovery_is_counted_and_said_again() {
+        // A sink takes the run's record and refuses the first snapshot's
+        // delivery; the retry of that snapshot lands once the sink takes
+        // again — a retry, counted and said no second time. The next
+        // snapshot is a fresh delivery, and its refusal a new failure: in
+        // the same words, it is counted and said again all the same.
+        // Before, the dedupe on the error's text outlived the recovery,
+        // and a sink failing in the same words after being fine was
+        // counted once in all.
+        let flaky = Arc::new(RecordingSink::with_behaviour(
+            "flaky",
+            Behaviour::FailFrom(1, "no room for the snapshot"),
+        ));
+        let whole = Arc::new(RecordingSink::new("whole"));
+        let options = TelemetryOptions {
+            snapshot_secs: 1,
+            ..on_options()
+        };
+        let (handle, join) = spawn(
+            options,
+            vec![
+                Box::new(SharedSink(Arc::clone(&flaky))),
+                Box::new(SharedSink(Arc::clone(&whole))),
+            ],
+        );
+        let notices = |sink: &Arc<RecordingSink>| {
+            sink.records()
+                .iter()
+                .filter(|record| record.kind == Kind::TelemetrySink)
+                .count()
+        };
+        let _taken = handle.record(one(Kind::TurnEnd));
+        assert!(
+            wait_until(Duration::from_secs(5), || notices(&whole) == 1),
+            "the first refused delivery is counted and said"
+        );
+        // The sink still refuses: the snapshot's retry fails in the same
+        // words, and is no second failure counted or said.
+        assert!(
+            wait_until(Duration::from_secs(5), || flaky.batches() >= 3),
+            "the run's record, the snapshot, and its retry"
+        );
+        assert_eq!(
+            notices(&whole),
+            1,
+            "a retry refused again is the one failure still: {:?}",
+            whole.records()
+        );
+        flaky.set_behaviour(Behaviour::Keep);
+        assert!(
+            wait_until(Duration::from_secs(5), || flaky
+                .records()
+                .iter()
+                .any(|record| record.kind == Kind::MetricsSnapshot)),
+            "the retry lands once the sink takes again"
+        );
+        assert_eq!(
+            notices(&whole),
+            1,
+            "and the retry was no second failure said"
+        );
+        flaky.set_behaviour(Behaviour::Fail("no room for the snapshot"));
+        assert!(
+            wait_until(Duration::from_secs(5), || notices(&whole) == 2),
+            "the next snapshot's refusal, a fresh delivery, is counted and said again"
+        );
+        let report = handle.shutdown(Duration::from_secs(5));
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+        assert_eq!(
+            report.sink_errors, 2,
+            "two failures with a recovery between them, and no third for the retry: {report:?}"
+        );
+    }
+
+    #[test]
     fn a_capped_session_is_not_a_sink_error_and_is_said_once() {
         // A session past its byte cap refuses its content records on every
         // later batch. That is the drop report's figure, not a failing
@@ -5137,8 +5400,15 @@ mod tests {
         // unwritten record is not. Before, `written` was a position count
         // over the batch the sink saw, and a refusal ahead of the written
         // record made the recorder count the refused one and omit the
-        // written. The directory is made writable again once the written
-        // line is on disk, so the notices and the close land behind it.
+        // written. The session's directory is read-only before any record is
+        // queued: the live file exists and takes the group's write, and only
+        // the part's creation can fail — whichever way the recorder batches
+        // the three, the first `turn.end`'s group is the one that lands and
+        // the rotation it triggers is the one that fails. A recording sink
+        // behind the file — taking the recorder's notices alone, so no
+        // record of the batch counts as written by it — sees the failure's
+        // notice before the directory is made writable again, so the
+        // notices and the close land behind it.
         use std::os::unix::fs::PermissionsExt as _;
         if !crate::test_support::permission_bits_enforced() {
             return;
@@ -5158,8 +5428,18 @@ mod tests {
         file.tighten_for_test(0, turn_end as u64 + 1);
         let session = root.join(SESSION_X.to_string());
         let (clock, _control) = ManualClock::shared();
-        let (handle, join) =
-            Recorder::spawn_for_test(&on_options(), vec![Box::new(file)], clock, None);
+        let seen = Arc::new(RecordingSink::new("seen"));
+        let (handle, join) = Recorder::spawn_for_test(
+            &on_options(),
+            vec![
+                Box::new(file),
+                Box::new(NoticesOnly(SharedSink(Arc::clone(&seen)))),
+            ],
+            clock,
+            None,
+        );
+        std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o500))
+            .expect("read-only for the part, before anything is queued");
         for (kind, data) in [
             (Kind::ModelResponse, json!({ "text": "the answer" })),
             (Kind::TurnEnd, json!({ "turn": 1 })),
@@ -5174,12 +5454,23 @@ mod tests {
             });
         }
         let live = session.join("events.jsonl");
-        std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o500))
-            .expect("read-only for the part");
+        // The failure's own notice, seen by the sink behind the file: the
+        // rotation has failed and the recorder has dealt with it, before
+        // the directory is writable again.
         assert!(
-            wait_until(Duration::from_secs(5), || std::fs::metadata(&live)
-                .is_ok_and(|meta| meta.len() > 0),),
-            "the written group's line reaches the file while the part cannot be made"
+            wait_until(Duration::from_secs(5), || seen
+                .records()
+                .iter()
+                .any(|record| record.kind == Kind::TelemetrySink)),
+            "the rotation's failure is said: {:?}",
+            seen.records()
+                .iter()
+                .map(|record| record.kind)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            std::fs::metadata(&live).is_ok_and(|meta| meta.len() > 0),
+            "the written group's line is in the file while the part could not be made"
         );
         std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o700))
             .expect("writable again");

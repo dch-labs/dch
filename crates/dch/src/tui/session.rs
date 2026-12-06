@@ -1334,8 +1334,13 @@ pub(crate) async fn resume_into_session(
     let mut config = resumed_run_config(context, &outcome);
     let (standing_mode, recorded_mode) = resumed_modes(context, &outcome);
     config.runner.permission_mode = standing_mode;
+    let previous = context.lanes.telemetry.session();
+    context.lanes.telemetry.adopt_session(outcome.session_id);
     let Some(built) = adopt_resumed_runner(context, &config, &machine, &id, session_tx).await
     else {
+        if let Some(previous) = previous {
+            context.lanes.telemetry.adopt_session(previous);
+        }
         return false;
     };
     record_resumed_reads(&built, &outcome).await;

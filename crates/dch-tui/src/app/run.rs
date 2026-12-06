@@ -1071,7 +1071,7 @@ pub(crate) struct CycleStats {
     ///
     /// Replaced by a later arrival while one is owed, so the sample
     /// measures the last input's wait.
-    inputs_owed: Vec<Instant>,
+    inputs_owed: std::collections::VecDeque<Instant>,
 }
 
 impl Default for CycleStats {
@@ -1088,7 +1088,7 @@ impl Default for CycleStats {
             input_len: 0,
             input_at: 0,
             last_wake: None,
-            inputs_owed: Vec::new(),
+            inputs_owed: std::collections::VecDeque::new(),
         }
     }
 }
@@ -1126,9 +1126,10 @@ impl CycleStats {
     /// Only the last arrival before a frame is kept: an input that comes
     /// while one is owed replaces it.
     pub(crate) fn note_input(&mut self, taken: Instant) {
-        if self.inputs_owed.len() < CYCLE_RING {
-            self.inputs_owed.push(taken);
+        if self.inputs_owed.len() >= CYCLE_RING {
+            self.inputs_owed.pop_front();
         }
+        self.inputs_owed.push_back(taken);
     }
 
     /// Settle every owed input against a completed draw, one sample each.
@@ -1819,6 +1820,37 @@ mod tests {
             frames[0].field("input_p50_ms"),
             Some("15"),
             "the key's own arrival to drawn, not the focus event's: {frames:?}"
+        );
+    }
+
+    #[test]
+    fn a_burst_past_the_ring_keeps_the_latest_stamps() {
+        // Three hundred handled keys at 0 to 299 ms, one draw at 300: the
+        // ring keeps the latest 256 inputs, so the samples are the latest
+        // stamps' — 1 to 256 ms — and the worst input reads 256. Before,
+        // the first 256 stamps were kept and the newest 44 dropped, and the
+        // worst read 300 for a key whose sample the ring never saw.
+        let (recorder, _guard) = crate::event_capture::capture();
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        let epoch = Instant::now();
+        for at in 0..300_u64 {
+            app.pacing
+                .cycle
+                .note_input(epoch + Duration::from_millis(at));
+        }
+        let drawn = epoch + Duration::from_millis(300);
+        app.note_frame_at(Duration::from_millis(5), RedrawCause::Input, drawn);
+        app.note_frame_at(
+            Duration::from_millis(1),
+            RedrawCause::Stream,
+            drawn + super::FRAME_REPORT_SECONDS,
+        );
+        let frames = recorder.of_kind("tui.frame");
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert_eq!(
+            frames[0].field("input_max_ms"),
+            Some("256"),
+            "the latest stamps, not the first: {frames:?}"
         );
     }
 

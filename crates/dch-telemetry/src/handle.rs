@@ -137,6 +137,15 @@ pub(crate) struct Shared {
     /// read by the observers through [`TelemetryHandle::lossy_sinks`].
     lossy: AtomicBool,
 
+    /// Whether a `turn.history` reached no sink, since the last turn ended.
+    ///
+    /// Set by the recorder when every active sink refused or failed a
+    /// history record, and taken by the observer at the next turn's end:
+    /// the prefix the baseline claims is on record nowhere, so that
+    /// history is written whole. One-shot — a later history that lands
+    /// leaves the delta path as it was.
+    history_lost: AtomicBool,
+
     /// The session the host keys its transcript by, when it differs from
     /// the engine's own.
     ///
@@ -247,9 +256,8 @@ impl Shared {
             dropped: AtomicU64::new(0),
             queue_dropped: AtomicU64::new(0),
             closed: AtomicBool::new(false),
-
             lossy: AtomicBool::new(false),
-
+            history_lost: AtomicBool::new(false),
             session_override: Mutex::new(None),
             drops: std::array::from_fn(|_| AtomicU64::new(0)),
             langfuse_losses: AtomicU64::new(0),
@@ -492,6 +500,8 @@ impl Shared {
         self.lossy.store(lossy, Ordering::Relaxed);
     }
 
+    /// Whether admission has closed.
+    ///
     /// Read under the sending lock, beside the send it governs.
     fn admission_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
@@ -532,6 +542,23 @@ impl Shared {
         if n > 0 {
             self.dropped.fetch_add(n, Ordering::Relaxed);
         }
+    }
+
+    /// Note that a `turn.history` reached no sink.
+    ///
+    /// Read once by the observer at the next turn's end, through
+    /// [`Self::take_history_lost`]: the prefix that history covered is on
+    /// record nowhere, and the next one is written whole.
+    pub(crate) fn note_history_lost(&self) {
+        self.history_lost.store(true, Ordering::SeqCst);
+    }
+
+    /// Take the note that a `turn.history` reached no sink.
+    ///
+    /// `true` when one did since the last take, which this clears; `false`
+    /// when none did.
+    pub(crate) fn take_history_lost(&self) -> bool {
+        self.history_lost.swap(false, Ordering::SeqCst)
     }
 
     /// The reasons that moved since `last` read them, with their counts;
@@ -901,6 +928,17 @@ impl TelemetryHandle {
             .is_some_and(|inner| inner.shared.lossy.load(Ordering::Relaxed))
     }
 
+    /// Whether a `turn.history` reached no sink since the observer last
+    /// asked.
+    ///
+    /// The note is taken with the answer, so the next ask starts clear; a
+    /// disabled handle has nothing to note.
+    pub(crate) fn take_history_lost(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|inner| inner.shared.take_history_lost())
+    }
+
     /// Offer one record to the recorder: the policy check, the stamping,
     /// and one non-blocking send.
     ///
@@ -934,6 +972,27 @@ impl TelemetryHandle {
     #[must_use]
     pub fn session(&self) -> Option<Uuid> {
         self.inner.as_ref().and_then(|inner| inner.session())
+    }
+
+    /// Make `session` the session every record stamped after carries.
+    ///
+    /// What a `run.start` does for the session it names, ahead of it: a
+    /// host that rebuilds its runner for a resumed session — whose build
+    /// emits records of its own, the request's shape among them — adopts
+    /// the resumed id first, so those records are filed under the session
+    /// they belong to and not the one the transcript just left. The
+    /// recorder rekeys its sinks when it reads the first record naming the
+    /// new session, as it does for a `run.start`. A disabled handle names
+    /// nothing.
+    pub fn adopt_session(&self, session: uuid::Uuid) {
+        if let Some(inner) = &self.inner {
+            let _sending = inner
+                .shared
+                .sending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inner.shared.set_session(Some(session));
+        }
     }
 
     /// Ask the recorder to stop, and wait at most `bound` for its report.
@@ -1311,10 +1370,12 @@ mod tests {
         // A queue one slot deep and full; after the first refusal the slot
         // frees up and the deadline falls, both through `send_stop`'s own
         // callbacks — the state is the test's to set, not a thread's
-        // timing. The retry is still not made: the deadline is checked
-        // before every retry and no sleep crosses it. Before, the sleep was
-        // a fixed millisecond and the next attempt went unchecked, so the
-        // stop was queued after the bound.
+        // timing. The bound still has a millisecond to spend, so the loop
+        // comes round to its retry: the deadline is checked there, first,
+        // and the stop is not queued into the slot that just opened.
+        // Before, the sleep was a fixed millisecond and the next attempt
+        // went unchecked, so the stop was queued after the bound; and a
+        // zero bound here exited at the refusal, never reaching the check.
         let (_handle, inner, rx) = over_queue(1);
         inner
             .tx
@@ -1331,19 +1392,25 @@ mod tests {
         let queued = send_stop(
             &inner.tx,
             stop,
-            || ticks.get() >= 1,
+            || freed.get(),
             || {
                 ticks.set(ticks.get().saturating_add(1));
-                if !freed.replace(true) {
-                    drop(rx.try_recv());
+                if !freed.get() {
+                    let took = rx.try_recv();
+                    freed.set(took.is_ok());
                 }
-                Duration::ZERO
+                Duration::from_millis(1)
             },
         );
-        assert!(freed.get(), "the slot was freed after the first refusal");
+        assert_eq!(ticks.get(), 1, "one wait, then the retry's check");
+        assert!(freed.get(), "the slot was freed by the first wait");
         assert!(
             !queued,
             "the deadline fell during the wait: no retry is made, however free the queue"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "and the stop is not in the queue: the slot stands free"
         );
     }
 
@@ -1512,6 +1579,53 @@ mod tests {
             disabled.export_flush().is_none(),
             "a disabled handle keeps nothing"
         );
+    }
+
+    #[test]
+    fn an_adopted_session_is_the_one_the_next_records_carry() {
+        // A host adopts a session ahead of the records it is about: each
+        // takes that session as it is stamped, the recorder rekeys its sink
+        // on the first of them, and `session()` names it ever after. A
+        // disabled handle adopts nothing.
+        let (clock, _control) = crate::test_support::ManualClock::shared();
+        let sink = std::sync::Arc::new(crate::test_support::RecordingSink::new("kept"));
+        let options = crate::config::TelemetryOptions {
+            policy: ContentPolicy {
+                detail: crate::config::Detail::Full,
+                capture: [crate::config::Capture::Wire].into_iter().collect(),
+            },
+            flush_ms: 1,
+            ..crate::config::TelemetryOptions::defaults()
+        };
+        let (handle, join) = crate::recorder::Recorder::spawn_for_test(
+            &options,
+            vec![Box::new(crate::test_support::SharedSink(
+                std::sync::Arc::clone(&sink),
+            ))],
+            clock,
+            None,
+        );
+        let resumed = Uuid::from_u128(0x77);
+        handle.adopt_session(resumed);
+        assert_eq!(handle.session(), Some(resumed), "adopted at once");
+        let parts = |kind| Parts {
+            kind,
+            turn: None,
+            call_id: None,
+            span: None,
+            data: serde_json::json!({}),
+        };
+        let _taken = handle.record(parts(Kind::ModelRequestShape));
+        let _taken = handle.record(parts(Kind::TurnEnd));
+        let _report = handle.shutdown(Duration::from_secs(5));
+        drop(join);
+        let records = sink.records();
+        assert_eq!(records.len(), 2, "{records:?}");
+        assert!(
+            records.iter().all(|record| record.session == Some(resumed)),
+            "every record after the adoption carries it: {records:?}"
+        );
+        TelemetryHandle::disabled().adopt_session(resumed);
     }
 
     #[test]

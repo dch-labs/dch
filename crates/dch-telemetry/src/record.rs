@@ -775,6 +775,10 @@ pub fn strip_for(policy: &crate::config::ContentPolicy, record: &Record) -> Reco
         }
         data.remove(format!("{field}_hash").as_str());
     }
+    if matches!(record.kind, Kind::TraceEvent | Kind::TraceSpan) && capped_marker(data) {
+        copy.data = serde_json::Value::Null;
+        return copy;
+    }
     match record.kind {
         Kind::RunEnd => {
             data.remove("unfinished_input");
@@ -834,6 +838,8 @@ fn history_under(
         };
         for part in parts {
             let Some(kind) = part.get("type").and_then(Value::as_str) else {
+                let bytes = part.to_string().len();
+                *part = json!({ "withheld": true, "bytes": bytes });
                 continue;
             };
             let (class, fields): (Capture, &[&str]) = match kind {
@@ -846,7 +852,7 @@ fn history_under(
                     &["text"],
                 ),
                 "image" => (Capture::Prompts, &["source"]),
-                "thinking" => (Capture::Responses, &["text", "redacted"]),
+                "thinking" => (Capture::Responses, &["text", "redacted", "signature"]),
                 "tool_call" => (Capture::ToolIo, &["input"]),
                 "tool_result" => (Capture::ToolIo, &["output"]),
                 _ => {
@@ -887,7 +893,9 @@ fn export_stand_in(
         .as_str()
         .map_or_else(|| value.to_string(), str::to_owned);
     let bytes = value
-        .get("bytes")
+        .as_object()
+        .filter(|marker| capped_marker(marker))
+        .and_then(|marker| marker.get("bytes"))
         .and_then(serde_json::Value::as_u64)
         .unwrap_or_else(|| u64::try_from(spelled.len()).unwrap_or(u64::MAX));
     fields.insert(format!("{field}_bytes"), json!(bytes));
@@ -1071,6 +1079,114 @@ mod tests {
             kept.data,
             json!("bare, ungated"),
             "an ungated kind as it is"
+        );
+        // A bare trace payload longer than the field cap reaches the gate
+        // as the cap's marker — an object, with the retained prefix and the
+        // digest. It is the bare payload still, and is withheld as one; a
+        // structured trace record keeps its metadata, stripped as before.
+        for kind in [Kind::TraceEvent, Kind::TraceSpan] {
+            let capped = strip_for(
+                &policy,
+                &stamped(
+                    kind,
+                    json!({ "truncated": true, "bytes": 9_000, "hash": "fnv1a64:3", "text": "PREFIX" }),
+                ),
+            );
+            assert!(
+                capped.data.is_null(),
+                "{kind:?}: the capped bare payload is withheld whole: {capped:#?}"
+            );
+        }
+        let structured = strip_for(
+            &policy,
+            &stamped(
+                Kind::TraceEvent,
+                json!({ "message": "kept", "fields": { "a": 1 }, "level": "INFO", "target": "dch" }),
+            ),
+        );
+        assert_eq!(
+            structured.data,
+            json!({ "level": "INFO", "target": "dch" }),
+            "a structured trace record's metadata stays: {structured:#?}"
+        );
+    }
+
+    #[test]
+    fn a_typeless_part_and_a_thinking_signature_are_withheld_under_their_classes() {
+        // A part with no `type` — or one spelled otherwise — cannot be
+        // classified, and is withheld by its byte count as an unknown type
+        // is: before, its `text` went whole under a prompts-only export. A
+        // thinking part's signature is the response's as much as its text:
+        // gated with it, kept when Responses are captured.
+        let history = stamped(
+            Kind::TurnHistory,
+            json!({ "reset": true, "from": 0, "messages": [
+                { "role": "assistant", "parts": [
+                    { "text": "assistant reply" },
+                    { "type": 7, "text": "a number for a type" },
+                    { "type": "thinking", "text": "a plan", "signature": "sig-abc" }
+                ]}
+            ]}),
+        );
+        let prompts_only = crate::config::ContentPolicy {
+            detail: Detail::Full,
+            capture: [Capture::Prompts].into_iter().collect(),
+        };
+        let stripped = strip_for(&prompts_only, &history);
+        let parts = stripped.data["messages"][0]["parts"]
+            .as_array()
+            .expect("the parts stay");
+        let typeless = json!({ "text": "assistant reply" });
+        assert_eq!(
+            parts[0],
+            json!({ "withheld": true, "bytes": typeless.to_string().len() }),
+            "no type: withheld by its bytes: {parts:?}"
+        );
+        assert_eq!(
+            parts[1],
+            json!({ "withheld": true, "bytes": 39 }),
+            "a type not spelled as a string, the same: {parts:?}"
+        );
+        assert_eq!(
+            parts[2],
+            json!({ "type": "thinking", "text": { "withheld": true, "bytes": 6 },
+                    "signature": { "withheld": true, "bytes": 7 } }),
+            "the signature goes with the text under a prompts-only export: {parts:?}"
+        );
+        let with_responses = crate::config::ContentPolicy {
+            detail: Detail::Full,
+            capture: [Capture::Prompts, Capture::Responses].into_iter().collect(),
+        };
+        let kept = strip_for(&with_responses, &history);
+        assert_eq!(
+            kept.data["messages"][0]["parts"][2]["signature"],
+            json!("sig-abc"),
+            "with Responses captured, the signature stays: {}",
+            kept.data["messages"][0]["parts"][2]
+        );
+    }
+
+    #[test]
+    fn a_bytes_field_of_a_withheld_input_is_not_its_size() {
+        // A tool input carrying a `bytes` figure of its own — a size in
+        // items — is withheld by its serialized size, as any value is: the
+        // figure is read from the cap's marker alone, never from a field
+        // that happens to be named `bytes`.
+        let input = json!({ "bytes": 1_234_567, "unit": "items" });
+        let policy = crate::config::ContentPolicy {
+            detail: Detail::Full,
+            capture: BTreeSet::new(),
+        };
+        let stripped = strip_for(
+            &policy,
+            &stamped(Kind::ToolCall, json!({ "tool": "Bash", "input": input })),
+        );
+        let measured =
+            u64::try_from(serde_json::to_string(&input).expect("json").len()).expect("a size");
+        assert_eq!(
+            stripped.data,
+            json!({ "tool": "Bash", "input_bytes": measured }),
+            "measured, not read from the input's own figure: {stripped:#?}"
         );
     }
 

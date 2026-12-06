@@ -155,47 +155,33 @@ fn render_from(
     let offset_width = columns.offset_width;
     let turn_width = columns.turn_width;
     let mut lines = Vec::new();
-    // The numbers the file holds anywhere: a recorder notice stamped before
-    // a record can be delivered after it, so its number is no drop — only a
-    // number in no record at all is.
-    let present: std::collections::HashSet<u64> = records.iter().map(|record| record.seq).collect();
-    let gap_between = |before: &Record, record: &Record| -> usize {
-        // Counted from the numbers present, never by walking the range: two
-        // processes' numbers can stand far apart, and the range between
-        // them is no measure of what the file holds.
-        let span = usize::try_from(record.seq.saturating_sub(before.seq).saturating_sub(1))
-            .unwrap_or(usize::MAX);
-        let held = present
-            .iter()
-            .filter(|seq| **seq > before.seq && **seq < record.seq)
-            .count();
-        span.saturating_sub(held)
-    };
-    // The jump into the record that was last on the previous pass is now
-    // interior: whatever it lacked is a drop, and is said here, once.
-    if live
-        && let (Some(before), Some(last)) = (
-            from.checked_sub(2).and_then(|index| records.get(index)),
-            from.checked_sub(1).and_then(|index| records.get(index)),
-        )
-    {
-        let gap = gap_between(before, last);
+    let epochs = epochs_of(records);
+    let present = numbers_present(records, &epochs);
+    if live && from >= 2 {
+        let gap = gap_between(
+            records,
+            &epochs,
+            &present,
+            from.saturating_sub(2),
+            from.saturating_sub(1),
+        );
         if gap > 0 {
             lines.push(format!("… {gap} records dropped …"));
         }
     }
-    let mut previous = from.checked_sub(1).and_then(|index| records.get(index));
+    let mut previous = from.checked_sub(1);
     for (index, record) in records.iter().enumerate().skip(from) {
         if let Some(before) = previous
-            && record.seq > before.seq.saturating_add(1)
+            && let Some(before_seq) = records.get(before).map(|record| record.seq)
+            && record.seq > before_seq.saturating_add(1)
             && !(live && index.saturating_add(1) == records.len())
         {
-            let gap = gap_between(before, record);
+            let gap = gap_between(records, &epochs, &present, before, index);
             if gap > 0 {
                 lines.push(format!("… {gap} records dropped …"));
             }
         }
-        previous = Some(record);
+        previous = Some(index);
         if !shows(options, record) {
             continue;
         }
@@ -239,10 +225,13 @@ struct Columns {
     /// `None` until the first record; set again when the clock restarts.
     base: Option<u64>,
 
-    /// The previous record's `seq`, for the restart a resumed file shows.
+    /// The last producer record's `seq`, for the restart a resumed file
+    /// shows.
     ///
-    /// A `seq` that goes back is a second process's.
-    previous_seq: u64,
+    /// A `seq` that goes back is a second process's; a recorder notice's
+    /// number is not kept here, since it can stand for a stamp taken before
+    /// a dispatch and delivered after it.
+    previous_producer_seq: u64,
 
     /// The widest offset text.
     ///
@@ -255,26 +244,118 @@ struct Columns {
     turn_width: usize,
 }
 
+/// Whether `record` begins a new process's run of numbers.
+///
+/// A recorder notice can carry a number below the last producer record's:
+/// stamped between dispatches and delivered after a later one, it is no new
+/// process. A producer record whose number went backwards, or whose clock
+/// stands before the base, is one: a resumed session's second process
+/// starts its numbers and its clock over.
+fn begins_epoch(base: Option<u64>, previous_producer_seq: u64, record: &Record) -> bool {
+    match base {
+        None => true,
+        Some(base) => {
+            (record.seq <= previous_producer_seq && !record.kind.is_recorder_notice())
+                || record.mono_ns < base
+        }
+    }
+}
+
+/// The process each record's number was assigned by, as an index.
+///
+/// One per run of numbers: `0` for the first process's records, `1` from
+/// the first record that [`begins_epoch`] names a new process, and so on.
+/// A recorder notice belongs to the process whose dispatch it slipped
+/// behind.
+fn epochs_of(records: &[Record]) -> Vec<usize> {
+    let mut epochs = Vec::with_capacity(records.len());
+    let mut base = None;
+    let mut previous_producer_seq = 0_u64;
+    let mut epoch = 0_usize;
+    let mut seen = false;
+    for record in records {
+        if begins_epoch(base, previous_producer_seq, record) {
+            base = Some(record.mono_ns);
+            if seen {
+                epoch = epoch.saturating_add(1);
+            }
+            seen = true;
+        }
+        if !record.kind.is_recorder_notice() {
+            previous_producer_seq = record.seq;
+        }
+        epochs.push(epoch);
+    }
+    epochs
+}
+
+/// The numbers the file holds, by process.
+///
+/// One set per epoch of [`epochs_of`]: a late notice fills a gap only among
+/// the numbers its own process assigned.
+fn numbers_present(records: &[Record], epochs: &[usize]) -> Vec<std::collections::HashSet<u64>> {
+    let mut present: Vec<std::collections::HashSet<u64>> = Vec::new();
+    for (record, epoch) in records.iter().zip(epochs) {
+        let set = present.len() > *epoch;
+        if !set {
+            present.resize(
+                present.len().saturating_add(1),
+                std::collections::HashSet::new(),
+            );
+        }
+        if let Some(set) = present.get_mut(*epoch) {
+            set.insert(record.seq);
+        }
+    }
+    present
+}
+
+/// The records missing between `before` and `record`, by the numbers
+/// present in their own process.
+///
+/// None across two processes: a jump from one's numbers to the other's is
+/// no drop. Counted from the numbers present, never by walking the range:
+/// two processes' numbers can stand far apart, and the range between them
+/// is no measure of what the file holds.
+fn gap_between(
+    records: &[Record],
+    epochs: &[usize],
+    present: &[std::collections::HashSet<u64>],
+    before: usize,
+    record: usize,
+) -> usize {
+    let (Some(before_epoch), Some(record_epoch)) = (epochs.get(before), epochs.get(record)) else {
+        return 0;
+    };
+    let (Some(low), Some(high)) = (
+        records.get(before).map(|record| record.seq),
+        records.get(record).map(|record| record.seq),
+    ) else {
+        return 0;
+    };
+    if before_epoch != record_epoch {
+        return 0;
+    }
+    let span = usize::try_from(high.saturating_sub(low).saturating_sub(1)).unwrap_or(usize::MAX);
+    let held = present.get(*record_epoch).map_or(0, |set| {
+        set.iter().filter(|seq| **seq > low && **seq < high).count()
+    });
+    span.saturating_sub(held)
+}
+
 impl Columns {
     /// Extend the columns over the records not yet covered.
     ///
     /// The records already judged are left as they are.
     fn ensure(&mut self, records: &[Record]) {
         for record in records.get(self.offsets.len()..).unwrap_or(&[]) {
-            // A recorder notice can carry a number below the last record's:
-            // stamped between dispatches and delivered after a later one,
-            // it is no new process, and the clock runs on through it.
-            let restart = match self.base {
-                None => true,
-                Some(base) => {
-                    (record.seq <= self.previous_seq && !record.kind.is_recorder_notice())
-                        || record.mono_ns < base
-                }
-            };
+            let restart = begins_epoch(self.base, self.previous_producer_seq, record);
             if restart {
                 self.base = Some(record.mono_ns);
             }
-            self.previous_seq = record.seq;
+            if !record.kind.is_recorder_notice() {
+                self.previous_producer_seq = record.seq;
+            }
             let start = self.base.unwrap_or(record.mono_ns);
             let ms = record.mono_ns.saturating_sub(start) / 1_000_000;
             self.offsets.push(ms);
@@ -1223,7 +1304,7 @@ fn permissions_block(records: &[Record]) -> Vec<String> {
 /// drawing from its own opening record, never from the one before it.
 fn frames_block(records: &[Record]) -> Vec<String> {
     let mut base: Option<u64> = None;
-    let mut previous_seq = 0_u64;
+    let mut previous_producer_seq = 0_u64;
     let mut previous_ms = 0_u64;
     let mut drawing_ms = 0_u64;
     let mut count = 0_u64;
@@ -1232,14 +1313,13 @@ fn frames_block(records: &[Record]) -> Vec<String> {
     let mut cycle_p95 = 0_u64;
     let mut input_p95: Option<u64> = None;
     for record in records {
-        let restart = match base {
-            None => true,
-            Some(base) => record.seq <= previous_seq || record.mono_ns < base,
-        };
+        let restart = begins_epoch(base, previous_producer_seq, record);
         if restart {
             base = Some(record.mono_ns);
         }
-        previous_seq = record.seq;
+        if !record.kind.is_recorder_notice() {
+            previous_producer_seq = record.seq;
+        }
         let at_ms = millis(record.mono_ns);
         if !restart {
             drawing_ms = drawing_ms.saturating_add(at_ms.saturating_sub(previous_ms));
@@ -2675,6 +2755,56 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
         assert!(
             columns.offsets[1] > columns.offsets[2],
             "the clock runs on through it, so the notice shows its own stamp"
+        );
+    }
+
+    #[test]
+    fn a_producer_record_behind_a_later_notice_is_no_new_process() {
+        // A tick drains an empty queue and stamps a snapshot at 3; the
+        // producer queues 2, which is dispatched before the snapshot: `1,
+        // 3, 2` with the 2 a producer's. The last producer number is kept
+        // apart from the notice's, so the 2 is no number gone backwards:
+        // the clock runs on through it. Before, the notice's 3 stood as the
+        // previous sequence, and the 2 restarted the clock and its offset
+        // read 0.
+        let records = [
+            at(1, 0, Kind::RunStart, json!({})),
+            at(3, 5, Kind::MetricsSnapshot, json!({})),
+            at(2, 3, Kind::TurnEnd, json!({})),
+        ];
+        let mut columns = Columns::default();
+        columns.ensure(&records);
+        assert_eq!(
+            columns.offsets,
+            vec![0, 5, 3],
+            "no restart at the producer's 2 behind the notice's 3: {:?}",
+            columns.offsets
+        );
+    }
+
+    #[test]
+    fn a_second_processs_number_fills_no_gap_of_the_first() {
+        // The first process wrote 1 and 3, and its 2 is missing; a resumed
+        // process wrote 1 and 2 of its own. One set of numbers for both
+        // took the second's 2 for the first's, and the real drop went
+        // unmarked. Numbers are the process's that assigned them: the gap
+        // between the first's 1 and 3 is marked, and nothing within the
+        // second's run is.
+        let records = [
+            at(1, 1_000, Kind::RunStart, json!({})),
+            at(3, 2_000, Kind::TurnEnd, json!({})),
+            at(1, 50, Kind::SessionOpen, json!({})),
+            at(2, 60, Kind::RunStart, json!({})),
+        ];
+        let lines = timeline_lines(&records, &options(None, false), 0);
+        let gaps: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.contains("records dropped"))
+            .collect();
+        assert_eq!(
+            gaps,
+            vec![&"… 1 records dropped …".to_string()],
+            "the first process's gap alone, and none in the second's: {lines:?}"
         );
     }
 

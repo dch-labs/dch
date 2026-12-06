@@ -125,6 +125,14 @@ struct ExchangeState {
     /// `None` while nothing is pending; the next frame after
     /// [`CHUNK_WINDOW`] from it flushes the window first.
     opened: Option<Instant>,
+    /// Whether an oversized credential was dropped at its place and its
+    /// continuation is being dropped.
+    ///
+    /// Set when a flush redacted a run past [`MAX_CREDENTIAL_BYTES`]; the
+    /// credential's further bytes — every credential byte until one that
+    /// ends it — are dropped as they arrive, so a token the bound could not
+    /// hold whole is never written as a fragment the patterns cannot see.
+    suppressing: bool,
 }
 
 impl ExchangeState {
@@ -134,6 +142,7 @@ impl ExchangeState {
             event: event.to_owned(),
             frames: 0,
             opened: None,
+            suppressing: false,
         }
     }
 }
@@ -244,35 +253,73 @@ impl WireRecorder {
     /// two frames is scrubbed whole there. Nothing pending writes nothing.
     fn flush(&self, exchange: WireExchangeId, state: &mut ExchangeState, hold: bool) {
         let cut = if hold {
-            hold_from(&state.buffer)
+            match hold_from(&state.buffer) {
+                Hold::From(cut) => cut,
+                Hold::Oversized(prefix_at) => {
+                    if let Some(before) = state.buffer.get(..prefix_at) {
+                        self.write_pieces(exchange, state, before);
+                    }
+                    self.write_pieces(exchange, state, REDACTED.as_bytes());
+                    state.buffer.clear();
+                    state.frames = 0;
+                    state.suppressing = true;
+                    state.opened = None;
+                    return;
+                }
+            }
         } else {
             state.buffer.len()
         };
         if let Some(pending) = state.buffer.get(..cut)
             && !pending.is_empty()
         {
-            let text = self.text(pending);
-            let pieces = split_pieces(&text);
-            let total = pieces.len();
-            for (index, piece) in pieces.into_iter().enumerate() {
-                self.queue(
-                    Kind::ModelWireChunk,
-                    json!({
-                        "exchange": exchange.0,
-                        "event": state.event,
-                        "data_bytes": piece.len(),
-                        "data": piece,
-                        "coalesced": state.frames,
-                        "piece": index,
-                        "pieces": total,
-                    }),
-                );
-            }
+            self.write_pieces(exchange, state, pending);
             state.buffer.drain(..cut);
             state.frames = 0;
         }
         state.opened = None;
     }
+
+    /// Queue `pending` as the chunk record's pieces, scrubbed.
+    ///
+    /// In pieces of at most [`CHUNK_BYTES`], each carrying its piece of the
+    /// whole and the window's `coalesced` figure.
+    fn write_pieces(&self, exchange: WireExchangeId, state: &ExchangeState, pending: &[u8]) {
+        let text = self.text(pending);
+        let pieces = split_pieces(&text);
+        let total = pieces.len();
+        for (index, piece) in pieces.into_iter().enumerate() {
+            self.queue(
+                Kind::ModelWireChunk,
+                json!({
+                    "exchange": exchange.0,
+                    "event": state.event,
+                    "data_bytes": piece.len(),
+                    "data": piece,
+                    "coalesced": state.frames,
+                    "piece": index,
+                    "pieces": total,
+                }),
+            );
+        }
+    }
+}
+
+/// What a flush does with its dangling prefix.
+///
+/// A credential within the bound is held for the next window; one past it
+/// is redacted at its place and dropped, its continuation with it.
+#[derive(Debug, PartialEq, Eq)]
+enum Hold {
+    /// Hold the tail from this offset.
+    ///
+    /// The credential straddles the cut, and the next window scrubs it
+    /// whole with what follows it.
+    From(usize),
+    /// The credential at this offset is longer than [`MAX_CREDENTIAL_BYTES`].
+    ///
+    /// Redact its place and drop it.
+    Oversized(usize),
 }
 
 /// Where a flush's held tail starts in `buffer`.
@@ -290,17 +337,22 @@ impl WireRecorder {
 /// that ends a credential is complete here and flushed, scrubbed by the
 /// patterns; at the end when no prefix dangles — nothing held.
 ///
+/// A run past [`MAX_CREDENTIAL_BYTES`] is no credential, and is not cut
+/// inside the prefix either — a cut there wrote `B` and left `earer ` for
+/// the next window, a fragment no pattern knows. It is reported oversized,
+/// and the flush marks its place and drops it.
+///
 /// One pass: the trailing run of credential bytes is found from the end,
 /// and a prefix dangles exactly when it ends at or inside that run — every
-/// byte after it is then a credential byte, by the run's own definition —
+/// byte after it is a credential byte, by the run's own definition —
 /// so each prefix is sought once over the range where it could end there,
 /// and no suffix is walked again for each match.
-fn hold_from(buffer: &[u8]) -> usize {
+fn hold_from(buffer: &[u8]) -> Hold {
     let held = dangling_from(buffer);
     if buffer.len().saturating_sub(held) > MAX_CREDENTIAL_BYTES {
-        return buffer.len().saturating_sub(MAX_CREDENTIAL_BYTES);
+        return Hold::Oversized(held);
     }
-    held
+    Hold::From(held)
 }
 
 /// Where the dangling prefix's hold starts in `buffer`, unbounded.
@@ -411,8 +463,20 @@ impl WireTap for WireRecorder {
         if state.opened.is_none() {
             state.opened = Some(now);
         }
+        if state.suppressing {
+            match chunk.data.iter().position(|&byte| !credential_byte(byte)) {
+                None => return,
+                Some(at) => {
+                    state.suppressing = false;
+                    if let Some(kept) = chunk.data.get(at..) {
+                        state.buffer.extend_from_slice(kept);
+                    }
+                }
+            }
+        } else {
+            state.buffer.extend_from_slice(chunk.data);
+        }
         chunk.event.clone_into(&mut state.event);
-        state.buffer.extend_from_slice(chunk.data);
         state.frames = state.frames.saturating_add(1);
         if state.buffer.len() >= CHUNK_BYTES {
             self.flush(exchange, state, true);
@@ -466,6 +530,26 @@ mod tests {
     }
 
     /// A tap over a fresh handle on a fresh sink, with `policy`.
+    /// A tap over a recorder with redaction off: the wire's own scrubber
+    /// is all that stands between a credential and the sink.
+    fn tap_unredacted(
+        policy: ContentPolicy,
+    ) -> (WireRecorder, TelemetryHandle, Arc<RecordingSink>) {
+        let sink = Arc::new(RecordingSink::new("kept"));
+        let handle = crate::recorder::Recorder::spawn(
+            crate::config::TelemetryOptions {
+                policy,
+                redaction: crate::config::Redaction::Off,
+                flush_ms: 1,
+                ..crate::config::TelemetryOptions::defaults()
+            },
+            vec![Box::new(SharedSink(Arc::clone(&sink)))],
+            None,
+        )
+        .0;
+        (WireRecorder::new(handle.clone()), handle, sink)
+    }
+
     fn tap_over(policy: ContentPolicy) -> (WireRecorder, TelemetryHandle, Arc<RecordingSink>) {
         let sink = Arc::new(RecordingSink::new("kept"));
         let handle = handle_over(policy, &sink);
@@ -1039,28 +1123,40 @@ mod tests {
         let window = format!("{head}Bearer {token}");
         assert_eq!(
             hold_from(window.as_bytes()),
-            head.len(),
+            Hold::From(head.len()),
             "the prefix 300 bytes before the cut: the token is held whole"
         );
         let bare = format!("key=sk-{}", "b".repeat(300));
-        assert_eq!(hold_from(bare.as_bytes()), 4, "a bare key likewise");
-        assert_eq!(hold_from(b"Bearer "), 0, "a prefix at the very end waits");
-        assert_eq!(hold_from(b"sk-"), 0, "a prefix alone holds nothing yet");
+        assert_eq!(
+            hold_from(bare.as_bytes()),
+            Hold::From(4),
+            "a bare key likewise"
+        );
+        assert_eq!(
+            hold_from(b"Bearer "),
+            Hold::From(0),
+            "a prefix at the very end waits"
+        );
+        assert_eq!(
+            hold_from(b"sk-"),
+            Hold::From(0),
+            "a prefix alone holds nothing yet"
+        );
         let complete = format!("{head}Bearer {token}\", \"x\": 1}}");
         assert_eq!(
             hold_from(complete.as_bytes()),
-            complete.len(),
+            Hold::From(complete.len()),
             "a credential ended by a quote is complete here"
         );
         let ended_by_newline = format!("x: Bearer {token}\ny: z");
         assert_eq!(
             hold_from(ended_by_newline.as_bytes()),
-            ended_by_newline.len(),
+            Hold::From(ended_by_newline.len()),
             "a credential ended by a newline is complete here"
         );
         assert_eq!(
             hold_from(b"nothing to hold"),
-            b"nothing to hold".len(),
+            Hold::From(b"nothing to hold".len()),
             "text with no credential in it is complete as it stands"
         );
     }
@@ -1208,16 +1304,18 @@ mod tests {
     }
 
     #[test]
-    fn a_possible_credential_longer_than_any_credential_is_not_held_forever() {
-        // A frame of one credential byte repeated, two hundred KiB of it
-        // after an `sk-`: no credential is that long, so the run is text —
-        // emitted in pieces, scrubbed by the pattern as a whole — and only
-        // the last bounded stretch of it stays held for a prefix that may
-        // start there. Before, every byte of it stayed in the buffer and
-        // each later frame walked it again under the tap's lock.
-        let (tap, handle, sink) = tap_over(wire_policy(Detail::Full));
-        let mut frame = b"sk-".to_vec();
-        frame.extend(std::iter::repeat_n(b'a', 200 * 1024));
+    fn an_oversized_credential_is_redacted_at_its_place_and_its_continuation_dropped() {
+        // `Bearer ` and 8,186 credential bytes: one more than any credential
+        // may be, with no byte ending it in the frame. The run is not held
+        // past the bound — no flush walks it again — and not cut inside the
+        // prefix either: before, the first flush wrote `B`, and at the
+        // exchange's end the buffer began `earer `, a fragment no pattern
+        // knows, and under a recorder with redaction off the whole token
+        // reached the sink. Now the credential's place is marked as the
+        // scrubber marks one, the run is dropped, and its continuation —
+        // every credential byte of the next frame until one that ends it —
+        // is dropped with it; the delimiter and what follows are written.
+        let (tap, handle, sink) = tap_unredacted(wire_policy(Detail::Full));
         tap.on_response(
             exchange(1),
             WireResponseHead {
@@ -1226,6 +1324,8 @@ mod tests {
                 latency: Duration::from_millis(5),
             },
         );
+        let mut frame = b"Bearer ".to_vec();
+        frame.extend(std::iter::repeat_n(b'a', MAX_CREDENTIAL_BYTES));
         tap.on_chunk(
             exchange(1),
             WireChunk {
@@ -1239,26 +1339,40 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&exchange(1))
             .map_or(0, |state| state.buffer.len());
-        assert!(
-            held <= MAX_CREDENTIAL_BYTES,
-            "the buffer holds no more than a credential could be: {held}"
+        assert_eq!(held, 0, "the run is dropped, not held: {held} bytes");
+        let mut tail = vec![b'9'; 100];
+        tail.extend_from_slice(b"\", \"x\": 1}\n");
+        tap.on_chunk(
+            exchange(1),
+            WireChunk {
+                event: "delta",
+                data: &tail,
+            },
         );
+        tap.on_exchange_end(exchange(1), ended());
         let records = records_of(&handle, &sink);
-        let pieces: Vec<&str> = records
+        let text: String = records
             .iter()
             .filter(|record| record.kind == Kind::ModelWireChunk)
             .filter_map(|record| record.data["data"].as_str())
             .collect();
         assert!(
-            !pieces.is_empty(),
-            "the run is written, not held: {records:?}"
+            text.contains(REDACTED),
+            "the credential's place is marked as a scrubbed one is: {text:?}"
         );
-        let leak = "a".repeat(24);
-        for piece in &pieces {
+        assert!(
+            !text.contains("earer"),
+            "no fragment of the prefix goes out: {text:?}"
+        );
+        for run in ["a".repeat(40), "9".repeat(40)] {
             assert!(
-                !piece.contains(leak.as_str()),
-                "scrubbed by the pattern, whole: {piece}"
+                !text.contains(run.as_str()),
+                "no stretch of the token reaches the sink: {text:?}"
             );
         }
+        assert!(
+            text.contains("\", \"x\": 1}\n"),
+            "the delimiter and what follows it are written: {text:?}"
+        );
     }
 }

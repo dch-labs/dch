@@ -882,7 +882,10 @@ impl<P: Poster + 'static> Batcher<P> {
     /// when that was spent behind a flight, it gets a fresh one from here,
     /// so it never waits with no timer for a record that may not come.
     fn start_attempt(&mut self) {
-        if self.flight.is_some() || self.held.is_empty() {
+        if self.flight.is_some()
+            || self.held.is_empty()
+            || self.stop_by.is_some_and(|at| Instant::now() >= at)
+        {
             return;
         }
         let take = self.held.len().min(self.batch_records);
@@ -2107,8 +2110,8 @@ mod tests {
         // Three records held and a destination answering after 300 ms of
         // the clock: `finish_within(1 s)`, called off the runtime as the
         // recorder's thread calls it, posts them once and answers `Ok`.
-        // With the destination holding the thread past the bound, the same
-        // call answers `Io` naming the time.
+        // The destination holding the runtime past the bound is the next
+        // test's.
         let poster = ScriptedPoster::new(vec![Scripted::after(200, Duration::from_millis(300))]);
         let mut sink = start(
             Arc::clone(&poster),
@@ -2131,7 +2134,17 @@ mod tests {
         let sent = bodies(&poster);
         assert_eq!(sent.len(), 1, "one post with three lines: {sent:?}");
         assert_eq!(lines(&sent[0]), vec![1, 2, 3]);
+    }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_destination_holding_the_runtime_past_the_bound_ends_the_finish_in_an_error() {
+        // The destination holds the runtime's own thread — a blocking
+        // poster, as a stuck disk would — past the bound: no timer of the
+        // batcher's can run against it, and the caller's wait is what ends
+        // the finish, in an error rather than a success it cannot mean. The
+        // attempt was made first. Its own test: the virtual clock starts
+        // here, so the caller's std deadline and the batcher's agree until
+        // the hold splits them.
         let poster =
             ScriptedPoster::new(vec![Scripted::status(200).held(Duration::from_millis(400))]);
         let mut sink = start(
@@ -2143,7 +2156,7 @@ mod tests {
         let caller = std::thread::spawn(move || sink.finish_within(Duration::from_millis(100)));
         let finished = join_after(caller).await;
         match finished {
-            Err(SinkError::Io(text)) => assert_eq!(text, "the http sink did not finish in time"),
+            Err(SinkError::Io(_)) => {}
             other => panic!("the bound ran out, not {other:?}"),
         }
         assert_eq!(bodies(&poster).len(), 1, "the attempt was made");
@@ -2363,41 +2376,100 @@ mod tests {
         // command's transit is the budget's to spend. A destination a
         // minute away holds a batch in flight; the clock moves 900 ms of a
         // second's budget between the deadline's taking and the command's
-        // landing, and the finish answers within the 100 ms left to it —
-        // before, the batcher started a fresh second on arrival and the
-        // finish outlived the caller's bound by its own transit.
+        // landing, and the finish answers at the deadline the caller took.
+        // Before, the batcher started a fresh second on arrival and the
+        // finish outlived the caller's bound by its own transit. The
+        // deadline is taken on the clock the test runs: into_std carries
+        // tokio's now to the std instant the command carries, and from_std
+        // brings it back, so one clock measures the whole path and the
+        // checks read the reply directly — just before expiry, nothing;
+        // at it, the answer.
         let poster = ScriptedPoster::new(vec![Scripted::after(200, Duration::from_secs(60))]);
         let mut sink = start(Arc::clone(&poster), &options("http://127.0.0.1:1/", 1, 60));
         sink.write_batch(&records(1))
             .expect("the outbox takes the batch");
         wait_posted(&poster, 1).await;
         let budget = Duration::from_secs(1);
-        let deadline = std::time::Instant::now()
+        let deadline = tokio::time::Instant::now()
+            .into_std()
             .checked_add(budget)
             .expect("a deadline");
-        tokio::time::sleep(Duration::from_millis(900)).await;
+        tokio::time::advance(Duration::from_millis(900)).await;
         let (reply, answers) = std_mpsc::channel();
         sink.tx
             .try_send(Command::Finish(reply, deadline))
             .expect("the outbox takes the finish");
-        let (done, answered) = tokio::sync::oneshot::channel();
-        std::thread::spawn(move || {
-            let sent = done.send(answers.recv_timeout(Duration::from_secs(5)));
-            debug_assert!(sent.is_ok(), "the listener stays");
-        });
-        let at = tokio::time::Instant::now();
-        let outcome = answered
-            .await
-            .expect("the listener stays")
-            .expect("the finish answered within the caller's wait");
-        let elapsed = at.elapsed();
+        // Fifty ms before the deadline: the attempt is kept, nothing is
+        // answered yet.
+        tokio::time::advance(Duration::from_millis(50)).await;
+        settle().await;
+        assert!(
+            answers.try_recv().is_err(),
+            "not before the deadline: the attempt in flight is kept"
+        );
+        // At the deadline: the budget is spent, the batch given up under
+        // it, and the finish answered.
+        tokio::time::advance(Duration::from_millis(100)).await;
+        settle().await;
+        let outcome = answers
+            .try_recv()
+            .expect("the finish answered at the deadline the caller took");
         assert!(
             matches!(outcome, Err(SinkError::Io(ref text)) if text.contains("ran out of its budget")),
             "the attempt outlived the budget and was given up under it: {outcome:?}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_response_landing_after_the_finish_deadline_starts_no_further_post() {
+        // Three records and a batch of two: the first attempt takes two
+        // and the third waits as a partial batch. The attempt has been in
+        // flight for a second when a finish with a second's budget
+        // arrives, and the destination answers two seconds out — so the
+        // response and the deadline fall due together, and the wake that
+        // finds both ready polls the response first. No POST of the
+        // partial batch follows it: before, the batch was started there,
+        // after the budget had run out — the same records booked as lost
+        // and sent. The deadline is taken on the clock the test runs, as
+        // the caller's would be.
+        let poster = ScriptedPoster::new(vec![Scripted::after(200, Duration::from_secs(2))]);
+        let mut sink = start(Arc::clone(&poster), &options("http://127.0.0.1:1/", 2, 60));
+        sink.write_batch(&records(3))
+            .expect("the outbox takes the batch");
+        wait_posted(&poster, 1).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let deadline = tokio::time::Instant::now()
+            .into_std()
+            .checked_add(Duration::from_secs(1))
+            .expect("a deadline");
+        let (reply, answers) = std_mpsc::channel();
+        sink.tx
+            .try_send(Command::Finish(reply, deadline))
+            .expect("the outbox takes the finish");
+        // The clock moves to the moment the response and the deadline
+        // share, and past it.
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            settle().await;
+        }
+        let outcome = answers
+            .try_recv()
+            .expect("the finish answered at the deadline the caller took");
         assert!(
-            elapsed < Duration::from_millis(600),
-            "and at the deadline the caller took, the transit charged: {elapsed:?}"
+            outcome.is_err(),
+            "the attempt outlived the budget and the batch was given up: {outcome:?}"
+        );
+        assert_eq!(
+            poster.answered(),
+            1,
+            "the response landed, at the deadline: {:?}",
+            offsets(&poster)
+        );
+        assert_eq!(
+            bodies(&poster).len(),
+            1,
+            "and no POST of the partial batch started after the budget ran out: {:?}",
+            offsets(&poster)
         );
     }
 

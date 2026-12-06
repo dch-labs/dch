@@ -430,8 +430,13 @@ async fn run_headless_inner(
         }
         Err(err) => HeadlessOutcome::from_loop_error(err),
     };
-    write_done_file_if_requested(args, Some(session_id), &outcome, inherited_mode.as_ref());
-    bridge.begin_finalization();
+    record_outcome_and_begin_finalization(
+        args,
+        session_id,
+        &outcome,
+        inherited_mode.as_ref(),
+        &bridge,
+    );
     outcome_recorded.store(true, Ordering::SeqCst);
     let saver = match naming {
         Some(task) => saver.with_title(settle_naming(task, NAMING_SETTLE_BUDGET).await),
@@ -445,10 +450,7 @@ async fn run_headless_inner(
         result.as_ref().err(),
     ));
     save_transcript(&saver, &runner, &transcript, compactions);
-    crate::telemetry::flush_exporters(&telemetry.0, std::time::Duration::from_secs(2)).await;
-    tokio::task::spawn_blocking(move || drop(telemetry))
-        .await
-        .ok();
+    flush_and_drop_recorder(telemetry).await;
     if result.is_ok() {
         let undone = runner.todo_undone();
         if undone > 0 {
@@ -459,9 +461,7 @@ async fn run_headless_inner(
         }
     }
     crate::signals::report(&session_notice(session_id));
-    let pending_force = bridge.pending_force();
-    bridge.stop().await;
-    if pending_force {
+    if bridge.stop().await {
         return Ok(HeadlessOutcome::failure(130, FORCE_CANCEL_MESSAGE));
     }
     Ok(outcome)
@@ -604,9 +604,13 @@ fn write_force_marker_unless_recorded(
     args: &Args,
     session_id: uuid::Uuid,
     recorded: &AtomicBool,
+    finalizing: &AtomicBool,
     inherited_mode: Option<&std::fs::Permissions>,
 ) {
-    if recorded.load(Ordering::SeqCst) {
+    let _outcome = OUTCOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if recorded.load(Ordering::SeqCst) || finalizing.load(Ordering::SeqCst) {
         return;
     }
     write_done_file_if_requested(
@@ -616,6 +620,50 @@ fn write_force_marker_unless_recorded(
         inherited_mode,
     );
 }
+
+/// Flush the exporters within their bound, then drop the recorder off the
+/// runtime.
+///
+/// The exporters' last batches go out before the recorder is dropped, and
+/// the drop — the sinks' finishes among it — runs on the blocking pool so
+/// the runtime polls the HTTP batcher through it.
+async fn flush_and_drop_recorder(telemetry: crate::telemetry::Recorder) {
+    crate::telemetry::flush_exporters(&telemetry.0, std::time::Duration::from_secs(2)).await;
+    tokio::task::spawn_blocking(move || drop(telemetry))
+        .await
+        .ok();
+}
+
+/// Write the run's outcome and begin finalization, under the outcome's
+/// lock.
+///
+/// The write and the finalization it begins share one lock with the force
+/// hook's marker: the hook's check and rename cannot straddle them and
+/// replace a success just written with a forced marker. The hook either
+/// writes first — the outcome then replaces the marker, as a run that
+/// outlived a forced marker's should — or finds finalization begun, and
+/// writes nothing.
+fn record_outcome_and_begin_finalization(
+    args: &Args,
+    session_id: uuid::Uuid,
+    outcome: &HeadlessOutcome,
+    inherited_mode: Option<&std::fs::Permissions>,
+    bridge: &crate::signals::CancelBridge,
+) {
+    let _outcome = OUTCOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    write_done_file_if_requested(args, Some(session_id), outcome, inherited_mode);
+    bridge.begin_finalization();
+}
+
+/// The lock the done-file's writers take in turn.
+///
+/// The normal path's outcome write with the finalization it begins, and
+/// the force hook's check with its marker: one order or the other, never
+/// a marker's rename landing over a success the run wrote between the
+/// hook's check and its write.
+static OUTCOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The force hook headless arms against the live runner: the done-file
 /// marker, then the session's close — unless the run is finalizing.
@@ -641,9 +689,34 @@ fn forced_exit_hook(
         if finalizing.load(Ordering::SeqCst) {
             return;
         }
-        write_force_marker_unless_recorded(&args, session_id, &recorded, inherited_mode.as_ref());
+        write_force_marker_unless_recorded(
+            &args,
+            session_id,
+            &recorded,
+            &finalizing,
+            inherited_mode.as_ref(),
+        );
         crate::telemetry::forced(&telemetry);
     }
+}
+
+/// The force hook over a lock the pin holds, as the normal path would
+/// mid-write.
+#[cfg(test)]
+fn hook_for_pin(
+    args: Args,
+    session_id: uuid::Uuid,
+    recorded: Arc<AtomicBool>,
+    finalizing: Arc<AtomicBool>,
+) -> impl Fn() + Send + 'static {
+    forced_exit_hook(
+        args,
+        session_id,
+        recorded,
+        None,
+        dch_telemetry::TelemetryHandle::disabled(),
+        finalizing,
+    )
 }
 
 /// The product of a successful construction phase.
@@ -899,10 +972,7 @@ async fn abandon_construction(
     telemetry: crate::telemetry::Recorder,
     outcome: HeadlessOutcome,
 ) -> HeadlessOutcome {
-    crate::telemetry::flush_exporters(&telemetry.0, std::time::Duration::from_secs(2)).await;
-    tokio::task::spawn_blocking(move || drop(telemetry))
-        .await
-        .ok();
+    flush_and_drop_recorder(telemetry).await;
     outcome
 }
 
@@ -2068,13 +2138,68 @@ mod tests {
     }
 
     #[test]
+    fn the_force_hook_waits_for_the_outcome_write_and_writes_nothing_once_finalizing() {
+        // The normal path holds the outcome's lock through its write and
+        // the finalization it begins. A hook arriving meanwhile waits for
+        // the lock — before, its check passed, it paused, the run wrote
+        // its success and began finalizing, and the hook's rename then
+        // replaced the success with a forced marker. Released, the hook
+        // finds finalization begun and writes nothing: the success stands.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("done.json");
+        let args = parse(&["x", "--done-file", path.to_str().unwrap()]);
+        let recorded = Arc::new(AtomicBool::new(false));
+        let finalizing = Arc::new(AtomicBool::new(false));
+        let hook = hook_for_pin(
+            args,
+            uuid::Uuid::nil(),
+            Arc::clone(&recorded),
+            Arc::clone(&finalizing),
+        );
+        let held = OUTCOME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let writer = std::thread::spawn(move || {
+            hook();
+            "the hook returned"
+        });
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(
+            !writer.is_finished(),
+            "the hook waits for the outcome's write to finish"
+        );
+        // The normal path's transition, under the lock it still holds.
+        finalizing.store(true, Ordering::SeqCst);
+        drop(held);
+        assert_eq!(
+            writer.join().unwrap(),
+            "the hook returned",
+            "and goes through once the write is done"
+        );
+        assert!(
+            !path.exists(),
+            "nothing was written over the outcome: the done-file {path:?}"
+        );
+        assert!(
+            !recorded.load(Ordering::SeqCst),
+            "and the hook recorded nothing"
+        );
+    }
+
+    #[test]
     fn the_force_hook_stands_down_once_an_outcome_is_recorded() {
         let tmp = tempfile::TempDir::new().unwrap();
         let path = tmp.path().join("done.json");
         let args = parse(&["x", "--done-file", path.to_str().unwrap()]);
 
         let recorded = AtomicBool::new(false);
-        write_force_marker_unless_recorded(&args, uuid::Uuid::nil(), &recorded, None);
+        write_force_marker_unless_recorded(
+            &args,
+            uuid::Uuid::nil(),
+            &recorded,
+            &AtomicBool::new(false),
+            None,
+        );
         let first: DoneStatus =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(first.message.as_deref(), Some(FORCE_CANCEL_MESSAGE));
@@ -2086,7 +2211,13 @@ mod tests {
             None,
         );
         recorded.store(true, Ordering::SeqCst);
-        write_force_marker_unless_recorded(&args, uuid::Uuid::nil(), &recorded, None);
+        write_force_marker_unless_recorded(
+            &args,
+            uuid::Uuid::nil(),
+            &recorded,
+            &AtomicBool::new(false),
+            None,
+        );
         let final_status: DoneStatus =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(

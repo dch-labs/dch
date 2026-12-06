@@ -579,12 +579,17 @@ impl Default for HttpSinkOptions {
 /// host; neither belongs in a panic message or a test's assertion output.
 /// Slashes before the authority — a scheme-relative `//host/`, or a run of
 /// them a parser walks past — are skipped before the authority is read, so
-/// a scheme-less endpoint's credentials are masked as a schemed one's.
+/// a scheme-less endpoint's credentials are masked as a schemed one's. A
+/// scheme is recognised at the start alone: a `://` further in — a path
+/// carrying another endpoint, as a collector's redirect path can — is not
+/// a scheme delimiter, and the authority before it is masked as any
+/// scheme-less endpoint's.
 fn masked_endpoint(endpoint: &str) -> String {
     let (before_query, query) = endpoint.split_once('?').unwrap_or((endpoint, ""));
     let tail = if query.is_empty() { "" } else { "?<query>" };
     let (scheme, rest) = before_query
         .split_once("://")
+        .filter(|(scheme, _)| is_scheme(scheme))
         .map_or((String::new(), before_query), |(scheme, rest)| {
             (format!("{scheme}://"), rest)
         });
@@ -596,6 +601,18 @@ fn masked_endpoint(endpoint: &str) -> String {
         None => authority.to_owned(),
     };
     format!("{scheme}{shown}{path}{tail}")
+}
+
+/// Whether `text` is a URI scheme.
+///
+/// A letter, then letters, digits, `+`, `-` and `.` alone — so a path
+/// segment carrying a colon and slashes never reads as one.
+fn is_scheme(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
 impl std::fmt::Debug for HttpSinkOptions {
@@ -927,6 +944,16 @@ mod tests {
             "no userinfo, an @ in the path"
         );
         assert_eq!(masked_endpoint("http://h:4318"), "http://h:4318");
+        assert_eq!(
+            masked_endpoint("//u:p@h/x"),
+            "<userinfo>@h/x",
+            "a scheme-relative endpoint's userinfo, masked as a schemed one's"
+        );
+        assert_eq!(
+            masked_endpoint("//user:private@collector/redirect/https://example"),
+            "<userinfo>@collector/redirect/https://example",
+            "a `://` in the path is no scheme: the authority before it is masked"
+        );
         assert_eq!(
             masked_endpoint("http://h:4318?"),
             "http://h:4318",

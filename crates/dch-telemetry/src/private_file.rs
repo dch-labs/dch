@@ -51,8 +51,9 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        if !std::fs::symlink_metadata(path)?.file_type().is_symlink() {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(DIR_MODE))?;
+        let leaf: std::path::PathBuf = path.components().collect();
+        if !std::fs::symlink_metadata(&leaf)?.file_type().is_symlink() {
+            std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(DIR_MODE))?;
         }
     }
     Ok(())
@@ -231,6 +232,19 @@ mod tests {
                 & 0o777,
             0o755,
             "the target keeps its mode: the call tightened the link's leaf, not its destination"
+        );
+        // The same link spelled with a trailing slash: a configuration may
+        // write its root so, and the leaf read must still be the link.
+        let slashed = std::path::PathBuf::from(format!("{}/", link.display()));
+        create_private_dir_all(&slashed).expect("made, through the slashed link");
+        assert_eq!(
+            std::fs::metadata(&shared)
+                .expect("the target")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755,
+            "the trailing slash resolves the link for a plain read, not for the leaf check"
         );
     }
 }

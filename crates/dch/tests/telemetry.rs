@@ -308,6 +308,7 @@ fn no_rust_log_and_no_flag_write_nothing_anywhere() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_child_whose_descendant_holds_its_output_still_returns_within_the_bound() {
     // A child that leaves a descendant behind holding its stderr: the
@@ -316,11 +317,15 @@ fn a_child_whose_descendant_holds_its_output_still_returns_within_the_bound() {
     // back with the child's status within the bound. Behind pipes, the
     // wait for EOF had no bound at all, and the follower hung. A stand-in
     // stands for dch, since the real one waits for its tools' children.
+    // The descendant writes to its stderr seconds after the child is gone,
+    // and the capture is read to the length it had at the exit: what the
+    // descendant writes later is not the child's output, and is not read.
+    // Unix alone: the stand-in is a shell script, run through the shell.
     let sandbox = Sandbox::sse(Vec::new());
     let script = sandbox.workdir().join("leaky-child.sh");
     std::fs::write(
         &script,
-        "#!/bin/sh\nsleep 20 >&2 &\necho child-out\nexit 0\n",
+        "#!/bin/sh\n(sleep 3; echo late-from-descendant >&2) &\necho child-out\nexit 0\n",
     )
     .expect("the stand-in");
     #[cfg(unix)]
@@ -344,6 +349,11 @@ fn a_child_whose_descendant_holds_its_output_still_returns_within_the_bound() {
         String::from_utf8_lossy(&out.stdout),
         "child-out\n",
         "the child's own output is captured"
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("late-from-descendant"),
+        "and nothing the descendant writes after the exit is: {:?}",
+        String::from_utf8_lossy(&out.stderr)
     );
 }
 
@@ -1060,9 +1070,18 @@ fn a_steer_landed_while_the_run_was_held() -> (Sandbox, common::PtySession) {
         "the second turn is taken and held"
     );
     session.send(b"a steer\x13");
-    wait_for_kind(
+    // The steer's own enqueue: the prompt's was recorded at the run's
+    // start, and a wait for any enqueue would release the provider before
+    // the composer handled the chord. The steer path records its enqueue
+    // only once it has accepted the input — seven characters of it.
+    wait_for_record(
         &sandbox.telemetry_dir(),
-        "queue.enqueue",
+        "queue.enqueue of a steer",
+        |record| {
+            record["kind"] == json!("queue.enqueue")
+                && record["data"]["input"] == json!("steer")
+                && record["data"]["chars"] == json!(7)
+        },
         Duration::from_secs(20),
     );
     latch.open();
@@ -1466,53 +1485,6 @@ fn the_tui_run_writes_the_same_kinds_as_the_headless_run() {
 }
 
 #[test]
-fn a_mode_move_keeps_telemetry_attached() {
-    // A mode move rebuilds the runner through the same builder as the
-    // first one, so telemetry stays attached — and under the transcript's
-    // session: the rebuilt runner is a new engine with a new engine's id,
-    // but the session the operator is in did not change, so both runs'
-    // stories land in the one file, each whole from its own `run.start` to
-    // its own `run.end`. Before, the continuation opened a second file
-    // under the engine's id, and the session's timeline was split in two.
-    let sandbox = Sandbox::sse(vec![
-        sse_text_turn("first answer"),
-        sse_text_turn("second answer"),
-        sse_text_turn("third answer"),
-    ]);
-    let mut session = sandbox.dch_pty(&["--telemetry"]);
-    session.expect("test-model", Duration::from_secs(20));
-    session.send(b"first\r");
-    session.expect("first answer", Duration::from_secs(30));
-    session.send(b"/mode read_only\r");
-    session.expect("read_only", Duration::from_secs(10));
-    session.send(b"second\r");
-    session.expect("second answer", Duration::from_secs(30));
-    let (status, _screen) = session.quit_and_read(Duration::from_secs(20));
-    assert!(status.success(), "the session exits cleanly");
-    let files = all_session_events(&sandbox.telemetry_dir());
-    assert_eq!(
-        files.len(),
-        1,
-        "one file, the transcript's session: {files:?}"
-    );
-    let kinds = kinds(&files[0]);
-    assert_eq!(
-        kinds.iter().filter(|kind| *kind == "run.start").count(),
-        2,
-        "two runs in the one file: {kinds:?}"
-    );
-    assert_eq!(
-        kinds.iter().filter(|kind| *kind == "run.end").count(),
-        2,
-        "each ended where it ran: {kinds:?}"
-    );
-    assert!(
-        !kinds.contains(&"session.switch".to_string()),
-        "and no switch between them — the session never changed: {kinds:?}"
-    );
-}
-
-#[test]
 fn a_normal_tui_exit_closes_the_file() {
     // One prompt answered and a quit — the harness's Ctrl-C at idle: the
     // session's file ends with the close, a normal one, its last line
@@ -1668,6 +1640,20 @@ fn a_forced_exit_posts_its_close_to_a_healthy_collector() {
 
 /// Wait until a session file under `root` holds a record of `kind`.
 fn wait_for_kind(root: &std::path::Path, kind: &str, timeout: Duration) {
+    wait_for_record(root, kind, |record| record["kind"] == json!(kind), timeout);
+}
+
+/// Wait until a session file under `root` holds a record that `matches`
+/// accepts, failing with `what` after `timeout`.
+///
+/// `what` names the wait in its failure; `matches` narrows it to the one
+/// record a pin means — a `queue.enqueue` by its input, not any enqueue.
+fn wait_for_record(
+    root: &std::path::Path,
+    what: &str,
+    matches: impl Fn(&serde_json::Value) -> bool,
+    timeout: Duration,
+) {
     let deadline = std::time::Instant::now()
         .checked_add(timeout)
         .expect("deadline computable");
@@ -1683,7 +1669,7 @@ fn wait_for_kind(root: &std::path::Path, kind: &str, timeout: Duration) {
             std::fs::read_to_string(file).is_ok_and(|text| {
                 text.lines().any(|line| {
                     serde_json::from_str::<serde_json::Value>(line)
-                        .is_ok_and(|record| record["kind"] == json!(kind))
+                        .is_ok_and(|record| matches(&record))
                 })
             })
         });
@@ -1692,7 +1678,7 @@ fn wait_for_kind(root: &std::path::Path, kind: &str, timeout: Duration) {
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "no `{kind}` record within {timeout:?}; files: {files:?}"
+            "no {what} record within {timeout:?}; files: {files:?}"
         );
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -1774,11 +1760,13 @@ fn a_headless_double_interrupt_leaves_one_close_on_either_path() {
 #[test]
 fn a_mode_move_keeps_the_session_file() {
     // The mode move's rebuilt runner files under the transcript's session,
-    // not under its own engine's id: the one file holds the first run, the
-    // second, and the process's single close at its end — a reader of the
-    // session finds the whole conversation in one place, as the operator
-    // lived it. Before, a `session.switch` tied a second file the reader
-    // had to know to follow, and the close sat in that one alone.
+    // not under its own engine's id: telemetry stays attached through the
+    // rebuild, the one file holds both runs whole — each from its own
+    // `run.start` to its own `run.end` — and the process's single close at
+    // its end, with no switch between them. A reader of the session finds
+    // the whole conversation in one place, as the operator lived it.
+    // Before, a `session.switch` tied a second file the reader had to know
+    // to follow, and the close sat in that one alone.
     let sandbox = Sandbox::sse(vec![
         sse_text_turn("first answer"),
         sse_text_turn("second answer"),
@@ -1825,7 +1813,36 @@ fn a_mode_move_keeps_the_session_file() {
         ),
         "both runs whole, then the process's close: {kinds:?}"
     );
-    let close = records.last().expect("the close");
+    assert_eq!(
+        kinds.iter().filter(|kind| **kind == "run.start").count(),
+        2,
+        "two runs in the one file: {kinds:?}"
+    );
+    assert_eq!(
+        kinds.iter().filter(|kind| **kind == "run.end").count(),
+        2,
+        "each ended where it ran: {kinds:?}"
+    );
+    assert!(
+        !kinds.contains(&"session.switch"),
+        "and no switch between them — the session never changed: {kinds:?}"
+    );
+    // One close in the file, and it is the last record: a story read in
+    // order accepts extra records, and a last record read alone says
+    // nothing of an earlier close — two closes, the second normal, would
+    // pass both.
+    let closes: Vec<&serde_json::Value> = records
+        .iter()
+        .filter(|record| record["kind"] == json!("session.close"))
+        .collect();
+    assert_eq!(closes.len(), 1, "exactly one close: {kinds:?}");
+    let close = records.last().expect("the file holds records");
+    assert_eq!(
+        close["kind"],
+        json!("session.close"),
+        "and it is the last record: {:?}",
+        records.last()
+    );
     assert_eq!(
         close["data"]["exit"],
         json!("normal"),
@@ -2664,12 +2681,17 @@ fn show_prints_no_content_by_default() {
         timeline[0].contains("tool.result"),
         "and the row is a tool.result row, not another kind's that passed the filter: {only}"
     );
-    let (_, totals) = only
-        .split_once("\n\n")
-        .expect("the totals follow the timeline");
+    // The totals' own "by kind" row names every kind the file holds with
+    // its count; the kind filter narrowed the timeline alone, so the run's
+    // start is counted there — a stray `run.start` row under the timeline
+    // with no totals would not pass.
+    let by_kind = only
+        .lines()
+        .find(|line| line.starts_with("by kind"))
+        .unwrap_or_else(|| panic!("the totals' by-kind row:\n{only}"));
     assert!(
-        totals.contains("run.start"),
-        "the totals cover the whole session:\n{only}"
+        by_kind.contains("run.start 1"),
+        "the totals count the run's start, whatever the timeline shows:\n{only}"
     );
     assert!(
         !timeline.iter().any(|line| line.contains("run.start")),
@@ -2685,7 +2707,8 @@ fn a_short_tui_session_records_frame_seconds() {
     // answer a while before the quit: every second of drawing closes a
     // `tui.frame` record, a second apart by `mono_ns`, each with its draws
     // and its cycle figures; the snapshot timer, set to a second, writes
-    // `metrics.snapshot` records at least a second apart; the close
+    // `metrics.snapshot` records before the run's end, two of them at
+    // least — their cadence the recorder's controlled-clock pin's; the close
     // carries the metrics, `dch.telemetry.records` among them; no
     // `tui.draw` is written at `full` detail, which lifts no trace; and
     // the show names the frame records in one frame line under the story.
@@ -2751,19 +2774,14 @@ fn a_short_tui_session_records_frame_seconds() {
         .collect();
     assert!(
         snapshots.len() >= 2,
-        "the snapshot timer writes one a second before the run's end: {:?}",
+        "two of the timer's snapshots precede the run's end: {:?}",
         kinds_of(&records)
     );
-    let first_ms = snapshots[0]["mono_ns"].as_u64().unwrap_or(0) / 1_000_000;
-    let last_ms = snapshots
-        .last()
-        .and_then(|snapshot| snapshot["mono_ns"].as_u64())
-        .unwrap_or(0)
-        / 1_000_000;
-    assert!(
-        last_ms.saturating_sub(first_ms) >= 1_000,
-        "two timer snapshots a second apart: {first_ms} to {last_ms} ms"
-    );
+    // Their spacing is not read here: a tick's own work delays the stamp
+    // it takes, so two eligible ticks a second apart can stamp 860 ms
+    // apart, and a run's snapshots are no measure of the timer. The
+    // cadence is the recorder's controlled-clock pin's
+    // (`snapshots_are_stamped_one_interval_apart_under_the_controlled_clock`).
     assert!(
         of_kind(&records, "tui.draw").is_empty(),
         "`full` detail lifts no trace: {:?}",
