@@ -357,18 +357,72 @@ fn a_child_whose_descendant_holds_its_output_still_returns_within_the_bound() {
     );
 }
 
+/// The events file a run is still writing, wherever it stands.
+///
+/// Adopted into the session's own directory once the run names it, as a
+/// headless run's is at its `run.start`; under `pending/` before that.
+fn live_events(root: &std::path::Path) -> Option<String> {
+    std::fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .find_map(|entry| std::fs::read_to_string(entry.path().join("events.jsonl")).ok())
+        .or_else(|| {
+            std::fs::read_dir(root.join("pending"))
+                .ok()?
+                .flatten()
+                .find_map(|entry| std::fs::read_to_string(entry.path().join("events.jsonl")).ok())
+        })
+}
+
 #[test]
 fn a_headless_run_writes_its_story_in_order() {
     // `--telemetry` attaches the observer: a tool turn then a text turn
     // over the scripted server lands as the run's story, the task's kinds
     // in order — the run opens, the turn starts, the tool is called and
     // answers, the turn ends and its history is written, the run ends —
-    // with the sequence contiguous and the last line complete.
-    let sandbox = Sandbox::sse(vec![
-        sse_tool_call_turn("Bash", &json!({"command": "echo working"})),
-        sse_text_turn("working on it"),
-    ]);
-    let out = sandbox.dch(&["--telemetry", "do the thing"]);
+    // with the sequence contiguous and the last line complete. The second
+    // turn's history is a delta over the first's three messages when the
+    // first is on record in the sinks by the time the second turn ends;
+    // the provider's second answer is held until it is — the line in the
+    // file, which the recorder writes only after it has confirmed the
+    // history — so the delta is the story whatever the machine's load.
+    let latch = Latch::new();
+    let sandbox = Sandbox::with_server(CannedServer::sse_latched(
+        vec![
+            sse_tool_call_turn("Bash", &json!({"command": "echo working"})),
+            sse_text_turn("working on it"),
+        ],
+        latch.clone(),
+    ));
+    let out = std::thread::scope(|scope| {
+        let run = scope.spawn(|| sandbox.dch(&["--telemetry", "do the thing"]));
+        assert!(
+            latch.wait_taken(1, Duration::from_secs(20)),
+            "the provider took the first turn"
+        );
+        latch.release();
+        assert!(
+            latch.wait_taken(2, Duration::from_secs(20)),
+            "the second turn is taken and held"
+        );
+        let deadline = std::time::Instant::now()
+            .checked_add(Duration::from_secs(20))
+            .expect("a deadline");
+        loop {
+            let history_on_record = live_events(&sandbox.telemetry_dir())
+                .is_some_and(|text| text.contains("\"turn.history\""));
+            if history_on_record {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the first history reaches the sinks while the second turn is held"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        latch.open();
+        run.join().expect("the run's thread")
+    });
     assert!(
         out.status.success(),
         "the run completes: {}",

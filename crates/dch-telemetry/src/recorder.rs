@@ -174,7 +174,8 @@ pub struct ShutdownReport {
     ///
     /// The paths are a full or closed queue's refusals, every record a sink
     /// gave up, every record the recorder itself could not place — a snapshot
-    /// whose session the sink left before it was delivered — and every record
+    /// whose session the sink left before it was delivered, or a notice the
+    /// pending bound set aside — and every record
     /// found still in the queue after the sinks finished. The queue's part is
     /// a gap in the sequence; the whole is a drop
     /// report's `queue_full` and `drops` figures summed over the run, what
@@ -847,10 +848,12 @@ impl Runner {
     /// counted as the exit's own loss here, so the report's figures add up
     /// — queued is written plus dropped — and every record in the queue at
     /// the exit's drain is booked; the queue's own figure is left alone,
-    /// since no queue refused them. A record a producer sends after the
-    /// drain's last look is the one a run can still lose uncounted: the
-    /// window is the microseconds before the receiver's drop. A stop in the same window is answered with the
-    /// rest instead of waiting out its bound.
+    /// since no queue refused them. The drain runs under the sending lock,
+    /// so no record can land after its last look: a producer that held the
+    /// lock finished its send before the drain began, and one that takes it
+    /// after finds admission closed and books the refusal itself. A stop in
+    /// the same window is answered with the rest instead of waiting out
+    /// its bound.
     fn book_the_late(&mut self) {
         let _sending = self.shared.hold_sending();
         let mut late = 0_u64;
@@ -1096,7 +1099,7 @@ impl Runner {
         for (index, record) in records.iter().enumerate() {
             if record.kind == Kind::RunEnd {
                 self.write_to_sinks(records.get(start..=index).unwrap_or(&[]));
-                self.snapshot();
+                self.snapshot(record.session);
                 start = index.saturating_add(1);
             }
         }
@@ -1225,7 +1228,13 @@ impl Runner {
                             .note_drop(reason, u64::try_from(accepted).unwrap_or(u64::MAX));
                         vec![false; records.len()]
                     } else if let SinkError::Full(refused) = &error {
-                        sink_capped(&self.shared, &mut said, state, &error.to_string());
+                        sink_capped(
+                            &self.shared,
+                            &mut said,
+                            state,
+                            &error.to_string(),
+                            self.closed,
+                        );
                         let mut kept = (0..accepted).map(|taken_at| !refused.contains(&taken_at));
                         accepts
                             .iter()
@@ -1253,6 +1262,7 @@ impl Runner {
                                 &mut said,
                                 state,
                                 &SinkError::Full(refused.clone()).to_string(),
+                                self.closed,
                             );
                         }
                         let mut left = *written;
@@ -1415,13 +1425,31 @@ impl Runner {
 
     /// Whether a pending record is a snapshot whose session the sink left.
     ///
-    /// A run's closing snapshot is that run's: a sink that moved to another
-    /// session since it was refused no longer holds the file the snapshot
-    /// belongs in, and a retry would file the old run's metrics under the
-    /// new session. A close or a drop notice is the recorder's own word,
-    /// and goes where the sink is now — never this.
-    fn snapshot_outlived(record: &Record, keyed: Option<Uuid>) -> bool {
-        record.kind == Kind::MetricsSnapshot && record.session.is_some() && record.session != keyed
+    /// A run's closing snapshot is that run's: a sink keyed to another
+    /// session, owing no rekey to the snapshot's, no longer holds the file
+    /// the snapshot belongs in, and a retry would file the old run's metrics
+    /// under the new session. A sink owing the rekey to the snapshot's own
+    /// session has not left it — that one waits ([`Self::snapshot_waiting`]).
+    /// A close or a drop notice is the recorder's own word, and goes where
+    /// the sink is now — never this.
+    fn snapshot_outlived(record: &Record, keyed: Option<Uuid>, owed: Option<Uuid>) -> bool {
+        record.kind == Kind::MetricsSnapshot
+            && record.session.is_some()
+            && record.session != keyed
+            && owed != record.session
+    }
+
+    /// Whether a pending record is a snapshot waiting for a rekey the sink owes.
+    ///
+    /// The snapshot's session is the one the sink is asked to take and has
+    /// not yet: it is held back until the rekey lands, then written into the
+    /// file it belongs in — neither discarded as outlived nor filed under
+    /// the key the sink still holds.
+    fn snapshot_waiting(record: &Record, keyed: Option<Uuid>, owed: Option<Uuid>) -> bool {
+        record.kind == Kind::MetricsSnapshot
+            && record.session.is_some()
+            && record.session != keyed
+            && owed == record.session
     }
 
     /// Ask again for the rekey a sink could not make, at most once a tick.
@@ -1490,7 +1518,9 @@ impl Runner {
     /// snapshot's or a drop report's list is born of no failure, so this is
     /// the only place its refusal would ever be counted — and not when the
     /// sink already failed with that text: then the batch that produced
-    /// the notice was the failure, and every delivery of it is a retry.
+    /// the notice was the failure, and every delivery of it is a retry. A
+    /// list the stale partition leaves empty is not offered at all: a
+    /// sink's `write_batch` never sees an empty slice.
     ///
     /// A batch a sink took is counted in the by-kind totals, once whatever
     /// the number of sinks and once across deliveries — a sink that refused
@@ -1516,17 +1546,31 @@ impl Runner {
                 continue;
             }
             let pending = std::mem::take(&mut state.pending);
-            let (stale, kept): (Vec<Record>, Vec<Record>) = pending
-                .into_iter()
-                .partition(|record| Self::snapshot_outlived(record, state.keyed));
-            for _ in stale {
+            let mut stale = Vec::new();
+            let mut waiting = Vec::new();
+            let mut kept = Vec::new();
+            for record in pending {
+                if Self::snapshot_outlived(&record, state.keyed, state.needs_rekey) {
+                    stale.push(record);
+                } else if Self::snapshot_waiting(&record, state.keyed, state.needs_rekey) {
+                    waiting.push(record);
+                } else {
+                    kept.push(record);
+                }
+            }
+            for _ in &stale {
                 self.shared.count_undelivered();
             }
+            drop(stale);
             let mut pending = kept;
             for record in &mut pending {
                 if record.kind != Kind::TelemetryDropped {
                     record.session = state.keyed;
                 }
+            }
+            if pending.is_empty() {
+                state.pending = waiting;
+                continue;
             }
             let retried = std::mem::take(&mut state.delivery_is_retry);
             match state.sink.write_batch(&pending) {
@@ -1535,6 +1579,7 @@ impl Runner {
                         state.last_error = None;
                     }
                     count_delivered(&self.shared, &mut self.counted_notices, &pending);
+                    state.pending = waiting;
                 }
                 Err(error) if matches!(error, SinkError::Disabled(_)) => {
                     sink_failed(
@@ -1551,11 +1596,9 @@ impl Runner {
                     );
                 }
                 Err(SinkError::Dropped { reason }) => {
-                    // Every notice of the batch, not the batch: two pending
-                    // refused together are two drops in the reason's total and
-                    // the shutdown's, as two records refused together are.
                     let dropped = u64::try_from(pending.len()).unwrap_or(u64::MAX);
                     self.shared.note_drop(reason, dropped);
+                    state.pending = waiting;
                 }
                 Err(error) => {
                     let text = error.to_string();
@@ -1602,10 +1645,10 @@ impl Runner {
                         }
                         _ => pending,
                     };
-                    // What stays pending is a retry next time; a delivery
-                    // refused whole leaves nothing, and the next one is fresh.
                     state.delivery_is_retry = !unwritten.is_empty();
-                    state.pending = unwritten;
+                    let mut rest = waiting;
+                    rest.extend(unwritten);
+                    state.pending = rest;
                 }
             }
         }
@@ -1664,8 +1707,11 @@ impl Runner {
     /// notice's kind, exactly as for a producer's record. Every other
     /// notice is cloned per sink, scrubbed as any record is, and
     /// stamped with the session the sinks are keyed to rather than the one
-    /// the handles publish; the lists are bounded, so a sink that never
-    /// drains loses its oldest notices rather than growing without end.
+    /// the handles publish — a snapshot excepted, which keeps the session it
+    /// was made for, since each sink judges it against its own key or the
+    /// rekey it owes; the lists are bounded, so a sink that never
+    /// drains loses its oldest notices rather than growing without end,
+    /// each lost one booked as undelivered in the drop total.
     /// The metrics store saw each notice before this call, in `distribute`,
     /// so what a sink drops here is still counted.
     fn queue_notices(&mut self, notices: &[Record]) {
@@ -1679,11 +1725,14 @@ impl Runner {
                 }
                 let mut notice = notice.clone();
                 scrub_record(&self.redactor, &mut notice);
-                notice.session = self.keyed;
+                if notice.kind != Kind::MetricsSnapshot {
+                    notice.session = self.keyed;
+                }
                 state.pending.push(notice);
             }
             while state.pending.len() > MAX_PENDING_NOTICES {
-                state.pending.remove(0);
+                self.shared.count_undelivered();
+                drop(state.pending.remove(0));
             }
         }
     }
@@ -1711,7 +1760,7 @@ impl Runner {
             *last_flush = now;
         }
         if self.snapshot_every > 0 && now.saturating_sub(*last_snapshot) >= self.snapshot_every {
-            self.snapshot();
+            self.snapshot(self.session);
             self.deliver_pending();
             self.flush_all();
             *last_snapshot = now;
@@ -1781,7 +1830,15 @@ impl Runner {
     /// snapshot counts itself. Like every record the recorder makes, it is
     /// stamped under the sending lock and queued on the sinks' pending
     /// lists.
-    fn snapshot(&mut self) {
+    ///
+    /// `session` is the one the snapshot describes: the run a `run.end`
+    /// just closed, or on the timer the session the recorder is writing
+    /// under. Each sink judges it against its own key and its owed rekey at
+    /// the delivery ([`Self::deliver_pending`]), never against the
+    /// recorder's aggregate reading, so a sink that moved on gets the
+    /// snapshot of the session it holds, and one that still owes the rekey
+    /// holds it until the rekey lands.
+    fn snapshot(&mut self, session: Option<Uuid>) {
         let bytes = self.set_bytes();
         let loopctl = (self.hooks.agent.is_some() || self.hooks.registry.is_some()).then(|| {
             json!({
@@ -1803,13 +1860,14 @@ impl Runner {
                 "bytes": bytes,
             }
         });
-        let notice = self.shared.stamp(Parts {
+        let mut notice = self.shared.stamp(Parts {
             kind: Kind::MetricsSnapshot,
             turn: None,
             call_id: None,
             span: None,
             data,
         });
+        notice.session = session;
         self.distribute(std::slice::from_ref(&notice));
     }
 
@@ -1963,14 +2021,25 @@ fn note_rekey_owed(
 /// failing sink. One `telemetry.sink` record with the event `capped` says
 /// it, the first time; the cap's text stands in for the failure's in the
 /// sink's remembered error, so the same text is not said again while the
-/// cap holds.
-fn sink_capped(shared: &Shared, notices: &mut Vec<Record>, state: &mut SinkState, error: &str) {
+/// cap holds. After the session's close (`closed`) nothing is queued — the
+/// close is the last record, whatever a sink's wording after it — and the
+/// text still stands in, so the cap is not said again either.
+fn sink_capped(
+    shared: &Shared,
+    notices: &mut Vec<Record>,
+    state: &mut SinkState,
+    error: &str,
+    closed: bool,
+) {
     let text = error.to_string();
     if state.last_error.as_deref() == Some(text.as_str()) {
         return;
     }
     let name = state.sink.name();
     state.last_error = Some(text.clone());
+    if closed {
+        return;
+    }
     let data = json!({ "sink": name, "event": "capped", "error": text });
     notices.push(shared.stamp(Parts {
         kind: Kind::TelemetrySink,
@@ -2167,6 +2236,220 @@ mod tests {
         reporter: Option<SinkReporter>,
     ) -> (TelemetryHandle, Option<JoinHandle<()>>) {
         Recorder::spawn(options, sinks, reporter)
+    }
+
+    /// A recorder state over one shared recording sink, assembled by hand.
+    ///
+    /// A pin that sets the runner's own state before one call — a pending
+    /// list, a key, the close — starts here instead of a live thread.
+    fn runner_over(sink: Arc<RecordingSink>) -> Runner {
+        let shared = Arc::new(Shared::new(
+            ContentPolicy::with_default_capture(Detail::Full),
+            Arc::new(SystemClock::default()),
+            1024,
+        ));
+        let (_tx, rx) = mpsc::sync_channel(4);
+        let settings = RunnerSettings {
+            redactor: Redactor::new(crate::config::Redaction::Common, 1024),
+            flush_every: 0,
+            snapshot_every: 0,
+            reporter: None,
+        };
+        Runner::new(
+            Arc::clone(&shared),
+            rx,
+            vec![Box::new(SharedSink(sink))],
+            settings,
+            Hooks::none(),
+        )
+    }
+
+    /// A sink that refuses every batch with one I/O text and counts nothing.
+    struct RefusingSink;
+
+    impl Sink for RefusingSink {
+        fn name(&self) -> &'static str {
+            "refusing"
+        }
+        fn accepts(&self, _kind: Kind) -> bool {
+            true
+        }
+        fn write_batch(&mut self, _records: &[Record]) -> Result<(), SinkError> {
+            Err(SinkError::Io("no room".to_string()))
+        }
+        fn flush(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+        fn rekey(&mut self, _session: Option<Uuid>) -> Result<(), SinkError> {
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_notice_the_pending_bound_sets_aside_is_counted_undelivered() {
+        // A sink refusing every batch keeps its pending list at the bound
+        // while each run's end queues a snapshot behind it. Every notice
+        // the bound sets aside is booked undelivered, in the drop total the
+        // shutdown report carries: two hundred ends make two hundred
+        // snapshots and the one failure notice — 201 notices, 64 kept,
+        // 137 lost.
+        let (handle, _join) = spawn(on_options(), vec![Box::new(RefusingSink)]);
+        for _ in 0..200 {
+            let _taken = handle.record(one(Kind::RunEnd));
+        }
+        let report = handle.shutdown(Duration::from_secs(10));
+        assert!(report.flushed, "the recorder answered: {report:?}");
+        assert_eq!(
+            report.dropped, 137,
+            "every notice past the pending bound is in the drop total: {report:?}"
+        );
+    }
+
+    #[test]
+    fn a_sink_whose_pending_notices_all_outlived_their_session_is_offered_nothing() {
+        // The stale partition can leave a sink's list empty: the empty
+        // list is not offered — `write_batch` never sees an empty slice —
+        // and the stale snapshots are booked undelivered.
+        let sink = Arc::new(RecordingSink::new("moved"));
+        let mut runner = runner_over(Arc::clone(&sink));
+        let mut stale = crate::test_support::record(7, Kind::MetricsSnapshot);
+        stale.session = Some(SESSION_X);
+        runner.sinks[0].pending = vec![stale];
+        runner.sinks[0].keyed = Some(SESSION_Y);
+        runner.deliver_pending();
+        assert_eq!(sink.batches(), 0, "an emptied list is not offered");
+        assert_eq!(
+            runner.shared.dropped(),
+            1,
+            "the stale snapshot is booked undelivered"
+        );
+    }
+
+    #[test]
+    fn a_run_end_snapshot_reaches_the_sink_on_its_session_and_waits_for_the_one_that_owes_the_rekey()
+     {
+        // Two sinks keyed to X; the run names Y and one sink is held off
+        // its rekey. The run ends, and its snapshot is made for Y — the
+        // session of the run it closes: the sink on Y writes it, and the
+        // sink still on X, owing Y, holds it back, filing it under neither
+        // key. Let in, it takes Y and the held snapshot lands there. Before,
+        // the snapshot carried the recorder's lagging key, X, and the sink
+        // on Y discarded it as outlived.
+        let a_allowed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let b_allowed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let a = Arc::new(RecordingSink::rekeying_once_allowed(
+            "a",
+            Arc::clone(&a_allowed),
+        ));
+        let b = Arc::new(RecordingSink::rekeying_once_allowed(
+            "b",
+            Arc::clone(&b_allowed),
+        ));
+        let run_start = |session: uuid::Uuid| Parts {
+            data: json!({ "session": session.to_string() }),
+            ..one(Kind::RunStart)
+        };
+        let snapshots = |sink: &RecordingSink| -> Vec<Option<uuid::Uuid>> {
+            sink.records()
+                .iter()
+                .filter(|record| record.kind == Kind::MetricsSnapshot)
+                .map(|record| record.session)
+                .collect()
+        };
+        let (handle, _join) = spawn(
+            on_options(),
+            vec![
+                Box::new(SharedSink(Arc::clone(&a))),
+                Box::new(SharedSink(Arc::clone(&b))),
+            ],
+        );
+        let _taken = handle.record(run_start(SESSION_X));
+        assert!(
+            wait_until(Duration::from_secs(5), || a.rekeys() == 1
+                && b.rekeys() == 1),
+            "both keyed to X"
+        );
+        b_allowed.store(false, std::sync::atomic::Ordering::SeqCst);
+        let _taken = handle.record(run_start(SESSION_Y));
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                a.rekeys() == 2
+                    && b.rekey_sessions()
+                        .iter()
+                        .any(|session| *session == SESSION_Y.to_string())
+                    && b.rekeys() == 1
+            }),
+            "one sink keyed to Y, the other held on X owing Y"
+        );
+        let _taken = handle.record(one(Kind::RunEnd));
+        assert!(
+            wait_until(Duration::from_secs(5), || snapshots(&a)
+                .contains(&Some(SESSION_Y))),
+            "the sink on Y writes the run's snapshot: {:?}",
+            snapshots(&a)
+        );
+        assert!(
+            snapshots(&b).is_empty(),
+            "the sink owing Y holds the snapshot back, under no key: {:?}",
+            snapshots(&b)
+        );
+        b_allowed.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            wait_until(Duration::from_secs(5), || b.rekeys() == 2),
+            "let in, the held sink takes Y"
+        );
+        assert!(
+            wait_until(Duration::from_secs(5), || snapshots(&b)
+                .contains(&Some(SESSION_Y))),
+            "and the held snapshot lands in Y's file: {:?}",
+            snapshots(&b)
+        );
+        let _report = handle.shutdown(Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_cap_refusal_past_the_close_queues_no_notice_and_still_stands_in_for_the_failure() {
+        // After the close a cap refusal is remembered — its text stands in
+        // for the failure's, so the cap is not said again — but no `capped`
+        // notice is queued; before the close the same refusal is said once.
+        let sink = Arc::new(RecordingSink::new("capped"));
+        let mut runner = runner_over(Arc::clone(&sink));
+        runner.closed = true;
+        let mut said = Vec::new();
+        sink_capped(
+            &runner.shared,
+            &mut said,
+            &mut runner.sinks[0],
+            "the session reached its byte cap",
+            runner.closed,
+        );
+        assert!(
+            said.is_empty(),
+            "nothing is queued after the close: {said:?}"
+        );
+        assert_eq!(
+            runner.sinks[0].last_error.as_deref(),
+            Some("the session reached its byte cap"),
+            "the cap's text stands in for the failure's"
+        );
+        let mut runner = runner_over(sink);
+        let mut said = Vec::new();
+        sink_capped(
+            &runner.shared,
+            &mut said,
+            &mut runner.sinks[0],
+            "the session reached its byte cap",
+            runner.closed,
+        );
+        assert_eq!(
+            said.len(),
+            1,
+            "before the close the refusal is said once: {said:?}"
+        );
+        assert_eq!(said[0].kind, Kind::TelemetrySink, "{said:?}");
     }
 
     #[test]
@@ -3654,7 +3937,7 @@ mod tests {
             Hooks::none(),
         );
         for _ in 0..3 {
-            runner.snapshot();
+            runner.snapshot(None);
             runner.deliver_pending();
         }
         assert_eq!(sink.records().len(), 3, "each snapshot delivered once");

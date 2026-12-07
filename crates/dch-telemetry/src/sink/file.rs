@@ -40,6 +40,15 @@ pub(crate) const EVENTS_FILE: &str = "events.jsonl";
 /// adopt.
 pub(crate) const PENDING_DIR: &str = "pending";
 
+/// The `tracing` target of the sink's own per-write fault diagnostics.
+///
+/// Not `dch::telemetry`: the relay admits that target, and a relayed
+/// record of a failing write is dispatched by the next failing write, so a
+/// disk that stays broken would keep the recorder spinning on its own
+/// word. No relayed target begins with `dch_telemetry::`, so these lines
+/// reach the log layer alone.
+const FAULT_LOG_TARGET: &str = "dch_telemetry::file";
+
 /// A file's advisory lock, held for the guard's life.
 ///
 /// Every writer of one file takes it around each batch and around an
@@ -91,7 +100,7 @@ impl Drop for FileLock {
     fn drop(&mut self) {
         if let Err(error) = self.0.unlock() {
             tracing::debug!(
-                target: "dch::telemetry",
+                target: FAULT_LOG_TARGET,
                 %error,
                 "a telemetry file's lock could not be released; closing the file releases it"
             );
@@ -111,7 +120,7 @@ fn roll_back_to(file: &mut File, prior: u64) {
     let length = file.metadata().map_or(position, |meta| meta.len());
     if length > position {
         tracing::warn!(
-            target: "dch::telemetry",
+            target: FAULT_LOG_TARGET,
             prior,
             position,
             length,
@@ -121,7 +130,7 @@ fn roll_back_to(file: &mut File, prior: u64) {
     }
     if let Err(truncate) = file.set_len(prior) {
         tracing::warn!(
-            target: "dch::telemetry",
+            target: FAULT_LOG_TARGET,
             %truncate,
             "a failed write could not be rolled back; the file keeps its partial bytes"
         );
@@ -186,8 +195,18 @@ pub struct FileSink {
 
     /// The size a file is rotated at, in bytes.
     ///
-    /// The option in mebibytes, multiplied out once.
+    /// The option in mebibytes, multiplied out once; zero where the root
+    /// cannot publish a part, which never rotates.
     rotate_at: u64,
+
+    /// Why rotation is off for this run, when it is.
+    ///
+    /// `Some` when the probe at open found the root's file system cannot
+    /// carry the hard link a rotated part is published by: the sink never
+    /// rotates, and the session file grows past `rotate_mb` rather than
+    /// losing every record past it. The binary says the reason once at
+    /// configure, through [`Self::rotation_off_reason`].
+    rotation_off: Option<String>,
 
     /// The per-session cap: what the current session has written against its limit.
     ///
@@ -269,6 +288,15 @@ pub struct FileSink {
     /// path.
     #[cfg(test)]
     in_gap: Option<fn(&Path)>,
+
+    /// The pin's seam: a finish's sync thread is refused with this text.
+    ///
+    /// Set, no thread is started and the finish answers the refusal as its
+    /// error, the file left marked unsynced, as when the OS refuses the
+    /// thread. It holds until set back to `None`, refusing every finish in
+    /// between.
+    #[cfg(test)]
+    refuse_sync_thread: Option<&'static str>,
 }
 
 impl FileSink {
@@ -283,6 +311,10 @@ impl FileSink {
     /// session to be named, so a resumed session older than the window is
     /// spared as the live one.
     ///
+    /// The root is asked once whether it can carry the hard link a rotation
+    /// publishes a part by; where it cannot, rotation is off for the run and
+    /// [`Self::rotation_off_reason`] says why.
+    ///
     /// # Errors
     ///
     /// [`SinkError::Disabled`] when the staging name is empty, `.` or
@@ -292,6 +324,23 @@ impl FileSink {
     /// cannot be opened; a sink that cannot open its own file is not
     /// returned.
     pub fn new(options: &FileSinkOptions, config_dir: &Path) -> Result<Self, SinkError> {
+        Self::with_rotation_probe(options, config_dir, |from, to| fs::hard_link(from, to))
+    }
+
+    /// [`Self::new`] over a `link` the caller names, the pin's seam.
+    ///
+    /// The one call the open makes to learn whether the root can publish a
+    /// part; a pin hands a refusing one. Everything else is as [`Self::new`]
+    /// describes.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new`].
+    fn with_rotation_probe(
+        options: &FileSinkOptions,
+        config_dir: &Path,
+        link: fn(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<Self, SinkError> {
         if !is_directory_name(&options.instance) {
             return Err(SinkError::Disabled(format!(
                 "the staging name {:?} is not a directory name",
@@ -303,11 +352,18 @@ impl FileSink {
             .clone()
             .unwrap_or_else(|| config_dir.join("telemetry"));
         create_private_dir_all(&root)?;
+        let rotation_off = hard_links_unsupported(&root, &options.instance, link);
+        let rotate_at = if rotation_off.is_some() {
+            0
+        } else {
+            options.rotate_mb.saturating_mul(MIB)
+        };
         let mut sink = Self {
             root,
             instance: options.instance.clone(),
             staging_seq: 0,
-            rotate_at: options.rotate_mb.saturating_mul(MIB),
+            rotate_at,
+            rotation_off,
             cap_limit: options.max_session_mb.saturating_mul(MIB),
             cap: SessionCap::new(options.max_session_mb.saturating_mul(MIB)),
             keep_sessions: options.keep_sessions,
@@ -322,6 +378,8 @@ impl FileSink {
             fail_group_after: None,
             #[cfg(test)]
             in_gap: None,
+            #[cfg(test)]
+            refuse_sync_thread: None,
         };
         sink.open_staging()?;
         Ok(sink)
@@ -334,6 +392,16 @@ impl FileSink {
     #[must_use]
     pub fn session(&self) -> Option<Uuid> {
         self.session
+    }
+
+    /// Why rotation is off for this run, when it is.
+    ///
+    /// `Some` when the root's file system could not carry the link a rotated
+    /// part is published by: the sink never rotates, and the binary says the
+    /// reason once at configure. `None` while rotation stands.
+    #[must_use]
+    pub fn rotation_off_reason(&self) -> Option<&str> {
+        self.rotation_off.as_deref()
     }
 
     /// The path of the file being written now, for a pin.
@@ -1093,12 +1161,20 @@ impl Sink for FileSink {
     /// cannot hold the recorder's thread past the budget the run was
     /// promised, and a sync the bound outlived is reported as unconfirmed,
     /// the file left marked unsynced for a later finish to make durable.
+    /// A thread the OS refuses is that same unconfirmed answer, never a
+    /// panic: the file stays marked unsynced, and a later finish makes it
+    /// durable. The bound is one budget for the whole call: the flush, the
+    /// thread's start and the wait all spend it, so the finish answers no
+    /// later than `bound` after its entry.
     ///
     /// # Errors
     ///
     /// [`SinkError::Io`] when the buffer cannot be written, when the file
-    /// cannot be synced, or when the bound ran out before the sync answered.
+    /// cannot be synced, when the bound ran out before the sync answered,
+    /// or when the sync's thread could not be started.
     fn finish_within(&mut self, bound: std::time::Duration) -> Result<(), SinkError> {
+        let entered = std::time::Instant::now();
+        let deadline = entered.checked_add(bound);
         if let Some(current) = self.writer.as_mut() {
             current.writer.flush()?;
             if bound.is_zero() {
@@ -1119,14 +1195,29 @@ impl Sink for FileSink {
                 .next()
                 .map(|(_, park)| park);
             let (done, answered) = std::sync::mpsc::channel::<std::io::Result<()>>();
-            std::thread::spawn(move || {
-                #[cfg(test)]
-                if let Some(park) = park {
-                    std::thread::sleep(park);
-                }
-                let _sent = done.send(handle.sync_all());
+            #[cfg(test)]
+            let refusal = self.refuse_sync_thread;
+            #[cfg(not(test))]
+            let refusal: Option<&'static str> = None;
+            let started = match refusal {
+                Some(refusal) => Err(std::io::Error::other(refusal)),
+                None => start_finish_thread(move || {
+                    #[cfg(test)]
+                    if let Some(park) = park {
+                        std::thread::sleep(park);
+                    }
+                    let _sent = done.send(handle.sync_all());
+                }),
+            };
+            if let Err(error) = started {
+                return Err(SinkError::Io(format!(
+                    "the file's sync could not be started: {error}; its durability is unconfirmed"
+                )));
+            }
+            let remaining = deadline.map_or(Duration::ZERO, |deadline| {
+                deadline.saturating_duration_since(std::time::Instant::now())
             });
-            match answered.recv_timeout(bound) {
+            match answered.recv_timeout(remaining) {
                 Ok(result) => result?,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     return Err(SinkError::Io(
@@ -1162,6 +1253,23 @@ impl Sink for FileSink {
     fn bytes_written(&self) -> u64 {
         self.bytes_written
     }
+}
+
+/// Start the finish's sync thread, as the OS allows.
+///
+/// `Builder::spawn`, never `thread::spawn`: a refused thread is an answer
+/// the finish turns into an unconfirmed durability, where a panicking spawn
+/// would unwind the recorder's thread inside its finish.
+///
+/// # Errors
+///
+/// The OS's reason when it refuses the thread, with nothing started.
+fn start_finish_thread(
+    body: impl FnOnce() + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("dch-telemetry-sync".to_string())
+        .spawn(body)
 }
 
 impl From<std::io::Error> for SinkError {
@@ -1226,7 +1334,7 @@ fn resume_into_with(
     let mut resumed = open_append_private(target)?;
     let lock = FileLock::hold(&resumed)?;
     let prior = resumed.metadata()?.len();
-    let newline_first = prior > 0 && !ends_on_newline(target)?;
+    let newline_first = prior > 0 && !ends_on_newline(&mut resumed)?;
     if newline_first {
         resumed.write_all(b"\n")?;
     }
@@ -1237,11 +1345,6 @@ fn resume_into_with(
             return Err(error.into());
         }
     };
-    // An adoption that wrote nothing leaves no trace in the file's time,
-    // which the retention reads as "another process may be writing this
-    // one": the session just resumed is one this process writes, so it is
-    // marked now. The append has held by here; a touch that fails is the
-    // retention's business, never a reason to append again.
     if copied == 0
         && !newline_first
         && let Err(error) = resumed.set_modified(SystemTime::now())
@@ -1271,17 +1374,19 @@ fn append_and_sync(file: &mut File, staged: &mut dyn std::io::Read) -> std::io::
 
 /// Whether the file's last byte is a newline, read from its end.
 ///
-/// A handle of its own, opened read-only: the appender is write-only, and
-/// a reader seeking from the end leaves the append's cursor no concern.
+/// Read through the appender's own handle, the one the adoption holds the
+/// lock on: a second open could read no byte the lock covers where the
+/// platform enforces its locks against every other handle. The read leaves
+/// the cursor at the file's end, which the append that follows does not
+/// consult — an append lands at the end whatever the cursor says.
 ///
 /// # Errors
 ///
-/// The OS error behind a file that cannot be opened, sought or read.
-fn ends_on_newline(path: &Path) -> std::io::Result<bool> {
-    let mut reader = File::open(path)?;
+/// The OS error behind a file that cannot be sought or read.
+fn ends_on_newline(file: &mut File) -> std::io::Result<bool> {
     let mut last = [0_u8; 1];
-    reader.seek(SeekFrom::End(-1))?;
-    reader.read_exact(&mut last)?;
+    file.seek(SeekFrom::End(-1))?;
+    file.read_exact(&mut last)?;
     Ok(last.first().is_some_and(|byte| *byte == b'\n'))
 }
 
@@ -1297,13 +1402,58 @@ fn is_directory_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\'])
 }
 
+/// Whether the root's file system cannot carry the hard link a rotation
+/// publishes a part by, with the reason when it cannot.
+///
+/// A private probe file is made in the root, linked once under a second
+/// name, and both are removed; `link` is the call, a parameter so a pin can
+/// refuse it. The names carry the instance, so two processes probing one
+/// root at once never remove each other's file. `Some` when the link fails,
+/// and when the probe itself cannot be made — a root that cannot hold a
+/// probe file is not one to trust with a part; the reason names the call
+/// and the system's words, never a session's file.
+fn hard_links_unsupported(
+    root: &Path,
+    instance: &str,
+    link: fn(&Path, &Path) -> std::io::Result<()>,
+) -> Option<String> {
+    let probe = root.join(format!(".hard-link-probe-{instance}"));
+    let linked = root.join(format!(".hard-link-probe-{instance}.link"));
+    drop(fs::remove_file(&linked));
+    drop(fs::remove_file(&probe));
+    if let Err(error) = create_new_private(&probe) {
+        return Some(format!(
+            "a probe file could not be made in the telemetry directory: {error}"
+        ));
+    }
+    let outcome = link(&probe, &linked);
+    drop(fs::remove_file(&linked));
+    drop(fs::remove_file(&probe));
+    outcome.err().map(|error| {
+        format!(
+            "the directory's file system does not carry the link a rotated part is published by: {error}"
+        )
+    })
+}
+
 /// The bytes of the rotated parts under `dir`, a resumed session's earlier writing.
 ///
-/// Summed best effort: a part whose size cannot be read is skipped and
-/// said at `debug`, since the cap is a bound on what a session may still
-/// write, and an unreadable part makes it looser by its size and nothing
-/// else.
+/// `None` when the sum cannot be complete: a directory that cannot be
+/// listed, or a part whose size cannot be read — each said at `debug` —
+/// makes the reading no measure of the session. The cap is a bound on what
+/// a session may still write, so an incomplete sum is never taken for the
+/// whole; the caller decides what an incomplete scan means for it, and
+/// the cap withholds content under one.
 fn parts_bytes(dir: &Path) -> Option<u64> {
+    parts_bytes_with(dir, |_| {})
+}
+
+/// [`parts_bytes`] over a hook run between the listing and each part's reading.
+///
+/// The pin's seam: a part is removed under the listing in that gap, the
+/// reading failure a sink on a faulted device sees, logged at the sink's
+/// fault target and answered as an incomplete scan.
+pub(crate) fn parts_bytes_with(dir: &Path, mut between: impl FnMut(&Path)) -> Option<u64> {
     let entries = fs::read_dir(dir).ok()?;
     let mut total = 0_u64;
     for entry in entries {
@@ -1313,11 +1463,12 @@ fn parts_bytes(dir: &Path) -> Option<u64> {
         if !(name.starts_with("events.") && name.ends_with(".jsonl") && name != EVENTS_FILE) {
             continue;
         }
+        between(&entry.path());
         let len = entry
             .metadata()
             .map_err(|error| {
                 tracing::debug!(
-                    target: "dch::telemetry",
+                    target: FAULT_LOG_TARGET,
                     %error,
                     path = %entry.path().display(),
                     "a rotated part's size could not be read; the scan is incomplete"
@@ -1479,11 +1630,13 @@ fn next_part(dir: &Path) -> Result<String, SinkError> {
 /// candidate, whatever the count; the bound the retention gives is then
 /// the `keep` newest plus at most a day's sessions.
 ///
-/// The window is time, not liveness. A live session idle for longer than a
-/// day — a TUI left open after its last run — is a candidate like any
-/// other: once `keep` newer sessions exist, another process's retention
-/// removes its directory, and the process that holds it goes on writing
-/// into the unlinked file until its next rotation fails.
+/// The window is time, not liveness, and a live recorder keeps its session
+/// inside it without writing a record: every flush, on the recorder's
+/// interval, touches the file it holds. The one process that does not is
+/// one suspended for longer than the window, its flushes stopped with it;
+/// once `keep` newer sessions exist another process's retention removes
+/// its directory, and on resuming it writes into the unlinked file until
+/// its next rotation fails.
 const RECENT_SESSION: Duration = Duration::from_hours(24);
 
 /// Apply the retention to `root`: keep the `keep` newest sessions other than `live`.
@@ -1678,6 +1831,11 @@ static SYNC_PARK: std::sync::Mutex<Vec<(std::path::PathBuf, std::time::Duration)
     std::sync::Mutex::new(Vec::new());
 
 /// Park the next sync of the file at `path` for `park` before it syncs.
+///
+/// Queued by path for any sink's file, on whatever thread finishes it: the
+/// first finish of that file takes every park queued for it and sleeps the
+/// first, before the sync — taken before the thread is started, so a finish
+/// whose thread is refused spends it as well.
 #[cfg(test)]
 fn park_sync_at(path: &Path, park: std::time::Duration) {
     SYNC_PARK
@@ -2229,6 +2387,86 @@ mod tests {
         assert!(
             sink.write_batch(&[record(3, Kind::TurnEnd)]).is_ok(),
             "metadata still flows"
+        );
+    }
+
+    #[test]
+    fn a_sync_thread_the_os_refuses_is_answered_unconfirmed_and_leaves_the_file_unsynced() {
+        // The thread the finish would sync on is refused: the finish
+        // answers an unconfirmed durability instead of panicking, the file
+        // stays marked unsynced, and a finish after it syncs as if nothing
+        // happened.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let mut file = FileSinkOptions::new("refused".to_owned());
+        file.dir = Some(dir.path().join("telemetry"));
+        let mut sink = FileSink::new(&file, dir.path()).expect("the file sink opens");
+        let _written = sink.write_batch(&[record(1, Kind::RunStart)]);
+        sink.refuse_sync_thread = Some("the pin's refused thread");
+        let Err(error) = sink.finish_within(Duration::from_secs(1)) else {
+            panic!("a refused thread is not a finish");
+        };
+        assert!(
+            matches!(&error, SinkError::Io(text) if text.contains(
+                "could not be started: the pin's refused thread"
+            )),
+            "the refusal is the answer: {error:?}"
+        );
+        assert!(sink.unsynced, "the file stays marked unsynced");
+        sink.refuse_sync_thread = None;
+        sink.finish_within(Duration::from_secs(2))
+            .expect("a later finish syncs");
+        assert!(!sink.unsynced, "made durable by the finish after");
+    }
+
+    #[test]
+    fn a_root_that_cannot_carry_a_link_never_rotates_and_says_why() {
+        // The probe at open is refused: rotation is off for the run — a
+        // line of any size lands in the same file — and the reason names
+        // the link. A root that carries the link keeps the configured size,
+        // and neither open leaves a probe file behind.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let mut file = FileSinkOptions::new("probe".to_owned());
+        file.dir = Some(dir.path().join("telemetry"));
+        file.rotate_mb = 1;
+        let mut refused = FileSink::with_rotation_probe(&file, dir.path(), |_, _| {
+            Err(std::io::Error::other("Operation not permitted"))
+        })
+        .expect("the sink opens with rotation off");
+        let reason = refused.rotation_off_reason().expect("the reason is kept");
+        assert!(
+            reason.contains("link"),
+            "the reason names the link: {reason}"
+        );
+        refused
+            .rekey(Some(SESSION_X))
+            .expect("the staging file is adopted");
+        let _written = refused.write_batch(&[record(1, Kind::RunStart)]);
+        assert!(
+            !refused.rotates_before(0, u64::MAX),
+            "a line of any size does not rotate a file rotation is off for"
+        );
+        let mut carried = FileSink::new(&file, dir.path()).expect("the sink opens");
+        assert!(
+            carried.rotation_off_reason().is_none(),
+            "a root that carries the link keeps rotation"
+        );
+        carried
+            .rekey(Some(SESSION_Y))
+            .expect("the staging file is adopted");
+        let _written = carried.write_batch(&[record(1, Kind::RunStart)]);
+        assert!(
+            carried.rotates_before(0, MIB.saturating_add(1)),
+            "a line past the configured size rotates it"
+        );
+        let probes: Vec<String> = std::fs::read_dir(dir.path().join("telemetry"))
+            .expect("the root is listed")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".hard-link-probe"))
+            .collect();
+        assert!(
+            probes.is_empty(),
+            "no probe file is left behind: {probes:?}"
         );
     }
 

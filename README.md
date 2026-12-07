@@ -661,8 +661,10 @@ the settings screen, and `[telemetry] level` installs a
 log when `RUST_LOG` names none (an `http` sink, an `otlp` sink and a
 `langfuse` sink are built in the default build: the first posts its
 records as NDJSON to its URL, stripped of every class its `capture` line
-does not list; the second exports the run's spans and metrics over OTLP;
-the third, the run as a Langfuse trace with its scores — metadata only,
+does not list; the second exports the run's spans and metrics over OTLP —
+its `capture` list also deciding whether the prompt rides the shared
+events every sink records, the file's among them; the third, the run as a
+Langfuse trace with its scores — metadata only,
 the native route carrying no content by construction); a TUI on a terminal
 whose log file cannot be
 opened logs nothing rather than into the drawing, and says so on start.

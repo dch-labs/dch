@@ -494,9 +494,11 @@ impl Shared {
         self.closed.store(true, Ordering::Release);
     }
 
-    /// Whether the recorder has stopped taking records.
-    ///
     /// Note whether any sink configured can lose a batch on its own time.
+    ///
+    /// Set once, as the recorder assembles its state from the sinks it was
+    /// handed and before the first record; read by the observers through
+    /// [`TelemetryHandle::lossy_sinks`], which shape a history by it.
     pub(crate) fn set_lossy(&self, lossy: bool) {
         self.lossy.store(lossy, Ordering::Relaxed);
     }
@@ -528,10 +530,12 @@ impl Shared {
 
     /// Count a record a sink can no longer deliver.
     ///
-    /// Its destination went with an earlier session: the sink holds another
-    /// session's file now, and a retry would file the record under the
-    /// wrong one. The total alone grows — no queue refused it and the sink
-    /// gave up nothing it could have written.
+    /// Two causes: a snapshot whose session the sink left before it was
+    /// delivered — the sink holds another session's file now, and a retry
+    /// would file the record under the wrong one — and a notice the pending
+    /// list's bound set aside for a sink that never drains. The total alone
+    /// grows — no queue refused it and the sink gave up nothing it could
+    /// have written.
     pub(crate) fn count_undelivered(&self) {
         self.dropped.fetch_add(1, Ordering::Relaxed);
     }
@@ -850,7 +854,8 @@ pub struct Totals {
     ///
     /// The paths are a full or closed queue's refusals, every record a sink
     /// gave up, every record the recorder itself could not place — a snapshot
-    /// whose session the sink left before it was delivered — and every record
+    /// whose session the sink left before it was delivered, or a notice the
+    /// pending bound set aside — and every record
     /// the exit found still in an open queue after the sinks finished; the
     /// drop reports hold the split by reason, and the exit's own loss is
     /// in no report, since the thread ends before the next.
@@ -989,6 +994,16 @@ impl TelemetryHandle {
         }
     }
 
+    /// Note that a `turn.history` reached no sink, for a pin.
+    ///
+    /// The recorder's word, for a pin that needs the next history whole.
+    #[cfg(test)]
+    pub(crate) fn note_history_lost(&self) {
+        if let Some(inner) = &self.inner {
+            inner.shared.note_history_lost();
+        }
+    }
+
     /// The sequence number of the last history every active sink wrote, since the observer last asked.
     ///
     /// The note is taken with the answer; a disabled handle has nothing to
@@ -1094,6 +1109,25 @@ impl TelemetryHandle {
     #[must_use]
     pub fn shutdown(&self, bound: Duration) -> ShutdownReport {
         self.stop_with(bound, None)
+    }
+
+    /// Return to no session adopted, as before the first `run.start`.
+    ///
+    /// What a host does when an adoption it made ahead of a run did not
+    /// commit — the session it named is not the one the run will be — so
+    /// the records that follow are stamped with none, as the opening
+    /// records are, and adopted into the session that names one. The
+    /// recorder keeps whatever session its sinks are keyed to until a
+    /// record names one again. A disabled handle names nothing.
+    pub fn unadopt_session(&self) {
+        if let Some(inner) = &self.inner {
+            let _sending = inner
+                .shared
+                .sending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inner.shared.set_session(None);
+        }
     }
 
     /// The handle's bookkeeping without its sender, for a sink that keeps one.

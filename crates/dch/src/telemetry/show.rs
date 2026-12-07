@@ -289,6 +289,14 @@ fn epochs_of(records: &[Record]) -> Vec<usize> {
 /// are kept as ranges per process, so two jumps that cover the same
 /// missing numbers — an out-of-order file's `1, 5, 2, 6` — report them
 /// once.
+/// The bytes one reading of a live file's head asks the device for.
+///
+/// `head_through` reads in chunks of this size until the line's end, so a
+/// tick's two head reads — the probe's and the consume's — cost two of them
+/// beside whatever the consume reads past its cursor.
+#[cfg(test)]
+const HEAD_CHUNK: u64 = 64 * 1024;
+
 /// The first line of `file`, read through the handle and left behind.
 ///
 /// Read in chunks until the line's end, however long the record: a
@@ -305,6 +313,8 @@ fn head_through(file: &mut std::fs::File) -> std::io::Result<String> {
     let mut chunk = vec![0_u8; 64 * 1024];
     loop {
         let read = file.read(&mut chunk)?;
+        #[cfg(test)]
+        LIVE_BYTES_READ.with(|count| count.set(count.get().saturating_add(read as u64)));
         let Some(got) = chunk.get(..read) else {
             break;
         };
@@ -2313,12 +2323,19 @@ thread_local! {
 }
 
 /// The counted ranges the gap sweeps on this thread have visited since the last take.
+///
+/// One gap's take adds the counted ranges that overlap its span — found by
+/// two binary searches, so only those — and a take answers and zeroes the
+/// count, so a pin can bound the work of a single sweep.
 #[cfg(test)]
 fn range_visits() -> usize {
     RANGE_VISITS.with(std::cell::Cell::take)
 }
 
-/// The bytes the live consumes on this thread have read since the last take.
+/// The bytes the live reads on this thread returned since the last take.
+///
+/// Every read through a live handle counts what it returned, a head's
+/// chunks among them, so a test can tell a seek from a re-read.
 #[cfg(test)]
 fn live_bytes_read() -> u64 {
     LIVE_BYTES_READ.with(std::cell::Cell::take)
@@ -2342,6 +2359,10 @@ fn before_live_consume(hook: impl FnMut(&Path) + 'static) {
 }
 
 /// A hook kept for every live consume, cleared when this drops.
+///
+/// The hook is taken for a tick and put back for the next, so it runs at
+/// every live consume for as long as the pin holds this. Dropped, the hook
+/// is cleared however the case ended.
 #[cfg(test)]
 struct EachLiveConsume;
 
@@ -2353,6 +2374,10 @@ impl Drop for EachLiveConsume {
 }
 
 /// Run `hook` as every tick consumes the live file, until the guard drops.
+///
+/// At every live consume in the window [`LiveConsumeHook`] names — after the
+/// head was read, before the bytes are — where [`before_live_consume`] runs
+/// once. Keep the guard in a binding: dropped, the hook is cleared.
 #[cfg(test)]
 fn before_each_live_consume(hook: impl FnMut(&Path) + 'static) -> EachLiveConsume {
     BEFORE_EACH_LIVE_CONSUME.with_borrow_mut(|slot| *slot = Some(Box::new(hook)));
@@ -2415,8 +2440,9 @@ impl Follow {
             return self.gone(options, out);
         }
         let earlier: &[PathBuf] = files.get(..files.len().saturating_sub(1)).unwrap_or(&[]);
-        let live_head = match head_of_file(live) {
-            Ok(head) => head,
+        let live_head = match live_head_locked(live) {
+            Ok(Head::Read(head)) => head,
+            Ok(Head::Busy) => return Tick::Open,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return self.stand();
             }
@@ -2965,6 +2991,48 @@ fn head_of_bytes(bytes: &[u8]) -> String {
         .unwrap_or(bytes.len())
         .min(16 << 20);
     String::from_utf8_lossy(bytes.get(..end).unwrap_or(&[])).into_owned()
+}
+
+/// A live file's head as the tick's probe reads it.
+///
+/// [`live_head_locked`] takes the writer's rotation lock without waiting,
+/// so the head is one generation with what a later consume of the file
+/// finds, and answers [`Head::Busy`] rather than hold a tick behind the
+/// writer.
+enum Head {
+    /// The first line, read under the writer's lock.
+    ///
+    /// The file's identity as the cursor knows it, without its newline.
+    Read(String),
+
+    /// The writer holds the lock; nothing was read.
+    ///
+    /// A write or a rotation is in flight on the file: the tick answers
+    /// [`Tick::Open`] with the cursor where it was, and asks again on its
+    /// next pass.
+    Busy,
+}
+
+/// The live file's first line under the writer's lock, taken without waiting.
+///
+/// The lock is the one a consume takes: busy answers [`Head::Busy`], and a
+/// platform without the lock reads without it. Read through the handle that
+/// holds the lock, so the head is one generation with the bytes a later
+/// consume of the same file finds.
+///
+/// # Errors
+///
+/// The OS's reason when the file cannot be opened or read.
+fn live_head_locked(live: &Path) -> std::io::Result<Head> {
+    let mut file = std::fs::File::open(live)?;
+    let lock = match dch_telemetry::read::RotationLock::try_hold(&file) {
+        Ok(Some(lock)) => Some(lock),
+        Ok(None) => return Ok(Head::Busy),
+        Err(_) => None,
+    };
+    let head = head_through(&mut file);
+    drop(lock);
+    head.map(Head::Read)
 }
 
 /// The first line of the file at `path`, without its newline.
@@ -5265,6 +5333,7 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
         let live = dir.path().join("events.jsonl");
         let before = std::fs::metadata(&live).expect("the live file").len();
         let mut writer = std::fs::OpenOptions::new()
+            .read(true)
             .append(true)
             .open(&live)
             .expect("the writer's open");
@@ -5347,8 +5416,8 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
         assert_eq!(out.len(), 1, "the one record gained: {out:?}");
         let read = live_bytes_read();
         assert!(
-            read < 2 * spelled.len() as u64,
-            "the head's line and the record, not the prefix: {read} bytes read"
+            read < 2 * HEAD_CHUNK + 2 * spelled.len() as u64,
+            "the head's two chunks — the probe's and the consume's — and the record, not the prefix: {read} bytes read"
         );
     }
 

@@ -1335,14 +1335,13 @@ pub(crate) async fn resume_into_session(
     let (standing_mode, recorded_mode) = resumed_modes(context, &outcome);
     config.runner.permission_mode = standing_mode;
     let previous = context.lanes.telemetry.session();
+    let restore = SessionRestore::armed(&context.lanes.telemetry, previous);
     quiesce_naming_then_adopt(transcript, &context.lanes.telemetry, outcome.session_id).await;
     let Some(built) = adopt_resumed_runner(context, &config, &machine, &id, session_tx).await
     else {
-        if let Some(previous) = previous {
-            context.lanes.telemetry.adopt_session(previous);
-        }
         return false;
     };
+    restore.commit();
     record_resumed_reads(&built, &outcome).await;
     *runner = built;
     adopt_live_runner(&context.state, runner);
@@ -1377,6 +1376,70 @@ pub(crate) async fn resume_into_session(
     true
 }
 
+/// Puts the recorder back on the session it held before an adoption unless the adoption commits.
+///
+/// Armed over a handle and the session as it stood, `None` before any run
+/// named one. Dropped uncommitted — the adoption returned without a runner,
+/// or the future it ran in was dropped while it worked — it restores that
+/// session, `None` included, so the records that follow are stamped as if
+/// the adoption never happened; [`Self::commit`] disarms it once the runner
+/// stands.
+struct SessionRestore {
+    /// The recorder, a clone of the host's handle.
+    ///
+    /// Cloned rather than borrowed, so the guard outlives the borrows the
+    /// adoption takes and drops with the future it runs in.
+    handle: dch_telemetry::TelemetryHandle,
+
+    /// The session the recorder held when the guard was armed.
+    ///
+    /// `None` when no run had named one; restored as `None`, never as the
+    /// session the adoption named.
+    previous: Option<uuid::Uuid>,
+
+    /// Whether the adoption committed.
+    ///
+    /// Set by `commit`; a committed guard restores nothing when it drops.
+    committed: bool,
+}
+
+impl SessionRestore {
+    /// Arm the restore over `handle`, which holds `previous` now.
+    ///
+    /// Taken before the adoption is attempted, with the session the
+    /// recorder holds at that moment — `None` when no run has named one —
+    /// so the guard sees the adoption whole: uncommitted, it drops with the
+    /// future it was armed in.
+    fn armed(handle: &dch_telemetry::TelemetryHandle, previous: Option<uuid::Uuid>) -> Self {
+        Self {
+            handle: handle.clone(),
+            previous,
+            committed: false,
+        }
+    }
+
+    /// Keep the adoption; the guard restores nothing when it drops.
+    ///
+    /// Taken by value once the runner stands, so the guard ends there, on
+    /// the session the adoption named, and cannot outlive the adoption it
+    /// keeps.
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for SessionRestore {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        match self.previous {
+            Some(previous) => self.handle.adopt_session(previous),
+            None => self.handle.unadopt_session(),
+        }
+    }
+}
+
 /// End the naming call in flight, then move telemetry to `session`.
 ///
 /// The naming task's last records — a word said as it is dropped — keep
@@ -1394,6 +1457,61 @@ async fn quiesce_naming_then_adopt(
 
 #[cfg(test)]
 mod tests {
+    /// A recorder over a sink that keeps every record, for the pins below.
+    fn recorder_over(
+        kept: &Arc<std::sync::Mutex<Vec<dch_telemetry::Record>>>,
+    ) -> (
+        dch_telemetry::TelemetryHandle,
+        Option<std::thread::JoinHandle<()>>,
+    ) {
+        let options = dch_telemetry::TelemetryOptions {
+            policy: dch_telemetry::ContentPolicy::with_default_capture(dch_telemetry::Detail::Full),
+            flush_ms: 1,
+            ..dch_telemetry::TelemetryOptions::defaults()
+        };
+        dch_telemetry::Recorder::spawn(options, vec![Box::new(Keeping(Arc::clone(kept)))], None)
+    }
+
+    #[test]
+    fn an_adoption_that_does_not_commit_puts_the_recorder_back_on_its_session() {
+        // Armed over a recorder on A and dropped uncommitted after B was
+        // adopted: the session is A again. Armed over a recorder no run has
+        // named and dropped after B: none again, not B. Committed, the
+        // adoption stands — the guard restores nothing. A dropped future
+        // drops its locals the same way, which is the teardown's case.
+        let a = uuid::Uuid::from_u128(0xA);
+        let b = uuid::Uuid::from_u128(0xB);
+        let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (handle, join) = recorder_over(&kept);
+        handle.adopt_session(a);
+        assert_eq!(handle.session(), Some(a), "on A");
+        {
+            let restore = SessionRestore::armed(&handle, handle.session());
+            handle.adopt_session(b);
+            drop(restore);
+        }
+        assert_eq!(handle.session(), Some(a), "uncommitted: back on A");
+        SessionRestore::armed(&handle, handle.session()).commit();
+        handle.adopt_session(b);
+        assert_eq!(handle.session(), Some(b), "committed: the guard left it");
+        let _report = handle.shutdown(std::time::Duration::from_secs(5));
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+        let (fresh, join) = recorder_over(&kept);
+        assert_eq!(fresh.session(), None, "no run has named a session");
+        {
+            let restore = SessionRestore::armed(&fresh, None);
+            fresh.adopt_session(b);
+            drop(restore);
+        }
+        assert_eq!(fresh.session(), None, "uncommitted over none: none again");
+        let _report = fresh.shutdown(std::time::Duration::from_secs(5));
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+    }
+
     #[tokio::test]
     async fn a_naming_call_reaped_before_the_adoption_keeps_its_session() {
         // A naming call is in flight for session A when the resume adopts
@@ -1432,15 +1550,18 @@ mod tests {
         let b = uuid::Uuid::from_u128(0xB);
         handle.adopt_session(a);
         let firing = handle.clone();
+        let guard_built = Arc::new(tokio::sync::Notify::new());
+        let signal = Arc::clone(&guard_built);
         let task = tokio::spawn(async move {
             let _last_word = LastWord(firing);
+            signal.notify_one();
             std::future::pending::<()>().await;
         });
         assert!(
             transcript.hold_naming(task).is_none(),
             "the call is in flight"
         );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        guard_built.notified().await;
         super::quiesce_naming_then_adopt(&transcript, &handle, b).await;
         assert_eq!(handle.session(), Some(b), "adopted");
         for _ in 0..200 {

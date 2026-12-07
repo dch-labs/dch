@@ -317,7 +317,11 @@ pub enum SinkConfig {
         /// The size a file is rotated at, in mebibytes.
         ///
         /// 64 by default: large enough that a typical session stays in one
-        /// file, small enough that one part opens quickly.
+        /// file, small enough that one part opens quickly. Where the
+        /// telemetry directory's file system cannot publish a rotated part
+        /// — it has no hard links — rotation stays off for the run and the
+        /// start says so: the session file grows past this size, and
+        /// nothing is lost.
         #[serde(default = "default_rotate_mb")]
         rotate_mb: u64,
 
@@ -355,7 +359,9 @@ pub enum SinkConfig {
         /// A header name to the environment variable that holds its value.
         ///
         /// Checked at load for an empty side. The value itself never enters
-        /// the configuration or any file, so a token is never written down.
+        /// the configuration or any file, so a token is never written down;
+        /// a name or a value HTTP cannot carry skips the sink when it is
+        /// built, named by the header alone.
         #[serde(default)]
         headers_env: BTreeMap<String, String>,
 
@@ -434,6 +440,12 @@ pub enum SinkConfig {
         /// Narrowing the global policy: a class leaves only when the global
         /// `capture` lists it too and the detail is `full`. Empty is
         /// metadata only.
+        ///
+        /// The list also narrows the process-wide prompt switch, which every
+        /// emitter that shares a `tracing` event with the plain log reads:
+        /// with `prompts` left out here, the request shape's system prompt
+        /// and the engine's turn-span `query` are withheld for every sink of
+        /// the run, the local file's records included.
         #[serde(default)]
         capture: Vec<CaptureConfig>,
     },

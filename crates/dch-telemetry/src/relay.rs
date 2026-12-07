@@ -23,7 +23,11 @@ use crate::record::{Kind, Parts, stand_in};
 ///
 /// Everything dch emits rides `dch::`, and the engine's own spans and
 /// forensics ride loopctl's targets; `loopctl::metrics` is deliberately
-/// absent, since the metrics layer owns it.
+/// absent, since the metrics layer owns it. `dch::telemetry` is among them,
+/// so a skipped sink's kind-tagged record reaches the run's own file; the
+/// recorder's and the sinks' per-write fault logs ride `dch_telemetry::…`
+/// targets instead, which no entry admits — a relayed record of a failing
+/// write would be the next failing write.
 const ADMITTED_TARGETS: [&str; 7] = [
     "dch::",
     "dch_loop::",
@@ -62,9 +66,28 @@ const PROMPT_FIELDS: [&str; 2] = ["system_prompt", "query"];
 /// measures its duration from.
 #[derive(Debug)]
 struct SpanState {
+    /// The span's name, as `tracing` spells it.
+    ///
+    /// What both of the span's records carry under `name`, and what a
+    /// reader's span path is joined from.
     name: &'static str,
+
+    /// The span's target.
+    ///
+    /// The module path, or the override the emitter gave, written on the
+    /// record as the emitter to blame.
     target: &'static str,
+
+    /// The fields as last recorded.
+    ///
+    /// Filled at the opening and folded at every `record` after it, behind
+    /// the prompt gate; the close writes them as they stand.
     fields: Map<String, Value>,
+
+    /// When the span opened, for the close's duration.
+    ///
+    /// A monotonic reading taken at `on_new_span`; the close measures its
+    /// `duration_ms` from it.
     started: Instant,
 }
 
@@ -79,7 +102,15 @@ struct SpanState {
 /// stack go on, and the callsite is still answered `sometimes`, as
 /// [`Layer::register_callsite`] explains.
 pub struct RelayLayer {
+    /// The handle every lifted record goes through.
+    ///
+    /// A clone, held for the layer's life; a disabled handle admits nothing.
     handle: TelemetryHandle,
+
+    /// The policy read once at construction.
+    ///
+    /// A copy of the handle's: a recorder's policy does not change under the
+    /// layer, so the field gates read it without asking the handle per event.
     policy: ContentPolicy,
 }
 
@@ -434,7 +465,15 @@ fn gated_field(kind: Kind) -> Option<(&'static str, Capture)> {
 /// else lands as its `Debug` spelling; the prompt fields land only when
 /// the policy captures prompts.
 struct Fields<'a> {
+    /// The object the visitor fills.
+    ///
+    /// One entry per field the event or the span carries, less the prompt
+    /// fields the policy withholds.
     fields: &'a mut Map<String, Value>,
+
+    /// The policy the prompt gate reads.
+    ///
+    /// The layer's copy, for the one field-dropping rule the visitor owns.
     policy: &'a ContentPolicy,
 }
 
@@ -558,6 +597,42 @@ mod tests {
             .iter()
             .filter(|record| record.kind == kind)
             .collect()
+    }
+
+    #[test]
+    fn the_file_sinks_own_fault_log_is_relayed_by_no_record() {
+        // The file sink says a part it cannot measure at its own fault
+        // target, which the relay does not admit: the record of a failing
+        // scan is never the next failing batch. A kind-tagged warning on
+        // `dch::telemetry` beside it still is relayed — the path a skipped
+        // sink's record takes into the run's file.
+        let (handle, sink) = recorder_at(Detail::Full, &[]);
+        let dir = tempfile::tempdir().expect("a session directory");
+        let part = dir.path().join("events.0001.jsonl");
+        std::fs::write(&part, b"{}").expect("a part");
+        let records = relayed(&handle, &sink, || {
+            let scanned = crate::sink::file::parts_bytes_with(dir.path(), |path| {
+                drop(std::fs::remove_file(path));
+            });
+            assert!(scanned.is_none(), "the incomplete scan answers None");
+            tracing::warn!(
+                target: "dch::telemetry",
+                kind = "telemetry.sink",
+                sink = "http",
+                reason = "a probe",
+                "a configured sink is skipped"
+            );
+        });
+        let lifted = of_kind(&records, Kind::TraceEvent);
+        assert!(
+            lifted.is_empty(),
+            "the sink's own fault log is relayed by no record: {lifted:?}"
+        );
+        assert_eq!(
+            of_kind(&records, Kind::TelemetrySink).len(),
+            1,
+            "a kind-tagged telemetry warning still is: {records:?}"
+        );
     }
 
     #[test]

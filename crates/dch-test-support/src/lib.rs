@@ -5,10 +5,7 @@
 //! `[dev-dependencies]` alone. What lives here was once a copy per crate,
 //! kept identical by hand; one module ends the mirroring.
 
-// The crate is the test canon's own: `unwrap` and `expect` on states the
-// fixture itself built, and docs-free test fns, so the denied-lint set
-// stands down for the whole crate under `cfg(test)` — one justification, in
-// one place, as every crate's root carries it.
+#![warn(missing_docs)]
 #![cfg_attr(
     test,
     allow(

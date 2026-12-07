@@ -72,7 +72,14 @@ pub struct Captured {
 /// since a map's own order is nothing a reader should rely on.
 #[derive(Debug, Default)]
 struct Entries {
+    /// The calls by their id.
+    ///
+    /// Keyed by the call id the model gave, so a result finds its call.
     calls: HashMap<String, Captured>,
+
+    /// The call ids in arrival order, oldest first.
+    ///
+    /// What the bound evicts by: the front is the oldest call.
     order: VecDeque<String>,
 }
 
@@ -196,7 +203,15 @@ impl CaptureStore {
 /// its result, and it sees what the pipeline hands it — the output as the
 /// layers inside returned it.
 pub struct CaptureMiddleware {
+    /// The store the middleware fills.
+    ///
+    /// Shared with the observer that drains it, as the one attach made them.
     store: Arc<CaptureStore>,
+
+    /// The most bytes of a result's text the capture keeps.
+    ///
+    /// The host's figure: the binary gives four of the recorder's field
+    /// caps, so the recorder's marker describes a text the capture kept whole.
     ceiling: usize,
 }
 

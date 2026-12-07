@@ -177,8 +177,10 @@ struct TurnState {
     /// history queued behind an undelivered one is a delta over the confirmed
     /// baseline alone, never over a prefix a file may not hold, and replaces
     /// it in the slot — the earlier one's word, when it comes, matches
-    /// nothing and promotes nothing. Cleared by a compaction: a history
-    /// computed before it must not restore the baseline after.
+    /// nothing, promotes nothing and leaves the slot alone, so a newer
+    /// pending record, a reset among them, waits for its own word or its
+    /// invalidation. Cleared by a compaction: a history computed before it
+    /// must not restore the baseline after.
     history_pending: Option<PendingHistory>,
 }
 
@@ -845,13 +847,16 @@ impl TelemetryObserver {
     /// The committed history is rewritten from here, so the next
     /// `turn.history` starts over whatever its chain says: the baseline is
     /// marked untrusted before anything else, recorded or not — the
-    /// compaction record is no condition for that. The body of
-    /// `on_compaction` once the engine's context is unpacked; a test drives
-    /// it with no record to prove the invalidation.
+    /// compaction record is no condition for that. The state lock is
+    /// released before the record is offered, as every callback's is. The
+    /// body of `on_compaction` once the engine's context is unpacked; a
+    /// test drives it with no record to prove the invalidation.
     fn compaction_done(&self, record: Option<Value>) {
-        let mut state = self.state();
-        state.history.valid = false;
-        state.history_pending = None;
+        {
+            let mut state = self.state();
+            state.history.valid = false;
+            state.history_pending = None;
+        }
         if let Some(record) = record {
             self.offer(Kind::CompactionDone, None, None, record);
         }
@@ -979,11 +984,19 @@ impl TelemetryObserver {
     /// `try_send` in [`TelemetryObserver::finish_turn`], never a call that
     /// blocks. Whatever moves the state after this read and before that
     /// compare-and-write is what it guards against.
+    ///
+    /// The recorder's word is matched before the slot is touched: it
+    /// promotes the pending record it names and no other, and a word about
+    /// an older record leaves a newer pending one — a reset, say — where it
+    /// waits, still outstanding, for its own word.
     fn gather_for_end(&self) -> (Option<String>, Option<String>, TurnSnapshot) {
         let mut state = self.state();
         if let Some(delivered) = self.handle.take_history_delivered()
+            && state
+                .history_pending
+                .as_ref()
+                .is_some_and(|pending| pending.seq == delivered)
             && let Some(pending) = state.history_pending.take()
-            && pending.seq == delivered
         {
             state.history = pending.baseline;
         }
@@ -1483,6 +1496,16 @@ mod tests {
         RunStartContext {
             session_id: SESSION_X,
         }
+    }
+
+    /// `SESSION_X` as the scripted sink spells a rekey's session.
+    fn session_x() -> String {
+        SESSION_X.to_string()
+    }
+
+    /// `SESSION_Y` as the scripted sink spells a rekey's session.
+    fn session_y() -> String {
+        SESSION_Y.to_string()
     }
 
     #[test]
@@ -3275,6 +3298,130 @@ mod tests {
     }
 
     #[test]
+    fn an_older_historys_word_leaves_a_newer_pending_reset_outstanding() {
+        // Turn 0's history is confirmed and its baseline promoted. Turn
+        // 1's record is a reset — the recorder reported a history lost —
+        // and stands pending when turn 0's word arrives once more: a word
+        // about an older record. Compared before the slot is touched, it
+        // promotes nothing and leaves the reset pending, so the next
+        // history is a reset too, never a delta over turn 0's prefix, and
+        // the three records read back to the history turn by turn. Before,
+        // the unmatched take dropped the pending reset and a delta followed
+        // it, to be read behind a reset it duplicated.
+        let (clock, _control) = ManualClock::shared();
+        let inner = Arc::new(RecordingSink::new("kept"));
+        let gate = Arc::new(crate::test_support::Gate::default());
+        inner.set_behaviour(crate::test_support::Behaviour::Block(Arc::clone(&gate)));
+        let options = TelemetryOptions {
+            policy: ContentPolicy {
+                detail: Detail::Full,
+                capture: ALL.into_iter().collect(),
+            },
+            snapshot_secs: 0,
+            ..TelemetryOptions::defaults()
+        };
+        let (handle, join) = Recorder::spawn_for_test(
+            &options,
+            vec![Box::new(SharedSink(Arc::clone(&inner)))],
+            Arc::clone(&clock),
+            None,
+        );
+        let observer = TelemetryObserver::with_clock(handle.clone(), clock);
+        let first = history(1);
+        observer.on_turn_start(&turn_start());
+        let (text, thinking, snapshot) = observer.gather_for_end();
+        observer.finish_turn(
+            &TurnEnd {
+                turn: 0,
+                success: true,
+                history: &first,
+            },
+            Some(turn_end_shaped(0, true, &snapshot)),
+            text,
+            thinking,
+            &snapshot,
+        );
+        let first_seq = observer
+            .state()
+            .history_pending
+            .as_ref()
+            .map(|pending| pending.seq)
+            .expect("turn 0's history is pending");
+        handle.note_history_delivered(first_seq);
+        handle.note_history_lost();
+        let second = history(2);
+        observer.on_turn_start(&turn_start());
+        let (text, thinking, snapshot) = observer.gather_for_end();
+        observer.finish_turn(
+            &TurnEnd {
+                turn: 1,
+                success: true,
+                history: &second,
+            },
+            Some(turn_end_shaped(1, true, &snapshot)),
+            text,
+            thinking,
+            &snapshot,
+        );
+        assert!(
+            observer.state().history.valid,
+            "turn 0's baseline is promoted by its word"
+        );
+        assert!(
+            observer
+                .state()
+                .history_pending
+                .as_ref()
+                .is_some_and(|pending| pending.reset),
+            "turn 1's record is a reset, pending"
+        );
+        handle.note_history_delivered(first_seq);
+        let third = history(3);
+        observer.on_turn_start(&turn_start());
+        let (text, thinking, snapshot) = observer.gather_for_end();
+        assert!(
+            observer
+                .state()
+                .history_pending
+                .as_ref()
+                .is_some_and(|pending| pending.reset),
+            "the older word leaves the newer reset pending"
+        );
+        observer.finish_turn(
+            &TurnEnd {
+                turn: 2,
+                success: true,
+                history: &third,
+            },
+            Some(turn_end_shaped(2, true, &snapshot)),
+            text,
+            thinking,
+            &snapshot,
+        );
+        gate.open();
+        let _report = handle.shutdown(Duration::from_secs(5));
+        drop(join);
+        let records = inner.records();
+        let histories = of_kind(&records, Kind::TurnHistory);
+        assert_eq!(histories.len(), 3, "three histories: {histories:?}");
+        for record in &histories {
+            assert_eq!(
+                record.data["reset"],
+                json!(true),
+                "a reset while the one before it is outstanding, never a delta: {:?}",
+                record.data
+            );
+        }
+        let last = histories.last().expect("the third history");
+        assert_eq!(
+            last.data["messages"].as_array().map(Vec::len),
+            Some(3),
+            "the last reset carries the whole history: {:?}",
+            last.data
+        );
+    }
+
+    #[test]
     fn another_historys_word_confirms_no_pending_baseline() {
         // A reset is pending for a new run's turn 0, and the recorder's word
         // that arrives is an older run's history, turn 5 — a record of
@@ -3472,16 +3619,48 @@ mod tests {
         });
         assert!(
             wait_until(Duration::from_secs(5), || a.rekeys() == 2),
-            "one sink keyed to Y, the other held on X"
+            "one sink keyed to Y"
+        );
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                b.rekey_sessions()
+                    .iter()
+                    .any(|session| *session == session_y())
+                    && b.rekeys() == 1
+            }),
+            "the other sink refused Y and is held on X: {:?}",
+            b.rekey_sessions()
         );
         a_allowed.store(false, std::sync::atomic::Ordering::SeqCst);
         observer.on_run_start(&run_start());
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                b.rekey_sessions()
+                    .last()
+                    .is_some_and(|session| *session == session_x())
+                    && b.rekeys() == 1
+            }),
+            "the run names X: the held sink refuses X too, still on X: {:?}",
+            b.rekey_sessions()
+        );
+        assert_eq!(a.rekeys(), 2, "the other stays on Y");
+        assert_eq!(
+            a.rekey_sessions().last().cloned(),
+            Some(session_x()),
+            "it refused X: {:?}",
+            a.rekey_sessions()
+        );
         b_allowed.store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(
             wait_until(Duration::from_secs(5), || b.rekeys() == 2),
-            "the other sink keyed to X again, the first held on Y"
+            "the held sink takes X once let in"
         );
-        assert_eq!(a.rekeys(), 2, "still on Y");
+        assert_eq!(
+            b.rekey_sessions().last().cloned(),
+            Some(session_x()),
+            "and that success is X's, not Y's: {:?}",
+            b.rekey_sessions()
+        );
         observer.on_turn_start(&turn_start());
         let (text, thinking, snapshot) = observer.gather_for_end();
         observer.finish_turn(

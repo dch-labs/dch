@@ -129,16 +129,17 @@ impl Redactor {
     /// Scrub and cap every string value of `data` in place, and report what
     /// changed.
     ///
-    /// Keys are scrubbed by pattern like any string, and read: a string
-    /// value under a key that names a secret — `api_key`, `auth_token`,
-    /// `authorization` — is a secret by position and becomes its
-    /// fingerprint, since a pattern
-    /// that expects the name beside the value cannot see it in structured
-    /// data; a container under such a key is opened and walked like any
-    /// other. Every other string is scrubbed by pattern, then capped. Arrays
-    /// and objects are walked depth first in document order; numbers,
-    /// booleans and nulls are left alone. The stats let a caller tell a
-    /// clean record from a scrubbed one without reading it again.
+    /// Keys are scrubbed by pattern like any string, save the record's own
+    /// reserved names — the gated fields' names and a few record fields,
+    /// fixed words — and keys are read: a string value under a key that
+    /// names a secret — `api_key`, `auth_token`, `authorization` — is a
+    /// secret by position and becomes its fingerprint, since a pattern that
+    /// expects the name beside the value cannot see it in structured data;
+    /// a container under such a key is opened and walked like any other.
+    /// Every other string is scrubbed by pattern, then capped. Arrays and
+    /// objects are walked depth first in document order; numbers, booleans
+    /// and nulls are left alone. The stats let a caller tell a clean record
+    /// from a scrubbed one without reading it again.
     pub fn scrub_and_cap(&self, data: &mut Value) -> RedactionStats {
         let mut stats = RedactionStats::default();
         self.walk(data, &mut stats);

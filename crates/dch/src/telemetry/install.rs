@@ -454,7 +454,13 @@ impl TracingInstall {
 /// `enabled` and `event_enabled` are asked of it, and so are
 /// `callsite_enabled` and every span callback, with the interest answer
 /// replaced by `sometimes` on the way out.
-pub(crate) struct Directive(Arc<RwLock<EnvFilter>>);
+pub(crate) struct Directive(
+    /// The directive in force, shared with the callers that replace it.
+    ///
+    /// Read under the lock for every interest answer; written by the one
+    /// rebuild `configure` makes of the log layer.
+    Arc<RwLock<EnvFilter>>,
+);
 
 impl Directive {
     /// Run `ask` on the directive in force.
@@ -623,6 +629,11 @@ fn file_writer(
     }
 }
 
+/// The log layer over `writer`: JSON lines or text, coloured only as `ansi` says.
+///
+/// The one place the two shapes are built, so the install and a rebuild
+/// build them alike; the target is left off the line in both, since the
+/// directive already names it.
 fn shaped<W>(writer: W, ansi: bool, json: bool) -> BoxedLayer
 where
     W: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,

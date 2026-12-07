@@ -88,10 +88,30 @@ const RESPONSE_VALUE_NAMES: [&str; 3] = ["retry-after", "x-request-id", "request
 /// by the binary. A handle whose policy does not capture the `wire` class,
 /// or whose detail is below `Full`, makes a tap that writes nothing.
 pub struct WireRecorder {
+    /// The handle every wire record goes through.
+    ///
+    /// Cheap to clone, and the only way out: the tap never touches a sink
+    /// or the recorder thread, and with a disabled handle it writes nothing.
     handle: TelemetryHandle,
+
+    /// The longest body the tap keeps, in bytes.
+    ///
+    /// The handle's field cap as it stood when the tap was built; a request
+    /// body over it is cut back to a character boundary and marked.
     max_field_bytes: usize,
+
+    /// The `Bearer` token pattern, compiled once.
+    ///
+    /// `None` only if the constant pattern failed to compile, which leaves
+    /// a token in a body to the recorder's scrub.
     bearer: Option<Regex>,
+
+    /// The bare provider-key pattern, compiled once.
+    ///
+    /// `None` only if the constant pattern failed to compile; the recorder's
+    /// own set carries the same pattern besides.
     bare_key: Option<Regex>,
+
     /// The coalescer's per-exchange state.
     ///
     /// Keyed by the exchange's id; an exchange without one has nothing

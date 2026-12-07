@@ -222,8 +222,22 @@ pub enum SinkError {
     /// and none lands twice. The words are the destination's own.
     #[error("{error} (the first {written} records were written, {refused:?} refused)")]
     Partial {
+        /// How many of the records the sink accepts are on the destination.
+        ///
+        /// Counted from the first of them, so the recorder's count of what
+        /// was written holds record by record against the file.
         written: usize,
+
+        /// The positions a session cap turned away before the write.
+        ///
+        /// Among the records the sink accepted, as the sink saw them — the
+        /// shape [`Self::Full`] names when it stands alone.
         refused: Vec<usize>,
+
+        /// The destination's own words for the failure.
+        ///
+        /// Kept whole, so the notice the recorder writes says what the disk
+        /// or the network said.
         error: String,
     },
 
@@ -245,7 +259,13 @@ pub enum SinkError {
     /// of the next drop report. Not the session cap's word: [`Self::Full`]
     /// is booked as a cap refusal, and an outbox must never borrow it.
     #[error("the sink dropped the batch: {reason}")]
-    Dropped { reason: &'static str },
+    Dropped {
+        /// Why the batch was given up, in the recorder's drop vocabulary.
+        ///
+        /// One of the words a drop report's `drops` list carries, so the
+        /// recorder books every record of the batch under it.
+        reason: &'static str,
+    },
 }
 
 /// The per-session byte cap: what a session has written so far against its limit.

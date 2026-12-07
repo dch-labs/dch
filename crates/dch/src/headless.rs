@@ -368,6 +368,7 @@ async fn run_headless_inner(
     let flags = OutcomeFlags::default();
     let telemetry = telemetry.decided_by(Arc::clone(&flags.forced));
     telemetry.handle.set_session_override(Some(session_id));
+    telemetry.handle.adopt_session(session_id);
     let (flags, bridge) = install_force_bridge(
         &runner,
         &telemetry,
@@ -630,12 +631,22 @@ struct ForceClaim {
 #[derive(Clone, Default)]
 struct OutcomeFlags {
     /// The run's own outcome is on record.
+    ///
+    /// Set by the outcome write once its done-file is written; read by the
+    /// force hook, which claims nothing once it stands.
     recorded: Arc<AtomicBool>,
 
     /// The force won the outcome: its marker stands and the close is forced.
+    ///
+    /// Set by the hook under the outcome's lock, before its marker; read by
+    /// the outcome write, which writes nothing once it stands, and by the
+    /// recorder's guard, which then closes forced.
     forced: Arc<AtomicBool>,
 
     /// Finalization has begun; the force writes nothing past it.
+    ///
+    /// Set by the bridge as the outcome write begins one; read by the force
+    /// hook's claim and by the bridge itself, which then defers the exit.
     finalizing: Arc<AtomicBool>,
 }
 

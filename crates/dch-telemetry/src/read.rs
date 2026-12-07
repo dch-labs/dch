@@ -78,12 +78,6 @@ pub struct PendingEntry {
     pub outcome: Result<ReadOutcome, ReadError>,
 }
 
-/// One session's records, read whole.
-///
-/// The records come back in file order — the parts ascending, then the live
-/// file, line by line — and nothing is sorted: a gap in `seq` is the
-/// renderer's to mark, and a resumed file's two processes are told apart by
-/// their `session.open` records, not by ordering.
 /// Where the live file's reading stopped, for a tail to start from.
 ///
 /// The page's own view, taken from the very read that made the page: the
@@ -114,6 +108,12 @@ pub struct PageTail {
     pub offset: usize,
 }
 
+/// One session's records, read whole.
+///
+/// The records come back in file order — the parts ascending, then the live
+/// file, line by line — and nothing is sorted: a gap in `seq` is the
+/// renderer's to mark, and a resumed file's two processes are told apart by
+/// their `session.open` records, not by ordering.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ReadOutcome {
     /// The records that parsed, in file order.
@@ -331,16 +331,12 @@ fn read_session_with(dir: &Path, on_parse: &mut dyn FnMut()) -> Result<ReadOutco
     let mut retried = false;
     let mut rotations = 0_u8;
     'files: loop {
-        // The writer's rotation lock, held over the snapshot — the live
-        // file's bytes, a handle on every part, the listing taken again,
-        // the live file's identity — and released before a part is read or
-        // a line is parsed: a rotation publishes a copied part before it
-        // truncates the live file, and a read between the two would list
-        // the part and read the old live records under it as well — the
-        // same records twice, under two identities the re-listing cannot
-        // tell apart. Under the lock the writer waits, or the read does;
-        // the reads and the parsing keep the lock from no one.
         let mut rotation = lock_live(dir);
+        let held = rotation
+            .as_ref()
+            .and_then(|(live, _lock)| live.metadata().ok())
+            .as_ref()
+            .map(FileId::of);
         let last = files.len().saturating_sub(1);
         let mut snapshot: Vec<Snapshot> = Vec::with_capacity(files.len());
         let mut locked_live = rotation.as_mut().map(|(live, _lock)| live);
@@ -349,8 +345,6 @@ fn read_session_with(dir: &Path, on_parse: &mut dyn FnMut()) -> Result<ReadOutco
             if is_live(path)
                 && let Some(mut hook) = ON_LIVE_READ.with_borrow_mut(Option::take)
             {
-                // Once: a pin's replacement is an event, not a habit, and
-                // the read it provokes starts over on its own.
                 hook(path);
             }
             #[cfg(test)]
@@ -391,15 +385,10 @@ fn read_session_with(dir: &Path, on_parse: &mut dyn FnMut()) -> Result<ReadOutco
             snapshot.push(opened);
         }
         let live_before = files.get(last).and_then(|path| identity(path).ok());
-        // The listing is taken again under the lock: a writer that rotated
-        // in the meantime — a new part in the listing, or a live file
-        // replaced under its name — left this snapshot straddling two
-        // states, its old live file a part the listing never named; the
-        // read starts over, a few times at most. An append to the same live
-        // file changes neither, and is no reason to retry.
         let listed_again = events_files(dir)?;
         let stands = listed_again == files
-            && files.get(last).and_then(|path| identity(path).ok()) == live_before;
+            && files.get(last).and_then(|path| identity(path).ok()) == live_before
+            && held.is_none_or(|held| Some(held) == live_before);
         drop(rotation);
         if !stands {
             if rotations < ROTATION_RETRIES {
@@ -573,35 +562,67 @@ fn first_line(bytes: &[u8]) -> String {
 /// inode on unix, the creation time elsewhere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileId {
+    /// The device the file's inode lives on, from the stat's `st_dev`.
+    ///
+    /// The first half of unix's pair. A rename keeps it, as it keeps the
+    /// inode; a file created under the old name is another inode, usually
+    /// on the same device; and a file moved across devices keeps neither.
     #[cfg(unix)]
     device: u64,
+
+    /// The file's inode number, unique on its device, from the stat's `st_ino`.
+    ///
+    /// The second half of unix's pair, and the one a replacement under the
+    /// name changes: an appended file keeps its inode, so the pair says
+    /// "the same file" across an append and "another file" across a rename
+    /// onto the name.
     #[cfg(unix)]
     inode: u64,
+
+    /// The file's creation time, where no inode is had.
+    ///
+    /// Windows' stand-in for the pair, as `std` reports it through a
+    /// metadata's `created()`. `None` when the OS gives none: every file
+    /// then answers the same `None`, and a replace under the name is not
+    /// told apart — the identity degenerates to "a file" for as long as
+    /// that lasts.
     #[cfg(not(unix))]
     created: Option<SystemTime>,
 }
 
-/// The file's identity.
+impl FileId {
+    /// The identity of the file a stat reports, whether taken by name or from a handle.
+    ///
+    /// The same fields from either stat, so a reader compares one taken by
+    /// name with one taken through the handle it holds to learn whether the
+    /// name still leads to the file it opened. Where the creation time
+    /// stands in for the pair and the OS gives none, every file answers the
+    /// same `None`, and a replace under the name is not told apart.
+    fn of(meta: &std::fs::Metadata) -> Self {
+        Self {
+            #[cfg(unix)]
+            device: {
+                use std::os::unix::fs::MetadataExt as _;
+                meta.dev()
+            },
+            #[cfg(unix)]
+            inode: {
+                use std::os::unix::fs::MetadataExt as _;
+                meta.ino()
+            },
+            #[cfg(not(unix))]
+            created: meta.created().ok(),
+        }
+    }
+}
+
+/// The file's identity as its name reports it.
 ///
 /// # Errors
 ///
 /// The OS's reason when the file cannot be stat'd.
 fn identity(path: &Path) -> std::io::Result<FileId> {
-    let meta = std::fs::metadata(path)?;
-    Ok(FileId {
-        #[cfg(unix)]
-        device: {
-            use std::os::unix::fs::MetadataExt as _;
-            meta.dev()
-        },
-        #[cfg(unix)]
-        inode: {
-            use std::os::unix::fs::MetadataExt as _;
-            meta.ino()
-        },
-        #[cfg(not(unix))]
-        created: meta.created().ok(),
-    })
+    Ok(FileId::of(&std::fs::metadata(path)?))
 }
 
 /// What a pin runs on the live file just before it is read.
@@ -617,6 +638,11 @@ thread_local! {
 }
 
 /// Run `hook` on the live file just before [`read_session`] reads it.
+///
+/// Once: the first pass to reach the live file takes the hook, and the read
+/// it provokes — a replacement under the name — starts over on its own.
+/// Thread-local, so it reaches the reads of the thread that set it and no
+/// other test's.
 #[cfg(test)]
 pub(crate) fn on_live_read(hook: impl FnMut(&Path) + 'static) {
     ON_LIVE_READ.with_borrow_mut(|slot| *slot = Some(Box::new(hook)));
@@ -629,6 +655,10 @@ thread_local! {
 }
 
 /// A hook kept for every pass's live read, cleared when this drops.
+///
+/// The hook is taken for a pass and put back for the next, so it sees every
+/// attempt — the passes a retry starts over included — for as long as the
+/// pin holds this. Dropped, the hook is cleared however the case ended.
 #[cfg(test)]
 pub(crate) struct EachLiveRead;
 
@@ -640,6 +670,10 @@ impl Drop for EachLiveRead {
 }
 
 /// Run `hook` as every pass of [`read_session`] reads the live file, until the guard drops.
+///
+/// Unlike [`on_live_read`], a pass the hook makes start over comes back to
+/// it, so a pin's replacement is met again on the retry. Keep the guard in a
+/// binding: dropped, the hook is cleared.
 #[cfg(test)]
 pub(crate) fn on_each_live_read(hook: impl FnMut(&Path) + 'static) -> EachLiveRead {
     ON_EACH_LIVE_READ.with_borrow_mut(|slot| *slot = Some(Box::new(hook)));
@@ -1171,6 +1205,36 @@ mod tests {
         assert_eq!(outcome.unknown_kinds, 1, "counted");
         let seqs: Vec<u64> = outcome.records.iter().map(|record| record.seq).collect();
         assert_eq!(seqs, [1, 3], "its neighbours are present");
+    }
+
+    #[test]
+    fn a_live_file_replaced_under_its_name_between_the_open_and_the_read_is_not_the_snapshot() {
+        // The reader opens the live file and takes its lock, and before it
+        // reads, another puts a new file under the name: the locked handle
+        // reads the old file's bytes while the name now holds the new one.
+        // The handle's identity is compared with the name's before the
+        // snapshot stands: they differ, and the read starts over on the file
+        // as it stands — the new one's record, never the old's bytes read
+        // under the new name.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let session = dir.path().join("telemetry");
+        write_lines(
+            &session.join(EVENTS_FILE),
+            &[line_of(&record(1, Kind::RunStart))],
+        );
+        let replacement = session.join("replacement");
+        write_lines(&replacement, &[line_of(&record(2, Kind::RunEnd))]);
+        let live_path = session.join(EVENTS_FILE);
+        on_live_read(move |_| {
+            fs::rename(&replacement, &live_path).expect("the name is replaced");
+        });
+        let outcome = read_session(&session).expect("reads the file as it stands");
+        let seqs: Vec<u64> = outcome.records.iter().map(|record| record.seq).collect();
+        assert_eq!(
+            seqs,
+            [2],
+            "the new file's record, not the old's bytes under its name: {seqs:?}"
+        );
     }
 
     #[test]

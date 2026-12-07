@@ -210,6 +210,15 @@ macro_rules! catalog {
             ///
             /// True for a record-level class or a gated field alike, which
             /// is what the session byte cap refuses first: once a session
+            /// has run past its cap, these are the records it stops
+            /// writing while metadata keeps flowing.
+            #[must_use]
+            pub const fn is_content_bearing(self) -> bool {
+                match self {
+                    $( Kind::$variant => is_content!($class, $gate), )*
+                }
+            }
+
             /// Whether the recorder itself stamps this kind, on its own
             /// thread, between the records it dispatches.
             ///
@@ -231,15 +240,6 @@ macro_rules! catalog {
                         | Kind::SessionClose
                         | Kind::SessionSwitch
                 )
-            }
-
-            /// has run past its cap, these are the records it stops
-            /// writing while metadata keeps flowing.
-            #[must_use]
-            pub const fn is_content_bearing(self) -> bool {
-                match self {
-                    $( Kind::$variant => is_content!($class, $gate), )*
-                }
             }
 
             /// Whether anything in this build writes the kind.
@@ -398,7 +398,7 @@ catalog! {
     ToolSurface => "tool.surface", Run, Full, -, -,
         "the tools added, removed or changed", yes;
     ModelRequestShape => "model.request_shape", Model, Full, -, Prompts,
-        "model, provider family, the endpoint's host without its path — empty when the provider's stock profile names it — the turn ceiling, the context window and the tools advertised as a comma-joined list; the `system_prompt` itself only when `prompts` is captured, its length always", yes;
+        "model, provider family, the host of the endpoint the built client posts to, without its path — a stock profile's default included — the turn ceiling, the context window and the tools advertised as a comma-joined list; the `system_prompt` itself only when `prompts` is captured, its length always", yes;
     ModelStream => "model.stream", Model, Lifecycle, -, -,
         "turn, model, usage, time to first delta and the delta count", yes;
     ModelFailure => "model.failure", Model, Lifecycle, -, -,
@@ -476,7 +476,7 @@ catalog! {
     TelemetryDropped => "telemetry.dropped", Telemetry, Lifecycle, -, -,
         "records dropped since the last report, by reason", yes;
     TelemetrySink => "telemetry.sink", Telemetry, Lifecycle, -, -,
-        "a sink that failed, reached its byte cap, was taken out of the run, or was skipped at startup: its name, and the error text or the reason", yes;
+        "a sink that failed, reached its byte cap, was taken out of the run, was skipped at startup, or had its rotation switched off for the run: its name, and the error text or the reason", yes;
 }
 
 /// The envelope: one JSON object per line, the producers' records in

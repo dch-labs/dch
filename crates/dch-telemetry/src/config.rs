@@ -461,7 +461,8 @@ pub struct FileSinkOptions {
     /// The size a file is rotated at, in mebibytes.
     ///
     /// 64 by default. The parts are numbered `events.NNNN.jsonl`, and the
-    /// reader concatenates them in that order.
+    /// reader concatenates them in that order. Zero where the sink found the
+    /// root cannot publish a part, which never rotates.
     pub rotate_mb: u64,
 
     /// How many session directories the retention keeps.
@@ -518,7 +519,9 @@ pub struct HttpSinkOptions {
     ///
     /// Resolved before the sink is built, so the sink never reads the
     /// environment, and the hand-written [`Debug`] prints a header by
-    /// name alone.
+    /// name alone. Checked when the sink is built for a name or a value
+    /// HTTP can carry: one it cannot skips the sink, named by the header
+    /// alone.
     pub headers: Vec<(String, String)>,
 
     /// The configured headers whose variable the environment did not hold

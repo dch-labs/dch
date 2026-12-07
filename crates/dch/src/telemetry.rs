@@ -82,6 +82,9 @@ pub(crate) struct Recorder {
 
 impl Recorder {
     /// A guard over `handle`, closed normally on drop.
+    ///
+    /// The constructor the TUI uses: no force-versus-finalize decision is
+    /// kept, so the drop always asks for the normal close.
     pub(crate) fn new(handle: dch_telemetry::TelemetryHandle) -> Self {
         Self {
             handle,
@@ -90,6 +93,11 @@ impl Recorder {
     }
 
     /// Close as forced on drop once `decision` reads set.
+    ///
+    /// The headless run's constructor: the hook's decision is read at the
+    /// drop, so the close is forced whenever the force won, whatever order
+    /// the hook's own close and this drop run in. The TUI sets no hook and
+    /// keeps `None`.
     pub(crate) fn decided_by(mut self, decision: Arc<AtomicBool>) -> Self {
         self.forced = Some(decision);
         self

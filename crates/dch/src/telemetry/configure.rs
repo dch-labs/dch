@@ -462,10 +462,17 @@ pub(crate) fn configure_with(
     let options = options_from_with(config, args, instance, lookup);
     set_prompt_switch(&options.policy);
     let mut said: Vec<(&'static str, String)> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
     let (sinks, exporter, langfuse) = if options.policy.detail == Detail::Off {
         (Vec::new(), None, None)
     } else {
-        build_sinks_with(&options, &instance.config_dir, &mut said, lookup)
+        build_sinks_with(
+            &options,
+            &instance.config_dir,
+            &mut said,
+            lookup,
+            &mut notes,
+        )
     };
     #[cfg(feature = "telemetry-langfuse")]
     let langfuse_config = langfuse.map(|LangfuseOptions::Built(config)| *config);
@@ -556,6 +563,9 @@ pub(crate) fn configure_with(
     }
     for (sink, reason) in said {
         skipped(sink, &reason);
+    }
+    for reason in &notes {
+        rotation_off(reason);
     }
     handle
 }
@@ -660,7 +670,14 @@ fn arm_exporter(install: &TracingInstall, handle: &TelemetryHandle, exporter: ex
 /// the install answers them.
 #[cfg(feature = "telemetry-langfuse")]
 struct LangfuseBuilt {
+    /// The layer the subscriber's list takes.
+    ///
+    /// The native route's, behind its own gate once armed.
     layer: LangfuseLayer,
+
+    /// The guard the exit flushes and drops off the runtime.
+    ///
+    /// Kept on the handle's slot for the exit to take.
     guard: LangfuseGuard,
 }
 
@@ -759,7 +776,12 @@ fn langfuse_admission() -> tracing_subscriber::filter::Targets {
 /// close can carry the figure. Its own gate, read before any field is
 /// formatted, as the relay reads its own.
 #[cfg(feature = "telemetry-langfuse")]
-struct LangfuseLosses(TelemetryHandle);
+struct LangfuseLosses(
+    /// The handle the count is noted through.
+    ///
+    /// A clone; a disabled handle counts nothing.
+    TelemetryHandle,
+);
 
 #[cfg(feature = "telemetry-langfuse")]
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LangfuseLosses {
@@ -794,7 +816,16 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LangfuseLosses {
 /// the `OTel` wrapper's lesson, learned twice.
 #[cfg(feature = "telemetry-langfuse")]
 struct LangfuseRoute {
+    /// The exporter's layer, handed only what the gate admits.
+    ///
+    /// The native route's own: it sees a span or an event only after the
+    /// gate admitted its metadata.
     layer: LangfuseLayer,
+
+    /// The gate in front of it: the targets and levels that reach the layer.
+    ///
+    /// The `Targets` asked of every span and event first, since a filtered
+    /// layer in the reload slot has no identity.
     admits: tracing_subscriber::filter::Targets,
 }
 
@@ -951,7 +982,7 @@ fn build_sinks(
     Option<OtlpSinkOptions>,
     Option<LangfuseOptions>,
 ) {
-    build_sinks_with(options, config_dir, said, &process_env)
+    build_sinks_with(options, config_dir, said, &process_env, &mut Vec::new())
 }
 
 /// Build the configuration's sinks with every variable read through
@@ -959,12 +990,15 @@ fn build_sinks(
 ///
 /// As a run builds them, except that the header variables and the Langfuse
 /// keys come from `lookup` instead of the process environment — the shape
-/// `configure_with` hands a pin.
+/// `configure_with` hands a pin. A file sink that opened with its rotation
+/// off leaves the reason in `notes`, for the caller to say once the layers
+/// stand; it stays in the run, so the reason is not a skip.
 fn build_sinks_with(
     options: &TelemetryOptions,
     config_dir: &Path,
     said: &mut Vec<(&'static str, String)>,
     lookup: EnvLookup<'_>,
+    notes: &mut Vec<String>,
 ) -> (
     Vec<Box<dyn Sink>>,
     Option<OtlpSinkOptions>,
@@ -984,7 +1018,12 @@ fn build_sinks_with(
     for option in &options.sinks {
         match option {
             SinkOptions::File(file) => match FileSink::new(file, config_dir) {
-                Ok(sink) => sinks.push(Box::new(sink)),
+                Ok(sink) => {
+                    if let Some(reason) = sink.rotation_off_reason() {
+                        notes.push(reason.to_owned());
+                    }
+                    sinks.push(Box::new(sink));
+                }
                 Err(err) => said.push((
                     "file",
                     format!("the file sink could not be opened and is skipped: {err}"),
@@ -1137,6 +1176,27 @@ fn skipped(sink: &'static str, reason: &str) {
         "a configured sink is skipped"
     );
     crate::signals::report(&format!("dch: the {sink} sink: {reason}"));
+}
+
+/// Say the file sink's rotation is off for this run.
+///
+/// One `telemetry.sink` record with the event `rotation_off`, said once the
+/// layers stand so a standing relay takes it into the run's own file, and
+/// one line to the operator: the sink stays in the run, so this is a notice
+/// and not a skip, and its session file grows past `rotate_mb` rather than
+/// losing every record past it.
+fn rotation_off(reason: &str) {
+    tracing::warn!(
+        target: "dch::telemetry",
+        kind = "telemetry.sink",
+        sink = "file",
+        event = "rotation_off",
+        reason,
+        "the file sink's rotation is off for this run"
+    );
+    crate::signals::report(&format!(
+        "dch: the file sink: rotation is off for this run: {reason}"
+    ));
 }
 
 #[cfg(test)]
@@ -1320,6 +1380,42 @@ mod tests {
             Redaction::Off,
             "`[security] redact_secrets = false` turns the recorder's scrubbing off too"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_sink_with_its_rotation_off_is_said_once_to_the_operator_and_the_record() {
+        // One line on the terminal and one `telemetry.sink` record naming
+        // the file sink and the event `rotation_off` — a notice, since the
+        // sink stays in the run, and not a skip.
+        let _capture = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure_benign_global();
+        let buffer = Buffer::default();
+        let capture = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(buffer.clone())
+            .finish();
+        let dir = tempfile::tempdir().expect("a place for the terminal line");
+        let line = dir.path().join("stderr");
+        let stderr = crate::telemetry::test_support::stderr_to(&line);
+        tracing::subscriber::with_default(capture, || {
+            rotation_off("the directory's file system does not carry the link");
+        });
+        drop(stderr);
+        let text = std::fs::read_to_string(&line).expect("the terminal line's file");
+        assert!(
+            text.contains(
+                "dch: the file sink: rotation is off for this run: the directory's file system does not carry the link"
+            ),
+            "said on the terminal: {text}"
+        );
+        let logged = buffer.text();
+        assert!(logged.contains("kind=\"telemetry.sink\""), "{logged}");
+        assert!(logged.contains("event=\"rotation_off\""), "{logged}");
+        assert!(logged.contains("sink=\"file\""), "{logged}");
     }
 
     #[cfg(not(feature = "telemetry-http"))]
@@ -2683,7 +2779,7 @@ mod tests {
             let lookup = keys(public, secret);
             let mut said = Vec::new();
             let (sinks, exporter, langfuse) =
-                build_sinks_with(&options, dir.path(), &mut said, &lookup);
+                build_sinks_with(&options, dir.path(), &mut said, &lookup, &mut Vec::new());
             assert!(
                 sinks.is_empty() && exporter.is_none() && langfuse.is_none(),
                 "nothing stands: {said:?}"
@@ -2809,7 +2905,7 @@ mod tests {
             let lookup = keys(Some("pk-lf-second"), Some("sk-lf-second"));
             let mut said = Vec::new();
             let (sinks, exporter, langfuse) =
-                build_sinks_with(&options, dir.path(), &mut said, &lookup);
+                build_sinks_with(&options, dir.path(), &mut said, &lookup, &mut Vec::new());
             assert!(
                 sinks.is_empty() && exporter.is_none() && langfuse.is_some(),
                 "the first table is the exporter's: {said:?}"
@@ -2936,7 +3032,7 @@ mod tests {
             let lookup = keys(Some("pk-lf-built"), Some("sk-lf-built"));
             let mut said = Vec::new();
             let (sinks, exporter, langfuse) =
-                build_sinks_with(&options, dir.path(), &mut said, &lookup);
+                build_sinks_with(&options, dir.path(), &mut said, &lookup, &mut Vec::new());
             assert!(
                 sinks.is_empty() && exporter.is_none() && langfuse.is_some() && said.is_empty(),
                 "built, nothing said: {said:?}"

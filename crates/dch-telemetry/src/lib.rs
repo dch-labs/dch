@@ -14,11 +14,7 @@
 //! thread owns the scrubbing, the capping and the sinks; and with the
 //! policy off none of it exists.
 
-// Tests assert on internals and fixtures: panicking helpers, `unwrap` and
-// `expect` on states the fixture itself built, and docs-free test fns are
-// the test canon, so the denied-lint set stands down for the whole crate
-// under `cfg(test)` — one justification, in one place, instead of one per
-// module.
+#![warn(missing_docs)]
 #![cfg_attr(
     test,
     allow(

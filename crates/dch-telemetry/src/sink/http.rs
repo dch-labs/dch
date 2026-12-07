@@ -265,14 +265,19 @@ impl HttpSink {
     /// # Errors
     ///
     /// [`SinkError::Disabled`] naming the cause when there is no runtime to
-    /// run the batcher on, when the URL does not parse, or when the client
-    /// cannot be built — the binary says the text and skips the sink.
+    /// run the batcher on, when the URL does not parse, when a configured
+    /// header's name or value is not one HTTP can carry — said by the
+    /// header's name alone, never its value — or when the client cannot be
+    /// built; the binary says the text and skips the sink.
     pub fn spawn(options: &HttpSinkOptions, policy: ContentPolicy) -> Result<Self, SinkError> {
         let runtime = Handle::try_current()
             .map_err(|_| SinkError::Disabled("no tokio runtime for the http sink".to_string()))?;
         let url = reqwest::Url::parse(&options.url).map_err(|err| {
             SinkError::Disabled(format!("the http sink's url does not parse: {err}"))
         })?;
+        if let Some(error) = unusable_header(&options.headers) {
+            return Err(error);
+        }
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(options.timeout_secs))
             .redirect(reqwest::redirect::Policy::none())
@@ -351,6 +356,30 @@ impl HttpSink {
             None => Ok(()),
         }
     }
+}
+
+/// The first configured header HTTP cannot carry, as the sink's refusal.
+///
+/// Checked when the sink is built rather than at the first post: the client
+/// keeps an unusable header for `send`, where it would cost every batch its
+/// ladder and never disable the sink. The library's words are fixed ones —
+/// neither a name's nor a value's bytes — and the refusal spells the
+/// header's name alone, so a value is never written, here or in the record
+/// the binary makes of a skipped sink.
+fn unusable_header(headers: &[(String, String)]) -> Option<SinkError> {
+    for (name, value) in headers {
+        if let Err(error) = reqwest::header::HeaderName::from_bytes(name.as_bytes()) {
+            return Some(SinkError::Disabled(format!(
+                "the http sink's header {name:?} is not a header name: {error}"
+            )));
+        }
+        if let Err(error) = reqwest::header::HeaderValue::from_bytes(value.as_bytes()) {
+            return Some(SinkError::Disabled(format!(
+                "the http sink's header {name} carries a value HTTP cannot take: {error}"
+            )));
+        }
+    }
+    None
 }
 
 impl Sink for HttpSink {
@@ -500,7 +529,11 @@ impl Sink for HttpSink {
     /// and an unreachable destination costs an exit nothing beyond the
     /// bound. What is still unposted when the budget runs out is booked
     /// the same way and the batcher answers the budget. The wait is at
-    /// most the lesser of `bound` and the request timeout.
+    /// most the lesser of `bound` and the request timeout. The deadline is
+    /// published and the finish queued under one hold of the publication
+    /// lock, marked queued before the lock goes: the batcher never reads a
+    /// deadline whose command is not yet in the channel, and a refused send
+    /// publishes nothing.
     ///
     /// # Errors
     ///
@@ -522,18 +555,16 @@ impl Sink for HttpSink {
                     .unwrap_or_else(std::time::Instant::now)
             });
         let (reply, answers) = std_mpsc::channel();
-        *self
+        let mut published = self
             .stop_shared
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Published {
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *published = Some(Published {
             deadline,
             queued: false,
         });
         if let Err(sent) = self.tx.try_send(Command::Finish(reply, deadline)) {
-            *self
-                .stop_shared
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            *published = None;
             return Err(match sent {
                 mpsc::error::TrySendError::Full(_) => SinkError::Io(
                     "the http sink's outbox is full: the batcher has not kept up".to_string(),
@@ -543,11 +574,10 @@ impl Sink for HttpSink {
                 }
             });
         }
-        if let Ok(mut stop) = self.stop_shared.lock()
-            && let Some(published) = stop.as_mut()
-        {
+        if let Some(published) = published.as_mut() {
             published.queued = true;
         }
+        drop(published);
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         match answers.recv_timeout(remaining) {
             Ok(result) => result,
@@ -844,15 +874,16 @@ impl<P: Poster + 'static> Batcher<P> {
                     Some(Command::Finish(reply, deadline)) => {
                         self.finishing = Some(reply);
                         self.stop_by = Some(Instant::from_std(deadline));
-                        // A first attempt in flight is kept: it may answer
-                        // well within the budget, and cancelling it would
-                        // book a batch the destination was about to take. A
-                        // flight with no request in flight is waiting out a
-                        // retry: that one is given up at once, since its
-                        // next attempt would be a fresh request the budget
-                        // may not see through.
                         if self.flight.is_some() && request.is_none() {
                             if let Some(flight) = self.flight.take() {
+                                if !flight.last.is_empty() {
+                                    self.finish_failure.get_or_insert_with(|| {
+                                        SinkError::Io(format!(
+                                            "the http sink's finish left a batch unposted: {}",
+                                            flight.last
+                                        ))
+                                    });
+                                }
                                 self.note(SHUTDOWN, &flight);
                             }
                             self.retry_at = None;
@@ -1478,6 +1509,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_header_http_cannot_carry_skips_the_sink_by_name_and_never_by_value() {
+        // A value with a newline in it — a token read from a file that kept
+        // its last line — refuses the sink when it is built, by the header's
+        // name and the library's fixed words; the value is in no word of the
+        // refusal, and a name HTTP cannot take is refused the same way.
+        let policy = ContentPolicy::with_default_capture(Detail::Full);
+        let mut options = options("https://collector.example/v1/events", 10, 5);
+        options.headers = vec![(
+            "Authorization".to_owned(),
+            "sk-live-secret-part\n".to_owned(),
+        )];
+        let Err(error) = HttpSink::spawn(&options, policy.clone()) else {
+            panic!("a value HTTP cannot carry does not start a sink");
+        };
+        let SinkError::Disabled(text) = error else {
+            panic!("the refusal disables: {error:?}");
+        };
+        assert!(
+            text.contains("Authorization"),
+            "named by its header: {text}"
+        );
+        assert!(
+            !text.contains("secret-part"),
+            "the value is in no word of it: {text}"
+        );
+        options.headers = vec![("bad name".to_owned(), "token".to_owned())];
+        let Err(error) = HttpSink::spawn(&options, policy) else {
+            panic!("a name HTTP cannot take does not start a sink");
+        };
+        let SinkError::Disabled(text) = error else {
+            panic!("the refusal disables: {error:?}");
+        };
+        assert!(text.contains("bad name"), "named by its header: {text}");
+    }
+
+    #[tokio::test]
     async fn http_sink_posts_to_a_real_listener() {
         // The real poster against a local listener, real time: two posts for
         // four records in batches of two, each with the content type and a
@@ -1584,6 +1651,60 @@ mod tests {
             if poster.bodies().len() >= n {
                 break;
             }
+        }
+    }
+
+    /// The finish's answer, waited for with the runtime turning.
+    ///
+    /// Real time bounds the wait — a paused clock never fires a timer — and
+    /// each turn lets the batcher run, so a thread delayed by the OS delays
+    /// the answer without failing the pin.
+    async fn finish_answered(
+        done_rx: &std_mpsc::Receiver<Result<(), SinkError>>,
+    ) -> Result<(), SinkError> {
+        let started = std::time::Instant::now();
+        loop {
+            if let Ok(outcome) = done_rx.try_recv() {
+                return outcome;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "the finish answered while the runtime was turning"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Real time and the runtime's turns until a finish is published and queued.
+    ///
+    /// The publication shows `queued` only once its command is in the
+    /// channel, so a test that then moves the clock knows the deadline it
+    /// moves past is the batcher's.
+    async fn finish_published(stop_shared: &Arc<std::sync::Mutex<Option<Published>>>) {
+        let started = std::time::Instant::now();
+        while !stop_shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|published| published.queued)
+        {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "the finish was published and queued"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Real time and the runtime's turns until the outbox has room for a finish.
+    async fn outbox_drained(sink: &HttpSink) {
+        let started = std::time::Instant::now();
+        while sink.tx.capacity() < COMMANDS {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "the batcher drained the outbox"
+            );
+            tokio::task::yield_now().await;
         }
     }
 
@@ -2818,22 +2939,17 @@ mod tests {
             0,
             "the attempt waits on the paused clock"
         );
-        let (queued_tx, queued_rx) = std_mpsc::channel::<()>();
+        let stop_shared = Arc::clone(&sink.stop_shared);
         let (done_tx, done_rx) = std_mpsc::channel::<Result<(), SinkError>>();
         std::thread::spawn(move || {
-            let _sent = queued_tx.send(());
             let _sent = done_tx.send(sink.finish_within(Duration::from_millis(500)));
         });
-        queued_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the finish was called from its thread");
+        finish_published(&stop_shared).await;
         tokio::time::advance(Duration::from_millis(2100)).await;
         for _ in 0..20 {
             settle().await;
         }
-        let outcome = done_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the finish answered");
+        let outcome = finish_answered(&done_rx).await;
         assert!(outcome.is_err(), "the budget ran out: {outcome:?}");
         assert_eq!(
             bodies(&poster).len(),
@@ -2858,20 +2974,45 @@ mod tests {
         std::thread::spawn(move || {
             let _sent = done_tx.send(sink.finish_within(Duration::from_secs(1)));
         });
-        let mut outcome = done_rx.try_recv().ok();
-        for _ in 0..40 {
-            if outcome.is_some() {
-                break;
-            }
-            settle().await;
-            outcome = done_rx.try_recv().ok();
-        }
-        let outcome = outcome.expect("the finish answered while the clock was driven");
+        let outcome = finish_answered(&done_rx).await;
         assert!(
             matches!(&outcome, Err(SinkError::Io(text)) if text.contains("503")),
             "the finish answers the refusal: {outcome:?}"
         );
         assert_eq!(poster.answered(), 1, "the one attempt was made");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flight_the_collector_refused_is_answered_as_its_refusal_when_the_finish_preempts_it()
+    {
+        // A full batch's attempt is refused with a 503 and waits out its
+        // retry when the finish arrives: the finish preempts it — no second
+        // attempt — and the batch is booked under the shutdown's reason, as
+        // before; but the finish answers the collector's refusal, not the
+        // success of a batcher with nothing left, as the other preemption
+        // path does.
+        let poster = ScriptedPoster::new(vec![Scripted::status(503)]);
+        let mut sink = start(Arc::clone(&poster), &options("http://127.0.0.1:1/", 2, 60));
+        sink.write_batch(&records(2))
+            .expect("the outbox takes the batch");
+        wait_posted(&poster, 1).await;
+        settle().await;
+        assert_eq!(poster.answered(), 1, "the one attempt was refused");
+        let (done_tx, done_rx) = std_mpsc::channel::<Result<(), SinkError>>();
+        std::thread::spawn(move || {
+            let _sent = done_tx.send(sink.finish_within(Duration::from_secs(1)));
+        });
+        let outcome = finish_answered(&done_rx).await;
+        assert!(
+            matches!(&outcome, Err(SinkError::Io(text)) if text.contains("503")),
+            "the finish answers the refusal that was in hand: {outcome:?}"
+        );
+        assert_eq!(
+            poster.answered(),
+            1,
+            "no retry after the finish: {:?}",
+            offsets(&poster)
+        );
     }
 
     #[tokio::test]
@@ -2994,19 +3135,16 @@ mod tests {
                 .is_none(),
             "and nothing of it stays published"
         );
+        // The batcher must take the queued commands before the second
+        // finish asks for room: asked while the outbox is still full, it
+        // would be refused as the first was, by the calendar rather than by
+        // the case. Room in the channel is the receive observed.
+        outbox_drained(&sink).await;
         let (done_tx, done_rx) = std_mpsc::channel::<Result<(), SinkError>>();
         std::thread::spawn(move || {
             let _sent = done_tx.send(sink.finish_within(Duration::from_secs(1)));
         });
-        let mut outcome = done_rx.try_recv().ok();
-        for _ in 0..40 {
-            if outcome.is_some() {
-                break;
-            }
-            settle().await;
-            outcome = done_rx.try_recv().ok();
-        }
-        let outcome = outcome.expect("the next finish answered while the clock was driven");
+        let outcome = finish_answered(&done_rx).await;
         assert_eq!(outcome.map_err(|error| error.to_string()), Ok(()));
     }
 

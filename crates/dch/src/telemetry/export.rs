@@ -41,8 +41,17 @@ use tracing_subscriber::filter::Targets;
 /// nothing, so the subscriber's shape is the same in every build.
 #[derive(Clone)]
 pub(crate) struct SharedOtel {
+    /// The exporter's layer, behind the `Arc` the exit's flush holds a copy of.
+    ///
+    /// The one `OpenTelemetry` hands out; the flush's `Arc::try_unwrap` is
+    /// what proves the subscriber's copy is gone before the shutdown.
     #[cfg(feature = "telemetry-otel")]
     layer: Arc<OtelTracingLayer>,
+
+    /// The gate: the targets and levels the layer is handed.
+    ///
+    /// Asked of every span and event before the layer sees it, since the
+    /// layer forwards every field of whatever reaches it.
     #[cfg(feature = "telemetry-otel")]
     admits: Targets,
 }
@@ -308,6 +317,112 @@ fn say_failure(handle: &TelemetryHandle, sink: &'static str, failed: &str) {
     });
 }
 
+/// Start a thread of the exporters' own, as the OS allows.
+///
+/// `Builder::spawn`, never `thread::spawn`: the forced exit runs where
+/// threads may already be refused, and a panicking spawn there would void
+/// the hook's remaining steps — the forced close among them. The refusal
+/// is the caller's to turn into a word through the handle.
+///
+/// # Errors
+///
+/// The OS's reason when it refuses the thread, with nothing started.
+fn start_thread<T: Send + 'static>(
+    name: &'static str,
+    body: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<T>> {
+    #[cfg(test)]
+    if threads_refused() {
+        return Err(std::io::Error::other("the pin's refused thread"));
+    }
+    std::thread::Builder::new()
+        .name(name.to_string())
+        .spawn(body)
+}
+
+/// A Langfuse guard waiting for the thread that drops it.
+///
+/// Shared between the caller and the thread, so a refused thread leaves the
+/// guard held in it rather than dropped where the caller stands.
+type GuardSlot = std::sync::Arc<std::sync::Mutex<Option<Box<dyn std::any::Any + Send>>>>;
+
+/// The Langfuse guard on its way off the runtime, dropped by a thread of its own.
+///
+/// The guard waits in a shared slot until the thread takes it, so a thread
+/// the OS refuses leaves it held — never dropped here, where a blocking-
+/// pool thread carries the runtime's context and the guard's `Drop` would
+/// take it for the runtime thread whose only worker it would park. The
+/// answer is the thread, or the refusal with the slot still holding the
+/// guard, for the caller to leave to the process's end.
+///
+/// # Errors
+///
+/// The refusal, with the slot still holding the guard.
+fn langfuse_guard_thread(
+    guard: Box<dyn std::any::Any + Send>,
+) -> Result<std::thread::JoinHandle<()>, (std::io::Error, GuardSlot)> {
+    let slot: GuardSlot = std::sync::Arc::new(std::sync::Mutex::new(Some(guard)));
+    let theirs = std::sync::Arc::clone(&slot);
+    start_thread("dch-langfuse-drop", move || {
+        drop(
+            theirs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take(),
+        );
+    })
+    .map_err(|error| (error, slot))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether a pin is refusing the exporters' threads.
+    ///
+    /// Thread-local, so a pin's refusal reaches the threads its own calls
+    /// start and no other test's. A flag and not a count: one
+    /// [`RefusingThreads`] holder at a time on a thread.
+    static THREADS_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a thread started here and now is refused.
+///
+/// [`start_thread`] asks on the thread about to start one, so the answer is
+/// the pin's own thread's, never another test's, and it holds for every
+/// thread started while the guard lives — not for one alone.
+#[cfg(test)]
+fn threads_refused() -> bool {
+    THREADS_REFUSED.with(std::cell::Cell::get)
+}
+
+/// A hold on the pin's refusal of the exporters' threads.
+///
+/// The refusal lasts exactly as long as this value: its `Drop` clears the
+/// flag, so a pin keeps it in a binding to the end of its case — a temporary
+/// is dropped at once, and ends the refusal with it. One holder at a time on
+/// a thread: the flag is not counted, and a second guard dropping first ends
+/// the first's refusal.
+#[cfg(test)]
+pub(crate) struct RefusingThreads;
+
+#[cfg(test)]
+impl Drop for RefusingThreads {
+    fn drop(&mut self) {
+        THREADS_REFUSED.with(|flag| flag.set(false));
+    }
+}
+
+/// Refuse every thread the exporters would start, until the guard drops.
+///
+/// Both of them, wherever this thread calls [`start_thread`] while the guard
+/// lives: the OTLP flush's thread and the Langfuse guard's own. No thread is
+/// started; the start answers with `the pin's refused thread`, which the
+/// exit says as it would the OS's own reason.
+#[cfg(test)]
+pub(crate) fn refuse_threads() -> RefusingThreads {
+    THREADS_REFUSED.with(|flag| flag.set(true));
+    RefusingThreads
+}
+
 /// Flush the exporters a recorder stands behind, each step within `bound`.
 ///
 /// Three steps, each given the bound of its own and each failure said once
@@ -354,14 +469,20 @@ pub(crate) async fn flush_exporters(handle: &TelemetryHandle, bound: Duration) {
         }
     }
     if let Some(guard) = guard {
-        let shutdown = tokio::task::spawn_blocking(move || {
-            std::thread::spawn(move || drop(guard))
+        let shutdown = tokio::task::spawn_blocking(move || match langfuse_guard_thread(guard) {
+            Ok(worker) => worker
                 .join()
-                .map_err(|_| "the langfuse exporter's shutdown panicked")
+                .map_err(|_| "the langfuse exporter's shutdown panicked".to_string()),
+            Err((error, held)) => {
+                std::mem::forget(held);
+                Err(format!(
+                    "the langfuse exporter's shutdown could not run: {error}"
+                ))
+            }
         });
         match tokio::time::timeout(bound, shutdown).await {
             Ok(Ok(Ok(()))) => {}
-            Ok(Ok(Err(text))) => say_failure(handle, "langfuse", text),
+            Ok(Ok(Err(text))) => say_failure(handle, "langfuse", &text),
             Ok(Err(error)) => say_failure(
                 handle,
                 "langfuse",
@@ -393,15 +514,34 @@ pub(crate) async fn flush_exporters(handle: &TelemetryHandle, bound: Duration) {
 /// runtime still gets to run; the exit never waits for it. A failure is
 /// said through the handle when a sink is left to take it: the flush's own
 /// error, or a flush that panicked within the bound, said as one that could
-/// not run.
+/// not run. A thread the OS refuses is the same word for the flush, and
+/// leaves the guard to the process's end: the process is leaving, where a
+/// drop on the calling thread could park the exit.
 pub(crate) fn flush_exporters_sync(handle: &TelemetryHandle, bound: Duration) {
-    if let Some(guard) = handle.take_export_guard() {
-        std::thread::spawn(move || drop(guard));
+    if let Some(guard) = handle.take_export_guard()
+        && let Err((error, held)) = langfuse_guard_thread(guard)
+    {
+        tracing::debug!(
+            target: "dch::telemetry",
+            %error,
+            "the Langfuse guard's thread could not be started; the guard is left to the process's end"
+        );
+        std::mem::forget(held);
     }
     let Some(flush) = handle.export_flush() else {
         return;
     };
-    let worker = std::thread::spawn(move || flush(bound));
+    let worker = match start_thread("dch-otlp-flush", move || flush(bound)) {
+        Ok(worker) => worker,
+        Err(error) => {
+            say_failure(
+                handle,
+                "otlp",
+                &format!("the exporter's flush could not run: {error}"),
+            );
+            return;
+        }
+    };
     let started = std::time::Instant::now();
     while !worker.is_finished() && started.elapsed() < bound {
         std::thread::sleep(Duration::from_millis(5));
@@ -606,6 +746,38 @@ mod guard_tests {
         };
         let (handle, join) = dch_telemetry::Recorder::spawn(options, Vec::new(), None);
         (handle, join)
+    }
+
+    #[test]
+    fn a_thread_the_os_refuses_is_said_and_leaves_the_guard_off_the_calling_thread() {
+        // The forced exit's path with every thread refused: the OTLP flush
+        // is said through the handle as one that could not run, and the
+        // Langfuse guard is left to the process's end — not dropped on the
+        // calling thread, which a blocking-pool thread would park — so its
+        // drop is logged nowhere.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let (handle, file) = recorder_under(dir.path());
+        let log: Arc<Mutex<Vec<String>>> = Arc::default();
+        handle.set_export_flush(Arc::new(move |_bound| Ok(())));
+        handle.set_export_guard(Box::new(StandIn {
+            log: Arc::clone(&log),
+            linger: Duration::ZERO,
+        }));
+        let refusing = refuse_threads();
+        flush_exporters_sync(&handle, Duration::from_millis(200));
+        drop(refusing);
+        let logged = log.lock().expect("the log");
+        assert!(
+            logged.is_empty(),
+            "the guard is not dropped on the calling thread: {logged:?}"
+        );
+        drop(logged);
+        let failures = sink_records_of(&handle, &file, "otlp");
+        assert_eq!(failures.len(), 1, "one record: {failures:?}");
+        assert_eq!(
+            failures[0]["data"]["error"],
+            "the exporter's flush could not run: the pin's refused thread"
+        );
     }
 
     #[tokio::test]
