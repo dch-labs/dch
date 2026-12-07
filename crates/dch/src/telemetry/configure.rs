@@ -1635,7 +1635,7 @@ mod tests {
         instance: &Instance,
         handle: TelemetryHandle,
     ) -> Vec<serde_json::Value> {
-        drop(crate::telemetry::Recorder(handle));
+        drop(crate::telemetry::Recorder::new(handle));
         let path = dir
             .join("telemetry")
             .join("pending")

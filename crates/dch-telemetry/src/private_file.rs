@@ -90,11 +90,13 @@ pub fn create_new_private(path: &Path) -> io::Result<File> {
 /// Open `path` for appending, creating it private to the owner and
 /// tightening an existing file's mode.
 ///
-/// The file is created if absent, opened for appending only, and given
+/// The file is created if absent, opened to read and append, and given
 /// the owner-only mode both at creation and after the open — the second
 /// call is what tightens a file an earlier, looser creation left behind.
 /// Appending is the only write the telemetry files ever do, so nothing
-/// here can truncate what a previous run wrote.
+/// here can truncate what a previous run wrote. The read access is for the
+/// lock: Windows refuses to lock a handle opened for append alone, and the
+/// sinks lock the handle they write through.
 ///
 /// # Errors
 ///
@@ -103,7 +105,7 @@ pub fn create_new_private(path: &Path) -> io::Result<File> {
 /// the run that file and nothing else.
 pub fn open_append_private(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
-    options.create(true).append(true);
+    options.create(true).read(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -125,9 +127,9 @@ mod tests {
     #[test]
     fn a_private_file_is_created_and_appended_to() {
         // The portable half of the contract: the open creates the file when
-        // it is missing and appends to what is there. The modes are Unix's
-        // to assert, in the test below.
-        use std::io::Write as _;
+        // it is missing, appends to what is there, and reads through the
+        // same handle. The modes are Unix's to assert, in the test below.
+        use std::io::{Read as _, Seek as _, Write as _};
         let dir = tempfile::tempdir().expect("a tempdir");
         let nested = dir.path().join("telemetry").join("pending").join("inst");
         create_private_dir_all(&nested).expect("the directory is made");
@@ -139,6 +141,14 @@ mod tests {
             std::fs::read_to_string(&loose).expect("read back"),
             "earlier\nlater\n",
             "append-only keeps what was there"
+        );
+        file.rewind().expect("seeked to the start");
+        let mut through = String::new();
+        file.read_to_string(&mut through)
+            .expect("read through the handle");
+        assert_eq!(
+            through, "earlier\nlater\n",
+            "the handle reads as well as appends: Windows locks no append-only handle"
         );
         let fresh = nested.join("fresh.jsonl");
         open_append_private(&fresh).expect("created");

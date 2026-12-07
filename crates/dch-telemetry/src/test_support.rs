@@ -5,9 +5,8 @@
 use std::future::Future;
 #[cfg(feature = "http-sink")]
 use std::pin::Pin;
-#[cfg(feature = "http-sink")]
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -318,6 +317,13 @@ pub struct RecordingSink {
     /// until it can.
     rekey_failures: Mutex<Vec<&'static str>>,
 
+    /// The flag whose word every rekey waits for, when the sink has one.
+    ///
+    /// Set by `rekeying_once_allowed`; while it reads `false` every rekey
+    /// fails, and the recorder's retries fail with it — a sink held off a
+    /// session until the test lets it, for as long as the test needs.
+    rekey_allowed: OnceLock<Arc<AtomicBool>>,
+
     /// How many rekeys were asked for, and how many took.
     ///
     /// Both for the retry pins: the difference is what a failing sink cost.
@@ -362,6 +368,7 @@ impl RecordingSink {
             batches: Mutex::new(0),
             refused: Mutex::new(0),
             rekey_failures: Mutex::new(Vec::new()),
+            rekey_allowed: OnceLock::new(),
             rekeys: Mutex::new((0, 0)),
             rekey_sessions: Mutex::new(Vec::new()),
         }
@@ -379,6 +386,21 @@ impl RecordingSink {
             .rekey_failures
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = failures.to_vec();
+        sink
+    }
+
+    /// A sink called `name` whose rekeys fail until `allowed` reads `true`.
+    ///
+    /// Every rekey while the flag reads `false` answers an I/O error the
+    /// recorder retries; the first after it reads `true` succeeds. For a
+    /// pin that must hold a sink off its session across the recorder's
+    /// retries, then let it in.
+    #[must_use]
+    pub fn rekeying_once_allowed(name: &'static str, allowed: Arc<AtomicBool>) -> Self {
+        let sink = Self::new(name);
+        sink.rekey_allowed
+            .set(allowed)
+            .expect("a fresh sink has no flag");
         sink
     }
 
@@ -688,12 +710,16 @@ impl RecordingSink {
         }
     }
 
-    /// Answer one rekey for `session`: the oldest queued failure, or
-    /// success.
+    /// Answer one rekey for `session`: the oldest queued failure, the
+    /// held-off refusal, or success.
     ///
     /// Every call counts as asked and notes the session; one that finds a
     /// failure queued counts as refused and answers the first text in the
-    /// queue, taking it away, and one that finds none counts as taken.
+    /// queue, taking it away; one that finds none but a flag reading
+    /// `false`, on a sink built with `rekeying_once_allowed`, counts as
+    /// refused too and answers the held-off text, leaving the flag for the
+    /// recorder to retry against; and one that finds neither counts as
+    /// taken.
     fn rekey_once(&self, session: Option<Uuid>) -> Result<(), SinkError> {
         self.rekey_sessions
             .lock()
@@ -715,6 +741,13 @@ impl RecordingSink {
         };
         if let Some(text) = failure {
             return Err(SinkError::Io(text.to_string()));
+        }
+        if self
+            .rekey_allowed
+            .get()
+            .is_some_and(|allowed| !allowed.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            return Err(SinkError::Io("rekey held off".to_string()));
         }
         rekeys.1 = rekeys.1.saturating_add(1);
         Ok(())

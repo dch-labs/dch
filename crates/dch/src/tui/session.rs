@@ -525,7 +525,7 @@ pub(crate) async fn run_tui_session(
     report_startup_warn(&control);
     let (config, config_base, config_file) = resolve_session_config_pair(args, &control)?;
     let notices = crate::telemetry::OperatorNotices::default();
-    let telemetry = crate::telemetry::Recorder(crate::telemetry::configure(
+    let telemetry = crate::telemetry::Recorder::new(crate::telemetry::configure(
         install,
         &config,
         args,
@@ -543,7 +543,7 @@ pub(crate) async fn run_tui_session(
         &telemetry,
     ))
     .await;
-    crate::telemetry::flush_exporters(&telemetry.0, std::time::Duration::from_secs(2)).await;
+    crate::telemetry::flush_exporters(&telemetry.handle, std::time::Duration::from_secs(2)).await;
     tokio::task::spawn_blocking(move || drop(telemetry))
         .await
         .ok();
@@ -575,12 +575,12 @@ async fn session_under_recorder(
     let state = new_display_state(config.security.redact_secrets);
     seed_resumed_tokens(&state, &control);
     let (lanes, permission_rx, prompt_rx, permission_memory) =
-        InteractiveLanes::bridges(&config, &telemetry.0);
+        InteractiveLanes::bridges(&config, &telemetry.handle);
     let shutting_down = Arc::new(AtomicBool::new(false));
     let runner = build_launch_runner(&config, &workdir, &state, &lanes, &shutting_down, &control)
         .await
         .map_err(|err| format!("agent construction: {err}"))?;
-    let signal_bridge = arm_interrupt_bridge(&state, telemetry.0.clone());
+    let signal_bridge = arm_interrupt_bridge(&state, telemetry.handle.clone());
     let guidance = adopt_live_runner(&state, &runner);
     let questions = lanes.open(&runner);
     let model = config.api.model.clone();
@@ -614,7 +614,7 @@ async fn session_under_recorder(
     let (saver, _session_id, resumed_machine) = launch_identity(
         &mut app,
         control,
-        (&runner, &telemetry.0),
+        (&runner, &telemetry.handle),
         args,
         flag_mode,
         model,

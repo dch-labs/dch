@@ -31,6 +31,7 @@ pub(crate) use install::install as install_tracing;
 pub(crate) use session::Mode;
 pub(crate) use shutdown::forced;
 
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use dch_telemetry::{Closing, SinkReporter};
@@ -65,18 +66,51 @@ pub(crate) fn detached_install() -> TracingInstall {
 /// while the construction handler is armed, and the TUI from `configure`
 /// until `arm_interrupt_bridge`; an interrupt in either ends the process
 /// with the opening records under `pending/` and no close.
-pub(crate) struct Recorder(
+pub(crate) struct Recorder {
     /// The handle the guard shuts down on drop; the mode's own clones of
     /// it record through the same recorder.
-    pub(crate) dch_telemetry::TelemetryHandle,
-);
+    pub(crate) handle: dch_telemetry::TelemetryHandle,
+
+    /// The headless run's force-versus-finalize decision, when it has one.
+    ///
+    /// Committed by the force hook under the outcome's lock, before its
+    /// marker: once the force won, the close is forced whatever order the
+    /// hook's own close and this drop run in. The TUI sets no force hook
+    /// and keeps `None`.
+    forced: Option<Arc<AtomicBool>>,
+}
+
+impl Recorder {
+    /// A guard over `handle`, closed normally on drop.
+    pub(crate) fn new(handle: dch_telemetry::TelemetryHandle) -> Self {
+        Self {
+            handle,
+            forced: None,
+        }
+    }
+
+    /// Close as forced on drop once `decision` reads set.
+    pub(crate) fn decided_by(mut self, decision: Arc<AtomicBool>) -> Self {
+        self.forced = Some(decision);
+        self
+    }
+}
 
 impl Drop for Recorder {
     fn drop(&mut self) {
+        let closing = if self
+            .forced
+            .as_ref()
+            .is_some_and(|forced| forced.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            Closing::Forced
+        } else {
+            Closing::Normal
+        };
         let report = self
-            .0
-            .shutdown_closing(std::time::Duration::from_secs(2), Closing::Normal);
-        if self.0.is_on() && !report.flushed {
+            .handle
+            .shutdown_closing(std::time::Duration::from_secs(2), closing);
+        if self.handle.is_on() && !report.flushed {
             crate::signals::report(
                 "dch: telemetry did not finish within its bound; records or the close may be unwritten",
             );
@@ -631,7 +665,7 @@ mod tests {
         );
         let stderr = crate::telemetry::test_support::stderr_to(&said);
         let started = std::time::Instant::now();
-        drop(Recorder(handle));
+        drop(Recorder::new(handle));
         drop(stderr);
         assert!(
             started.elapsed() < Duration::from_secs(5),
@@ -674,7 +708,7 @@ mod tests {
         // the shutdown it sends drains the queue.
         let relays_clone = handle.clone();
         std::thread::sleep(std::time::Duration::from_millis(100));
-        let guard = Recorder(handle);
+        let guard = Recorder::new(handle);
         drop(guard);
         let written = everything_under(dir.path());
         drop(relays_clone);
@@ -711,7 +745,7 @@ mod tests {
             data: serde_json::json!({}),
         });
         std::thread::sleep(std::time::Duration::from_millis(100));
-        drop(Recorder(handle));
+        drop(Recorder::new(handle));
         let written = everything_under(dir.path());
         let records: Vec<dch_telemetry::Record> = written
             .lines()

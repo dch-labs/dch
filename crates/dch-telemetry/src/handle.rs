@@ -105,8 +105,10 @@ pub(crate) struct Shared {
     /// Every record dropped, by any path: a full or closed queue, a sink, or the exit.
     ///
     /// The paths are a full or closed queue's refusals, every record a sink
-    /// gave up, and every record the exit found still in an open queue after the
-    /// sinks finished. Read again at shutdown for the report and the close; the drop
+    /// gave up, every record the recorder itself could not place — a snapshot
+    /// whose session the sink left before it was delivered — and every record
+    /// the exit found still in an open queue after the sinks finished. Read
+    /// again at shutdown for the report and the close; the drop
     /// reports read the two halves below, each against its own last
     /// reading, so no figure of theirs is derived from two counters a
     /// sink's thread may move between, and the exit's own loss is in no
@@ -524,6 +526,16 @@ impl Shared {
         self.dropped.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Count a record a sink can no longer deliver.
+    ///
+    /// Its destination went with an earlier session: the sink holds another
+    /// session's file now, and a retry would file the record under the
+    /// wrong one. The total alone grows — no queue refused it and the sink
+    /// gave up nothing it could have written.
+    pub(crate) fn count_undelivered(&self) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Count `n` records a sink gave up under `reason`, one of [`DROP_REASONS`].
     ///
     /// The total grows by `n` whatever the reason, so the close's figure
@@ -837,8 +849,9 @@ pub struct Totals {
     /// Every record dropped, by any path, as the shutdown report and the close carry it.
     ///
     /// The paths are a full or closed queue's refusals, every record a sink
-    /// gave up, and every record the exit found still in an open queue after the
-    /// sinks finished; the
+    /// gave up, every record the recorder itself could not place — a snapshot
+    /// whose session the sink left before it was delivered — and every record
+    /// the exit found still in an open queue after the sinks finished; the
     /// drop reports hold the split by reason, and the exit's own loss is
     /// in no report, since the thread ends before the next.
     pub dropped: u64,

@@ -11,7 +11,7 @@
 //! text could carry anything. `--telemetry-full` adds what the file holds,
 //! as JSON, and the file holds only what the policy admitted.
 
-use std::io::{Read as _, Write as _};
+use std::io::{Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -289,6 +289,36 @@ fn epochs_of(records: &[Record]) -> Vec<usize> {
 /// are kept as ranges per process, so two jumps that cover the same
 /// missing numbers — an out-of-order file's `1, 5, 2, 6` — report them
 /// once.
+/// The first line of `file`, read through the handle and left behind.
+///
+/// Read in chunks until the line's end, however long the record: a
+/// `turn.history` line runs to megabytes. The handle's position is not
+/// restored; the caller seeks where it means to read next.
+///
+/// # Errors
+///
+/// The read's own I/O error.
+fn head_through(file: &mut std::fs::File) -> std::io::Result<String> {
+    use std::io::Seek as _;
+    file.rewind()?;
+    let mut bytes = Vec::new();
+    let mut chunk = vec![0_u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut chunk)?;
+        let Some(got) = chunk.get(..read) else {
+            break;
+        };
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(got);
+        if got.contains(&b'\n') {
+            break;
+        }
+    }
+    Ok(head_of_bytes(&bytes))
+}
+
 /// The numbers of a sorted list strictly between `low` and `high`.
 ///
 /// Two searches, no walk: the slice of the list the span holds.
@@ -314,7 +344,10 @@ struct Gaps {
     /// The numbers each process has already reported missing.
     ///
     /// Closed ranges in ascending order, none overlapping; a number the file
-    /// holds is never among them, whatever jump it sat inside.
+    /// holds is never among them, whatever jump it sat inside. Kept sorted
+    /// and disjoint by construction — a sweep puts each new range in at its
+    /// own place, whatever order the jumps came in — so two searches find
+    /// the ranges a span meets, and no sweep walks the ones before it.
     counted: Vec<Vec<(u64, u64)>>,
 }
 
@@ -399,12 +432,17 @@ impl Gaps {
             .get(record_epoch)
             .map_or(&[][..], |numbers| in_span(numbers, low, high));
         let mut covered: Vec<(u64, u64)> = present.iter().map(|seq| (*seq, *seq)).collect();
-        if let Some(ranges) = self.counted.get(record_epoch) {
-            covered.extend(ranges.iter().filter_map(|&(lo, hi)| {
-                let (start, end) = (lo.max(first), hi.min(last));
-                (start <= end).then_some((start, end))
-            }));
-        }
+        let overlapping = self.counted.get(record_epoch).map_or(&[][..], |ranges| {
+            let from = ranges.partition_point(|&(_, hi)| hi < first);
+            let to = ranges.partition_point(|&(lo, _)| lo <= last);
+            ranges.get(from..to).unwrap_or(&[])
+        });
+        #[cfg(test)]
+        RANGE_VISITS.with(|visits| visits.set(visits.get().saturating_add(overlapping.len())));
+        covered.extend(overlapping.iter().filter_map(|&(lo, hi)| {
+            let (start, end) = (lo.max(first), hi.min(last));
+            (start <= end).then_some((start, end))
+        }));
         covered.sort_unstable();
         let mut missing = Vec::new();
         let mut at = first;
@@ -422,18 +460,10 @@ impl Gaps {
             .map(|&(lo, hi)| hi.saturating_sub(lo).saturating_add(1))
             .fold(0, u64::saturating_add);
         if let Some(ranges) = self.counted.get_mut(record_epoch) {
-            ranges.extend(missing);
-            ranges.sort_unstable();
-            let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-            for &(lo, hi) in ranges.iter() {
-                match merged.last_mut() {
-                    Some((_, last_hi)) if lo <= last_hi.saturating_add(1) => {
-                        *last_hi = (*last_hi).max(hi);
-                    }
-                    _ => merged.push((lo, hi)),
-                }
+            for &(lo, hi) in &missing {
+                let at = ranges.partition_point(|&(_, hi)| hi < lo);
+                ranges.insert(at, (lo, hi));
             }
-            *ranges = merged;
         }
         usize::try_from(reported).unwrap_or(usize::MAX)
     }
@@ -2254,6 +2284,12 @@ enum Consume {
     ///
     /// Nothing was consumed, and the cursor stands.
     Replaced,
+
+    /// The writer held the live file's lock when the read asked for it.
+    ///
+    /// Nothing was read and the cursor stands; the next pass asks again,
+    /// and a tail's poll is never held behind the writer's work.
+    Busy,
 }
 
 /// What a pin runs on the live file between a tick's reading its head and consuming it.
@@ -2270,6 +2306,22 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static UNDER_LIVE_LOCK: std::cell::RefCell<Option<LiveConsumeHook>> =
         const { std::cell::RefCell::new(None) };
+    static BEFORE_EACH_LIVE_CONSUME: std::cell::RefCell<Option<LiveConsumeHook>> =
+        const { std::cell::RefCell::new(None) };
+    static LIVE_BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static RANGE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The counted ranges the gap sweeps on this thread have visited since the last take.
+#[cfg(test)]
+fn range_visits() -> usize {
+    RANGE_VISITS.with(std::cell::Cell::take)
+}
+
+/// The bytes the live consumes on this thread have read since the last take.
+#[cfg(test)]
+fn live_bytes_read() -> u64 {
+    LIVE_BYTES_READ.with(std::cell::Cell::take)
 }
 
 /// Run `hook` as the next live consume holds the rotation lock.
@@ -2287,6 +2339,24 @@ fn under_live_lock(hook: impl FnMut(&Path) + 'static) {
 #[cfg(test)]
 fn before_live_consume(hook: impl FnMut(&Path) + 'static) {
     BEFORE_LIVE_CONSUME.with_borrow_mut(|slot| *slot = Some(Box::new(hook)));
+}
+
+/// A hook kept for every live consume, cleared when this drops.
+#[cfg(test)]
+struct EachLiveConsume;
+
+#[cfg(test)]
+impl Drop for EachLiveConsume {
+    fn drop(&mut self) {
+        BEFORE_EACH_LIVE_CONSUME.with_borrow_mut(|slot| *slot = None);
+    }
+}
+
+/// Run `hook` as every tick consumes the live file, until the guard drops.
+#[cfg(test)]
+fn before_each_live_consume(hook: impl FnMut(&Path) + 'static) -> EachLiveConsume {
+    BEFORE_EACH_LIVE_CONSUME.with_borrow_mut(|slot| *slot = Some(Box::new(hook)));
+    EachLiveConsume
 }
 
 impl Follow {
@@ -2361,9 +2431,19 @@ impl Follow {
                     return tick;
                 }
             }
-            if let Err(tick) = self.consume(live, self.shown_bytes, Expect::default(), options, out)
-            {
-                return tick;
+            match self.consume(
+                live,
+                0,
+                Expect {
+                    head: None,
+                    listing: Some(&files),
+                },
+                options,
+                out,
+            ) {
+                Ok(Consume::Read) => {}
+                Ok(Consume::Replaced | Consume::Busy) => return Tick::Open,
+                Err(tick) => return tick,
             }
             return self.stand();
         };
@@ -2384,6 +2464,7 @@ impl Follow {
                     self.relisted = true;
                     return Tick::Open;
                 }
+                Ok(Consume::Busy) => return Tick::Open,
                 Err(tick) => return tick,
             }
             return self.stand();
@@ -2401,8 +2482,19 @@ impl Follow {
                     return tick;
                 }
             }
-            if let Err(tick) = self.consume(live, 0, Expect::default(), options, out) {
-                return tick;
+            match self.consume(
+                live,
+                0,
+                Expect {
+                    head: None,
+                    listing: Some(&files),
+                },
+                options,
+                out,
+            ) {
+                Ok(Consume::Read) => {}
+                Ok(Consume::Replaced | Consume::Busy) => return Tick::Open,
+                Err(tick) => return tick,
             }
             return self.stand();
         };
@@ -2431,9 +2523,11 @@ impl Follow {
         ) {
             Ok(Consume::Read) => {}
             Ok(Consume::Replaced) => {
+                *relists = relists.saturating_add(1);
                 self.relisted = true;
                 return Tick::Open;
             }
+            Ok(Consume::Busy) => return Tick::Open,
             Err(tick) => return tick,
         }
         self.stand()
@@ -2460,10 +2554,14 @@ impl Follow {
     /// either is [`Consume::Replaced`]: nothing consumed, the cursor
     /// untouched, and the tick starts over.
     ///
-    /// The live file's bytes and its listing are read under the writer's
-    /// rotation lock, so a rotation cannot land between them and mix two
-    /// generations in one buffer; a published part nothing rewrites, and is
-    /// read as it is.
+    /// The live file is opened once, and that open both holds the writer's
+    /// rotation lock and reads: the lock is taken without waiting, and a
+    /// writer holding it is [`Consume::Busy`]. Under the lock the head and
+    /// the listing are judged, then the handle seeks to the cursor's offset
+    /// and reads what stands after it — a quiet tail copies no prefix — and
+    /// the lock is released before a line is parsed. A platform or file
+    /// system without the lock is read without it, as before the lock came.
+    /// A published part nothing rewrites, and is read as it is.
     fn consume(
         &mut self,
         path: &Path,
@@ -2480,39 +2578,64 @@ impl Follow {
         {
             hook(path);
         }
-        let is_live = path.file_name().is_some_and(|name| name == "events.jsonl");
-        let mut file = is_live
-            .then(|| std::fs::File::open(path).map_err(unreadable))
-            .transpose()?;
-        let lock = file
-            .as_ref()
-            .and_then(|_| dch_telemetry::read::RotationLock::hold(path));
         #[cfg(test)]
-        if lock.is_some()
-            && let Some(mut hook) = UNDER_LIVE_LOCK.with_borrow_mut(Option::take)
+        if path.file_name().is_some_and(|name| name == "events.jsonl")
+            && let Some(mut hook) = BEFORE_EACH_LIVE_CONSUME.with_borrow_mut(Option::take)
         {
             hook(path);
+            BEFORE_EACH_LIVE_CONSUME.with_borrow_mut(|slot| *slot = Some(hook));
         }
-        let whole = match &mut file {
-            Some(file) => {
-                let mut bytes = Vec::new();
-                file.read_to_end(&mut bytes).map_err(unreadable)?;
-                bytes
+        let is_live = path.file_name().is_some_and(|name| name == "events.jsonl");
+        let (head, start, bytes) = if is_live {
+            let mut file = std::fs::File::open(path).map_err(unreadable)?;
+            let lock = match dch_telemetry::read::RotationLock::try_hold(&file) {
+                Ok(Some(lock)) => Some(lock),
+                Ok(None) => return Ok(Consume::Busy),
+                Err(_) => None,
+            };
+            #[cfg(test)]
+            if let Some(mut hook) = UNDER_LIVE_LOCK.with_borrow_mut(Option::take) {
+                hook(path);
             }
-            None => std::fs::read(path).map_err(unreadable)?,
+            let len =
+                usize::try_from(file.metadata().map_err(unreadable)?.len()).unwrap_or(usize::MAX);
+            let start = resume_at(len, from);
+            let mut bytes = Vec::new();
+            let head = if start == 0 {
+                file.read_to_end(&mut bytes).map_err(unreadable)?;
+                head_of_bytes(&bytes)
+            } else {
+                let head = head_through(&mut file).map_err(unreadable)?;
+                file.seek(std::io::SeekFrom::Start(
+                    u64::try_from(start).unwrap_or(u64::MAX),
+                ))
+                .map_err(unreadable)?;
+                file.read_to_end(&mut bytes).map_err(unreadable)?;
+                head
+            };
+            #[cfg(test)]
+            LIVE_BYTES_READ.with(|read| read.set(read.get().saturating_add(bytes.len() as u64)));
+            if let Some(expected) = expect.head
+                && expected != head
+            {
+                return Ok(Consume::Replaced);
+            }
+            if let Some(listing) = expect.listing
+                && events_paths(&self.dir) != listing
+            {
+                return Ok(Consume::Replaced);
+            }
+            drop(lock);
+            drop(file);
+            (head, start, bytes)
+        } else {
+            let whole = std::fs::read(path).map_err(unreadable)?;
+            let head = head_of_bytes(&whole);
+            let start = resume_at(whole.len(), from);
+            let bytes = whole.get(start..).unwrap_or(&[]).to_vec();
+            (head, start, bytes)
         };
-        if let (Some(listing), Some(_lock)) = (expect.listing, &lock)
-            && events_paths(&self.dir) != listing
-        {
-            return Ok(Consume::Replaced);
-        }
-        let head = head_of_bytes(&whole);
-        if expect.head.is_some_and(|expected| expected != head) {
-            return Ok(Consume::Replaced);
-        }
-        drop(lock);
-        let start = resume_at(whole.len(), from);
-        let bytes = whole.get(start..).unwrap_or(&[]);
+        let bytes = bytes.as_slice();
         let judged = complete_len(bytes);
         if judged == 0 {
             // No complete line: a live file truncated ahead of its first
@@ -3123,6 +3246,110 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
                 &"… 1 records dropped …".to_string()
             ],
             "2 and 4 once, then 7: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_counted_range_inside_a_later_jumps_span_covers_it_and_the_list_stays_sorted() {
+        // One process, out of order: 1, 6, 2, 9, 3, 7. The jump 1→6 reports
+        // 4 and 5; the jump 2→9 covers them and reports 8; the jump 3→7
+        // spans 4 to 6, where 4 and 5 were reported already and 6 is in the
+        // file — nothing more. The range 4..5 lies inside the last jump's
+        // span while 8, reported after it, sits beyond it: each goes in at
+        // its own place, the two searches read a sorted list, and a range
+        // the span meets is found wherever an earlier jump put it. Before, 8
+        // was spliced in ahead of 4..5, the searches read the disordered
+        // list, and 7 — in the file — was reported dropped.
+        let records = [
+            at(1, 0, Kind::RunStart, json!({})),
+            at(6, 5, Kind::TurnEnd, json!({})),
+            at(2, 1, Kind::MetricsSnapshot, json!({})),
+            at(9, 8, Kind::SessionClose, json!({})),
+            at(3, 2, Kind::TelemetrySink, json!({})),
+            at(7, 6, Kind::TurnEnd, json!({})),
+        ];
+        let lines = timeline_lines(&records, &options(None, false), 0);
+        let gaps: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.contains("records dropped"))
+            .collect();
+        assert_eq!(
+            gaps,
+            vec![
+                &"… 2 records dropped …".to_string(),
+                &"… 1 records dropped …".to_string()
+            ],
+            "4 and 5 once, then 8, and 7 never: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn an_out_of_order_file_reports_no_missing_number_twice_whatever_order_the_jumps_came_in() {
+        // One process, its notices delivered late: the producers 3, 8, 10
+        // and 11 with the notices 2, 4, 6, 1 and 7 slipping in behind them.
+        // Two numbers are missing — 5 and 9 — found by the jumps 3→8 and
+        // 1→10, in that order. The jump 7→11 then spans 8 to 10, where 9
+        // was reported already: the two searches find its range beside 5's,
+        // and nothing more is reported. Before, all of a sweep's ranges
+        // went in at one place — 9 ahead of 5 — and the searches, reading
+        // the disordered list, skipped 9's range: 9 was reported a second
+        // time.
+        let records = [
+            at(3, 0, Kind::RunStart, json!({})),
+            at(8, 1, Kind::TurnEnd, json!({})),
+            at(2, 2, Kind::MetricsSnapshot, json!({})),
+            at(4, 3, Kind::TelemetrySink, json!({})),
+            at(6, 4, Kind::MetricsSnapshot, json!({})),
+            at(1, 5, Kind::TelemetryDropped, json!({})),
+            at(10, 6, Kind::TurnEnd, json!({})),
+            at(7, 7, Kind::MetricsSnapshot, json!({})),
+            at(11, 8, Kind::SessionClose, json!({})),
+        ];
+        let lines = timeline_lines(&records, &options(None, false), 0);
+        let gaps: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.contains("records dropped"))
+            .collect();
+        assert_eq!(
+            gaps,
+            vec![
+                &"… 1 records dropped …".to_string(),
+                &"… 1 records dropped …".to_string()
+            ],
+            "5 once, then 9, and 9 never again: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_long_run_of_single_gaps_sweeps_in_linear_work() {
+        // Four thousand records, every other number missing: each jump
+        // reports one number and stores it. The counted ranges are sorted
+        // and disjoint, so the sweep finds the ones a span meets by two
+        // searches and visits none here — every stored range lies outside
+        // every later span — where a scan of all prior ranges per gap would
+        // visit millions. Every gap is still reported, once.
+        let records: Vec<Record> = (0..4000)
+            .map(|index| at(1 + 2 * index, index, Kind::TurnEnd, json!({})))
+            .collect();
+        let _ = range_visits();
+        let lines = timeline_lines(&records, &options(None, false), 0);
+        let gaps = lines
+            .iter()
+            .filter(|line| line.contains("records dropped"))
+            .count();
+        assert_eq!(gaps, 3999, "one report per jump: {gaps}");
+        assert!(
+            lines
+                .iter()
+                .filter(|line| *line == "… 1 records dropped …")
+                .count()
+                == 3999,
+            "each of one number"
+        );
+        let visits = range_visits();
+        assert!(
+            visits < 4000,
+            "the sweep visits no range outside its span: {visits} visits"
         );
     }
 
@@ -4955,6 +5182,232 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
     }
 
     #[test]
+    fn a_writer_that_rotates_under_every_pass_is_chased_to_the_budget_and_reported() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // The cursor sits on a part, and the writer rotates under every
+        // pass's live read, six times over — more than the budget of
+        // passes. Each rotation is one pass started over, counted where it
+        // happens: the follow gives up after the budget and says the file
+        // kept rotating, and the writer's later rotations go unread.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let first = at(1, 0, Kind::RunStart, json!({}));
+        let mut follow = follow_over(
+            dir.path(),
+            std::slice::from_ref(&first),
+            SessionRef::Pending("7-1".to_owned()),
+        );
+        let live = dir.path().join("events.jsonl");
+        let spelled =
+            |record: &Record| format!("{}\n", serde_json::to_string(record).expect("serializes"));
+        std::fs::write(
+            &live,
+            format!(
+                "{}{}",
+                spelled(&first),
+                spelled(&at(2, 1, Kind::TurnEnd, json!({})))
+            ),
+        )
+        .expect("appended before the rotation");
+        std::fs::rename(&live, dir.path().join("events.0001.jsonl")).expect("rotated once");
+        std::fs::write(&live, spelled(&at(3, 2, Kind::TurnEnd, json!({}))))
+            .expect("the second live");
+        let session_dir = dir.path().to_path_buf();
+        let rotations = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&rotations);
+        let _hook = before_each_live_consume(move |live| {
+            let count = seen.fetch_add(1, Ordering::SeqCst);
+            if count >= 6 {
+                return;
+            }
+            let count = u64::try_from(count).unwrap_or(u64::MAX);
+            std::fs::rename(
+                live,
+                session_dir.join(format!("events.{:04}.jsonl", count.saturating_add(2))),
+            )
+            .expect("rotated under the pass");
+            std::fs::write(
+                live,
+                spelled(&at(5 + count, 4 + count, Kind::RunEnd, json!({}))),
+            )
+            .expect("the next live");
+        });
+        let options = options(None, false);
+        let mut out = Vec::new();
+        let tick = follow.tick(&options, &mut out);
+        assert!(
+            matches!(&tick, Tick::Unreadable(text) if text.contains("kept rotating")),
+            "the budget ends the chase: {tick:?}"
+        );
+        assert_eq!(
+            rotations.load(Ordering::SeqCst),
+            usize::from(RELIST_RETRIES) + 1,
+            "one rotation per pass, to the budget and no further"
+        );
+    }
+
+    #[test]
+    fn a_tick_finding_the_writer_mid_write_leaves_the_cursor_and_comes_back() {
+        // The writer holds the live file's lock — mid-write or mid-rotation
+        // — when the tick asks for it. The tick takes the lock without
+        // waiting: busy, it reads nothing, moves the cursor nowhere and
+        // returns to the polling loop at once, where a blocking take would
+        // have held a tail's Ctrl+C poll behind the writer's work. The tick
+        // runs on a thread the pin joins under a bound, so a take that
+        // waits fails rather than hangs. Once the writer lets go, the next
+        // tick reads what was written.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let mut follow = follow_over(
+            dir.path(),
+            &[at(1, 0, Kind::RunStart, json!({}))],
+            SessionRef::Pending("7-1".to_owned()),
+        );
+        let live = dir.path().join("events.jsonl");
+        let before = std::fs::metadata(&live).expect("the live file").len();
+        let mut writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&live)
+            .expect("the writer's open");
+        let held = dch_telemetry::read::RotationLock::hold(&writer)
+            .expect("the writer holds the lock on this platform");
+        let first_options = options(None, false);
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<(Tick, Vec<String>, usize)>();
+        let reader = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let tick = follow.tick(&first_options, &mut out);
+            let _sent = done_tx.send((tick, out, follow.shown_bytes));
+            follow
+        });
+        let (tick, out, shown) = done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("the tick does not wait for the writer");
+        assert!(matches!(tick, Tick::Open), "back to the poll: {tick:?}");
+        assert!(out.is_empty(), "nothing read: {out:?}");
+        assert_eq!(
+            u64::try_from(shown).unwrap_or(u64::MAX),
+            before,
+            "the cursor stands where it was"
+        );
+        let appended = format!(
+            "{}\n",
+            serde_json::to_string(&at(2, 1, Kind::TurnEnd, json!({}))).expect("serializes")
+        );
+        writer
+            .write_all(appended.as_bytes())
+            .expect("the writer writes");
+        drop(held);
+        drop(writer);
+        let mut follow = reader.join().expect("the reader thread ends");
+        let options = options(None, false);
+        let mut out = Vec::new();
+        let tick = follow.tick(&options, &mut out);
+        assert!(
+            matches!(tick, Tick::Open),
+            "read once the writer let go: {tick:?}"
+        );
+        assert_eq!(out.len(), 1, "the record written under the lock: {out:?}");
+    }
+
+    #[test]
+    fn a_quiet_tail_copies_no_prefix_under_the_lock() {
+        // A live file of a hundred bulky records, its cursor at the end,
+        // and one record more. The read under the lock judges the head
+        // through the handle, seeks to the cursor and reads what stands
+        // after it: the bytes read are the head's line and the one record,
+        // not the megabyte the cursor already consumed, which a writer
+        // near its rotation threshold would otherwise wait out every poll.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let bulky = |seq: u64| {
+            at(
+                seq,
+                0,
+                Kind::ToolResult,
+                json!({ "output": "x".repeat(16 * 1024) }),
+            )
+        };
+        let records: Vec<Record> = (1..=100).map(bulky).collect();
+        let mut follow = follow_over(dir.path(), &records, SessionRef::Pending("7-1".to_owned()));
+        let live = dir.path().join("events.jsonl");
+        let whole = std::fs::metadata(&live).expect("the live file").len();
+        assert!(whole > 1_000_000, "a prefix worth sparing: {whole}");
+        let spelled = format!(
+            "{}\n",
+            serde_json::to_string(&bulky(101)).expect("serializes")
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&live)
+            .expect("the live file")
+            .write_all(spelled.as_bytes())
+            .expect("appended");
+        let _ = live_bytes_read();
+        let options = options(None, false);
+        let mut out = Vec::new();
+        let _ = follow.tick(&options, &mut out);
+        assert_eq!(out.len(), 1, "the one record gained: {out:?}");
+        let read = live_bytes_read();
+        assert!(
+            read < 2 * spelled.len() as u64,
+            "the head's line and the record, not the prefix: {read} bytes read"
+        );
+    }
+
+    fn rotation_under_a_fallback_pass(page: &[Record], written_first: &Record) {
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let mut follow = follow_over(dir.path(), page, SessionRef::Pending("7-1".to_owned()));
+        let live = dir.path().join("events.jsonl");
+        let spelled =
+            |record: &Record| format!("{}\n", serde_json::to_string(record).expect("serializes"));
+        std::fs::write(&live, spelled(written_first)).expect("the writer writes A");
+        let session_dir = dir.path().to_path_buf();
+        before_live_consume(move |live| {
+            std::fs::rename(live, session_dir.join("events.0001.jsonl"))
+                .expect("rotated under the pass");
+            std::fs::write(live, spelled(&at(3, 2, Kind::TurnEnd, json!({})))).expect("B");
+        });
+        let options = options(None, false);
+        let mut out = Vec::new();
+        for _ in 0..3 {
+            let _ = follow.tick(&options, &mut out);
+        }
+        let gained: Vec<u64> = follow.records[page.len()..]
+            .iter()
+            .map(|record| record.seq)
+            .collect();
+        assert_eq!(
+            gained,
+            vec![written_first.seq, 3],
+            "A's part and the new live file, each once: {gained:?}"
+        );
+    }
+
+    #[test]
+    fn a_rotation_under_a_cursorless_pass_relists_before_the_live_read_advances() {
+        // The page read an empty live file, so the follow keeps no cursor.
+        // The writer then writes record A, and under the follow's next pass
+        // rotates A into a part and starts a new live file with B: the pass
+        // would read B from the start and set the cursor on it — the pass
+        // after matches B's head, and A's part is never read. The live read
+        // judges the listing under its lock, finds it moved, and the tick
+        // starts over: the part is read from its start, then the new live
+        // file, and both records print once.
+        rotation_under_a_fallback_pass(&[], &at(2, 0, Kind::RunStart, json!({})));
+    }
+
+    #[test]
+    fn a_rotation_under_a_cursor_not_found_pass_relists_before_the_live_read_advances() {
+        // The page read record 1, and the writer has since rewritten the
+        // live file in place with record 2: the cursor names a file that is
+        // nowhere among the parts, and the pass reads every part from its
+        // start — then the live file, under the same judgement of the
+        // listing as the cursorless pass.
+        rotation_under_a_fallback_pass(
+            &[at(1, 0, Kind::RunStart, json!({}))],
+            &at(2, 0, Kind::RunEnd, json!({})),
+        );
+    }
+
+    #[test]
     fn a_rotation_under_a_rotation_pass_relists_before_the_live_read_advances() {
         // The cursor sits on a part, and the pass listed the part and the
         // live file; before the pass's live read, the writer rotates again:
@@ -5025,12 +5478,11 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
     #[test]
     fn the_live_read_holds_the_rotation_lock() {
         // The follow's read of the live file runs under the writer's
-        // rotation lock: parked under it, a writer's take of the same lock
-        // waits — a rotation cannot land between the head and the suffix
-        // and mix two generations in one buffer — and takes it once the
-        // read lets go. The tick runs here, parked in the hook; a
-        // releaser judges the writer's state while the read holds the lock
-        // and then lets it go.
+        // rotation lock. Parked under it, the reader holds the lock while
+        // a writer's side tries it without waiting on a separately opened
+        // file: the attempt must answer that the lock is held elsewhere —
+        // not fail, not succeed — and once the reader lets go, a waiting
+        // take succeeds. Channels order the observations; no clock is read.
         let dir = tempfile::tempdir().expect("a tempdir");
         let mut follow = follow_over(
             dir.path(),
@@ -5047,61 +5499,78 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             ),
         )
         .expect("appended");
-        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
         let (parked_tx, parked_rx) = std::sync::mpsc::channel::<()>();
-        let contender = live;
-        let verdict = dir.path().join("contender");
-        let waits = dir.path().join("waits");
-        let tries = verdict.clone();
+        let (let_go_tx, let_go_rx) = std::sync::mpsc::channel::<()>();
+        let (busy_tx, busy_rx) = std::sync::mpsc::channel::<Option<bool>>();
+        let (taken_tx, taken_rx) = std::sync::mpsc::channel::<bool>();
+        let busy_tx = std::sync::Mutex::new(Some(busy_tx));
+        let taken_tx = std::sync::Mutex::new(Some(taken_tx));
+        let paths = std::sync::Mutex::new(Some((live.clone(), live)));
         under_live_lock(move |_live| {
             let said = parked_tx.send(());
             debug_assert!(said.is_ok(), "the pin is still listening");
-            let (contender, verdict) = (contender.clone(), tries.clone());
+            let (busy_path, taken_path) = paths
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .expect("the hook fires once");
+            let busy_tx = busy_tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .expect("once");
             std::thread::spawn(move || {
-                let _ = std::fs::write(&verdict, "trying");
-                let taken = dch_telemetry::read::RotationLock::hold(&contender).is_some();
-                let _ = std::fs::write(&verdict, taken.to_string());
+                let other = std::fs::File::open(&busy_path).expect("a second open");
+                let busy = dch_telemetry::read::RotationLock::try_hold(&other)
+                    .expect("the lock is taken on this platform")
+                    .is_none();
+                let _sent = busy_tx.send(Some(busy));
             });
-            let let_go = go_rx.recv_timeout(std::time::Duration::from_secs(10));
+            let taken_tx = taken_tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .expect("once");
+            std::thread::spawn(move || {
+                let other = std::fs::File::open(&taken_path).expect("a third open");
+                let taken = dch_telemetry::read::RotationLock::hold(&other).is_some();
+                let _sent = taken_tx.send(taken);
+            });
+            let let_go = let_go_rx.recv_timeout(std::time::Duration::from_secs(10));
             debug_assert!(let_go.is_ok(), "the pin lets the read go");
         });
-        let (judged_tx, judged_rx) = std::sync::mpsc::channel::<bool>();
-        let (read_verdict, read_waits) = (verdict.clone(), waits);
-        let releaser = std::thread::spawn(move || {
+        let judge = std::thread::spawn(move || {
             parked_rx
                 .recv_timeout(std::time::Duration::from_secs(5))
                 .expect("the read is under the lock");
-            std::thread::sleep(std::time::Duration::from_millis(400));
-            let verdict = std::fs::read_to_string(&read_verdict).unwrap_or_default();
-            let _ = std::fs::write(&read_waits, (verdict == "trying").to_string());
-            let judged = judged_tx.send(verdict == "trying");
-            debug_assert!(judged.is_ok(), "the pin is still listening");
-            let let_go = go_tx.send(());
+            let busy = busy_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("the writer's side answered");
+            let premature = matches!(
+                taken_rx.recv_timeout(std::time::Duration::from_millis(200)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            );
+            let let_go = let_go_tx.send(());
             debug_assert!(let_go.is_ok(), "the read is still parked");
+            let taken = taken_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("the waiting take ends");
+            (busy, premature, taken)
         });
         let options = options(None, false);
         let mut out = Vec::new();
         let _ = follow.tick(&options, &mut out);
-        releaser.join().expect("the releaser ends");
-        assert!(
-            judged_rx
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .unwrap_or(false),
-            "a writer waits while the read holds the lock"
-        );
-        let deadline = std::time::Instant::now()
-            .checked_add(std::time::Duration::from_secs(5))
-            .expect("deadline");
-        while std::fs::read_to_string(&verdict).unwrap_or_default() != "true"
-            && std::time::Instant::now() < deadline
-        {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        let (busy, premature, taken) = judge.join().expect("the judge ends");
         assert_eq!(
-            std::fs::read_to_string(&verdict).unwrap_or_default(),
-            "true",
-            "and takes it once the read lets go"
+            busy,
+            Some(true),
+            "a writer's attempt answers that the lock is held elsewhere"
         );
+        assert!(
+            premature,
+            "a waiting take does not succeed while the read holds the lock"
+        );
+        assert!(taken, "and takes the lock once the read lets go");
         assert_eq!(out.len(), 1, "the gained record: {out:?}");
     }
 

@@ -205,6 +205,16 @@ pub struct HttpSink {
     /// because the permit outlives the call that took it.
     permits: Arc<Semaphore>,
 
+    /// The finish's deadline, published before its command.
+    ///
+    /// Read by the batcher before any request starts or is polled, so a
+    /// finish queued while a request is in flight — read by the batcher
+    /// only after the response wins the poll — still stops the next POST
+    /// the moment its budget is spent. `None` before a finish, and honoured
+    /// only once its command was queued: a refused send leaves the batcher
+    /// nothing to act on. The type is [`Published`].
+    stop_shared: Arc<std::sync::Mutex<Option<Published>>>,
+
     /// The text of the rejection that disabled the sink, once one did.
     ///
     /// Set by the batcher when the destination answers 4xx or a 3xx — a
@@ -287,6 +297,7 @@ impl HttpSink {
         let (tx, rx) = mpsc::channel(COMMANDS);
         let permits = Arc::new(Semaphore::new(OUTBOX_RECORDS));
         let failed = Arc::new(Mutex::new(None));
+        let stop_shared = Arc::new(std::sync::Mutex::new(None));
         let bytes = Arc::new(AtomicU64::new(0));
         let side = Arc::new(OnceLock::new());
         let batcher = Batcher {
@@ -299,6 +310,8 @@ impl HttpSink {
             retry_at: None,
             finishing: None,
             stop_by: None,
+            stop_shared: Arc::clone(&stop_shared),
+            finish_failure: None,
             closing: false,
             poster,
             headers: options.headers.clone(),
@@ -313,6 +326,7 @@ impl HttpSink {
             tx,
             permits,
             failed,
+            stop_shared,
             bytes,
             policy,
             timeout: Duration::from_secs(options.timeout_secs),
@@ -495,13 +509,11 @@ impl Sink for HttpSink {
     /// is full of batches it has not taken yet, when it did not answer in
     /// time — the budget's own answer included — or when it stopped
     /// without answering; a full channel is a slow batcher, not a stopped
-    /// one, and the sink stays in the run.
+    /// one, and the sink stays in the run — the batcher keeps no deadline
+    /// of a finish that never reached it.
     fn finish_within(&mut self, bound: Duration) -> Result<(), SinkError> {
         self.failure()?;
         let budget = bound.min(self.timeout);
-        // One deadline for both sides of the command: the batcher stops at
-        // it and the wait below ends at it, so the transit between them is
-        // the budget's to spend.
         let deadline = std::time::Instant::now()
             .checked_add(budget)
             .unwrap_or_else(|| {
@@ -510,16 +522,32 @@ impl Sink for HttpSink {
                     .unwrap_or_else(std::time::Instant::now)
             });
         let (reply, answers) = std_mpsc::channel();
-        self.tx
-            .try_send(Command::Finish(reply, deadline))
-            .map_err(|sent| match sent {
+        *self
+            .stop_shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Published {
+            deadline,
+            queued: false,
+        });
+        if let Err(sent) = self.tx.try_send(Command::Finish(reply, deadline)) {
+            *self
+                .stop_shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            return Err(match sent {
                 mpsc::error::TrySendError::Full(_) => SinkError::Io(
                     "the http sink's outbox is full: the batcher has not kept up".to_string(),
                 ),
                 mpsc::error::TrySendError::Closed(_) => {
                     SinkError::Disabled("the http sink's batcher has stopped".to_string())
                 }
-            })?;
+            });
+        }
+        if let Ok(mut stop) = self.stop_shared.lock()
+            && let Some(published) = stop.as_mut()
+        {
+            published.queued = true;
+        }
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         match answers.recv_timeout(remaining) {
             Ok(result) => result,
@@ -531,6 +559,29 @@ impl Sink for HttpSink {
             )),
         }
     }
+}
+
+/// A finish's deadline as the handle published it, and whether it was queued.
+///
+/// The two facts the batcher needs to stop for a finish it may not yet have
+/// read the command of: when to stop, and whether there is a finish to stop
+/// for at all.
+#[derive(Clone, Copy)]
+struct Published {
+    /// The deadline the caller took, before the command was sent.
+    ///
+    /// The same instant the command carries; the batcher judges it on its
+    /// own clock, as it does the command's.
+    deadline: std::time::Instant,
+
+    /// Whether the finish's command reached the batcher's queue.
+    ///
+    /// `false` from the publish to the send's answer: the batcher reads a
+    /// published deadline as no deadline until then, so a send the outbox
+    /// refuses — read by the batcher in the window between the two, with
+    /// the budget already spent — books nothing for a finish nobody asked
+    /// for, and no later finish inherits its error.
+    queued: bool,
 }
 
 /// The production poster: one `POST` per attempt, no redirects followed.
@@ -711,6 +762,21 @@ struct Batcher<P: Poster + 'static> {
     /// closing, which has no caller to keep a budget for.
     stop_by: Option<Instant>,
 
+    /// The finish's deadline as the handle published it, before its command.
+    ///
+    /// Read wherever a request would start: the command's own `stop_by` is
+    /// known only once the command is read, and a response already in hand
+    /// is judged first. A deadline whose finish was never queued is read as
+    /// no deadline at all.
+    stop_shared: Arc<std::sync::Mutex<Option<Published>>>,
+
+    /// An error a failed attempt under a finish left, answered in place of success.
+    ///
+    /// A finish whose one batch the destination refused is not a durable
+    /// finish, whatever remains unposted afterwards: the error is kept until
+    /// the batcher answers, and the drain of anything else eligible goes on.
+    finish_failure: Option<SinkError>,
+
     /// The handle dropped without a finish: post what is held and stop.
     ///
     /// The channel closing is a finish nobody waits for; the held records
@@ -839,7 +905,8 @@ impl<P: Poster + 'static> Batcher<P> {
                 && self.retry_at.is_none()
                 && self.held.is_empty()
             {
-                self.answer(Ok(()));
+                let failure = self.finish_failure.take();
+                self.answer(failure.map_or(Ok(()), Err));
                 return;
             }
         }
@@ -872,10 +939,11 @@ impl<P: Poster + 'static> Batcher<P> {
     /// when that was spent behind a flight, it gets a fresh one from here,
     /// so it never waits with no timer for a record that may not come.
     fn start_attempt(&mut self) {
-        if self.flight.is_some()
-            || self.held.is_empty()
-            || self.stop_by.is_some_and(|at| Instant::now() >= at)
-        {
+        if self.flight.is_some() || self.held.is_empty() {
+            return;
+        }
+        if self.stop_passed() {
+            self.give_up_for_the_deadline();
             return;
         }
         let take = self.held.len().min(self.batch_records);
@@ -896,6 +964,45 @@ impl<P: Poster + 'static> Batcher<P> {
         self.send();
     }
 
+    /// Whether a finish's budget is spent, published or read.
+    ///
+    /// The handle publishes the deadline before it queues the finish, so a
+    /// batcher that has not yet read the command still knows the budget;
+    /// once the command is read, its own copy is the same instant.
+    fn stop_passed(&self) -> bool {
+        let published = self
+            .stop_shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some_and(|published| {
+                published.queued && Instant::now() >= Instant::from_std(published.deadline)
+            });
+        published || self.stop_by.is_some_and(|at| Instant::now() >= at)
+    }
+
+    /// Give up everything unfinished as a finish's budget ran out.
+    ///
+    /// The flight and the held records are booked under `http_shutdown`,
+    /// and the finish — read or still queued — is kept an error to answer.
+    fn give_up_for_the_deadline(&mut self) {
+        let flight = self.flight.take();
+        let held = std::mem::take(&mut self.held);
+        if flight.is_none() && held.is_empty() {
+            return;
+        }
+        if let Some(flight) = flight {
+            self.note(SHUTDOWN, &flight);
+        }
+        let unposted = u64::try_from(held.len()).unwrap_or(u64::MAX);
+        self.book(SHUTDOWN, &held);
+        self.retry_at = None;
+        self.finish_failure.get_or_insert_with(|| {
+            SinkError::Io(format!(
+                "the http sink's finish ran out of its budget with {unposted} records unposted"
+            ))
+        });
+    }
+
     /// Send the flight's next attempt.
     ///
     /// The request future stands on owned copies of the headers and the
@@ -904,6 +1011,10 @@ impl<P: Poster + 'static> Batcher<P> {
         let Some(flight) = self.flight.as_ref() else {
             return;
         };
+        if self.stop_passed() {
+            self.give_up_for_the_deadline();
+            return;
+        }
         let poster = Arc::clone(&self.poster);
         let headers = self.headers.clone();
         let body = flight.body.clone();
@@ -972,6 +1083,14 @@ impl<P: Poster + 'static> Batcher<P> {
                 } else {
                     RETRY_EXHAUSTED
                 };
+                if self.finishing.is_some() && !flight.last.is_empty() {
+                    self.finish_failure.get_or_insert_with(|| {
+                        SinkError::Io(format!(
+                            "the http sink's finish left a batch unposted: {}",
+                            flight.last
+                        ))
+                    });
+                }
                 self.note(reason, &flight);
             }
             self.start_if_full();
@@ -1984,6 +2103,49 @@ mod tests {
         drop(sink);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_finish_a_full_outbox_refused_leaves_the_batcher_its_later_batches() {
+        // The same full channel and the same refused finish — and the run
+        // goes on, as the sink's own word says it does. The deadline the
+        // finish published before its command is withdrawn with the refusal:
+        // once the batcher has drained the outbox and the clock stands past
+        // that deadline, the next batch still leaves for the destination. A
+        // deadline left standing would have every later batch given up under
+        // the shutdown's reason, for a finish no caller is waiting for.
+        let poster = ScriptedPoster::new(vec![Scripted::status(200)]);
+        let mut sink = start(Arc::clone(&poster), &options("http://127.0.0.1:1/", 1, 60));
+        for _ in 0..COMMANDS {
+            sink.write_batch(&records(1))
+                .expect("queued behind the batcher");
+        }
+        match sink.finish_within(Duration::from_secs(1)) {
+            Err(SinkError::Io(text)) => assert!(
+                text.contains("outbox is full"),
+                "a full channel, in the sink's own words: {text}"
+            ),
+            other => panic!("a slow batcher is not a stopped one: {other:?}"),
+        }
+        wait_posted(&poster, COMMANDS).await;
+        assert_eq!(
+            bodies(&poster).len(),
+            COMMANDS,
+            "every queued batch left once the batcher ran: {:?}",
+            offsets(&poster)
+        );
+        tokio::time::advance(Duration::from_secs(2)).await;
+        settle().await;
+        sink.write_batch(&records(1))
+            .expect("the outbox takes the batch");
+        wait_posted(&poster, COMMANDS + 1).await;
+        assert_eq!(
+            bodies(&poster).len(),
+            COMMANDS + 1,
+            "a batch written past the refused finish's deadline is still posted: {:?}",
+            offsets(&poster)
+        );
+        drop(sink);
+    }
+
     #[tokio::test]
     async fn the_poster_reads_no_accepted_body_and_caps_a_refused_one() {
         // The real poster against a listener answering 64 KiB either way: an
@@ -2635,6 +2797,83 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_finish_queued_behind_an_in_flight_answer_starts_no_post_after_its_deadline() {
+        // Four records and a batch of two: the first attempt takes two and
+        // a full batch waits behind it. The destination answers two seconds
+        // out. A finish with half a second's budget is published and queued
+        // while the runtime is held still, and the clock then moves past
+        // both: the response is ready when the batcher next polls, wins the
+        // biased poll, and the full batch behind it would start — after the
+        // budget ran out, with the batcher not yet having read the finish.
+        // The deadline the handle published stops the POST; the finish is
+        // answered with the budget's own error.
+        let poster = ScriptedPoster::new(vec![Scripted::after(200, Duration::from_secs(2))]);
+        let mut sink = start(Arc::clone(&poster), &options("http://127.0.0.1:1/", 2, 60));
+        sink.write_batch(&records(4))
+            .expect("the outbox takes the batch");
+        wait_posted(&poster, 1).await;
+        assert_eq!(
+            poster.answered(),
+            0,
+            "the attempt waits on the paused clock"
+        );
+        let (queued_tx, queued_rx) = std_mpsc::channel::<()>();
+        let (done_tx, done_rx) = std_mpsc::channel::<Result<(), SinkError>>();
+        std::thread::spawn(move || {
+            let _sent = queued_tx.send(());
+            let _sent = done_tx.send(sink.finish_within(Duration::from_millis(500)));
+        });
+        queued_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the finish was called from its thread");
+        tokio::time::advance(Duration::from_millis(2100)).await;
+        for _ in 0..20 {
+            settle().await;
+        }
+        let outcome = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the finish answered");
+        assert!(outcome.is_err(), "the budget ran out: {outcome:?}");
+        assert_eq!(
+            bodies(&poster).len(),
+            1,
+            "no POST of the full batch started after the budget ran out: {:?}",
+            offsets(&poster)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_finish_whose_one_batch_the_destination_refuses_answers_the_refusal() {
+        // A partial batch waits for no flight, and the finish starts it at
+        // once; the collector refuses it with a 503 inside the budget. The
+        // batch is booked under the shutdown's reason, and nothing else is
+        // left to post — and the finish is not a durable one: it answers
+        // the refusal, not the success of an empty batcher.
+        let poster = ScriptedPoster::new(vec![Scripted::status(503)]);
+        let mut sink = start(Arc::clone(&poster), &options("http://127.0.0.1:1/", 2, 60));
+        sink.write_batch(&records(1))
+            .expect("the outbox takes the batch");
+        let (done_tx, done_rx) = std_mpsc::channel::<Result<(), SinkError>>();
+        std::thread::spawn(move || {
+            let _sent = done_tx.send(sink.finish_within(Duration::from_secs(1)));
+        });
+        let mut outcome = done_rx.try_recv().ok();
+        for _ in 0..40 {
+            if outcome.is_some() {
+                break;
+            }
+            settle().await;
+            outcome = done_rx.try_recv().ok();
+        }
+        let outcome = outcome.expect("the finish answered while the clock was driven");
+        assert!(
+            matches!(&outcome, Err(SinkError::Io(text)) if text.contains("503")),
+            "the finish answers the refusal: {outcome:?}"
+        );
+        assert_eq!(poster.answered(), 1, "the one attempt was made");
+    }
+
     #[tokio::test]
     async fn a_rejection_while_a_finish_waits_answers_disabled() {
         // A batch in flight, a finish queued behind it, and then the
@@ -2668,6 +2907,109 @@ mod tests {
         }
     }
 
+    fn batcher_over(poster: Arc<ScriptedPoster>) -> Batcher<ScriptedPoster> {
+        Batcher {
+            held: Vec::new(),
+            permits: Vec::new(),
+            deadline: None,
+            overdue: false,
+            flight: None,
+            request: None,
+            retry_at: None,
+            finishing: None,
+            stop_by: None,
+            stop_shared: Arc::new(std::sync::Mutex::new(None)),
+            finish_failure: None,
+            closing: false,
+            poster,
+            headers: Vec::new(),
+            batch_records: 2,
+            batch_secs: Duration::from_secs(60),
+            failed: Arc::new(Mutex::new(None)),
+            bytes: Arc::new(AtomicU64::new(0)),
+            side: Arc::new(OnceLock::new()),
+        }
+    }
+
+    #[test]
+    fn a_published_deadline_whose_finish_never_queued_is_no_deadline() {
+        // The handle publishes the deadline before it sends the finish's
+        // command, and a send the outbox refuses withdraws it. Between the
+        // two, the batcher may read it on its own thread — with the budget
+        // already spent, as a shutdown's few milliseconds can be — and
+        // would give up the held records and arm an error for a finish that
+        // never reached it, to be answered as a later finish's own. The
+        // published deadline counts only once its command was queued.
+        let batcher = batcher_over(ScriptedPoster::new(vec![]));
+        let spent = std::time::Instant::now();
+        *batcher
+            .stop_shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Published {
+            deadline: spent,
+            queued: false,
+        });
+        assert!(
+            !batcher.stop_passed(),
+            "a deadline whose finish never queued stops nothing"
+        );
+        batcher
+            .stop_shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+            .expect("still published")
+            .queued = true;
+        assert!(
+            batcher.stop_passed(),
+            "and the same deadline, its finish queued, stops the next request"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_finish_the_outbox_refuses_leaves_no_deadline_behind_for_the_next() {
+        // The outbox is full of records the batcher has not yet read — the
+        // test has not yielded — and a finish with no budget to spend is
+        // refused. Nothing of it stays published, and the next finish, once
+        // the batcher has caught up, answers on its own merits: its batches
+        // posted, it is a success.
+        let poster = ScriptedPoster::new(vec![Scripted::status(200)]);
+        let mut sink = start(
+            Arc::clone(&poster),
+            &options("http://127.0.0.1:1/", 100, 60),
+        );
+        for _ in 0..COMMANDS {
+            sink.write_batch(&records(1))
+                .expect("the outbox takes the batch");
+        }
+        let refused = sink.finish_within(Duration::ZERO);
+        assert!(
+            matches!(&refused, Err(SinkError::Io(text)) if text.contains("outbox is full")),
+            "the outbox refuses the finish: {refused:?}"
+        );
+        assert!(
+            sink.stop_shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none(),
+            "and nothing of it stays published"
+        );
+        let (done_tx, done_rx) = std_mpsc::channel::<Result<(), SinkError>>();
+        std::thread::spawn(move || {
+            let _sent = done_tx.send(sink.finish_within(Duration::from_secs(1)));
+        });
+        let mut outcome = done_rx.try_recv().ok();
+        for _ in 0..40 {
+            if outcome.is_some() {
+                break;
+            }
+            settle().await;
+            outcome = done_rx.try_recv().ok();
+        }
+        let outcome = outcome.expect("the next finish answered while the clock was driven");
+        assert_eq!(outcome.map_err(|error| error.to_string()), Ok(()));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_rejected_batcher_closes_its_outbox_before_it_drains_it() {
         // The rejection's terminal drain on a batcher no task runs: the
@@ -2689,6 +3031,8 @@ mod tests {
             retry_at: None,
             finishing: None,
             stop_by: None,
+            stop_shared: Arc::new(std::sync::Mutex::new(None)),
+            finish_failure: None,
             closing: false,
             poster,
             headers: Vec::new(),

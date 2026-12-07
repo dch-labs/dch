@@ -66,6 +66,25 @@ impl FileLock {
         handle.lock()?;
         Ok(Self(handle))
     }
+
+    /// Take the lock without waiting, or say it is held elsewhere.
+    ///
+    /// `Ok(None)` when another holder has it: the attempt answers
+    /// [`std::fs::TryLockError::WouldBlock`]. Any other error is the lock's
+    /// own — a platform or file system without the lock — and reaches the
+    /// caller as it is.
+    ///
+    /// # Errors
+    ///
+    /// The clone's or the lock's own I/O error, with nothing held.
+    pub(crate) fn try_hold(file: &File) -> std::io::Result<Option<Self>> {
+        let handle = file.try_clone()?;
+        match handle.try_lock() {
+            Ok(()) => Ok(Some(Self(handle))),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => Err(error),
+        }
+    }
 }
 
 impl Drop for FileLock {
@@ -731,16 +750,19 @@ impl FileSink {
     /// A line that would carry the file past the rotation size rotates
     /// first — the file's bytes and the batch's buffered ones both count,
     /// since the buffered ones land before the line — unless that size is
-    /// zero, which never rotates, the file is a staging one, or both the
-    /// file and the buffer are empty, where a first line larger than the
-    /// size lands rather than an empty file being rotated away; a record
-    /// that exactly fills the file is kept whole.
+    /// zero, which never rotates, the file is a staging one, both the file
+    /// and the buffer are empty, where a first line larger than the size
+    /// lands rather than an empty file being rotated away, or the cap's
+    /// last scan could not complete, where the rotation waits with the
+    /// scan since naming the next part needs the same directory listing; a
+    /// record that exactly fills the file is kept whole.
     fn rotates_before(&self, pending: u64, line_len: u64) -> bool {
         let Some(current) = self.writer.as_ref() else {
             return false;
         };
         let ahead = current.bytes.saturating_add(pending);
         self.session.is_some()
+            && self.cap.established()
             && self.rotate_at > 0
             && ahead > 0
             && ahead.saturating_add(line_len) > self.rotate_at
@@ -1060,19 +1082,22 @@ impl Sink for FileSink {
         Ok(())
     }
 
-    /// Flush what is buffered; sync only while the bound has time left.
+    /// Flush what is buffered; sync on the device's own thread, under the bound.
     ///
     /// A sync is the device's to take as long as it takes, and the
     /// recorder calls this with what remains of its shutdown bound — zero,
     /// once the deadline has passed. The buffered lines still go out, which
     /// is the write's own cost; the sync is skipped when nothing is left to
-    /// spend on it, so a stalled device cannot hold the recorder's thread
-    /// past the budget the run was promised.
+    /// spend on it, and otherwise runs on a thread of its own that the
+    /// finish waits for only until the bound runs out: a stalled device
+    /// cannot hold the recorder's thread past the budget the run was
+    /// promised, and a sync the bound outlived is reported as unconfirmed,
+    /// the file left marked unsynced for a later finish to make durable.
     ///
     /// # Errors
     ///
-    /// [`SinkError::Io`] when the buffer cannot be written, or the file
-    /// cannot be synced within the bound that was given.
+    /// [`SinkError::Io`] when the buffer cannot be written, when the file
+    /// cannot be synced, or when the bound ran out before the sync answered.
     fn finish_within(&mut self, bound: std::time::Duration) -> Result<(), SinkError> {
         if let Some(current) = self.writer.as_mut() {
             current.writer.flush()?;
@@ -1085,7 +1110,37 @@ impl Sink for FileSink {
                 }
                 return Ok(());
             }
-            current.writer.get_ref().sync_all()?;
+            let handle = current.writer.get_ref().try_clone()?;
+            #[cfg(test)]
+            let park = SYNC_PARK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extract_if(.., |(parked, _)| *parked == current.path)
+                .next()
+                .map(|(_, park)| park);
+            let (done, answered) = std::sync::mpsc::channel::<std::io::Result<()>>();
+            std::thread::spawn(move || {
+                #[cfg(test)]
+                if let Some(park) = park {
+                    std::thread::sleep(park);
+                }
+                let _sent = done.send(handle.sync_all());
+            });
+            match answered.recv_timeout(bound) {
+                Ok(result) => result?,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(SinkError::Io(
+                        "the finish's budget ran out before the file was made durable; \
+                         its durability is unconfirmed"
+                            .to_string(),
+                    ));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(SinkError::Io(
+                        "the sync ended without a word on the file's durability".to_string(),
+                    ));
+                }
+            }
             self.unsynced = false;
         }
         Ok(())
@@ -1611,6 +1666,24 @@ fn reclaim_stale_pending(pending: &Path, now: SystemTime) {
             }
         }
     }
+}
+
+/// How long the sync of the file at a path sleeps before it syncs, for a pin.
+///
+/// A pin that needs a slow device parks its own file here by path; the
+/// sync's thread takes the park when it reaches that file, and no other
+/// sink's sync is held.
+#[cfg(test)]
+static SYNC_PARK: std::sync::Mutex<Vec<(std::path::PathBuf, std::time::Duration)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Park the next sync of the file at `path` for `park` before it syncs.
+#[cfg(test)]
+fn park_sync_at(path: &Path, park: std::time::Duration) {
+    SYNC_PARK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((path.to_path_buf(), park));
 }
 
 #[cfg(test)]
@@ -2212,6 +2285,104 @@ mod tests {
             .expect("listing again");
         sink.write_batch(&[record(600, Kind::TurnEnd)])
             .expect("metadata flows through it all");
+    }
+
+    #[test]
+    fn a_sync_the_device_holds_past_the_bound_is_reported_unconfirmed() {
+        // The device holds its sync for ten seconds and the finish has
+        // fifty milliseconds: the sync runs on a thread of its own, the
+        // finish stops waiting at its bound and says the durability is
+        // unconfirmed, and the file stays marked unsynced — a finish with
+        // no budget left answers that it never became durable. The recorder's
+        // thread is the budget's, not the device's.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let mut sink = FileSink::new(&options(&root), dir.path()).expect("the sink opens");
+        sink.rekey(Some(SESSION_X)).expect("adopted");
+        park_sync_at(
+            &sink.session_dir(SESSION_X).join(EVENTS_FILE),
+            std::time::Duration::from_secs(10),
+        );
+        sink.write_batch(&[record(1, Kind::RunStart)])
+            .expect("written");
+        let started = std::time::Instant::now();
+        let outcome = sink.finish_within(std::time::Duration::from_millis(50));
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(&outcome, Err(SinkError::Io(text)) if text.contains("unconfirmed")),
+            "the bound outlived by the sync: {outcome:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "the recorder's thread waits no longer than the bound: {elapsed:?}"
+        );
+        assert!(
+            matches!(
+                sink.finish_within(std::time::Duration::ZERO),
+                Err(SinkError::Io(text)) if text.contains("spent before the file could be made durable")
+            ),
+            "and the file is still marked unsynced"
+        );
+        let _sent = std::thread::spawn(move || drop(sink));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn metadata_at_the_rotation_threshold_is_written_while_the_scan_cannot_complete() {
+        // The live file sits at its rotation threshold, and the directory
+        // can no longer be listed: the cap's scan cannot complete, content
+        // is withheld, and a metadata record is admitted — and its write
+        // would rotate first, naming the next part by the listing that
+        // just failed. The rotation waits with the scan: the record is
+        // written past the threshold, and the first write after the listing
+        // returns rotates as it would have.
+        use std::os::unix::fs::PermissionsExt as _;
+        if !permission_bits_enforced() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let mut sink = FileSink::new(&options(&root), dir.path()).expect("the sink opens");
+        sink.rekey(Some(SESSION_X)).expect("adopted");
+        sink.tighten_for_test(1024 * 1024, u64::MAX);
+        sink.write_batch(&[bulky(1, Kind::ToolResult)])
+            .expect("written to the threshold");
+        let session = sink.session_dir(SESSION_X);
+        let live = session.join(EVENTS_FILE);
+        let threshold = std::fs::metadata(&live).expect("the live file").len() + 1;
+        sink.tighten_for_test(1024 * 1024, threshold);
+        std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o300))
+            .expect("the directory no longer lists");
+        sink.write_batch(&[record(2, Kind::TurnEnd)])
+            .expect("the admitted metadata is written, the rotation deferred");
+        let text = std::fs::read_to_string(&live).expect("the live file");
+        assert!(
+            text.lines().any(|line| line.contains("\"turn.end\"")),
+            "past the threshold: {text}"
+        );
+        assert!(
+            matches!(
+                sink.write_batch(&[bulky(3, Kind::ToolResult)]),
+                Err(SinkError::Full(_))
+            ),
+            "content still withheld"
+        );
+        std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o700))
+            .expect("listing again");
+        sink.write_batch(&[record(4, Kind::TurnEnd)])
+            .expect("written");
+        let parts = std::fs::read_dir(&session)
+            .expect("lists")
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .is_ok_and(|entry| entry.file_name().to_string_lossy().starts_with("events."))
+                    && entry
+                        .as_ref()
+                        .is_ok_and(|entry| entry.file_name() != "events.jsonl")
+            })
+            .count();
+        assert_eq!(parts, 1, "the deferred rotation, once the listing returned");
     }
 
     #[cfg(unix)]

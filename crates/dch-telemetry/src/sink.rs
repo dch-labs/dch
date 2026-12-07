@@ -388,6 +388,15 @@ impl SessionCap {
         self.established = false;
     }
 
+    /// Whether a complete scan has established the session's use.
+    ///
+    /// `false` while content is withheld; a rotation, which needs the same
+    /// directory listing the scan could not make, waits with it.
+    #[must_use]
+    pub fn established(&self) -> bool {
+        self.established
+    }
+
     /// Count one refused content record.
     ///
     /// Once per refused record, never per batch.

@@ -135,10 +135,12 @@ pub struct ReadOutcome {
     /// A newer writer's kinds, skipped one by one; the file is still read.
     pub unknown_kinds: usize,
 
-    /// Where the live file's reading stopped, for a tail to start from.
+    /// Where the last file's reading stopped, for a tail to start from.
     ///
-    /// `None` when the session has no live file — only parts — or the read
-    /// could not see one whole.
+    /// The last file the read judged: the live file when the session has
+    /// one, the last rotated part otherwise, as [`PageTail::path`] says.
+    /// `Some` on every read that stands, since the last file's whole lines
+    /// are the tail whatever file it is.
     pub tail: Option<PageTail>,
 }
 
@@ -302,9 +304,10 @@ pub fn sessions(root: &Path) -> Result<Vec<SessionEntry>, ReadError> {
 /// # Errors
 ///
 /// [`ReadError::Io`] when the directory cannot be listed, holds no events
-/// file, or a file cannot be opened or read; [`ReadError::BadLine`] for a
-/// JSON line that is not a record or an incomplete line anywhere but the
-/// last file's end. A complete line that is not JSON at all is counted
+/// file, a file cannot be opened or read, or a writer keeps rotating the
+/// live file under the read past the retry budget; [`ReadError::BadLine`]
+/// for a JSON line that is not a record or an incomplete line anywhere but
+/// the last file's end. A complete line that is not JSON at all is counted
 /// torn, wherever it sits.
 pub fn read_session(dir: &Path) -> Result<ReadOutcome, ReadError> {
     read_session_with(dir, &mut || {})
@@ -337,9 +340,10 @@ fn read_session_with(dir: &Path, on_parse: &mut dyn FnMut()) -> Result<ReadOutco
         // same records twice, under two identities the re-listing cannot
         // tell apart. Under the lock the writer waits, or the read does;
         // the reads and the parsing keep the lock from no one.
-        let rotation = lock_live(dir);
+        let mut rotation = lock_live(dir);
         let last = files.len().saturating_sub(1);
         let mut snapshot: Vec<Snapshot> = Vec::with_capacity(files.len());
+        let mut locked_live = rotation.as_mut().map(|(live, _lock)| live);
         for (index, path) in files.iter().enumerate() {
             #[cfg(test)]
             if is_live(path)
@@ -349,13 +353,26 @@ fn read_session_with(dir: &Path, on_parse: &mut dyn FnMut()) -> Result<ReadOutco
                 // the read it provokes starts over on its own.
                 hook(path);
             }
+            #[cfg(test)]
+            if is_live(path)
+                && let Some(mut hook) = ON_EACH_LIVE_READ.with_borrow_mut(Option::take)
+            {
+                hook(path);
+                ON_EACH_LIVE_READ.with_borrow_mut(|slot| *slot = Some(hook));
+            }
             let opened = if index < last {
                 std::fs::File::open(path).map(|file| {
                     let len = file.metadata().map_or(0, |meta| meta.len());
                     Snapshot::Part(file, len)
                 })
             } else {
-                std::fs::read(path).map(Snapshot::Live)
+                match locked_live.as_mut() {
+                    Some(live) => {
+                        let mut bytes = Vec::new();
+                        live.read_to_end(&mut bytes).map(|_| Snapshot::Live(bytes))
+                    }
+                    None => std::fs::read(path).map(Snapshot::Live),
+                }
             };
             let opened = match opened {
                 Ok(opened) => opened,
@@ -478,10 +495,10 @@ const MAX_PART_HINT: usize = 64 * 1024 * 1024;
 /// to wait for; one whose live file cannot be opened or locked is read
 /// without the lock rather than not at all — the re-listing below still
 /// catches a rotation that moved under the read.
-fn lock_live(dir: &Path) -> Option<FileLock> {
-    std::fs::File::open(dir.join(EVENTS_FILE))
-        .ok()
-        .and_then(|live| FileLock::hold(&live).ok())
+fn lock_live(dir: &Path) -> Option<(std::fs::File, FileLock)> {
+    let live = std::fs::File::open(dir.join(EVENTS_FILE)).ok()?;
+    let lock = FileLock::hold(&live).ok()?;
+    Some((live, lock))
 }
 
 /// A hold on a session's rotation lock, for a reader outside this crate.
@@ -489,6 +506,9 @@ fn lock_live(dir: &Path) -> Option<FileLock> {
 /// The lock the file sink takes to write or rotate a session's live file;
 /// held, the file's bytes and its directory's listing are one generation,
 /// and a rotation waits for the hold to end. Dropped, the writer goes on.
+/// The hold is taken on the caller's own open of the file, and the bytes
+/// are read through that same open: Windows lets no second open read the
+/// bytes a locked open holds.
 pub struct RotationLock {
     /// The writer's lock on the live file.
     ///
@@ -497,14 +517,28 @@ pub struct RotationLock {
 }
 
 impl RotationLock {
-    /// Take the lock on the live file `path`, when it can be opened and locked.
+    /// Take the lock on `file` without waiting, when it is free.
     ///
-    /// `None` when it cannot: a reader takes that as it takes a session
-    /// with no live file, and judges the listing itself.
+    /// `Ok(None)` when another holder has it — the writer is mid-write or
+    /// mid-rotation — and nothing is held; a reader leaves its cursor where
+    /// it was and comes back on its next pass. An error is the lock's own:
+    /// a platform or file system without the lock, which a reader takes as
+    /// it takes a session with no live file, reading without the lock.
+    ///
+    /// # Errors
+    ///
+    /// The clone's or the lock's own I/O error, with nothing held.
+    pub fn try_hold(file: &std::fs::File) -> std::io::Result<Option<Self>> {
+        Ok(FileLock::try_hold(file)?.map(|lock| Self { _lock: lock }))
+    }
+
+    /// Take the lock on `file`, waiting for whoever holds it.
+    ///
+    /// For the writer's side of a pin, and the reader's own whole-session
+    /// snapshot, which waits rather than reads a generation half-rotated.
     #[must_use]
-    pub fn hold(path: &Path) -> Option<Self> {
-        let live = std::fs::File::open(path).ok()?;
-        FileLock::hold(&live).ok().map(|lock| Self { _lock: lock })
+    pub fn hold(file: &std::fs::File) -> Option<Self> {
+        FileLock::hold(file).ok().map(|lock| Self { _lock: lock })
     }
 }
 
@@ -586,6 +620,30 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn on_live_read(hook: impl FnMut(&Path) + 'static) {
     ON_LIVE_READ.with_borrow_mut(|slot| *slot = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+thread_local! {
+    static ON_EACH_LIVE_READ: std::cell::RefCell<Option<LiveReadHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A hook kept for every pass's live read, cleared when this drops.
+#[cfg(test)]
+pub(crate) struct EachLiveRead;
+
+#[cfg(test)]
+impl Drop for EachLiveRead {
+    fn drop(&mut self) {
+        ON_EACH_LIVE_READ.with_borrow_mut(|slot| *slot = None);
+    }
+}
+
+/// Run `hook` as every pass of [`read_session`] reads the live file, until the guard drops.
+#[cfg(test)]
+pub(crate) fn on_each_live_read(hook: impl FnMut(&Path) + 'static) -> EachLiveRead {
+    ON_EACH_LIVE_READ.with_borrow_mut(|slot| *slot = Some(Box::new(hook)));
+    EachLiveRead
 }
 
 /// The complete lines of a file's bytes, judged one by one.
@@ -1472,6 +1530,42 @@ mod tests {
             matches!(pending[1].outcome, Err(ReadError::BadLine { .. })),
             "the refused one carries its error: {:?}",
             pending[1].outcome
+        );
+    }
+
+    #[test]
+    fn a_writer_that_rotates_under_every_pass_is_chased_to_the_budget_and_refused() {
+        // Before every pass's read of the live file the writer rotates
+        // again — six times over, more than the budget of passes the read
+        // starts over on. The read gives up with the error that says the
+        // live file kept rotating, rather than chase it, and reads nothing
+        // twice.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let live = dir.path().join("events.jsonl");
+        fs::write(&live, line_of(&record(1, Kind::SessionOpen))).expect("one record");
+        let rotations = std::rc::Rc::new(std::cell::Cell::new(0_u32));
+        let counted = std::rc::Rc::clone(&rotations);
+        let _hook = on_each_live_read(move |live| {
+            let count = counted.get();
+            counted.set(count.saturating_add(1));
+            if count >= 6 {
+                return;
+            }
+            let part = live.with_file_name(format!("events.{:04}.jsonl", count.saturating_add(1)));
+            fs::rename(live, &part).expect("rotated away");
+            fs::write(live, line_of(&record(2 + u64::from(count), Kind::TurnEnd)))
+                .expect("the new live file");
+        });
+        let outcome = read_session(dir.path());
+        assert!(
+            matches!(&outcome, Err(ReadError::Io(text)) if text.contains("kept rotating under the read")),
+            "the budget ends the chase: {:?}",
+            outcome.as_ref().err()
+        );
+        assert_eq!(
+            rotations.get(),
+            u32::from(ROTATION_RETRIES) + 1,
+            "one rotation judged per pass, to the budget and no further"
         );
     }
 

@@ -173,8 +173,10 @@ pub struct ShutdownReport {
     /// Every record dropped, by the queue, by a sink, or found still queued at the exit.
     ///
     /// The paths are a full or closed queue's refusals, every record a sink
-    /// gave up, and every record found still in the queue after the sinks
-    /// finished. The queue's part is a gap in the sequence; the whole is a drop
+    /// gave up, every record the recorder itself could not place — a snapshot
+    /// whose session the sink left before it was delivered — and every record
+    /// found still in the queue after the sinks finished. The queue's part is
+    /// a gap in the sequence; the whole is a drop
     /// report's `queue_full` and `drops` figures summed over the run, what
     /// a sink gives up at its finish, and the exit's own loss — the last
     /// two after the last report. A cap's refusals are reported under
@@ -553,6 +555,31 @@ struct SinkState {
     needs_rekey: Option<Uuid>,
 }
 
+/// How one drain of the queue ended.
+///
+/// Read by the drains that fill batches: the loop's pass ends at a stop,
+/// the shutdown's goes past every one, and a full batch is dispatched and
+/// asked again.
+enum Drained {
+    /// The batch is full; the queue may hold more.
+    ///
+    /// The next drain takes what stands behind it.
+    Full,
+
+    /// A stop came off the queue, not yet acted on.
+    ///
+    /// The batch before it is dispatched first; then the stop is taken
+    /// through [`Runner::take_stop`], so a forced stop's close never lands
+    /// ahead of a boundary the batch carries. The queue may hold more.
+    Stop(StopRequest),
+
+    /// The queue is empty or closed.
+    ///
+    /// Nothing stands behind the batch; a closed queue ends the loop's wait
+    /// the same way.
+    Exhausted,
+}
+
 /// The recorder thread's state.
 ///
 /// Everything the loop touches, in one place, moved into the thread.
@@ -759,8 +786,14 @@ impl Runner {
                 Ok(Item::Stop(stop)) => self.take_stop(stop),
                 Ok(Item::Record(record)) => {
                     let mut batch = vec![record];
-                    self.drain(&mut batch);
+                    let stopped = match self.drain(&mut batch) {
+                        Drained::Stop(stop) => Some(stop),
+                        _ => None,
+                    };
                     self.dispatch(&mut batch);
+                    if let Some(stop) = stopped {
+                        self.take_stop(stop);
+                    }
                     self.settle();
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -894,33 +927,47 @@ impl Runner {
     ///
     /// Only what is already queued is taken; the queue is never waited on
     /// here. A stop request met on the way is kept for the loop to act on
-    /// after the batch is dispatched, and a closed queue simply ends the
-    /// drain — the loop sees the same condition on its next wait.
-    fn drain(&mut self, batch: &mut Vec<Record>) {
+    /// after the batch is dispatched, and the drain says so — a stop is not
+    /// the queue's end, and what stands behind it is the next drain's. A
+    /// closed queue simply ends the drain — the loop sees the same
+    /// condition on its next wait.
+    fn drain(&mut self, batch: &mut Vec<Record>) -> Drained {
         while batch.len() < MAX_BATCH {
             match self.rx.try_recv() {
                 Ok(Item::Record(record)) => batch.push(record),
-                Ok(Item::Stop(stop)) => {
-                    if !batch.is_empty() {
-                        self.dispatch(batch);
-                        batch.clear();
-                    }
-                    self.take_stop(stop);
-                    return;
-                }
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => return,
+                Ok(Item::Stop(stop)) => return Drained::Stop(stop),
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => return Drained::Exhausted,
             }
         }
+        Drained::Full
     }
 
     /// Everything still queued, dispatched in bounded batches until the queue is observed empty.
     ///
     /// The shutdown's drain, after admission has closed: what the queue
-    /// holds is finite then, and all of it is written. The loop's own
-    /// passes drain through [`drain_bounded`](Self::drain_bounded).
+    /// holds is finite then, and all of it is written — past every surplus
+    /// stop, which is kept and not mistaken for the queue's end. The loop's
+    /// own passes drain through [`drain_bounded`](Self::drain_bounded).
     fn drain_all(&mut self) {
-        while self.drain_bounded() {
-            // Nothing left to do here: the next pass asks the queue again.
+        loop {
+            let mut batch = Vec::new();
+            match self.drain(&mut batch) {
+                Drained::Full => {
+                    self.dispatch(&mut batch);
+                }
+                Drained::Stop(stop) => {
+                    if !batch.is_empty() {
+                        self.dispatch(&mut batch);
+                    }
+                    self.take_stop(stop);
+                }
+                Drained::Exhausted => {
+                    if !batch.is_empty() {
+                        self.dispatch(&mut batch);
+                    }
+                    return;
+                }
+            }
         }
     }
 
@@ -936,12 +983,25 @@ impl Runner {
         let mut dispatched = false;
         for _ in 0..MAX_PASSES {
             let mut batch = Vec::new();
-            self.drain(&mut batch);
-            if batch.is_empty() {
+            let stopped = match self.drain(&mut batch) {
+                Drained::Full => None,
+                Drained::Stop(stop) => Some(stop),
+                Drained::Exhausted => {
+                    if !batch.is_empty() {
+                        self.dispatch(&mut batch);
+                        dispatched = true;
+                    }
+                    break;
+                }
+            };
+            if !batch.is_empty() {
+                self.dispatch(&mut batch);
+                dispatched = true;
+            }
+            if let Some(stop) = stopped {
+                self.take_stop(stop);
                 break;
             }
-            self.dispatch(&mut batch);
-            dispatched = true;
         }
         dispatched
     }
@@ -1239,19 +1299,7 @@ impl Runner {
                 }
             }
         }
-        // A history no sink wrote, or not every sink offered it, leaves its
-        // prefix on record nowhere for some reader: the observer writes the next
-        // whole. One every offered sink wrote confirms the baseline for a delta.
-        for ((record, &writers), &offered) in records.iter().zip(&writers).zip(&offered) {
-            if record.kind != Kind::TurnHistory {
-                continue;
-            }
-            if offered == 0 || writers < offered {
-                self.shared.note_history_lost();
-            } else if self.keyed == record.session {
-                self.shared.note_history_delivered(record.seq);
-            }
-        }
+        self.confirm_histories(records, &writers, &offered);
         let written_records = records
             .iter()
             .zip(&written)
@@ -1339,6 +1387,41 @@ impl Runner {
         {
             self.keyed = Some(session);
         }
+    }
+
+    /// Note, for the observer, what became of the batch's histories.
+    ///
+    /// A history no sink wrote, or not every sink offered it, leaves its
+    /// prefix on record nowhere for some reader: the observer writes the
+    /// next whole. One every offered sink wrote, each under the history's
+    /// own session — the recorder's reading of the keys is no substitute:
+    /// a sink that failed a switch writes under the key it still holds —
+    /// confirms the baseline for a delta.
+    fn confirm_histories(&self, records: &[Record], writers: &[usize], offered: &[usize]) {
+        for ((record, &writers), &offered) in records.iter().zip(writers).zip(offered) {
+            if record.kind != Kind::TurnHistory {
+                continue;
+            }
+            let keyed_as_the_history = self.sinks.iter().all(|state| {
+                !state.active || (state.keyed == record.session && state.needs_rekey.is_none())
+            });
+            if offered == 0 || writers < offered {
+                self.shared.note_history_lost();
+            } else if keyed_as_the_history {
+                self.shared.note_history_delivered(record.seq);
+            }
+        }
+    }
+
+    /// Whether a pending record is a snapshot whose session the sink left.
+    ///
+    /// A run's closing snapshot is that run's: a sink that moved to another
+    /// session since it was refused no longer holds the file the snapshot
+    /// belongs in, and a retry would file the old run's metrics under the
+    /// new session. A close or a drop notice is the recorder's own word,
+    /// and goes where the sink is now — never this.
+    fn snapshot_outlived(record: &Record, keyed: Option<Uuid>) -> bool {
+        record.kind == Kind::MetricsSnapshot && record.session.is_some() && record.session != keyed
     }
 
     /// Ask again for the rekey a sink could not make, at most once a tick.
@@ -1432,7 +1515,14 @@ impl Runner {
             if !state.active || state.pending.is_empty() {
                 continue;
             }
-            let mut pending = std::mem::take(&mut state.pending);
+            let pending = std::mem::take(&mut state.pending);
+            let (stale, kept): (Vec<Record>, Vec<Record>) = pending
+                .into_iter()
+                .partition(|record| Self::snapshot_outlived(record, state.keyed));
+            for _ in stale {
+                self.shared.count_undelivered();
+            }
+            let mut pending = kept;
             for record in &mut pending {
                 if record.kind != Kind::TelemetryDropped {
                     record.session = state.keyed;
@@ -5913,6 +6003,132 @@ mod tests {
             "the first request's closing, whatever the surplus asked: {}",
             closes[0].data
         );
+    }
+
+    #[test]
+    fn a_snapshot_a_sink_refused_under_its_old_session_is_not_retried_under_the_new_one() {
+        // A run ends under X while the sink refuses the batch, and its
+        // closing snapshot waits as pending. The next run names Y, the
+        // sink takes it, and the retry would relabel X's snapshot with Y
+        // and file X's closing metrics as Y's. The snapshot is dropped and
+        // counted undelivered; nothing under Y says X's figures.
+        let sink = Arc::new(RecordingSink::new("disk"));
+        let (handle, join) = spawn(on_options(), vec![Box::new(SharedSink(Arc::clone(&sink)))]);
+        let _taken = handle.record(Parts {
+            kind: Kind::RunStart,
+            turn: None,
+            call_id: None,
+            span: None,
+            data: json!({ "session": SESSION_X.to_string() }),
+        });
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                sink.records()
+                    .iter()
+                    .any(|record| record.kind == Kind::RunStart)
+            }),
+            "keyed to X"
+        );
+        sink.set_behaviour(Behaviour::Fail("no room for the close"));
+        let _taken = handle.record(one(Kind::RunEnd));
+        assert!(
+            wait_until(Duration::from_secs(5), || sink.refused() > 0),
+            "the run's end was refused, its snapshot pending"
+        );
+        let _taken = handle.record(Parts {
+            kind: Kind::RunStart,
+            turn: None,
+            call_id: None,
+            span: None,
+            data: json!({ "session": SESSION_Y.to_string() }),
+        });
+        assert!(
+            wait_until(Duration::from_secs(5), || sink.rekeys() == 2),
+            "keyed to Y while still refusing, the snapshot still pending"
+        );
+        sink.set_behaviour(Behaviour::Keep);
+        let _taken = handle.record(one(Kind::TurnEnd));
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                sink.records()
+                    .iter()
+                    .any(|record| record.kind == Kind::TurnEnd)
+            }),
+            "the sink takes records again, and the pending retry ran behind it"
+        );
+        let report = handle.shutdown_closing(Duration::from_secs(5), Closing::Normal);
+        assert!(report.flushed, "{report:?}");
+        drop(join);
+        let records = sink.records();
+        let snapshots: Vec<&Record> = records
+            .iter()
+            .filter(|record| record.kind == Kind::MetricsSnapshot)
+            .collect();
+        assert!(
+            snapshots
+                .iter()
+                .all(|snapshot| snapshot.session != Some(SESSION_Y)),
+            "no snapshot of X filed under Y: {:?}",
+            snapshots
+                .iter()
+                .map(|snapshot| snapshot.session)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            report.dropped >= 1,
+            "the undelivered snapshot is counted: {report:?}"
+        );
+    }
+
+    #[test]
+    fn a_record_queued_behind_surplus_stops_is_dispatched_not_booked_late() {
+        // A batch keeps the sink busy while a dozen callers ask the recorder
+        // to stop and a record is queued behind all of them — more surplus
+        // stops than the tick's passes and the shutdown's two drains
+        // together could each take for the queue's end. A drain that took a
+        // stop for the end left the record behind every pass, to be booked
+        // late at the exit. The drain goes past the stops: the record
+        // reaches the sink, and nothing is booked as the exit's own loss.
+        let gate = Arc::new(Gate::default());
+        let sink = Arc::new(RecordingSink::with_behaviour(
+            "one",
+            Behaviour::Block(Arc::clone(&gate)),
+        ));
+        let (handle, join) = spawn(on_options(), vec![Box::new(SharedSink(Arc::clone(&sink)))]);
+        let _taken = handle.record(one(Kind::TurnEnd));
+        assert!(
+            wait_until(Duration::from_secs(5), || sink.batches() == 1),
+            "the sink is busy"
+        );
+        let callers: Vec<_> = (0..12)
+            .map(|_| {
+                let other = handle.clone();
+                std::thread::spawn(move || {
+                    other.shutdown_closing(Duration::from_secs(30), Closing::Normal)
+                })
+            })
+            .collect();
+        assert!(
+            wait_until(Duration::from_secs(5), || handle.stops_queued() >= 12),
+            "the stops are queued behind the busy batch"
+        );
+        let seq = handle
+            .record_seq(one(Kind::MetricsSnapshot))
+            .expect("the queue takes it while admission stands");
+        gate.open();
+        let mut dropped = 0;
+        for caller in callers {
+            let report = caller.join().expect("a caller's thread");
+            assert!(report.flushed, "answered with the final report: {report:?}");
+            dropped = report.dropped;
+        }
+        drop(join);
+        let records = sink.records();
+        assert!(
+            records.iter().any(|record| record.seq == seq),
+            "the record behind the surplus stops reached the sink: {records:?}"
+        );
+        assert_eq!(dropped, 0, "nothing booked as the exit's own loss");
     }
 
     #[test]
