@@ -102,6 +102,23 @@ pub(crate) struct Shared {
     /// The first figure of the shutdown report.
     queued: AtomicU64,
 
+    /// The records the queue admits at once.
+    ///
+    /// The configured bound. The channel is
+    /// [`RESERVED_SLOTS`](crate::recorder::RESERVED_SLOTS) deeper, and the
+    /// depth beyond it is the control items' alone.
+    record_slots: u64,
+
+    /// The records and session items in the queue, sent and not yet taken.
+    ///
+    /// Counted in under the sending lock by whoever sends one, and out as
+    /// the recorder takes it: a producer is admitted only while fewer than
+    /// `record_slots` stand, so the channel's extra slot is always free for
+    /// the next session item. Read a moment late — the recorder counts an
+    /// item out only once it has it in hand — which turns a record away
+    /// early at worst, and never lets the reserve be taken.
+    in_queue: AtomicU64,
+
     /// Every record dropped, by any path: a full or closed queue, a sink, or the exit.
     ///
     /// The paths are a full or closed queue's refusals, every record a sink
@@ -267,6 +284,8 @@ impl Shared {
             clock,
             sending: Mutex::new(()),
             queued: AtomicU64::new(0),
+            record_slots: u64::MAX,
+            in_queue: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             queue_dropped: AtomicU64::new(0),
             closed: AtomicBool::new(false),
@@ -297,6 +316,44 @@ impl Shared {
     pub(crate) fn with_observer(mut self, observer: Option<Arc<MetricsObserver>>) -> Self {
         self.metrics_observer = observer;
         self
+    }
+
+    /// The same state, admitting `slots` records into the queue at once.
+    ///
+    /// Called by the spawn that makes the channel, with the bound the
+    /// channel was made [`RESERVED_SLOTS`](crate::recorder::RESERVED_SLOTS)
+    /// beyond; a state made without it admits without bound, as one with no
+    /// producers to refuse.
+    pub(crate) fn with_record_slots(mut self, slots: usize) -> Self {
+        self.record_slots = u64::try_from(slots).unwrap_or(u64::MAX);
+        self
+    }
+
+    /// Whether the queue admits one more record.
+    ///
+    /// Asked under the sending lock, with the count that lock makes exact
+    /// for a sender: fewer than the bound in the queue. A session item is
+    /// never refused this way — it is what the reserve is for.
+    pub(crate) fn room_for_a_record(&self) -> bool {
+        self.in_queue.load(Ordering::Relaxed) < self.record_slots
+    }
+
+    /// Count an item into the queue's admission, as its sender sends it.
+    ///
+    /// A record's count is taken by [`Self::count_queued`]; this is the
+    /// session items', which are no record of the report's.
+    pub(crate) fn count_in_queue(&self) {
+        self.in_queue.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count an item out of the queue's admission, as the recorder takes it.
+    ///
+    /// A record or a session item, never a stop: a stop was not counted in,
+    /// and taking it out would admit a record into the slot it holds. From
+    /// here a producer may fill the slot the item occupied, the reserved one
+    /// excepted while a session item still stands in the queue.
+    pub(crate) fn count_taken(&self) {
+        self.in_queue.fetch_sub(1, Ordering::Relaxed);
     }
 
     /// The observer the recorder was spawned with, for a runner to register.
@@ -499,9 +556,11 @@ impl Shared {
     /// The first figure of the shutdown report; a record dropped for a full
     /// queue is counted elsewhere. Under the lock, so the recorder's exit
     /// drain — which takes the same lock — never books a record as lost
-    /// before its queued figure has landed.
+    /// before its queued figure has landed. Into the queue's admission with
+    /// it, for the same reason.
     fn count_queued(&self) {
         self.queued.fetch_add(1, Ordering::Relaxed);
+        self.in_queue.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Stop taking records: every `record` from here is refused.
@@ -762,7 +821,10 @@ impl Inner {
     /// Stamp and send under one lock, so the queue's order is the sequence's order.
     ///
     /// A full or closed queue consumes the number all the same, which is the gap
-    /// a drop leaves. A `run.start` whose `data.session` names a session publishes that
+    /// a drop leaves — and a queue holding its bound is full to a producer
+    /// while the channel keeps a slot beyond it for the control items, so a
+    /// session item sent under this same lock hold always finds room behind
+    /// the records queued before it. A `run.start` whose `data.session` names a session publishes that
     /// session first, still under the lock, so the record itself and every
     /// record stamped after it carry the new id: producers need not wait
     /// for the recorder to learn the switch. A record the queue takes is
@@ -790,6 +852,10 @@ impl Inner {
             return Sent::Dropped;
         }
         let seq = record.seq;
+        if !self.shared.room_for_a_record() {
+            self.shared.count_dropped();
+            return Sent::Dropped;
+        }
         match self.tx.try_send(Item::Record(record)) {
             Ok(()) => {
                 self.shared.count_queued();
@@ -1093,16 +1159,19 @@ impl TelemetryHandle {
         self.inner.as_ref().and_then(|inner| inner.session())
     }
 
-    /// Make `session` the session every record stamped after carries.
+    /// Make `session` the session every record stamped after carries, and the sinks' as well, in the queue's order.
     ///
     /// What a `run.start` does for the session it names, ahead of it: a
     /// host that rebuilds its runner for a resumed session — whose build
     /// emits records of its own, the request's shape among them — adopts
     /// the resumed id first, so those records are filed under the session
-    /// they belong to and not the one the transcript just left. The
-    /// recorder rekeys its sinks when it reads the first record naming the
-    /// new session, as it does for a `run.start`. A disabled handle names
-    /// nothing.
+    /// they belong to and not the one the transcript just left. The switch
+    /// is the recorder's too, in the queue's order: an item stands behind
+    /// every record stamped before it and ahead of every record stamped
+    /// after, and the sinks take the session once it is read — so a host that
+    /// puts a previous session back after a failed resume has the records
+    /// after it, a close among them, filed under that session and not under
+    /// the one that was not resumed. A disabled handle names nothing.
     pub fn adopt_session(&self, session: uuid::Uuid) {
         if let Some(inner) = &self.inner {
             let _sending = inner
@@ -1111,6 +1180,9 @@ impl TelemetryHandle {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             inner.shared.set_session(Some(session));
+            if inner.tx.try_send(Item::Session(Some(session))).is_ok() {
+                inner.shared.count_in_queue();
+            }
         }
     }
 
@@ -1138,9 +1210,10 @@ impl TelemetryHandle {
     /// every record stamped with the session and ahead of every record
     /// stamped with none, and the sinks take a fresh staging file once it is
     /// read, so no record stamped with none lands in the file of the session
-    /// that was not resumed. A queue too full to take the boundary has the
-    /// return made at the recorder's next tick instead. A disabled handle
-    /// names nothing.
+    /// that was not resumed. The queue keeps a slot for the item, so it is
+    /// taken even behind a queue producers filled; only a stop waiting its
+    /// turn in that slot can refuse it, and then the return is made at the
+    /// recorder's next tick instead. A disabled handle names nothing.
     pub fn unadopt_session(&self) {
         if let Some(inner) = &self.inner {
             let _sending = inner
@@ -1149,8 +1222,10 @@ impl TelemetryHandle {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             inner.shared.set_session(None);
-            if inner.tx.try_send(Item::Stage).is_err() {
+            if inner.tx.try_send(Item::Session(None)).is_err() {
                 inner.shared.stage_owed.store(true, Ordering::Relaxed);
+            } else {
+                inner.shared.count_in_queue();
             }
         }
     }
@@ -1334,6 +1409,18 @@ impl TelemetryHandle {
         self.inner
             .as_ref()
             .map_or(0, |inner| inner.shared.queue_dropped())
+    }
+
+    /// How many sink errors are counted so far, for a pin's wait.
+    ///
+    /// Counted by the recorder as it reports a sink's failure, before the
+    /// record of it is queued; a pin waits on the count to know the recorder
+    /// has judged a call, whatever became of the notice.
+    #[cfg(test)]
+    pub(crate) fn sink_errors(&self) -> u64 {
+        self.inner
+            .as_ref()
+            .map_or(0, |inner| inner.shared.sink_errors())
     }
 
     /// How many stop requests have reached the queue, for a pin's wait.

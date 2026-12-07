@@ -37,13 +37,6 @@ use uuid::Uuid;
 /// ever blocking the recorder's thread.
 pub(crate) const OUTBOX_RECORDS: usize = 4_096;
 
-/// The bytes of a refused answer's body the poster reads, for the rejection text.
-///
-/// The first 200 bytes are shown and the read stops at this bound, so a
-/// destination that answers a refusal with an endless body costs the batcher
-/// no more than a kilobyte for it.
-const BODY_CAP: usize = 1024;
-
 /// The commands the batcher takes before the outbox refuses a batch.
 ///
 /// Bounded well under the permits: a batch refused here gives its permits
@@ -95,11 +88,13 @@ const RETRY_EXHAUSTED: &str = "http_retry_exhausted";
 const REJECTED: &str = "http_rejected";
 const OWN_REASONS: [&str; 4] = [OUTBOX_FULL, SHUTDOWN, RETRY_EXHAUSTED, REJECTED];
 
-/// One attempt's answer: the status, the body as the destination gave it, and `Retry-After` if sent.
+/// One attempt's answer: the status, and `Retry-After` if sent.
 ///
 /// Built by a poster from the destination's response; the batcher judges it
 /// in `on_answer`, by the status's range first and the header only when the
-/// status retries.
+/// status retries. The body is never read: a collector's may echo the
+/// request's credentials back, and the status and the header are the verdict
+/// without it.
 pub(crate) struct Answer {
     /// The status code.
     ///
@@ -112,15 +107,6 @@ pub(crate) struct Answer {
     /// Read only when the status retries; the seconds form is honoured up
     /// to its cap and an HTTP-date is ignored.
     pub retry_after: Option<String>,
-
-    /// The body, as far as the poster read it.
-    ///
-    /// Kept for a rejection's text, where its first 200 bytes are shown less
-    /// every configured header value; an accepted body is not read at all,
-    /// and a refused one no further than the poster's cap — nor held up by a
-    /// body that stops coming: what came of it is kept, and the status is
-    /// the answer's whatever it holds.
-    pub body: String,
 }
 
 /// The one request the batcher makes, behind a seam.
@@ -220,12 +206,10 @@ pub struct HttpSink {
     /// The text of the rejection that disabled the sink, once one did.
     ///
     /// Set by the batcher when the destination answers 4xx or a 3xx — a
-    /// rejection no retry recovers from — as the status and the first 200
-    /// bytes of the body with every configured header value taken out first:
-    /// a collector may echo a request's credential back as bare text, the
-    /// shape none of the redactor's patterns knows. Every call after it reads
-    /// the slot through `failure` and answers [`SinkError::Disabled`] with
-    /// the destination's own words rather than a guess.
+    /// rejection no retry recovers from — as the status alone: a collector's
+    /// body may echo a request's credential back as bare text, and no
+    /// reading of it is safe to keep. Every call after it reads the slot
+    /// through `failure` and answers [`SinkError::Disabled`] with it.
     failed: Arc<Mutex<Option<String>>>,
 
     /// The bytes of the bodies the destination accepted.
@@ -717,44 +701,10 @@ impl Poster for ReqwestPoster {
                 .get(reqwest::header::RETRY_AFTER)
                 .and_then(|value| value.to_str().ok())
                 .map(ToOwned::to_owned);
-            if (200..300).contains(&status) {
-                return Ok(Answer {
-                    status,
-                    retry_after,
-                    body: String::new(),
-                });
-            }
-            let mut response = response;
-            let mut body = Vec::new();
-            while body.len() < BODY_CAP {
-                let chunk = match response.chunk().await {
-                    Ok(chunk) => chunk,
-                    Err(error) => {
-                        // The status and its headers are in hand, and are
-                        // the verdict: a body that cannot be read whole is
-                        // kept as far as it came, since its text is the
-                        // diagnostic's and never the judgment's.
-                        tracing::debug!(
-                            target: "dch::telemetry",
-                            %error,
-                            status,
-                            "a refused answer's body could not be read whole; its status is judged all the same"
-                        );
-                        break;
-                    }
-                };
-                let Some(chunk) = chunk else {
-                    break;
-                };
-                let room = BODY_CAP.saturating_sub(body.len());
-                if let Some(head) = chunk.get(..chunk.len().min(room)) {
-                    body.extend_from_slice(head);
-                }
-            }
+            drop(response);
             Ok(Answer {
                 status,
                 retry_after,
-                body: String::from_utf8_lossy(&body).into_owned(),
             })
         })
     }
@@ -1136,8 +1086,7 @@ impl<P: Poster + 'static> Batcher<P> {
     /// closing, a failed attempt is given up at once under `http_shutdown`,
     /// with no ladder. A rejection — every
     /// 4xx but 429, and every 3xx, since a redirect is never followed —
-    /// disables the sink with the status and the body's first 200 bytes, every
-    /// configured header value taken out of them first, and the next call the
+    /// disables the sink with the status alone, and the next call the
     /// recorder makes reports it. Everything else retries on the ladder,
     /// honouring a numeric `Retry-After` up to its cap, and the last
     /// attempt's failure gives the batch up: booked under
@@ -1163,11 +1112,7 @@ impl<P: Poster + 'static> Batcher<P> {
                 self.retry_or_drop(retry_after);
             }
             Ok(answer) => {
-                let text = format!(
-                    "{} {}",
-                    answer.status,
-                    without_header_values(&self.headers, head_of(&answer.body))
-                );
+                let text = format!("status {}", answer.status);
                 flight.last.clone_from(&text);
                 *self
                     .failed
@@ -1338,46 +1283,6 @@ fn body_of(records: &[Record]) -> String {
         }
     }
     body
-}
-
-/// The placeholder a configured header value leaves in a rejection's text.
-///
-/// The redactor's own spelling, so a reader of the failure tells a value
-/// withheld by the sink from the destination's words.
-const HEADER_VALUE_REDACTED: &str = "[REDACTED:header]";
-
-/// A rejection's body head with every configured header value taken out.
-///
-/// A collector that refuses a batch may echo the request back in its body,
-/// a configured credential among it as bare text — the shape none of the
-/// redactor's patterns knows, since they read by kind and never by the
-/// configuration. Each header's value is replaced whole, and the credential
-/// a scheme precedes — the key in `Bearer <key>` — on its own too, since
-/// that is the part a collector echoes without its scheme. The status is
-/// never touched: it is the batcher's, not the body's.
-fn without_header_values(headers: &[(String, String)], head: String) -> String {
-    let mut text = head;
-    for (_, value) in headers {
-        let bare = value.split_once(' ').map_or("", |(_, bare)| bare);
-        for part in [value.as_str(), bare] {
-            if !part.is_empty() {
-                text = text.replace(part, HEADER_VALUE_REDACTED);
-            }
-        }
-    }
-    text
-}
-
-/// The first 200 bytes of a body, as text, with no trailing newline.
-///
-/// Cut on a character boundary, so a multi-byte status page never panics
-/// the batcher.
-fn head_of(body: &str) -> String {
-    let mut end = body.len().min(200);
-    while end > 0 && !body.is_char_boundary(end) {
-        end = end.saturating_sub(1);
-    }
-    body.get(..end).unwrap_or_default().trim_end().to_owned()
 }
 
 /// Whether `record` is the telemetry's own report of a loss this sink booked.
@@ -1966,66 +1871,52 @@ mod tests {
         drop(join);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_rejection_echoing_a_configured_credential_keeps_it_out_of_its_text() {
-        // The collector refuses the batch and echoes the request's headers
-        // back in its body as bare text — a key in no pattern's shape. The
-        // failure names the status and the body's other words, each
-        // configured value — whole, and the key its scheme precedes — in
-        // the redactor's placeholder.
-        let poster = ScriptedPoster::new(vec![Scripted::status(403).body(
-            "rejected: Authorization=Bearer hunter2-token, key sk-live-0123456789, \
-             tenant acme-prod (hunter2-token)",
+    #[tokio::test]
+    async fn a_rejection_s_text_names_the_status_and_nothing_of_the_body() {
+        // The collector refuses the batch, and its body carries whatever it
+        // likes — here a configured credential echoed as bare text, in a
+        // shape no redaction could be trusted to find whole. The failure
+        // names the status alone: the poster reads no body, so nothing of
+        // it can reach the operator line or a record.
+        let server = ScriptedServer::start(vec![Serve::with_body(
+            403,
+            "rejected: Authorization=Bearer hunter2-token, key sk-live-0123456789",
         )]);
-        let mut configured = options("http://127.0.0.1:1/", 1, 60);
+        let mut configured = options(&server.url(), 1, 60);
         configured.headers = vec![
             (
                 "Authorization".to_owned(),
                 "Bearer hunter2-token".to_owned(),
             ),
             ("X-Api-Key".to_owned(), "sk-live-0123456789".to_owned()),
-            ("X-Tenant".to_owned(), "acme-prod".to_owned()),
         ];
-        let mut sink = start(Arc::clone(&poster), &configured);
+        let mut sink = HttpSink::spawn(&configured, policy()).expect("started");
         sink.write_batch(&records(1))
             .expect("taken into the outbox");
-        settle().await;
-        match sink.write_batch(&records(1)) {
-            Err(SinkError::Disabled(text)) => {
-                assert!(
-                    text.starts_with("403 rejected:"),
-                    "the status and the body's head: {text}"
-                );
-                assert!(
-                    text.contains("tenant "),
-                    "the body's other words stay: {text}"
-                );
-                for value in ["hunter2-token", "sk-live-0123456789", "acme-prod", "Bearer"] {
-                    assert!(
-                        !text.contains(value),
-                        "the configured value {value:?} is not in the failure: {text}"
-                    );
-                }
-                assert_eq!(
-                    text.matches(HEADER_VALUE_REDACTED).count(),
-                    4,
-                    "each echo, in the placeholder: {text}"
-                );
+        let deadline = StdInstant::now() + Duration::from_secs(3);
+        let mut failure = Ok(());
+        while StdInstant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            failure = sink.failure();
+            if failure.is_err() {
+                break;
             }
-            other => panic!("disabled, not {other:?}"),
+        }
+        match failure {
+            Err(SinkError::Disabled(text)) => {
+                assert_eq!(text, "status 403", "the status, and nothing of the body");
+            }
+            other => panic!("the refusal disables the sink at once, not {other:?}"),
         }
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_4xx_disables_the_http_sink_and_reports_once() {
-        // A 403 with a body: one request; the next write answers `Disabled`
-        // naming the status and the body's head. Through a recorder that is
-        // exactly one `telemetry.sink` record, `event: "disabled"`, and the
-        // sink is out of the run. A 302 is the same, since a redirect is
-        // never followed.
-        let poster = ScriptedPoster::new(vec![
-            Scripted::status(403).body("forbidden: the token was rejected"),
-        ]);
+        // A 403: one request; the next write answers `Disabled` naming the
+        // status. Through a recorder that is exactly one `telemetry.sink`
+        // record, `event: "disabled"`, and the sink is out of the run. A 302
+        // is the same, since a redirect is never followed.
+        let poster = ScriptedPoster::new(vec![Scripted::status(403)]);
         let mut sink = start(Arc::clone(&poster), &options("http://127.0.0.1:1/", 1, 60));
         sink.write_batch(&records(1))
             .expect("taken into the outbox");
@@ -2037,12 +1928,7 @@ mod tests {
             bodies(&poster)
         );
         match sink.write_batch(&records(1)) {
-            Err(SinkError::Disabled(text)) => {
-                assert!(
-                    text.starts_with("403") && text.contains("forbidden: the token was rejected"),
-                    "{text}"
-                );
-            }
+            Err(SinkError::Disabled(text)) => assert_eq!(text, "status 403", "{text}"),
             other => panic!("disabled, not {other:?}"),
         }
         let redirected = ScriptedPoster::new(vec![Scripted::status(302)]);
@@ -2055,10 +1941,10 @@ mod tests {
         settle().await;
         assert_eq!(bodies(&redirected).len(), 1, "the redirect is not followed");
         assert!(
-            matches!(sink.write_batch(&records(1)), Err(SinkError::Disabled(text)) if text.starts_with("302"))
+            matches!(sink.write_batch(&records(1)), Err(SinkError::Disabled(text)) if text == "status 302")
         );
 
-        let poster = ScriptedPoster::new(vec![Scripted::status(403).body("no"); 3]);
+        let poster = ScriptedPoster::new(vec![Scripted::status(403); 3]);
         let sink = start(Arc::clone(&poster), &options("http://127.0.0.1:1/", 1, 60));
         let (handle, local, control, join) = recorder_over(sink);
         note(&handle);
@@ -2142,9 +2028,7 @@ mod tests {
         // every record the sink had taken is booked under `http_rejected`
         // — the flight's and the held's, four in all — in the drop report
         // and the close's figure, the queue's own figure untouched.
-        let poster = ScriptedPoster::new(vec![
-            Scripted::after(403, Duration::from_secs(2)).body("no"),
-        ]);
+        let poster = ScriptedPoster::new(vec![Scripted::after(403, Duration::from_secs(2))]);
         let sink = start(Arc::clone(&poster), &options("http://127.0.0.1:1/", 1, 60));
         let (handle, local, control, join) = recorder_over(sink);
         for _ in 0..4 {
@@ -2429,46 +2313,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_poster_reads_no_accepted_body_and_caps_a_refused_one() {
-        // The real poster against a listener answering 64 KiB either way: an
-        // accepted answer's body is never read, so the answer carries an
-        // empty one; a refused answer's is read no further than the cap,
-        // from its first byte.
-        let big: &'static str = Box::leak("x".repeat(65_536).into_boxed_str());
-        let server =
-            ScriptedServer::start(vec![Serve::with_body(200, big), Serve::with_body(500, big)]);
-        let poster = ReqwestPoster {
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(10))
-                .build()
-                .expect("a client"),
-            url: reqwest::Url::parse(&server.url()).expect("the server's url"),
-        };
-        let accepted = poster.post(&[], "").await.expect("the first answer");
-        assert_eq!(accepted.status, 200);
-        assert!(
-            accepted.body.is_empty(),
-            "an accepted body is not read: {} bytes",
-            accepted.body.len()
-        );
-        let refused = poster.post(&[], "").await.expect("the second answer");
-        assert_eq!(refused.status, 500);
-        assert!(
-            refused.body.len() <= BODY_CAP && refused.body.starts_with("xxxx"),
-            "no further than the cap, from the first byte: {} bytes",
-            refused.body.len()
-        );
-    }
-
-    #[tokio::test]
-    async fn a_refused_answer_whose_body_dies_mid_stream_keeps_its_status() {
+    async fn an_answer_whose_body_dies_mid_stream_keeps_its_status() {
         // The real poster against a listener that claims a hundred bytes,
-        // sends nine and closes the connection: the answer keeps the
-        // status, what came of the body and the `Retry-After`, so a 403 is
-        // judged the rejection it is and a 429 keeps its header. Before, the
-        // failed read was returned as a transport error, and the batcher
-        // retried a sink it should have disabled.
+        // sends nine and closes the connection — for an accepted answer and
+        // two refused ones alike. The body is never read, so its death
+        // cannot reach the answer: the status is judged, and a 429 keeps
+        // its `Retry-After`. Before, the failed read was returned as a
+        // transport error, and the batcher retried a sink it should have
+        // disabled.
         let server = ScriptedServer::start(vec![
+            Serve::with_body(200, "accepted").claiming_length(100),
             Serve::with_body(403, "forbidden").claiming_length(100),
             Serve::with_body(429, "slow down")
                 .claiming_length(100)
@@ -2481,12 +2335,19 @@ mod tests {
                 .expect("a client"),
             url: reqwest::Url::parse(&server.url()).expect("the server's url"),
         };
+        let accepted = poster
+            .post(&[], "")
+            .await
+            .expect("the status is answered though the body died");
+        assert_eq!(
+            accepted.status, 200,
+            "an accepted answer is judged though its body died"
+        );
         let refused = poster
             .post(&[], "")
             .await
             .expect("the status is answered though the body died");
         assert_eq!(refused.status, 403);
-        assert_eq!(refused.body, "forbidden", "what came of the body");
         let limited = poster
             .post(&[], "")
             .await
@@ -2497,7 +2358,6 @@ mod tests {
             Some("7"),
             "the header survives the body's death"
         );
-        assert_eq!(limited.body, "slow down");
     }
 
     #[tokio::test]
@@ -2522,9 +2382,9 @@ mod tests {
             }
         }
         match failure {
-            Err(SinkError::Disabled(text)) => assert!(
-                text.starts_with("403 forbidden"),
-                "the status and what came of the body: {text}"
+            Err(SinkError::Disabled(text)) => assert_eq!(
+                text, "status 403",
+                "the status, and nothing of the body: {text}"
             ),
             other => panic!("the refusal disables the sink at once, not {other:?}"),
         }
@@ -2729,7 +2589,7 @@ mod tests {
         assert!(
             disabled.iter().any(|record| record.data["error"]
                 .as_str()
-                .is_some_and(|e| e.starts_with("403"))),
+                .is_some_and(|e| e == "status 403")),
             "the http sink was taken out of the run: {disabled:?}"
         );
         let close = records
@@ -3001,14 +2861,13 @@ mod tests {
         }
     }
 
-    /// A poster that answers with `status` and `body` once the test releases it.
+    /// A poster that answers with `status` once the test releases it.
     ///
     /// Never before: the gate holds the attempt open until the pin releases
     /// it, so a retry ladder or a shutdown is observed mid-flight.
     struct Gated {
         release: tokio::sync::Notify,
         status: u16,
-        body: &'static str,
     }
 
     impl Poster for Gated {
@@ -3022,7 +2881,6 @@ mod tests {
                 Ok(Answer {
                     status: self.status,
                     retry_after: None,
-                    body: self.body.to_owned(),
                 })
             })
         }
@@ -3188,7 +3046,6 @@ mod tests {
         let poster = Arc::new(Gated {
             release: tokio::sync::Notify::new(),
             status: 403,
-            body: "forbidden: the token was rejected",
         });
         let mut sink = start(Arc::clone(&poster), &options("http://127.0.0.1:1/", 1, 60));
         sink.write_batch(&records(1))
@@ -3203,7 +3060,7 @@ mod tests {
         let finished = join_after(caller).await;
         match finished {
             Err(SinkError::Disabled(text)) => {
-                assert!(text.starts_with("403"), "the rejection's text: {text}");
+                assert_eq!(text, "status 403", "the rejection's text: {text}");
             }
             other => panic!("the finish answers the rejection, not {other:?}"),
         }

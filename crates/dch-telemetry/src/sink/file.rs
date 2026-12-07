@@ -57,10 +57,12 @@ const FAULT_LOG_TARGET: &str = "dch_telemetry::file";
 /// adoption: the length a rollback restores, the bytes a rotation's tail
 /// reads, and the emptying that follows are then the lock holder's alone,
 /// and a line another writer appends waits for
-/// the lock instead of falling into the gap. Advisory, so a writer that
-/// does not take it is not stopped — the rollback still refuses to cut
+/// the lock instead of falling into the gap. Advisory on Unix, so a writer
+/// that does not take it is not stopped — the rollback still refuses to cut
 /// past what it did not write, and the rotation's tail keeps what was
-/// appended during the copy.
+/// appended during the copy. Mandatory on Windows, where the lock stands
+/// against every other handle of the file, this process's own included: a
+/// writer that does not take it waits, or fails, while the lock is held.
 pub(crate) struct FileLock(File);
 
 impl FileLock {
@@ -735,15 +737,54 @@ impl FileSink {
     /// afresh. On `true` the sink is staging with no session: the staging
     /// file current until now is set aside for its own owner first, so no
     /// session's records are lost either way, and a live session's file is
-    /// only closed, whole on disk.
-    fn take_orphan(&mut self, session: Uuid) -> bool {
+    /// only closed, whole on disk. A staging file for no session in
+    /// particular is neither set aside nor dropped: its bytes are carried
+    /// into the orphan's file first, under that file's lock and on a fresh
+    /// line, so the adoption takes both in order — and a carry that fails
+    /// leaves the orphan set aside and the unnamed file current, each as it
+    /// was, for the retry.
+    ///
+    /// # Errors
+    ///
+    /// [`SinkError::Io`] when the unnamed file cannot be read back or its
+    /// bytes cannot be carried into the orphan's; the sink is then as it
+    /// was.
+    fn take_orphan(&mut self, session: Uuid) -> Result<bool, SinkError> {
         let Some((_, dir)) = self.orphans.iter().find(|(owner, _)| *owner == session) else {
-            return false;
+            return Ok(false);
         };
         let dir = dir.clone();
         let path = dir.join(EVENTS_FILE);
+        let unnamed = match (self.session, &self.staging_owner, self.writer.as_ref()) {
+            (None, None, Some(current)) if current.path != path => {
+                Some((current.dir.clone(), current.bytes))
+            }
+            _ => None,
+        };
+        if let Some((unnamed_dir, unnamed_bytes)) = unnamed {
+            if unnamed_bytes > 0 {
+                let staged = self.staged_reader()?;
+                let staged: Box<dyn std::io::Read> = match staged {
+                    Some(file) => Box::new(file),
+                    None => Box::new(std::io::empty()),
+                };
+                let (_, writer) = resume_into(&path, staged, self.open)?;
+                self.orphans.retain(|(owner, _)| *owner != session);
+                self.writer = Some(SessionFile {
+                    dir,
+                    path: path.clone(),
+                    writer,
+                    bytes: fs::metadata(&path).map_or(0, |meta| meta.len()),
+                });
+                drop(fs::remove_dir_all(&unnamed_dir));
+                self.session = None;
+                self.staging_owner = Some(session);
+                return Ok(true);
+            }
+            drop(fs::remove_dir_all(&unnamed_dir));
+        }
         let Ok(file) = (self.open)(&path) else {
-            return false;
+            return Ok(false);
         };
         self.orphans.retain(|(owner, _)| *owner != session);
         match self.staging_owner {
@@ -759,7 +800,7 @@ impl FileSink {
             bytes,
         });
         self.staging_owner = Some(session);
-        true
+        Ok(true)
     }
 
     /// Flush the current file and make it durable, as a switch away from it begins.
@@ -1236,7 +1277,7 @@ impl Sink for FileSink {
             return Ok(());
         }
         self.settle_current()?;
-        if self.take_orphan(session) {
+        if self.take_orphan(session)? {
             let staged = self.writer.as_ref().map_or(0, |current| current.bytes);
             self.cap = SessionCap::resumed(self.cap_limit, staged);
             return self.adopt(session);
@@ -2582,6 +2623,9 @@ mod tests {
         // same way. The rotation copies the live file's bytes into the part
         // and reads its tail through the handle that holds the lock.
         use std::os::unix::fs::PermissionsExt as _;
+        if !permission_bits_enforced() {
+            return;
+        }
         let dir = tempfile::tempdir().expect("a tempdir");
         let root = dir.path().join("telemetry");
         let mut sink = FileSink::new(&options(&root), dir.path()).expect("the sink opens");
@@ -2593,6 +2637,10 @@ mod tests {
         let before = std::fs::read(&live).expect("read while the path allows it");
         std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o200))
             .expect("unreadable through its path");
+        assert!(
+            std::fs::File::open(&live).is_err(),
+            "the premise: a fresh read open of the path is refused"
+        );
         sink.rotate()
             .expect("the rotation needs no second open of the path");
         std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o600))
@@ -2751,6 +2799,44 @@ mod tests {
             seqs(&sink.session_dir(SESSION_Y).join(EVENTS_FILE)),
             [2, 3],
             "Y's file holds what was staged for Y, the unnamed record with it"
+        );
+    }
+
+    #[test]
+    fn an_orphan_taken_back_carries_the_unnamed_staging_into_the_session() {
+        // Y's adoption fails, and the rollback sets Y's staging aside; a
+        // record stamped with none lands in the fresh staging file after
+        // it. The retry for Y takes the orphan back and carries the unnamed
+        // file's bytes into it before the adoption, so Y's file holds both,
+        // in order, and the unnamed file goes with its bytes.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let mut sink = FileSink::new(&options(&root), dir.path()).expect("the sink opens");
+        std::fs::write(sink.session_dir(SESSION_Y), b"not a directory")
+            .expect("the session's place is taken");
+        assert!(
+            sink.rekey(Some(SESSION_Y)).is_err(),
+            "Y's adoption fails, and the sink stays staging for Y"
+        );
+        sink.write_batch(&[record(1, Kind::TurnEnd)])
+            .expect("Y's record, into Y's staging");
+        sink.rekey(None).expect("returned to staging");
+        sink.write_batch(&[record(2, Kind::TurnEnd)])
+            .expect("an unnamed record, into the fresh staging");
+        std::fs::remove_file(sink.session_dir(SESSION_Y)).expect("the way cleared");
+        sink.rekey(Some(SESSION_Y))
+            .expect("Y's staging file is taken back, the unnamed bytes carried in");
+        assert_eq!(
+            seqs(&sink.session_dir(SESSION_Y).join(EVENTS_FILE)),
+            [1, 2],
+            "Y's file holds Y's record, then the unnamed one"
+        );
+        assert!(
+            !root
+                .join(PENDING_DIR)
+                .join(format!("{INSTANCE}.1"))
+                .exists(),
+            "the unnamed staging file went into Y's with its bytes"
         );
     }
 
@@ -3398,7 +3484,7 @@ mod tests {
         let result = resume_into_with(
             &target,
             &mut staged.as_slice(),
-            open_append_private,
+            live_opener(),
             |file, staged| {
                 let mut bytes = Vec::new();
                 staged.read_to_end(&mut bytes)?;
@@ -3416,13 +3502,17 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_line_landed_past_a_failed_append_is_left_standing() {
         // A writer that takes no lock appends while the adoption's own
         // append is failing: the rollback finds the file longer than where
         // the adoption's bytes ended and keeps everything — its partial
         // line included, for a reader to skip — rather than cut the
-        // other's away.
+        // other's away. Where the lock is advisory, as on Unix: on Windows
+        // the lock the adoption holds refuses that writer's write outright,
+        // and the rollback every platform runs is the one
+        // `a_failed_append_rolls_back_only_its_own_bytes` pins.
         let dir = tempfile::tempdir().expect("a tempdir");
         let target = dir.path().join("events.jsonl");
         std::fs::write(&target, "{\"seq\":7}\n").expect("the earlier line");
@@ -3434,7 +3524,7 @@ mod tests {
         let result = resume_into_with(
             &target,
             &mut staged.as_slice(),
-            open_append_private,
+            live_opener(),
             |file, staged| {
                 let mut bytes = Vec::new();
                 staged.read_to_end(&mut bytes)?;
@@ -3955,7 +4045,7 @@ mod tests {
             Err(std::io::Error::other("the disk filled mid-write"))
         };
         assert!(
-            resume_into_with(&target, &mut staged.as_slice(), open_append_private, half).is_err(),
+            resume_into_with(&target, &mut staged.as_slice(), live_opener(), half).is_err(),
             "the append fails partway"
         );
         assert_eq!(

@@ -12,7 +12,7 @@
 //! nothing that fails here propagates: it is counted, and reported.
 
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -204,7 +204,7 @@ pub struct ShutdownReport {
     pub flushed: bool,
 }
 
-/// What travels down the queue: a record, the return to no session, or the request to stop.
+/// What travels down the queue: a record, the session the host set, or the request to stop.
 ///
 /// One channel, so each takes its place behind the records already queued,
 /// and the drain is simply everything that precedes it.
@@ -214,14 +214,16 @@ pub(crate) enum Item {
     /// Complete except for the scrubbing and capping the recorder does.
     Record(Record),
 
-    /// Return every sink to staging: the session adopted ahead of a run did not commit.
+    /// The session the following records belong to, as the host set it: a switch to one, or the return to none.
     ///
-    /// Sent under the lock hold that clears the handles' session, so it
-    /// stands behind every record stamped with that session and ahead of
-    /// every record stamped with none. The recorder reads it in that order:
-    /// the session's records reach its file first, and the unnamed ones after
-    /// it land in a fresh staging file, for whichever session names one.
-    Stage,
+    /// Sent under the lock hold that publishes the session to the handles,
+    /// so it stands behind every record stamped before it and ahead of every
+    /// record stamped after. The recorder reads it in that order: the
+    /// records before it reach the file of the session they name, and the
+    /// ones after it land where the item puts the sinks — a session's own
+    /// file, or a fresh staging file for none, the rollback of a session
+    /// adopted ahead of a run that did not commit.
+    Session(Option<Uuid>),
 
     /// Stop, drain, finish, and answer here.
     ///
@@ -229,6 +231,23 @@ pub(crate) enum Item {
     /// closes around the drain.
     Stop(StopRequest),
 }
+
+/// The queue slots kept for the control items, beyond the records' bound.
+///
+/// The channel is this much deeper than the records' bound, and a producer
+/// is admitted only while fewer than the bound are in the queue — counted in
+/// as it sends, under the sending lock, and out as the recorder takes an
+/// item — so a session item sent under the same lock hold always finds
+/// room: it stands behind the records queued before it, and the records
+/// stamped after it queue behind it, a rollback ordered with record
+/// admission even when producers filled the queue. The count is taken after
+/// the recorder has an item in hand, so a producer may find the queue full
+/// for the moment between the two and turn one record away early — the safe
+/// direction, the reserve never taken. A stop waiting its turn may take a
+/// reserved slot; a session item sent behind an unread first one may then
+/// find none, and the handle keeps that one owed for the recorder's next
+/// tick.
+pub(crate) const RESERVED_SLOTS: usize = 1;
 
 /// A stop request: where the shutdown report goes, and whether the session closes around the drain.
 ///
@@ -395,10 +414,13 @@ impl Recorder {
         if policy.detail == Detail::Off {
             return (TelemetryHandle::disabled(), None);
         }
+        let record_slots = queue.max(1);
         let shared = Arc::new(
-            Shared::new(policy, clock, max_field_bytes).with_observer(hooks.agent.clone()),
+            Shared::new(policy, clock, max_field_bytes)
+                .with_observer(hooks.agent.clone())
+                .with_record_slots(record_slots),
         );
-        let (tx, rx) = mpsc::sync_channel(queue.max(1));
+        let (tx, rx) = mpsc::sync_channel(record_slots.saturating_add(RESERVED_SLOTS));
         let inner = Arc::new(Inner::new(tx, Arc::clone(&shared)));
         let settings = RunnerSettings {
             redactor: Redactor::new(redaction, max_field_bytes),
@@ -592,12 +614,12 @@ enum Drained {
     /// ahead of a boundary the batch carries. The queue may hold more.
     Stop(StopRequest),
 
-    /// The return to no session came off the queue, not yet acted on.
+    /// A session item came off the queue, not yet acted on.
     ///
-    /// The batch before it is dispatched first, into the session's file;
-    /// then the sinks return to staging through [`Runner::stage_afresh`].
-    /// The queue may hold more.
-    Stage,
+    /// The batch before it is dispatched first, into the file of the session
+    /// its records name; then the sinks take the item's session through
+    /// [`Runner::switch_to`]. The queue may hold more.
+    Session(Option<Uuid>),
 
     /// The queue is empty or closed.
     ///
@@ -809,27 +831,27 @@ impl Runner {
         let mut last_flush = started;
         let mut last_snapshot = started;
         while self.stop.is_none() {
-            match self.rx.recv_timeout(TICK) {
-                Ok(Item::Stop(stop)) => self.take_stop(stop),
-                Ok(Item::Stage) => self.stage_afresh(),
-                Ok(Item::Record(record)) => {
-                    let mut batch = vec![record];
-                    let (stopped, staged) = match self.drain(&mut batch) {
-                        Drained::Stop(stop) => (Some(stop), false),
-                        Drained::Stage => (None, true),
-                        Drained::Full | Drained::Exhausted => (None, false),
-                    };
-                    self.dispatch(&mut batch);
-                    if staged {
-                        self.stage_afresh();
-                    }
-                    if let Some(stop) = stopped {
-                        self.take_stop(stop);
-                    }
-                    self.settle();
-                }
-                Err(RecvTimeoutError::Timeout) => {}
+            let received = match self.rx.recv_timeout(TICK) {
+                Ok(item) => Some(self.received(item)),
+                Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => break,
+            };
+            if let Some(item) = received {
+                match item {
+                    Item::Stop(stop) => self.take_stop(stop),
+                    Item::Session(session) => self.switch_to(session),
+                    Item::Record(record) => {
+                        let mut batch = vec![record];
+                        let drained = self.drain(&mut batch);
+                        self.dispatch(&mut batch);
+                        match drained {
+                            Drained::Stop(stop) => self.take_stop(stop),
+                            Drained::Session(session) => self.switch_to(session),
+                            Drained::Full | Drained::Exhausted => {}
+                        }
+                        self.settle();
+                    }
+                }
             }
             self.on_tick(&mut last_flush, &mut last_snapshot);
         }
@@ -884,26 +906,22 @@ impl Runner {
     /// lock finished its send before the drain began, and one that takes it
     /// after finds admission closed and books the refusal itself. A stop in
     /// the same window is answered with the rest instead of waiting out
-    /// its bound, and a boundary in it returns the sinks to staging once
-    /// the lock is let go.
+    /// its bound; a session item in it is dropped, since the sinks have had
+    /// their last call and nothing more is dispatched.
     fn book_the_late(&mut self) {
         let mut late = 0_u64;
-        let mut staged = false;
         {
             let _sending = self.shared.hold_sending();
             while let Ok(item) = self.rx.try_recv() {
-                match item {
+                match self.received(item) {
                     Item::Record(_) => late = late.saturating_add(1),
-                    Item::Stage => staged = true,
+                    Item::Session(_) => {}
                     Item::Stop(stop) => self.surplus_stops.push(stop),
                 }
             }
         }
         for _ in 0..late {
             self.shared.count_late();
-        }
-        if staged {
-            self.stage_afresh();
         }
     }
 
@@ -965,6 +983,18 @@ impl Runner {
         self.deliver_pending();
     }
 
+    /// Take one item off the queue, counted out of the producers' admission.
+    ///
+    /// A stop is not counted in, so it is not counted out; every other item
+    /// was, by the producer or the handle that sent it under the sending
+    /// lock.
+    fn received(&self, item: Item) -> Item {
+        if !matches!(item, Item::Stop(_)) {
+            self.shared.count_taken();
+        }
+        item
+    }
+
     /// Top `batch` up from the queue without waiting, to the batch bound.
     ///
     /// Only what is already queued is taken; the queue is never waited on
@@ -975,11 +1005,13 @@ impl Runner {
     /// condition on its next wait.
     fn drain(&mut self, batch: &mut Vec<Record>) -> Drained {
         while batch.len() < MAX_BATCH {
-            match self.rx.try_recv() {
-                Ok(Item::Record(record)) => batch.push(record),
-                Ok(Item::Stage) => return Drained::Stage,
-                Ok(Item::Stop(stop)) => return Drained::Stop(stop),
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => return Drained::Exhausted,
+            let Ok(item) = self.rx.try_recv() else {
+                return Drained::Exhausted;
+            };
+            match self.received(item) {
+                Item::Record(record) => batch.push(record),
+                Item::Session(session) => return Drained::Session(session),
+                Item::Stop(stop) => return Drained::Stop(stop),
             }
         }
         Drained::Full
@@ -998,11 +1030,11 @@ impl Runner {
                 Drained::Full => {
                     self.dispatch(&mut batch);
                 }
-                Drained::Stage => {
+                Drained::Session(session) => {
                     if !batch.is_empty() {
                         self.dispatch(&mut batch);
                     }
-                    self.stage_afresh();
+                    self.switch_to(session);
                 }
                 Drained::Stop(stop) => {
                     if !batch.is_empty() {
@@ -1035,12 +1067,12 @@ impl Runner {
             let stopped = match self.drain(&mut batch) {
                 Drained::Full => None,
                 Drained::Stop(stop) => Some(stop),
-                Drained::Stage => {
+                Drained::Session(session) => {
                     if !batch.is_empty() {
                         self.dispatch(&mut batch);
                         dispatched = true;
                     }
-                    self.stage_afresh();
+                    self.switch_to(session);
                     continue;
                 }
                 Drained::Exhausted => {
@@ -1240,6 +1272,10 @@ impl Runner {
         let mut writers = vec![0_usize; records.len()];
         for state in &mut self.sinks {
             if !state.active {
+                continue;
+            }
+            if state.staging_owed {
+                withhold(&self.shared, state, records);
                 continue;
             }
             let accepts: Vec<bool> = records
@@ -1570,20 +1606,46 @@ impl Runner {
         }
         self.settle_keyed(self.session);
         self.distribute(&said);
+        self.deliver_pending();
+    }
+
+    /// Act on the session the host set, once the records before it are written.
+    ///
+    /// What [`Item::Session`] asks. Whatever the sinks still hold for the
+    /// session being left — its snapshot, a switch's own notice — is
+    /// delivered first, while they still key to it: a reset that moved them
+    /// first would book a healthy sink's snapshot undelivered. A session
+    /// named is then taken as a `run.start` takes one: the switch said
+    /// between two known sessions, the sinks rekeyed, the recorder's own
+    /// session moved; no session is [`stage_afresh`](Self::stage_afresh).
+    fn switch_to(&mut self, session: Option<Uuid>) {
+        self.report_drops();
+        self.deliver_pending();
+        let Some(session) = session else {
+            self.stage_afresh();
+            return;
+        };
+        if self.session == Some(session) {
+            return;
+        }
+        let from = self.session.replace(session);
+        self.note_switch(from, session);
+        self.deliver_pending();
+        self.rekey_sinks(session);
     }
 
     /// Return every sink to staging for no session in particular.
     ///
-    /// What [`Item::Stage`] asks once the records before it are written: the
-    /// session a host adopted ahead of a run did not commit, and the records
-    /// after it are stamped with none. A sink finishes its current file where
-    /// it is — a session's own, whole on disk — and takes a fresh staging
-    /// file, so those records land there and are adopted into the session
-    /// that names one, never in the file of the session that was not
-    /// resumed. A sink that cannot return owes it to
-    /// [`retry_rekeys`](Self::retry_rekeys), and its records go where it can
-    /// put them meanwhile; a debt to a session is dropped, since no run will
-    /// name it. The recorder's own session is none from here, and its
+    /// What [`switch_to`](Self::switch_to) asks for no session: the session
+    /// a host adopted ahead of a run did not commit, and the records after
+    /// it are stamped with none. A sink finishes its current file where it
+    /// is — a session's own, whole on disk — and takes a fresh staging file,
+    /// so those records land there and are adopted into the session that
+    /// names one, never in the file of the session that was not resumed. A
+    /// sink that cannot return owes it to [`retry_rekeys`](Self::retry_rekeys),
+    /// and the records it takes meanwhile are held for it, not written into
+    /// the file it still holds; a debt to a session is dropped, since no run
+    /// will name it. The recorder's own session is none from here, and its
     /// notices are stamped to match.
     fn stage_afresh(&mut self) {
         let mut said: Vec<Record> = Vec::new();
@@ -1658,7 +1720,7 @@ impl Runner {
         }
         let mut said: Vec<Record> = Vec::new();
         for state in &mut self.sinks {
-            if !state.active || state.pending.is_empty() {
+            if !state.active || state.pending.is_empty() || state.staging_owed {
                 continue;
             }
             let destination = state.sink.destination(state.keyed);
@@ -1681,7 +1743,10 @@ impl Runner {
             drop(stale);
             let mut pending = kept;
             for record in &mut pending {
-                if record.kind != Kind::TelemetryDropped && record.kind != Kind::MetricsSnapshot {
+                if matches!(
+                    record.kind,
+                    Kind::TelemetrySink | Kind::SessionSwitch | Kind::SessionClose
+                ) {
                     record.session = destination;
                 }
             }
@@ -1696,6 +1761,11 @@ impl Runner {
                         state.last_error = None;
                     }
                     count_delivered(&self.shared, &mut self.counted_notices, &pending);
+                    for record in &pending {
+                        if !Shared::is_self(record.kind) && record.kind != Kind::SessionSwitch {
+                            self.metrics.count(record);
+                        }
+                    }
                     state.pending = waiting;
                 }
                 Err(error) if matches!(error, SinkError::Disabled(_)) => {
@@ -1865,12 +1935,12 @@ impl Runner {
     /// dispatch delays the next firing by its own length rather than
     /// catching up in a burst. The drain comes first so that a record the
     /// recorder stamps here has no queued record behind it with a smaller
-    /// number. A return to staging its boundary could not queue is made here
+    /// number. A session item its queue could not take is acted on here
     /// too, behind what the drain wrote.
     fn on_tick(&mut self, last_flush: &mut u64, last_snapshot: &mut u64) {
         self.drain_bounded();
         if self.shared.take_stage_owed() {
-            self.stage_afresh();
+            self.switch_to(None);
         }
         let now = self.shared.mono();
         self.retry_rekeys(now);
@@ -2259,6 +2329,26 @@ fn sink_failed(
     }));
 }
 
+/// Hold a batch for a sink that still owes its return to staging.
+///
+/// The sink's file is still the one the rollback left, and a record written
+/// there now would never move with a later return. The records it takes join
+/// its pending list, to be written once the return succeeds — into the fresh
+/// staging file — or into whatever session is named next, each with the
+/// session its producer stamped. The list is bounded like any pending list,
+/// and a record past the bound is booked undelivered.
+fn withhold(shared: &Shared, state: &mut SinkState, records: &[Record]) {
+    for record in records {
+        if state.sink.takes(record) {
+            state.pending.push(record.clone());
+        }
+    }
+    while state.pending.len() > MAX_PENDING_NOTICES {
+        shared.count_undelivered();
+        drop(state.pending.remove(0));
+    }
+}
+
 /// Count the records of a delivered batch some sink wrote, once.
 ///
 /// The by-kind totals take each record at its first writing, whichever
@@ -2364,25 +2454,32 @@ mod tests {
     /// A pin that sets the runner's own state before one call — a pending
     /// list, a key, the close — starts here instead of a live thread.
     fn runner_over(sink: Arc<RecordingSink>) -> Runner {
+        runner_with_queue(sink).0
+    }
+
+    /// [`runner_over`] with the queue's sending end kept, for a pin that
+    /// hands the runner items directly.
+    fn runner_with_queue(sink: Arc<RecordingSink>) -> (Runner, mpsc::SyncSender<Item>) {
         let shared = Arc::new(Shared::new(
             ContentPolicy::with_default_capture(Detail::Full),
             Arc::new(SystemClock::default()),
             1024,
         ));
-        let (_tx, rx) = mpsc::sync_channel(4);
+        let (tx, rx) = mpsc::sync_channel(4);
         let settings = RunnerSettings {
             redactor: Redactor::new(crate::config::Redaction::Common, 1024),
             flush_every: 0,
             snapshot_every: 0,
             reporter: None,
         };
-        Runner::new(
+        let runner = Runner::new(
             Arc::clone(&shared),
             rx,
             vec![Box::new(SharedSink(sink))],
             settings,
             Hooks::none(),
-        )
+        );
+        (runner, tx)
     }
 
     /// A sink that refuses every batch with one I/O text and counts nothing.
@@ -5315,6 +5412,372 @@ mod tests {
         assert!(
             !root.join("pending").join("rollback.1").exists(),
             "the fresh staging file went into X's file with them"
+        );
+    }
+
+    /// The kinds of a telemetry file's records, in file order.
+    fn kinds_of(path: &std::path::Path) -> Vec<Kind> {
+        lines_of(path).iter().map(|record| record.kind).collect()
+    }
+
+    #[test]
+    fn a_sink_that_owes_its_return_holds_the_unnamed_records_until_it_lands() {
+        // The rollback's return fails at first — a file sits where the
+        // staging directory goes — so the file sink keeps the abandoned
+        // session's file and owes the return. The unnamed record behind the
+        // rollback is held for the sink, not written into that file. The way
+        // cleared, the retry succeeds and the held record lands in the fresh
+        // staging file; a run then names X, and the staging file goes into
+        // X's file with it. Y's file holds nothing stamped with none.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let file = FileSinkOptions {
+            dir: Some(root.clone()),
+            ..FileSinkOptions::new("owed".to_string())
+        };
+        let sink = FileSink::new(&file, dir.path()).expect("the file sink opens");
+        let (handle, join) = spawn_saying(on_options(), vec![Box::new(sink)], None);
+        handle.adopt_session(SESSION_Y);
+        let _taken = handle.record(one(Kind::RunStart));
+        let y_file = root.join(SESSION_Y.to_string()).join("events.jsonl");
+        assert!(
+            wait_until(Duration::from_secs(5), || y_file.is_file()),
+            "Y's file is adopted, and pending/ stands empty"
+        );
+        std::fs::remove_dir(root.join("pending")).expect("the empty pending directory goes");
+        std::fs::write(root.join("pending"), b"not a directory")
+            .expect("a file where the staging directory goes");
+        handle.unadopt_session();
+        let _taken = handle.record(one(Kind::TurnEnd));
+        assert!(
+            wait_until(Duration::from_secs(5), || handle.sink_errors() > 0),
+            "the failed return is counted as the sink's failure"
+        );
+        std::fs::remove_file(root.join("pending")).expect("the way cleared");
+        let staged = root.join("pending").join("owed.1").join("events.jsonl");
+        assert!(
+            wait_until(Duration::from_secs(5), || staged.is_file()
+                && kinds_of(&staged).contains(&Kind::TurnEnd)),
+            "the retry's fresh staging file holds the held record"
+        );
+        let _taken = handle.record(run_start_for(SESSION_X));
+        let _taken = handle.record(one(Kind::TurnEnd));
+        assert!(
+            handle.shutdown(Duration::from_secs(5)).flushed,
+            "the recorder drains"
+        );
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+        assert_eq!(
+            kinds_of(&y_file),
+            [Kind::RunStart],
+            "Y's file holds nothing stamped with none"
+        );
+        let x_records = lines_of(&root.join(SESSION_X.to_string()).join("events.jsonl"));
+        let runs: Vec<Kind> = x_records
+            .iter()
+            .map(|record| record.kind)
+            .filter(|kind| matches!(kind, Kind::TurnEnd | Kind::RunStart))
+            .collect();
+        assert_eq!(
+            runs,
+            [Kind::TurnEnd, Kind::RunStart, Kind::TurnEnd],
+            "the held record, then X's run, in X's file: {x_records:?}"
+        );
+        let held = x_records
+            .iter()
+            .find(|record| record.kind == Kind::TurnEnd)
+            .expect("the held record is in X's file");
+        assert!(
+            held.session.is_none(),
+            "the held record keeps the session its producer stamped: {:?}",
+            held.session
+        );
+    }
+
+    /// A sink that notes the session it was keyed to as each batch reaches it, and holds chosen writes on gates.
+    ///
+    /// The key at the write is what a rollback's ordering is about: a record
+    /// written while the sink still keys to the abandoned session lands in
+    /// that session's file. The log pairs each record's sequence with the key
+    /// it was written under, and the write at each held index waits on its
+    /// gate, so a test can stop the recorder mid-drain at a chosen batch and
+    /// act while the queue has a slot free.
+    struct KeyingSink {
+        key: Mutex<Option<Uuid>>,
+        log: Mutex<Vec<(Option<Uuid>, u64)>>,
+        holds: Vec<(usize, Arc<Gate>)>,
+        writes: Mutex<usize>,
+    }
+
+    impl KeyingSink {
+        /// A sink holding the writes at the `held` indices, each on a gate of its own.
+        fn over(held: &[usize]) -> Self {
+            Self {
+                key: Mutex::new(None),
+                log: Mutex::new(Vec::new()),
+                holds: held
+                    .iter()
+                    .map(|&at| (at, Arc::new(Gate::default())))
+                    .collect(),
+                writes: Mutex::new(0),
+            }
+        }
+
+        /// How many writes have reached the sink, the held ones included.
+        fn writes(&self) -> usize {
+            *self
+                .writes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+
+        /// Let the write held at index `at` through.
+        fn release(&self, at: usize) {
+            let (_, gate) = self
+                .holds
+                .iter()
+                .find(|(held, _)| *held == at)
+                .expect("a held write");
+            gate.open();
+        }
+
+        /// The sequence numbers written under `key`, in the order they reached the sink.
+        fn written_under(&self, key: Option<Uuid>) -> Vec<u64> {
+            self.log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .filter(|(under, _)| *under == key)
+                .map(|(_, seq)| *seq)
+                .collect()
+        }
+    }
+
+    impl Sink for Arc<KeyingSink> {
+        fn name(&self) -> &'static str {
+            "keying"
+        }
+
+        fn accepts(&self, _kind: Kind) -> bool {
+            true
+        }
+
+        fn write_batch(&mut self, records: &[Record]) -> Result<(), SinkError> {
+            let index = {
+                let mut writes = self
+                    .writes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let index = *writes;
+                *writes = writes.saturating_add(1);
+                index
+            };
+            if let Some((_, gate)) = self.holds.iter().find(|(held, _)| *held == index) {
+                gate.wait(Duration::from_secs(10));
+            }
+            let key = *self
+                .key
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(records.iter().map(|record| (key, record.seq)));
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+
+        fn rekey(&mut self, session: Option<Uuid>) -> Result<(), SinkError> {
+            *self
+                .key
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = session;
+            Ok(())
+        }
+
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_rollback_behind_a_full_queue_stays_ahead_of_the_records_stamped_after_it() {
+        // A one-slot queue, a healthy file sink beside a sink that holds its
+        // second and third writes. The resumed session's records fill the
+        // queue while the recorder is held in the second write, and the
+        // rollback finds it full: it takes the slot kept for the control
+        // items, behind the record. The drain then takes that record and is
+        // held in its write, the queue's slot free — and a record stamped
+        // with none is sent into it. It cannot get ahead of the rollback:
+        // the recorder holds the item, or the item stands in the queue, and
+        // either way it is acted on first — the record is written under no
+        // session, into a fresh staging file, while Y's file receives no
+        // record after the rollback.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let file = FileSinkOptions {
+            dir: Some(root.clone()),
+            ..FileSinkOptions::new("reserve".to_string())
+        };
+        let sink = FileSink::new(&file, dir.path()).expect("the file sink opens");
+        let held = Arc::new(KeyingSink::over(&[1, 2]));
+        let options = TelemetryOptions {
+            queue: 1,
+            ..on_options()
+        };
+        let (handle, join) = spawn_saying(
+            options,
+            vec![Box::new(sink), Box::new(Arc::clone(&held))],
+            None,
+        );
+        handle.adopt_session(SESSION_Y);
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                let _taken = handle.record(one(Kind::ToolResult));
+                held.writes() >= 2
+            }),
+            "records of Y reach the sinks until the recorder is held in its second write"
+        );
+        while handle.record(one(Kind::ToolResult)) == Recorded::Queued {}
+        handle.unadopt_session();
+        held.release(1);
+        assert!(
+            wait_until(Duration::from_secs(5), || held.writes() >= 3),
+            "the drain takes the record behind, and is held in its third write, the slot free"
+        );
+        let _ahead = handle.record(one(Kind::TurnEnd));
+        held.release(2);
+        assert!(
+            wait_until(Duration::from_secs(5), || handle.record(one(Kind::TurnEnd))
+                == Recorded::Queued),
+            "the rollback read, a record stamped with none is taken"
+        );
+        assert!(
+            handle.shutdown(Duration::from_secs(5)).flushed,
+            "the recorder drains"
+        );
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+        let y_kinds = kinds_of(&root.join(SESSION_Y.to_string()).join("events.jsonl"));
+        assert!(
+            !y_kinds.contains(&Kind::TurnEnd),
+            "Y's file receives no record after the rollback: {y_kinds:?}"
+        );
+        let staged = lines_of(&root.join("pending").join("reserve.1").join("events.jsonl"));
+        let unnamed: Vec<u64> = staged
+            .iter()
+            .filter(|record| record.kind == Kind::TurnEnd)
+            .map(|record| record.seq)
+            .collect();
+        assert!(
+            !unnamed.is_empty(),
+            "the staging file receives the unnamed record: {staged:?}"
+        );
+        assert!(
+            unnamed
+                .iter()
+                .all(|seq| !held.written_under(Some(SESSION_Y)).contains(seq)),
+            "and none of it was written under the session that was not resumed"
+        );
+    }
+
+    #[test]
+    fn a_previous_session_put_back_after_a_failed_resume_takes_the_close_not_the_resumed_one() {
+        // X's run is over; Y is adopted ahead of a resume whose build leaves
+        // one record. The resume does not commit, and the host puts X back.
+        // The switch is the recorder's too, in order: the notice of it lands
+        // in Y's file, the sinks return to X, and the quit's close lands in
+        // X's file — not in the file of the session that was not resumed.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let file = FileSinkOptions {
+            dir: Some(root.clone()),
+            ..FileSinkOptions::new("restore".to_string())
+        };
+        let sink = FileSink::new(&file, dir.path()).expect("the file sink opens");
+        let (handle, join) = spawn_saying(on_options(), vec![Box::new(sink)], None);
+        handle.adopt_session(SESSION_X);
+        let _taken = handle.record(one(Kind::RunStart));
+        let _taken = handle.record(one(Kind::RunEnd));
+        handle.adopt_session(SESSION_Y);
+        let _taken = handle.record(one(Kind::RunStart));
+        handle.adopt_session(SESSION_X);
+        assert!(
+            handle
+                .shutdown_closing(Duration::from_secs(5), Closing::Normal)
+                .flushed,
+            "the recorder drains"
+        );
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+        let y_kinds = kinds_of(&root.join(SESSION_Y.to_string()).join("events.jsonl"));
+        assert_eq!(
+            y_kinds,
+            [Kind::RunStart, Kind::SessionSwitch],
+            "Y's file holds the build's record and the notice of leaving it, and no close"
+        );
+        let x_kinds = kinds_of(&root.join(SESSION_X.to_string()).join("events.jsonl"));
+        assert_eq!(
+            x_kinds.last(),
+            Some(&Kind::SessionClose),
+            "the close lands in X's file, the session the host is on: {x_kinds:?}"
+        );
+    }
+
+    #[test]
+    fn a_session_item_read_after_the_finish_is_dropped_and_no_sink_is_asked_anything() {
+        // A session item lands in the queue while the sinks finish, and the
+        // exit's drain reads it after their last call: it is dropped — the
+        // sinks are asked for nothing once they have finished — and nothing
+        // of it is left for a later drain.
+        let sink = Arc::new(RecordingSink::new("finished"));
+        let (mut runner, tx) = runner_with_queue(Arc::clone(&sink));
+        tx.send(Item::Session(None))
+            .expect("queued while the sinks finish");
+        drop(tx);
+        runner.book_the_late();
+        assert_eq!(sink.rekeys(), 0, "no sink call after the finish");
+        assert!(
+            runner.rx.try_recv().is_err(),
+            "the item is consumed, not left for a later drain"
+        );
+    }
+
+    #[test]
+    fn a_sessions_pending_snapshot_is_written_before_the_sinks_return_to_staging() {
+        // A run ends and the rollback's item follows in the same drain: the
+        // run's snapshot is queued for the sink while it still keys to the
+        // session. The return delivers what is pending first, so the healthy
+        // sink writes the snapshot into its session's file, and nothing of it
+        // is booked undelivered.
+        let sink = Arc::new(RecordingSink::new("healthy"));
+        let mut runner = runner_over(Arc::clone(&sink));
+        let mut snapshot = crate::test_support::record(7, Kind::MetricsSnapshot);
+        snapshot.session = Some(SESSION_Y);
+        runner.sinks[0].pending = vec![snapshot];
+        runner.sinks[0].keyed = Some(SESSION_Y);
+        runner.session = Some(SESSION_Y);
+        runner.switch_to(None);
+        runner.deliver_pending();
+        assert_eq!(
+            sink.records()
+                .iter()
+                .filter(|record| record.kind == Kind::MetricsSnapshot)
+                .count(),
+            1,
+            "the snapshot was written into Y's file before the return"
+        );
+        assert_eq!(
+            runner.shared.dropped(),
+            0,
+            "and nothing of it was booked undelivered"
         );
     }
 

@@ -1170,9 +1170,10 @@ pub fn text_turn() -> MockResponse {
 
 /// One scripted answer of a [`ScriptedPoster`].
 ///
-/// What one post is answered with: the status, the body, the headers the
-/// pins need, and the two waits — one on the runtime's clock, one in real
-/// time — in any combination.
+/// What one post is answered with: the status, the headers the pins need,
+/// and the two waits — one on the runtime's clock, one in real time — in
+/// any combination. No body: the poster reads none, so there is none to
+/// script.
 #[derive(Debug, Clone, Copy)]
 #[cfg(feature = "http-sink")]
 pub struct Scripted {
@@ -1186,11 +1187,6 @@ pub struct Scripted {
     /// `None` sends none; the batcher honours the seconds form up to its
     /// cap.
     pub retry_after: Option<&'static str>,
-
-    /// The body to answer.
-    ///
-    /// Read by the real poster up to its cap when the status refuses.
-    pub body: &'static str,
 
     /// How long to wait before answering, on the runtime's (paused) clock.
     ///
@@ -1209,12 +1205,11 @@ pub struct Scripted {
 impl Scripted {
     /// Answer `status` at once.
     ///
-    /// No header, no body, no wait of either kind.
+    /// No header and no wait of either kind.
     pub fn status(status: u16) -> Self {
         Self {
             status,
             retry_after: None,
-            body: "",
             after: Duration::ZERO,
             hold: Duration::ZERO,
         }
@@ -1243,14 +1238,6 @@ impl Scripted {
     /// The header's text as the destination would spell it.
     pub fn retry_after(mut self, retry_after: &'static str) -> Self {
         self.retry_after = Some(retry_after);
-        self
-    }
-
-    /// Answer this `body`.
-    ///
-    /// Sent under the status's own content length.
-    pub fn body(mut self, body: &'static str) -> Self {
-        self.body = body;
         self
     }
 }
@@ -1382,7 +1369,6 @@ impl crate::sink::http::Poster for ScriptedPoster {
             Ok(crate::sink::http::Answer {
                 status: next.status,
                 retry_after: next.retry_after.map(ToOwned::to_owned),
-                body: next.body.to_owned(),
             })
         })
     }
