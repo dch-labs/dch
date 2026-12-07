@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use crate::config::ContentPolicy;
 use crate::record::{Kind, Parts, Record, Recorded};
-use crate::recorder::{Item, SharedClock, ShutdownReport, StopRequest};
+use crate::recorder::{Item, SessionItem, SharedClock, ShutdownReport, StopRequest};
 
 /// How a stamped record fared with the queue.
 ///
@@ -172,13 +172,18 @@ pub(crate) struct Shared {
     /// session numbers alike.
     history_delivered: std::sync::Mutex<Option<u64>>,
 
-    /// Whether a return to staging is owed that its boundary could not be queued.
+    /// The session item the queue refused, kept for the recorder to apply.
     ///
-    /// Set when the handles return to no session and the queue, full or
-    /// closed, refused the boundary; the recorder's next tick makes the
-    /// return itself, behind what its drain wrote, and clears it by the
-    /// reading. A queue that took the boundary never sets it.
-    stage_owed: AtomicBool,
+    /// Set under the sending lock when a session item finds the control slot
+    /// taken by an unread item — the queue holding a record and that item,
+    /// as a one-slot queue does behind a held sink. The word is kept as it
+    /// was, a switch to a session or the return to none, from either arm of
+    /// the handle; the recorder applies it once the queue stands empty —
+    /// behind everything queued before it — and before the exit's close, and
+    /// admission stays shut while it stands, so no record queues behind it.
+    /// The later of two refused items replaces the earlier, as the handles'
+    /// session replaced it. A queue that took the item never sets it.
+    owed: Mutex<Option<SessionItem>>,
 
     /// The session the host keys its transcript by, when it differs from the engine's own.
     ///
@@ -292,7 +297,7 @@ impl Shared {
             lossy: AtomicBool::new(false),
             history_lost: AtomicBool::new(false),
             history_delivered: std::sync::Mutex::new(None),
-            stage_owed: AtomicBool::new(false),
+            owed: Mutex::new(None),
             session_override: Mutex::new(None),
             drops: std::array::from_fn(|_| AtomicU64::new(0)),
             langfuse_losses: AtomicU64::new(0),
@@ -332,10 +337,47 @@ impl Shared {
     /// Whether the queue admits one more record.
     ///
     /// Asked under the sending lock, with the count that lock makes exact
-    /// for a sender: fewer than the bound in the queue. A session item is
-    /// never refused this way — it is what the reserve is for.
+    /// for a sender: fewer than the bound in the queue, and no session item
+    /// owed — while one stands, its place in the order is not yet taken, and
+    /// a record admitted now would queue behind it. A session item itself
+    /// is never refused this way — it is what the reserve is for.
     pub(crate) fn room_for_a_record(&self) -> bool {
-        self.in_queue.load(Ordering::Relaxed) < self.record_slots
+        self.owed().is_none() && self.in_queue.load(Ordering::Relaxed) < self.record_slots
+    }
+
+    /// The session item the queue refused, if one still stands owed.
+    ///
+    /// Asked under the sending lock by admission, which stays shut while a
+    /// word stands: its place in the queue's order is not taken until the
+    /// recorder has applied it.
+    pub(crate) fn owed(&self) -> Option<SessionItem> {
+        *self
+            .owed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Keep a session item the queue refused, for the recorder to apply.
+    ///
+    /// The later of two replaces the earlier: the handles' session is the
+    /// later one's already, and an earlier word replayed after it would move
+    /// the sinks back.
+    pub(crate) fn owe(&self, item: SessionItem) {
+        *self
+            .owed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(item);
+    }
+
+    /// Take the session item the queue refused, if one stands owed.
+    ///
+    /// Read once and cleared by the reading, so the item is applied exactly
+    /// once.
+    pub(crate) fn take_owed(&self) -> Option<SessionItem> {
+        self.owed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     /// Count an item into the queue's admission, as its sender sends it.
@@ -541,14 +583,6 @@ impl Shared {
         self.sending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Take the return to staging a refused boundary left owed, if one stands.
-    ///
-    /// Read once by the recorder's tick and cleared by the reading, so the
-    /// return is made exactly once.
-    pub(crate) fn take_stage_owed(&self) -> bool {
-        self.stage_owed.swap(false, Ordering::Relaxed)
     }
 
     /// Count a record the queue took, after a successful `try_send` and before the lock goes.
@@ -1171,7 +1205,12 @@ impl TelemetryHandle {
     /// after, and the sinks take the session once it is read — so a host that
     /// puts a previous session back after a failed resume has the records
     /// after it, a close among them, filed under that session and not under
-    /// the one that was not resumed. A disabled handle names nothing.
+    /// the one that was not resumed. The queue keeps a slot for the item; an
+    /// unread item holding it — an adoption the recorder has not yet read —
+    /// refuses this one, and the word is owed to the recorder instead,
+    /// applied once the queue stands empty and before the exit's close, so
+    /// the close is filed under the host's session for want of no room. A
+    /// disabled handle names nothing.
     pub fn adopt_session(&self, session: uuid::Uuid) {
         if let Some(inner) = &self.inner {
             let _sending = inner
@@ -1180,9 +1219,23 @@ impl TelemetryHandle {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             inner.shared.set_session(Some(session));
-            if inner.tx.try_send(Item::Session(Some(session))).is_ok() {
-                inner.shared.count_in_queue();
-            }
+            Self::enqueue_session(inner, SessionItem(Some(session)));
+        }
+    }
+
+    /// Queue the session item `item`, or keep its word owed for the recorder.
+    ///
+    /// Called under the sending lock, after the handles' session is set, by
+    /// either arm: the item takes the control slot when one stands free, and
+    /// when an unread item holds that slot the word is owed instead. The
+    /// recorder applies an owed word where it would have read the item —
+    /// once the queue stands empty, and before the exit's close — and
+    /// admission stays shut until then, so nothing queues behind it.
+    fn enqueue_session(inner: &Inner, item: SessionItem) {
+        if inner.tx.try_send(Item::Session(item)).is_ok() {
+            inner.shared.count_in_queue();
+        } else {
+            inner.shared.owe(item);
         }
     }
 
@@ -1211,9 +1264,11 @@ impl TelemetryHandle {
     /// stamped with none, and the sinks take a fresh staging file once it is
     /// read, so no record stamped with none lands in the file of the session
     /// that was not resumed. The queue keeps a slot for the item, so it is
-    /// taken even behind a queue producers filled; only a stop waiting its
-    /// turn in that slot can refuse it, and then the return is made at the
-    /// recorder's next tick instead. A disabled handle names nothing.
+    /// taken even behind a queue producers filled; an unread item holding
+    /// that slot — an adoption the recorder has not yet read — refuses it,
+    /// and the word is owed to the recorder instead: applied once the queue
+    /// stands empty and before the exit's close, with admission shut until
+    /// then, so no record queues behind it. A disabled handle names nothing.
     pub fn unadopt_session(&self) {
         if let Some(inner) = &self.inner {
             let _sending = inner
@@ -1222,11 +1277,7 @@ impl TelemetryHandle {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             inner.shared.set_session(None);
-            if inner.tx.try_send(Item::Session(None)).is_err() {
-                inner.shared.stage_owed.store(true, Ordering::Relaxed);
-            } else {
-                inner.shared.count_in_queue();
-            }
+            Self::enqueue_session(inner, SessionItem(None));
         }
     }
 

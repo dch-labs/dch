@@ -357,6 +357,60 @@ fn a_child_whose_descendant_holds_its_output_still_returns_within_the_bound() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_stand_in_a_writer_still_holds_spawns_once_the_writer_lets_go() {
+    // The stand-in is held open for writing when the spawner asks for it —
+    // as a linker still finishing a binary holds it, or whatever else
+    // touches a file just written on a shared runner — and the kernel
+    // answers "Text file busy". The spawn is asked again until the writer
+    // lets go, here a moment later from a thread of the test's own; before,
+    // the busy answer was the panic's.
+    let sandbox = Sandbox::sse(Vec::new());
+    let script = sandbox.workdir().join("held.sh");
+    std::fs::write(&script, "#!/bin/sh\necho held-out\nexit 0\n").expect("the stand-in");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("executable");
+    }
+    let held = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&script)
+        .expect("a writer holds the stand-in");
+    match std::process::Command::new(&script)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Err(error) => assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::ExecutableFileBusy,
+            "the premise: the kernel refuses the exec while a writer holds the file"
+        ),
+        Ok(mut child) => {
+            let _reaped = child.wait();
+            panic!("the premise failed: the exec went through while a writer held the file");
+        }
+    }
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(held);
+    });
+    let out = sandbox
+        .with_binary(&script)
+        .dch_env_within(&[], &[], Duration::from_secs(15))
+        .expect("the spawn is asked again until the writer lets go");
+    releaser.join().expect("the releaser ends");
+    assert!(out.status.success(), "the stand-in's own status: {out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "held-out\n",
+        "the child's output is captured"
+    );
+}
+
 /// The events file a run is still writing, wherever it stands.
 ///
 /// Adopted into the session's own directory once the run names it, as a

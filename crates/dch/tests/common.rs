@@ -607,6 +607,45 @@ pub fn dch_binary() -> PathBuf {
     resolve_binary(std::env::var_os("DCH_BIN"))
 }
 
+/// How long a spawn is asked again while the binary answers busy.
+///
+/// A writer's hold on a file is short by nature — a linker finishing its
+/// output, a runner's own tooling touching a file just written — and five
+/// seconds is far past any of them, while costing a spawn that is truly
+/// stuck one more wait than it had.
+const SPAWN_BUSY_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Spawn `command`, asked again while the binary answers "Text file busy".
+///
+/// [`std::io::ErrorKind::ExecutableFileBusy`] is the kernel's refusal of an
+/// `exec` on a file a writer holds open. A stand-in a test writes and execs
+/// at once meets it on a shared runner, where the writer is not the test's
+/// own; the answer is transient by construction, so the spawn is asked again
+/// every 10 ms until the writer lets go or [`SPAWN_BUSY_BUDGET`] passes. Any
+/// other error is the spawn's own, returned as it is.
+///
+/// # Errors
+///
+/// The spawn's own error — `ExecutableFileBusy` once the budget has passed.
+fn spawn_asking_again_while_busy(
+    command: &mut std::process::Command,
+) -> std::io::Result<std::process::Child> {
+    let deadline = std::time::Instant::now()
+        .checked_add(SPAWN_BUSY_BUDGET)
+        .unwrap_or_else(std::time::Instant::now);
+    loop {
+        match command.spawn() {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            outcome => return outcome,
+        }
+    }
+}
+
 /// An isolated environment for one acceptance scenario.
 ///
 /// Owns the canned provider endpoint, a throwaway HOME (so session
@@ -980,7 +1019,7 @@ impl Sandbox {
             err_file.as_file().try_clone().expect("cloned"),
         ));
         command.stdin(std::process::Stdio::null());
-        let mut child = command.spawn().expect("dch spawns");
+        let mut child = spawn_asking_again_while_busy(&mut command).expect("dch spawns");
         let deadline = std::time::Instant::now()
             .checked_add(bound)
             .unwrap_or_else(std::time::Instant::now);

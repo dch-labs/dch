@@ -186,6 +186,13 @@ pub enum Behaviour {
     /// failed, and nothing is left to retry.
     Partial(usize),
 
+    /// Take the batch less the positions named, and answer `Full` over them.
+    ///
+    /// The way a sink at its session cap answers: everything but the
+    /// refused positions is written and kept, and the answer names the
+    /// refused by their positions in the batch.
+    Cap(Vec<usize>),
+
     /// Fail `finish` with an I/O error carrying this text.
     ///
     /// The last call's failure is counted; no notice can travel after it,
@@ -243,6 +250,12 @@ enum Action {
     /// The taken records are kept, as written, and the answer names how
     /// many were.
     Partial(usize),
+
+    /// Take the batch less the positions named, and answer `Full` over them.
+    ///
+    /// The non-refused records are kept as written and the refused counted
+    /// as the sink's refusals, as a cap refusal stands on a dispatch.
+    Cap(Vec<usize>),
 
     /// Refuse the batch with an I/O error carrying the text.
     ///
@@ -324,6 +337,14 @@ pub struct RecordingSink {
     /// session until the test lets it, for as long as the test needs.
     rekey_allowed: OnceLock<Arc<AtomicBool>>,
 
+    /// The flag whose word a return to no session waits for, when the sink has one.
+    ///
+    /// Set by `returning_once_allowed`; while it reads `false` every rekey
+    /// for no session fails and the recorder holds the sink's records,
+    /// while a rekey to a session succeeds as ever — a sink that cannot go
+    /// back to staging until the test lets it, and takes a session meanwhile.
+    return_allowed: OnceLock<Arc<AtomicBool>>,
+
     /// How many rekeys were asked for, and how many took.
     ///
     /// Both for the retry pins: the difference is what a failing sink cost.
@@ -376,6 +397,7 @@ impl RecordingSink {
             refused: Mutex::new(0),
             rekey_failures: Mutex::new(Vec::new()),
             rekey_allowed: OnceLock::new(),
+            return_allowed: OnceLock::new(),
             rekeys: Mutex::new((0, 0)),
             rekey_sessions: Mutex::new(Vec::new()),
             destination: Mutex::new(None),
@@ -422,6 +444,28 @@ impl RecordingSink {
             .set(allowed)
             .expect("a fresh sink has no flag");
         sink
+    }
+
+    /// A sink called `name` whose return to no session fails until `allowed` reads `true`.
+    ///
+    /// Every rekey for no session while the flag reads `false` answers an
+    /// I/O error the recorder retries, and the recorder holds the sink's
+    /// records meanwhile; a rekey to a session succeeds as ever. For a pin
+    /// on a sink that owes its return across a later switch, then lets it
+    /// in.
+    #[must_use]
+    pub fn returning_once_allowed(name: &'static str, allowed: Arc<AtomicBool>) -> Self {
+        let sink = Self::new(name);
+        sink.holds_return_until(allowed);
+        sink
+    }
+
+    /// Hold this sink's return to no session off until `allowed` reads `true`.
+    ///
+    /// [`Self::returning_once_allowed`] over a sink built another way — a
+    /// picky one, for a pin that must also refuse the recorder's notices.
+    pub fn holds_return_until(&self, allowed: Arc<AtomicBool>) {
+        let _set = self.return_allowed.set(allowed);
     }
 
     /// Fail the next rekey with an I/O error carrying `text`.
@@ -623,6 +667,7 @@ impl RecordingSink {
                     Action::Fail(text)
                 }
                 Behaviour::Partial(written) => Action::Partial(*written),
+                Behaviour::Cap(refused) => Action::Cap(refused.clone()),
                 Behaviour::Keep
                 | Behaviour::SlowFinish(_)
                 | Behaviour::FailFlush(_)
@@ -651,6 +696,20 @@ impl RecordingSink {
                     refused: Vec::new(),
                     error: "the sync failed after the write".to_string(),
                 });
+            }
+            Action::Cap(refused) => {
+                let committed: Vec<&Record> = records
+                    .iter()
+                    .enumerate()
+                    .filter(|(at, _)| !refused.contains(at))
+                    .map(|(_, record)| record)
+                    .collect();
+                self.records
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend(committed.iter().map(|record| (*record).clone()));
+                self.note_refused(refused.len());
+                return Err(SinkError::Full(refused));
             }
             Action::Wait(gate) => gate.wait(Duration::from_secs(10)),
             Action::Fail(text) => {
@@ -761,6 +820,14 @@ impl RecordingSink {
         };
         if let Some(text) = failure {
             return Err(SinkError::Io(text.to_string()));
+        }
+        if session.is_none()
+            && self
+                .return_allowed
+                .get()
+                .is_some_and(|allowed| !allowed.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            return Err(SinkError::Io("return held off".to_string()));
         }
         if self
             .rekey_allowed

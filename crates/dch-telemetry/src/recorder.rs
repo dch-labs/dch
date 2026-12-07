@@ -222,8 +222,11 @@ pub(crate) enum Item {
     /// records before it reach the file of the session they name, and the
     /// ones after it land where the item puts the sinks — a session's own
     /// file, or a fresh staging file for none, the rollback of a session
-    /// adopted ahead of a run that did not commit.
-    Session(Option<Uuid>),
+    /// adopted ahead of a run that did not commit. A refused item — the
+    /// control slot taken by an unread one — is owed to [`Shared::owe`],
+    /// and the recorder applies the owed word where it would have read the
+    /// item: once the queue stands empty, and before the exit's close.
+    Session(SessionItem),
 
     /// Stop, drain, finish, and answer here.
     ///
@@ -248,6 +251,14 @@ pub(crate) enum Item {
 /// find none, and the handle keeps that one owed for the recorder's next
 /// tick.
 pub(crate) const RESERVED_SLOTS: usize = 1;
+
+/// What a session item names: a switch to a session, or the return to none.
+///
+/// The payload of [`Item::Session`] and of the owed slot alike, so the
+/// handle hands the recorder the same word whether the queue took the item
+/// or refused it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SessionItem(pub(crate) Option<Uuid>);
 
 /// A stop request: where the shutdown report goes, and whether the session closes around the drain.
 ///
@@ -619,7 +630,7 @@ enum Drained {
     /// The batch before it is dispatched first, into the file of the session
     /// its records name; then the sinks take the item's session through
     /// [`Runner::switch_to`]. The queue may hold more.
-    Session(Option<Uuid>),
+    Session(SessionItem),
 
     /// The queue is empty or closed.
     ///
@@ -839,14 +850,14 @@ impl Runner {
             if let Some(item) = received {
                 match item {
                     Item::Stop(stop) => self.take_stop(stop),
-                    Item::Session(session) => self.switch_to(session),
+                    Item::Session(item) => self.switch_to(item),
                     Item::Record(record) => {
                         let mut batch = vec![record];
                         let drained = self.drain(&mut batch);
                         self.dispatch(&mut batch);
                         match drained {
                             Drained::Stop(stop) => self.take_stop(stop),
-                            Drained::Session(session) => self.switch_to(session),
+                            Drained::Session(item) => self.switch_to(item),
                             Drained::Full | Drained::Exhausted => {}
                         }
                         self.settle();
@@ -855,11 +866,15 @@ impl Runner {
             }
             self.on_tick(&mut last_flush, &mut last_snapshot);
         }
+        if let Some(item) = self.shared.take_owed() {
+            self.switch_to(item);
+        }
         self.shared.close_admission();
         self.drain_all();
         self.report_drops();
         self.drain_all();
         self.deliver_pending();
+        self.book_the_held();
         if matches!(
             self.stop.as_ref().and_then(|stop| stop.closing),
             Some(Closing::Normal)
@@ -889,6 +904,25 @@ impl Runner {
                     target: "dch::telemetry",
                     "a shutdown caller stopped waiting before the report"
                 );
+            }
+        }
+    }
+
+    /// Book the records a sink still holds for a destination it never got.
+    ///
+    /// Run on the exit, before the close: a sink whose return never
+    /// succeeded takes none of its held records, and they are not written
+    /// into the file it still holds to clear the list. Each is counted
+    /// undelivered, as one evicted from the list would have been, so the
+    /// report's and the close's dropped figures hold them.
+    fn book_the_held(&mut self) {
+        for state in &mut self.sinks {
+            if state.staging_owed && !state.pending.is_empty() {
+                let held = state.pending.len();
+                for _ in 0..held {
+                    self.shared.count_undelivered();
+                }
+                state.pending.clear();
             }
         }
     }
@@ -1010,7 +1044,7 @@ impl Runner {
             };
             match self.received(item) {
                 Item::Record(record) => batch.push(record),
-                Item::Session(session) => return Drained::Session(session),
+                Item::Session(item) => return Drained::Session(item),
                 Item::Stop(stop) => return Drained::Stop(stop),
             }
         }
@@ -1030,11 +1064,11 @@ impl Runner {
                 Drained::Full => {
                     self.dispatch(&mut batch);
                 }
-                Drained::Session(session) => {
+                Drained::Session(item) => {
                     if !batch.is_empty() {
                         self.dispatch(&mut batch);
                     }
-                    self.switch_to(session);
+                    self.switch_to(item);
                 }
                 Drained::Stop(stop) => {
                     if !batch.is_empty() {
@@ -1067,12 +1101,12 @@ impl Runner {
             let stopped = match self.drain(&mut batch) {
                 Drained::Full => None,
                 Drained::Stop(stop) => Some(stop),
-                Drained::Session(session) => {
+                Drained::Session(item) => {
                     if !batch.is_empty() {
                         self.dispatch(&mut batch);
                         dispatched = true;
                     }
-                    self.switch_to(session);
+                    self.switch_to(item);
                     continue;
                 }
                 Drained::Exhausted => {
@@ -1274,7 +1308,7 @@ impl Runner {
             if !state.active {
                 continue;
             }
-            if state.staging_owed {
+            if state.staging_owed || holds_an_unwritten_tail(state) {
                 withhold(&self.shared, state, records);
                 continue;
             }
@@ -1400,15 +1434,18 @@ impl Runner {
             }
         }
         self.confirm_histories(records, &writers, &offered);
-        let written_records = records
+        let written: Vec<Record> = records
             .iter()
             .zip(&written)
             .filter(|(_, wrote)| **wrote)
-            .map(|(record, _)| record);
-        self.shared.count_kinds(written_records.clone());
-        for record in written_records {
-            self.metrics.count(record);
-        }
+            .map(|(record, _)| record.clone())
+            .collect();
+        count_delivered(
+            &self.shared,
+            &mut self.counted_notices,
+            &mut self.metrics,
+            &written,
+        );
         self.distribute(&said);
     }
 
@@ -1425,19 +1462,25 @@ impl Runner {
     /// where it can put them until the retry succeeds. A success clears
     /// any rekey the sink still owed from an earlier session: the sink is
     /// keyed to the session the recorder is writing under now, and a
-    /// stale debt replayed later would move it back. Any return to staging
-    /// the sink owed goes too, whether the rekey succeeds or not: a session
-    /// is named again, and the sink's place is that session's.
+    /// stale debt replayed later would move it back. A success clears any
+    /// return to staging the sink owed too; a failure keeps that hold, since
+    /// the sink still writes where it did — into the abandoned session's
+    /// file, never the one just named — and its records stay held until a
+    /// rekey succeeds.
+    ///
+    /// The held records are delivered once the rekeys are made, before the
+    /// records behind the switch are written: a sink that takes a session
+    /// writes what it held for it first, in sequence order.
     fn rekey_sinks(&mut self, session: Uuid) {
         let mut said: Vec<Record> = Vec::new();
         for state in &mut self.sinks {
             if !state.active {
                 continue;
             }
-            state.staging_owed = false;
             match state.sink.rekey(Some(session)) {
                 Ok(()) => {
                     state.needs_rekey = None;
+                    state.staging_owed = false;
                     state.keyed = Some(session);
                     state.reported_refused = state.sink.refused();
                 }
@@ -1467,6 +1510,7 @@ impl Runner {
             record.session = self.keyed;
         }
         self.distribute(&said);
+        self.deliver_pending();
     }
 
     /// Key the recorder's own records to `session` once every active sink is keyed there.
@@ -1553,10 +1597,11 @@ impl Runner {
     /// could — the staging directory, or the session before — until this
     /// succeeds, and the records it took meanwhile are adopted with the
     /// rekey; one that failed to return to staging for no session is asked
-    /// for that first, a debt to a session being none for it then. Tried
-    /// once a tick at most, so a disk that stays broken costs one attempt a
-    /// tick and not one a batch; each failed attempt is counted like the
-    /// first and said as any failure is. A sink disabled since owes nothing.
+    /// for that first, and a debt to a session stands over it — asked next,
+    /// once the return has succeeded. Tried once a tick at most, so a disk
+    /// that stays broken costs one attempt a tick and not one a batch; each
+    /// failed attempt is counted like the first and said as any failure is.
+    /// A sink disabled since owes nothing.
     /// Whatever the sinks refused while they could not rekey is reported
     /// and written first, under the session they are still keyed to: a
     /// retry that succeeds resets a sink's cap, and a reading taken after
@@ -1585,7 +1630,9 @@ impl Runner {
             };
             match state.sink.rekey(request) {
                 Ok(()) => {
-                    state.needs_rekey = None;
+                    if request.is_some() {
+                        state.needs_rekey = None;
+                    }
                     state.staging_owed = false;
                     state.keyed = request;
                     state.reported_refused = state.sink.refused();
@@ -1618,7 +1665,8 @@ impl Runner {
     /// named is then taken as a `run.start` takes one: the switch said
     /// between two known sessions, the sinks rekeyed, the recorder's own
     /// session moved; no session is [`stage_afresh`](Self::stage_afresh).
-    fn switch_to(&mut self, session: Option<Uuid>) {
+    fn switch_to(&mut self, item: SessionItem) {
+        let SessionItem(session) = item;
         self.report_drops();
         self.deliver_pending();
         let Some(session) = session else {
@@ -1707,6 +1755,12 @@ impl Runner {
     /// which reaches the sinks only this way, is in `by_kind` beside the
     /// records the dispatch wrote, once.
     ///
+    /// A `Full` is a completed delivery with refusals, as a dispatch takes
+    /// it: the records the sink wrote are counted, the ones its cap refused
+    /// are booked under the session cap and said, and the whole slice leaves
+    /// the list — a retried slice would write the committed records a second
+    /// time. A `Partial` keeps only its unwritten tail for the retry.
+    ///
     /// A notice carries the session of the file it lands in, so it is
     /// stamped again as it is delivered: the sinks may have been rekeyed
     /// between the notice's making and this write, and the key it was
@@ -1760,12 +1814,12 @@ impl Runner {
                     if retried {
                         state.last_error = None;
                     }
-                    count_delivered(&self.shared, &mut self.counted_notices, &pending);
-                    for record in &pending {
-                        if !Shared::is_self(record.kind) && record.kind != Kind::SessionSwitch {
-                            self.metrics.count(record);
-                        }
-                    }
+                    count_delivered(
+                        &self.shared,
+                        &mut self.counted_notices,
+                        &mut self.metrics,
+                        &pending,
+                    );
                     state.pending = waiting;
                 }
                 Err(error) if matches!(error, SinkError::Disabled(_)) => {
@@ -1785,6 +1839,16 @@ impl Runner {
                 Err(SinkError::Dropped { reason }) => {
                     let dropped = u64::try_from(pending.len()).unwrap_or(u64::MAX);
                     self.shared.note_drop(reason, dropped);
+                    state.pending = waiting;
+                }
+                Err(ref error @ SinkError::Full(ref refused)) => {
+                    let mut delivery = DeliveryContext {
+                        shared: &self.shared,
+                        counted: &mut self.counted_notices,
+                        metrics: &mut self.metrics,
+                        closed: self.closed,
+                    };
+                    delivery.cap_refusal(state, &pending, refused, error, &mut said);
                     state.pending = waiting;
                 }
                 Err(error) => {
@@ -1827,7 +1891,12 @@ impl Runner {
                                     tail.push(record);
                                 }
                             }
-                            count_delivered(&self.shared, &mut self.counted_notices, &taken);
+                            count_delivered(
+                                &self.shared,
+                                &mut self.counted_notices,
+                                &mut self.metrics,
+                                &taken,
+                            );
                             tail
                         }
                         _ => pending,
@@ -1935,12 +2004,12 @@ impl Runner {
     /// dispatch delays the next firing by its own length rather than
     /// catching up in a burst. The drain comes first so that a record the
     /// recorder stamps here has no queued record behind it with a smaller
-    /// number. A session item its queue could not take is acted on here
-    /// too, behind what the drain wrote.
+    /// number. A session item the queue refused is applied here too, once
+    /// the drain has written what stood before it.
     fn on_tick(&mut self, last_flush: &mut u64, last_snapshot: &mut u64) {
         self.drain_bounded();
-        if self.shared.take_stage_owed() {
-            self.switch_to(None);
+        if let Some(item) = self.shared.take_owed() {
+            self.switch_to(item);
         }
         let now = self.shared.mono();
         self.retry_rekeys(now);
@@ -2329,18 +2398,26 @@ fn sink_failed(
     }));
 }
 
-/// Hold a batch for a sink that still owes its return to staging.
+/// Hold a batch for a sink that cannot write it in order yet.
 ///
-/// The sink's file is still the one the rollback left, and a record written
-/// there now would never move with a later return. The records it takes join
-/// its pending list, to be written once the return succeeds — into the fresh
-/// staging file — or into whatever session is named next, each with the
-/// session its producer stamped. The list is bounded like any pending list,
-/// and a record past the bound is booked undelivered.
+/// Called for a sink that still owes its return to staging — its file is
+/// the one the rollback left, and a record written there now would never
+/// move with a later return — and for one whose earlier delivery left
+/// producer records pending: newer records join that tail rather than pass
+/// it, so the sink takes the sequence in order once it can write again.
+/// Each record is kept as the sink's own policy would have it written: an
+/// export sink's copy stripped as a dispatch would strip it, so a prompt
+/// its policy does not capture never waits in the list, and a local sink's
+/// whole, with the session its producer stamped. The list is bounded like
+/// any pending list, and a record past the bound is booked undelivered.
 fn withhold(shared: &Shared, state: &mut SinkState, records: &[Record]) {
     for record in records {
         if state.sink.takes(record) {
-            state.pending.push(record.clone());
+            let kept = match state.sink.export() {
+                Some(policy) => strip_for(policy, record),
+                None => record.clone(),
+            };
+            state.pending.push(kept);
         }
     }
     while state.pending.len() > MAX_PENDING_NOTICES {
@@ -2349,24 +2426,112 @@ fn withhold(shared: &Shared, state: &mut SinkState, records: &[Record]) {
     }
 }
 
-/// Count the records of a delivered batch some sink wrote, once.
+/// Whether the sink still holds producer records an earlier delivery could not write.
 ///
-/// The by-kind totals take each record at its first writing, whichever
-/// sink wrote it and whichever delivery carried it: a notice a sink
-/// took before answering `Partial` is counted here as on `Ok`, so the
-/// close's figures hold every record in the file.
+/// The notices the recorder queues on a sink are not a tail: they are said
+/// about the sink, not the run, and a batch may pass them. A producer record
+/// left pending by a failed delivery is — the run's own sequence, which the
+/// next records must not overtake.
+fn holds_an_unwritten_tail(state: &SinkState) -> bool {
+    state
+        .pending
+        .iter()
+        .any(|record| !Shared::is_self(record.kind) && record.kind != Kind::SessionSwitch)
+}
+
+/// What a deferred delivery's counting paths hand their helpers.
+///
+/// The recorder's fields a helper needs while it holds a sink's state
+/// borrowed, so that the sink's borrow and the helper's work on the shared
+/// figures do not overlap on the runner.
+struct DeliveryContext<'a> {
+    /// The shared figures the by-kind totals and the drop report read.
+    ///
+    /// Counted through [`Shared::count_kinds`] and [`Shared::note_drop`],
+    /// which the helper reaches while the caller holds the sink's state.
+    shared: &'a Shared,
+
+    /// The sequences already counted, so a record is counted once.
+    ///
+    /// The runner's first-delivery set, lent for the delivery: a sequence
+    /// in it is not counted again by any sink's later replay.
+    counted: &'a mut std::collections::HashSet<u64>,
+
+    /// The metrics store the producer's records are counted into.
+    ///
+    /// Fed by the same first-delivery check as the totals, so the two
+    /// figures agree on a record.
+    metrics: &'a mut MetricsStore,
+
+    /// Whether the session's close is written, which silences the notices.
+    ///
+    /// Past the close no notice can travel; the cap's is still counted.
+    closed: bool,
+}
+
+impl DeliveryContext<'_> {
+    /// Take a deferred delivery's cap refusal as a dispatch takes one.
+    ///
+    /// The records the sink wrote before its cap refused are counted, the
+    /// refused are booked under the session cap, and the refusal is said
+    /// through the sink's notice, which joins `notices` for the caller to
+    /// distribute with the others — so it queues behind the slice this
+    /// delivery took, not in place of it.
+    fn cap_refusal(
+        &mut self,
+        state: &mut SinkState,
+        pending: &[Record],
+        refused: &[usize],
+        error: &SinkError,
+        notices: &mut Vec<Record>,
+    ) {
+        let committed: Vec<Record> = pending
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| !refused.contains(at))
+            .map(|(_, record)| record.clone())
+            .collect();
+        count_delivered(self.shared, self.counted, self.metrics, &committed);
+        if refused.is_empty() {
+            return;
+        }
+        self.shared.note_drop(
+            "session_cap",
+            u64::try_from(refused.len()).unwrap_or(u64::MAX),
+        );
+        sink_capped(self.shared, notices, state, &error.to_string(), self.closed);
+    }
+}
+
+/// Count a delivery's records once each, by sequence: the by-kind totals and the metrics store.
+///
+/// One check for every path a record reaches a sink by — a dispatch, a
+/// deferred delivery, the committed prefix of a `Partial` — so a sequence
+/// is counted at its first writing by any sink and never again: the set
+/// keeps it while any sink still holds it pending
+/// ([`Runner::forget_settled_notices`]), and a second sink's later replay
+/// of it adds nothing to either figure. The by-kind totals take every kind
+/// but the recorder's own; the metrics store takes the producer's records
+/// alone — the notices, a switch's among them, were counted into the store
+/// as they were made.
 fn count_delivered(
     shared: &Shared,
     counted: &mut std::collections::HashSet<u64>,
+    metrics: &mut MetricsStore,
     records: &[Record],
 ) {
-    let fresh: Vec<Record> = records
+    let fresh: Vec<&Record> = records
         .iter()
         .filter(|record| counted.insert(record.seq))
-        .cloned()
         .collect();
-    if !fresh.is_empty() {
-        shared.count_kinds(&fresh);
+    if fresh.is_empty() {
+        return;
+    }
+    shared.count_kinds(fresh.iter().copied());
+    for record in fresh {
+        if !Shared::is_self(record.kind) && record.kind != Kind::SessionSwitch {
+            metrics.count(record);
+        }
     }
 }
 
@@ -2460,6 +2625,11 @@ mod tests {
     /// [`runner_over`] with the queue's sending end kept, for a pin that
     /// hands the runner items directly.
     fn runner_with_queue(sink: Arc<RecordingSink>) -> (Runner, mpsc::SyncSender<Item>) {
+        runner_with_queue_over(vec![Box::new(SharedSink(sink))])
+    }
+
+    /// [`runner_over_sinks`] with the queue's sending end kept.
+    fn runner_with_queue_over(sinks: Vec<Box<dyn Sink>>) -> (Runner, mpsc::SyncSender<Item>) {
         let shared = Arc::new(Shared::new(
             ContentPolicy::with_default_capture(Detail::Full),
             Arc::new(SystemClock::default()),
@@ -2472,14 +2642,13 @@ mod tests {
             snapshot_every: 0,
             reporter: None,
         };
-        let runner = Runner::new(
-            Arc::clone(&shared),
-            rx,
-            vec![Box::new(SharedSink(sink))],
-            settings,
-            Hooks::none(),
-        );
+        let runner = Runner::new(Arc::clone(&shared), rx, sinks, settings, Hooks::none());
         (runner, tx)
+    }
+
+    /// [`runner_over`] over the sinks named, for a pin that reads more than one.
+    fn runner_over_sinks(sinks: Vec<Box<dyn Sink>>) -> Runner {
+        runner_with_queue_over(sinks).0
     }
 
     /// A sink that refuses every batch with one I/O text and counts nothing.
@@ -5650,12 +5819,16 @@ mod tests {
             wait_until(Duration::from_secs(5), || held.writes() >= 3),
             "the drain takes the record behind, and is held in its third write, the slot free"
         );
-        let _ahead = handle.record(one(Kind::TurnEnd));
+        let ahead = handle
+            .record_seq(one(Kind::TurnEnd))
+            .expect("the send during the third write is taken");
         held.release(2);
+        let staged = root.join("pending").join("reserve.1").join("events.jsonl");
         assert!(
-            wait_until(Duration::from_secs(5), || handle.record(one(Kind::TurnEnd))
-                == Recorded::Queued),
-            "the rollback read, a record stamped with none is taken"
+            wait_until(Duration::from_secs(5), || {
+                staged.is_file() && lines_of(&staged).iter().any(|record| record.seq == ahead)
+            }),
+            "the rollback read, the record sent during the third write lands in the staging file"
         );
         assert!(
             handle.shutdown(Duration::from_secs(5)).flushed,
@@ -5664,25 +5837,15 @@ mod tests {
         if let Some(join) = join {
             join.join().expect("the recorder exits");
         }
-        let y_kinds = kinds_of(&root.join(SESSION_Y.to_string()).join("events.jsonl"));
+        let y_records = lines_of(&root.join(SESSION_Y.to_string()).join("events.jsonl"));
         assert!(
-            !y_kinds.contains(&Kind::TurnEnd),
-            "Y's file receives no record after the rollback: {y_kinds:?}"
-        );
-        let staged = lines_of(&root.join("pending").join("reserve.1").join("events.jsonl"));
-        let unnamed: Vec<u64> = staged
-            .iter()
-            .filter(|record| record.kind == Kind::TurnEnd)
-            .map(|record| record.seq)
-            .collect();
-        assert!(
-            !unnamed.is_empty(),
-            "the staging file receives the unnamed record: {staged:?}"
+            y_records.iter().all(|record| record.seq != ahead),
+            "Y's file receives no record after the rollback: {y_records:?}"
         );
         assert!(
-            unnamed
+            held.written_under(Some(SESSION_Y))
                 .iter()
-                .all(|seq| !held.written_under(Some(SESSION_Y)).contains(seq)),
+                .all(|seq| *seq != ahead),
             "and none of it was written under the session that was not resumed"
         );
     }
@@ -5739,7 +5902,7 @@ mod tests {
         // of it is left for a later drain.
         let sink = Arc::new(RecordingSink::new("finished"));
         let (mut runner, tx) = runner_with_queue(Arc::clone(&sink));
-        tx.send(Item::Session(None))
+        tx.send(Item::Session(SessionItem(None)))
             .expect("queued while the sinks finish");
         drop(tx);
         runner.book_the_late();
@@ -5764,7 +5927,7 @@ mod tests {
         runner.sinks[0].pending = vec![snapshot];
         runner.sinks[0].keyed = Some(SESSION_Y);
         runner.session = Some(SESSION_Y);
-        runner.switch_to(None);
+        runner.switch_to(SessionItem(None));
         runner.deliver_pending();
         assert_eq!(
             sink.records()
@@ -5778,6 +5941,500 @@ mod tests {
             runner.shared.dropped(),
             0,
             "and nothing of it was booked undelivered"
+        );
+    }
+
+    #[test]
+    fn a_restore_the_control_slot_refused_is_kept_and_applied_before_the_close() {
+        // A one-slot queue, and the recorder held in its first write. Y is
+        // adopted ahead of a resume and a record fills the record slot: the
+        // queue holds both when the resume fails and the host puts X back.
+        // The control slot is taken, and the restore is refused — kept
+        // owed, not dropped. The recorder applies Y's item once it is read,
+        // then the owed X once the queue stands empty, and the quit's close
+        // lands in X's file. Before, the refused word was dropped, and the
+        // close was filed under Y.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let file = FileSinkOptions {
+            dir: Some(root.clone()),
+            ..FileSinkOptions::new("slot".to_string())
+        };
+        let sink = FileSink::new(&file, dir.path()).expect("the file sink opens");
+        let held = Arc::new(KeyingSink::over(&[0]));
+        let options = TelemetryOptions {
+            queue: 1,
+            ..on_options()
+        };
+        let (handle, join) = spawn_saying(
+            options,
+            vec![Box::new(sink), Box::new(Arc::clone(&held))],
+            None,
+        );
+        handle.adopt_session(SESSION_X);
+        assert!(
+            wait_until(Duration::from_secs(5), || handle
+                .record(one(Kind::RunStart))
+                == Recorded::Queued),
+            "X's run start is taken once its item is read"
+        );
+        assert!(
+            wait_until(Duration::from_secs(5), || held.writes() >= 1),
+            "and the recorder is held in its write"
+        );
+        let _taken = handle.record(one(Kind::ToolResult));
+        handle.adopt_session(SESSION_Y);
+        handle.adopt_session(SESSION_X);
+        held.release(0);
+        assert!(
+            handle
+                .shutdown_closing(Duration::from_secs(5), Closing::Normal)
+                .flushed,
+            "the recorder drains"
+        );
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+        let x = kinds_of(&root.join(SESSION_X.to_string()).join("events.jsonl"));
+        assert_eq!(
+            x.last(),
+            Some(&Kind::SessionClose),
+            "the close lands in X's file, the session the host is on: {x:?}"
+        );
+        let y = root.join(SESSION_Y.to_string()).join("events.jsonl");
+        assert!(
+            !y.is_file() || !kinds_of(&y).contains(&Kind::SessionClose),
+            "and never in the file of the session that was not resumed"
+        );
+    }
+
+    #[test]
+    fn a_failed_switch_keeps_the_hold_and_the_records_out_of_the_abandoned_file() {
+        // Y's file is the abandoned one: the rollback's return failed on a
+        // file where `pending/` goes, and the sink owes it. X is named
+        // next, and the switch to X fails on the same file — the sink still
+        // writes into Y's file. The hold stays: X's records are held for
+        // the sink, not written there. A healthy sink beside it takes the
+        // same batch, which is how the pin knows the switch was judged.
+        // The way cleared, the return succeeds and the held records land
+        // in the fresh staging file; the switch to X follows, and the
+        // staging file goes into X's with them. Y's file holds nothing of X.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let file = FileSinkOptions {
+            dir: Some(root.clone()),
+            ..FileSinkOptions::new("held".to_string())
+        };
+        let sink = FileSink::new(&file, dir.path()).expect("the file sink opens");
+        let witness = Arc::new(RecordingSink::new("witness"));
+        let (handle, join) = spawn_saying(
+            on_options(),
+            vec![Box::new(sink), Box::new(SharedSink(Arc::clone(&witness)))],
+            None,
+        );
+        handle.adopt_session(SESSION_Y);
+        let _taken = handle.record(one(Kind::RunStart));
+        let y_file = root.join(SESSION_Y.to_string()).join("events.jsonl");
+        assert!(
+            wait_until(Duration::from_secs(5), || y_file.is_file()),
+            "Y's file is adopted, and pending/ stands empty"
+        );
+        std::fs::remove_dir(root.join("pending")).expect("the empty pending directory goes");
+        std::fs::write(root.join("pending"), b"not a directory")
+            .expect("a file where the staging directory goes");
+        handle.unadopt_session();
+        let _taken = handle.record(one(Kind::TurnEnd));
+        assert!(
+            wait_until(Duration::from_secs(5), || handle.sink_errors() > 0),
+            "the failed return is counted as the sink's failure"
+        );
+        let _taken = handle.record(run_start_for(SESSION_X));
+        let _taken = handle.record(one(Kind::TurnEnd));
+        assert!(
+            wait_until(Duration::from_secs(5), || witness.records().iter().any(
+                |record| record.kind == Kind::RunStart && record.session == Some(SESSION_X)
+            )),
+            "the switch to X is dispatched, and fails on the same file for the file sink"
+        );
+        assert_eq!(
+            kinds_of(&y_file),
+            [Kind::RunStart],
+            "Y's file holds nothing of X while the sink owes its return"
+        );
+        std::fs::remove_file(root.join("pending")).expect("the way cleared");
+        let x_file = root.join(SESSION_X.to_string()).join("events.jsonl");
+        assert!(
+            wait_until(Duration::from_secs(5), || x_file.is_file()
+                && kinds_of(&x_file).contains(&Kind::TurnEnd)),
+            "the retry returns the sink, then takes X, and the held records land in X's file"
+        );
+        assert!(
+            handle.shutdown(Duration::from_secs(5)).flushed,
+            "the recorder drains"
+        );
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+        assert_eq!(
+            kinds_of(&y_file),
+            [Kind::RunStart],
+            "Y's file holds nothing of X"
+        );
+        let x = lines_of(&x_file);
+        let runs: Vec<Kind> = x
+            .iter()
+            .map(|record| record.kind)
+            .filter(|kind| matches!(kind, Kind::TurnEnd | Kind::RunStart))
+            .collect();
+        assert_eq!(
+            runs,
+            [Kind::TurnEnd, Kind::RunStart, Kind::TurnEnd],
+            "the held unnamed record, then X's run, in X's file: {x:?}"
+        );
+        assert!(
+            x.iter()
+                .find(|record| record.kind == Kind::TurnEnd)
+                .expect("the held record is in X's file")
+                .session
+                .is_none(),
+            "the held record keeps the session its producer stamped"
+        );
+    }
+
+    #[test]
+    fn a_sink_that_takes_a_session_writes_what_it_held_before_the_records_behind_the_switch() {
+        // The sink owes its return — the return is held off — and an
+        // unnamed record is held for it. X is named next, and the sink
+        // takes X: the held record is written first, then the run's records
+        // behind the switch, in sequence order. Before, the run's records
+        // went first and the held record after them.
+        let allowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sink = Arc::new(RecordingSink::returning_once_allowed(
+            "held",
+            Arc::clone(&allowed),
+        ));
+        let (handle, join) = spawn_saying(
+            on_options(),
+            vec![Box::new(SharedSink(Arc::clone(&sink)))],
+            None,
+        );
+        handle.adopt_session(SESSION_X);
+        let _taken = handle.record(one(Kind::RunStart));
+        assert!(
+            wait_until(Duration::from_secs(5), || sink.rekeys() >= 1),
+            "the sink keyed to X"
+        );
+        handle.unadopt_session();
+        let held = handle
+            .record_seq(one(Kind::TurnEnd))
+            .expect("the unnamed record is taken");
+        assert!(
+            wait_until(Duration::from_secs(5), || handle.sink_errors() > 0),
+            "the return is held off, and the sink owes it"
+        );
+        let _taken = handle.record(run_start_for(SESSION_X));
+        let after = handle
+            .record_seq(one(Kind::TurnEnd))
+            .expect("X's record is taken");
+        assert!(
+            wait_until(Duration::from_secs(5), || sink
+                .records()
+                .iter()
+                .any(|record| record.seq == after)),
+            "the sink takes X and writes the run behind the switch"
+        );
+        assert!(
+            handle.shutdown(Duration::from_secs(5)).flushed,
+            "the recorder drains"
+        );
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+        let seqs: Vec<u64> = sink.records().iter().map(|record| record.seq).collect();
+        let at = |seq: u64| {
+            seqs.iter()
+                .position(|written| *written == seq)
+                .unwrap_or(usize::MAX)
+        };
+        assert!(
+            at(held) < at(after),
+            "the held record is written before the records behind the switch: {seqs:?}"
+        );
+    }
+
+    #[test]
+    fn records_held_for_a_sink_that_never_returns_are_booked_undelivered_at_the_exit() {
+        // A sink that owes its return to the last: an unnamed record is
+        // held for it, and the quit comes before the return ever succeeds.
+        // The held record is not written into the abandoned file to clear
+        // the list — it is booked undelivered, in the report's figure. The
+        // sink is picky, so the recorder's notices are never queued on it
+        // and the figure is the held record's alone. Before, the list died
+        // with the runner and the figure never held it.
+        let allowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sink = Arc::new(RecordingSink::accepting("owed", Kind::TurnEnd));
+        sink.holds_return_until(Arc::clone(&allowed));
+        let (handle, join) = spawn_saying(
+            on_options(),
+            vec![Box::new(SharedSink(Arc::clone(&sink)))],
+            None,
+        );
+        handle.adopt_session(SESSION_X);
+        let _taken = handle.record(one(Kind::RunStart));
+        assert!(
+            wait_until(Duration::from_secs(5), || sink.rekeys() >= 1),
+            "the sink keyed to X"
+        );
+        handle.unadopt_session();
+        let _taken = handle.record(one(Kind::TurnEnd));
+        assert!(
+            wait_until(Duration::from_secs(5), || handle.sink_errors() > 0),
+            "the return fails, and the sink owes it"
+        );
+        let report = handle.shutdown(Duration::from_secs(5));
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+        assert!(report.flushed, "the recorder answers: {report:?}");
+        assert_eq!(
+            report.dropped, 1,
+            "the held record is booked undelivered at the exit: {report:?}"
+        );
+        assert!(
+            sink.records().is_empty(),
+            "and written nowhere, least of all the abandoned file"
+        );
+    }
+
+    #[test]
+    fn a_record_one_sink_writes_and_another_holds_is_counted_once() {
+        // One sink writes a turn end while another, owing its return, holds
+        // it. The holder returns and replays it. The sequence is counted
+        // once — at its first writing by any sink — in the by-kind totals
+        // and in the metrics store the close carries. Before, the replay
+        // counted it a second time in both.
+        let allowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let owed = Arc::new(RecordingSink::returning_once_allowed(
+            "owed",
+            Arc::clone(&allowed),
+        ));
+        let whole = Arc::new(RecordingSink::new("whole"));
+        let (handle, join) = spawn_saying(
+            on_options(),
+            vec![
+                Box::new(SharedSink(Arc::clone(&owed))),
+                Box::new(SharedSink(Arc::clone(&whole))),
+            ],
+            None,
+        );
+        handle.adopt_session(SESSION_X);
+        let _taken = handle.record(one(Kind::RunStart));
+        assert!(
+            wait_until(Duration::from_secs(5), || owed.rekeys() >= 1),
+            "both sinks keyed to X"
+        );
+        handle.unadopt_session();
+        let _taken = handle.record(one(Kind::TurnEnd));
+        assert!(
+            wait_until(Duration::from_secs(5), || whole
+                .records()
+                .iter()
+                .any(|record| record.kind == Kind::TurnEnd)),
+            "the healthy sink wrote the turn end"
+        );
+        assert!(
+            wait_until(Duration::from_secs(5), || handle.sink_errors() > 0),
+            "the other owes its return and holds the record"
+        );
+        allowed.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            wait_until(Duration::from_secs(5), || owed
+                .records()
+                .iter()
+                .any(|record| record.kind == Kind::TurnEnd)),
+            "the holder returns and replays the held record"
+        );
+        assert!(
+            handle
+                .shutdown_closing(Duration::from_secs(5), Closing::Normal)
+                .flushed,
+            "the recorder drains"
+        );
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+        let close = whole
+            .records()
+            .into_iter()
+            .find(|record| record.kind == Kind::SessionClose)
+            .expect("the close reached the healthy sink");
+        assert_eq!(
+            close.data["by_kind"]["turn.end"],
+            json!(1),
+            "the by-kind totals count the sequence once: {}",
+            close.data["by_kind"]
+        );
+        assert_eq!(close.data["by_kind"]["run.start"], json!(1));
+        let series = close.data["metrics"]["series"]
+            .as_array()
+            .expect("the metrics block lists its series");
+        let counted = |kind: &str| {
+            series
+                .iter()
+                .find(|series| {
+                    series["name"] == json!("dch.telemetry.records")
+                        && series["labels"]["kind"] == json!(kind)
+                })
+                .map(|series| series["value"].clone())
+        };
+        assert_eq!(
+            counted("turn.end"),
+            Some(json!(1)),
+            "and so does the metrics store"
+        );
+    }
+
+    #[test]
+    fn newer_records_wait_behind_a_held_tail_the_sink_could_not_write() {
+        // The sink owes its return, and record 10 is held for it. Its
+        // return is let in, but the write of the held record fails once —
+        // the tail stays pending. Record 11 arrives: it waits behind the
+        // tail rather than pass it, and once the sink writes again both
+        // land in sequence order. Before, 11 went straight to the sink and
+        // 10 followed it. The sink is picky, so the recorder's notices are
+        // never queued on it.
+        let allowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sink = Arc::new(RecordingSink::accepting("held", Kind::TurnEnd));
+        sink.holds_return_until(Arc::clone(&allowed));
+        let (handle, join) = spawn_saying(
+            on_options(),
+            vec![Box::new(SharedSink(Arc::clone(&sink)))],
+            None,
+        );
+        handle.adopt_session(SESSION_X);
+        let _taken = handle.record(one(Kind::RunStart));
+        assert!(
+            wait_until(Duration::from_secs(5), || sink.rekeys() >= 1),
+            "the sink keyed to X"
+        );
+        handle.unadopt_session();
+        let held = handle
+            .record_seq(one(Kind::TurnEnd))
+            .expect("the unnamed record is taken");
+        assert!(
+            wait_until(Duration::from_secs(5), || handle.sink_errors() > 0),
+            "the return is held off, and the sink owes it"
+        );
+        sink.set_behaviour(Behaviour::FailTimes(1, "disk busy"));
+        allowed.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            wait_until(Duration::from_secs(5), || sink.refused() >= 1),
+            "the return succeeds, and the write of the held record fails once"
+        );
+        let next = handle
+            .record_seq(one(Kind::TurnEnd))
+            .expect("the newer record is taken");
+        assert!(
+            wait_until(Duration::from_secs(5), || sink
+                .records()
+                .iter()
+                .any(|record| record.seq == next)),
+            "the sink writes again, and both records land"
+        );
+        assert!(
+            handle.shutdown(Duration::from_secs(5)).flushed,
+            "the recorder drains"
+        );
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+        let seqs: Vec<u64> = sink.records().iter().map(|record| record.seq).collect();
+        let at = |seq: u64| {
+            seqs.iter()
+                .position(|written| *written == seq)
+                .unwrap_or(usize::MAX)
+        };
+        assert!(
+            at(held) < at(next),
+            "the newer record waits behind the tail: {seqs:?}"
+        );
+    }
+
+    #[test]
+    fn a_cap_refusal_of_a_held_batch_is_a_completed_delivery() {
+        // A sink's held batch holds two turn ends. The recovery moves the
+        // sink to a capped session: the second is written and the first
+        // refused at the cap. The delivery is complete with that refusal —
+        // the committed counted, the refused booked under the session cap
+        // and said — and the slice leaves the list: the deliveries after it
+        // write nothing again. The sink is picky, so the recorder's notice
+        // of the refusal is never queued on it. Before, the whole batch
+        // returned to the list, and the second turn end was written once
+        // more at every delivery.
+        let sink = Arc::new(RecordingSink::accepting("capped", Kind::TurnEnd));
+        sink.set_behaviour(Behaviour::Cap(vec![0]));
+        let mut runner = runner_over(Arc::clone(&sink));
+        runner.sinks[0].pending = vec![
+            crate::test_support::record(1, Kind::TurnEnd),
+            crate::test_support::record(2, Kind::TurnEnd),
+        ];
+        runner.sinks[0].keyed = Some(SESSION_X);
+        runner.session = Some(SESSION_X);
+        for _ in 0..3 {
+            runner.deliver_pending();
+        }
+        assert_eq!(
+            sink.records()
+                .iter()
+                .map(|record| record.seq)
+                .collect::<Vec<_>>(),
+            [2],
+            "the second turn end once; the first, refused at the cap, never"
+        );
+        assert!(
+            runner.sinks[0].pending.is_empty(),
+            "the slice left the list whole"
+        );
+        assert_eq!(sink.batches(), 1, "nothing was offered again");
+        assert_eq!(
+            runner.shared.dropped(),
+            1,
+            "the refusal is booked under the session cap"
+        );
+    }
+
+    #[test]
+    fn a_record_held_for_an_export_sink_is_kept_as_its_policy_would_write_it() {
+        // An export sink records turn.start without the prompt, and it owes
+        // its return. A turn.start carrying a query is held for it: the
+        // copy that waits is the one the dispatch would have written — the
+        // query stripped — while a local sink's held copy keeps it. Before,
+        // the export sink's held copy kept the query, and the delivery
+        // after recovery wrote it out.
+        let export = Arc::new(RecordingSink::new("export"));
+        export.set_export(ContentPolicy {
+            detail: Detail::Full,
+            capture: [Capture::Responses].into_iter().collect(),
+        });
+        let local = Arc::new(RecordingSink::new("local"));
+        let mut runner = runner_over_sinks(vec![
+            Box::new(SharedSink(Arc::clone(&export))),
+            Box::new(SharedSink(Arc::clone(&local))),
+        ]);
+        for state in &mut runner.sinks {
+            state.staging_owed = true;
+        }
+        let mut start = crate::test_support::record(1, Kind::TurnStart);
+        start.data = json!({ "query": "Q-MARK" });
+        runner.write_to_sinks(&[start]);
+        assert!(
+            runner.sinks[0].pending[0].data.get("query").is_none(),
+            "the export sink's held copy is the one its policy writes: no prompt"
+        );
+        assert_eq!(
+            runner.sinks[1].pending[0].data["query"],
+            json!("Q-MARK"),
+            "the local sink's held copy keeps the prompt"
         );
     }
 

@@ -742,7 +742,13 @@ impl FileSink {
     /// into the orphan's file first, under that file's lock and on a fresh
     /// line, so the adoption takes both in order — and a carry that fails
     /// leaves the orphan set aside and the unnamed file current, each as it
-    /// was, for the retry.
+    /// was, for the retry. An orphan whose directory the retention has
+    /// reclaimed is no input: its entry is dropped as the stale one it is,
+    /// and `false` sends the caller to the unnamed file. With nothing to
+    /// carry the orphan opens before anything changes, an empty unnamed
+    /// file's directory included — that goes only once the orphan is in
+    /// hand, so a failed open leaves the unnamed file for the caller's
+    /// fallback.
     ///
     /// # Errors
     ///
@@ -754,6 +760,10 @@ impl FileSink {
             return Ok(false);
         };
         let dir = dir.clone();
+        if !dir.is_dir() {
+            self.orphans.retain(|(owner, _)| *owner != session);
+            return Ok(false);
+        }
         let path = dir.join(EVENTS_FILE);
         let unnamed = match (self.session, &self.staging_owner, self.writer.as_ref()) {
             (None, None, Some(current)) if current.path != path => {
@@ -761,27 +771,26 @@ impl FileSink {
             }
             _ => None,
         };
-        if let Some((unnamed_dir, unnamed_bytes)) = unnamed {
-            if unnamed_bytes > 0 {
-                let staged = self.staged_reader()?;
-                let staged: Box<dyn std::io::Read> = match staged {
-                    Some(file) => Box::new(file),
-                    None => Box::new(std::io::empty()),
-                };
-                let (_, writer) = resume_into(&path, staged, self.open)?;
-                self.orphans.retain(|(owner, _)| *owner != session);
-                self.writer = Some(SessionFile {
-                    dir,
-                    path: path.clone(),
-                    writer,
-                    bytes: fs::metadata(&path).map_or(0, |meta| meta.len()),
-                });
-                drop(fs::remove_dir_all(&unnamed_dir));
-                self.session = None;
-                self.staging_owner = Some(session);
-                return Ok(true);
-            }
-            drop(fs::remove_dir_all(&unnamed_dir));
+        if let Some((unnamed_dir, unnamed_bytes)) = &unnamed
+            && *unnamed_bytes > 0
+        {
+            let staged = self.staged_reader()?;
+            let staged: Box<dyn std::io::Read> = match staged {
+                Some(file) => Box::new(file),
+                None => Box::new(std::io::empty()),
+            };
+            let (_, writer) = resume_into(&path, staged, self.open)?;
+            self.orphans.retain(|(owner, _)| *owner != session);
+            self.writer = Some(SessionFile {
+                dir,
+                path: path.clone(),
+                writer,
+                bytes: fs::metadata(&path).map_or(0, |meta| meta.len()),
+            });
+            drop(fs::remove_dir_all(unnamed_dir));
+            self.session = None;
+            self.staging_owner = Some(session);
+            return Ok(true);
         }
         let Ok(file) = (self.open)(&path) else {
             return Ok(false);
@@ -792,6 +801,9 @@ impl FileSink {
             None => self.writer = None,
         }
         self.session = None;
+        if let Some((unnamed_dir, _)) = unnamed {
+            drop(fs::remove_dir_all(unnamed_dir));
+        }
         let bytes = fs::metadata(&path).map_or(0, |meta| meta.len());
         self.writer = Some(SessionFile {
             dir,
@@ -2837,6 +2849,119 @@ mod tests {
                 .join(format!("{INSTANCE}.1"))
                 .exists(),
             "the unnamed staging file went into Y's with its bytes"
+        );
+    }
+
+    /// A sink on Y's staging after a failed adoption, rolled back: Y's
+    /// staging set aside as the orphan, a fresh unnamed file current.
+    ///
+    /// Answers the orphan's path, for a pin that unseats or reclaims it.
+    fn orphaned_for_y(root: &Path, dir: &Path) -> (FileSink, PathBuf) {
+        let mut sink = FileSink::new(&options(root), dir).expect("the sink opens");
+        std::fs::write(sink.session_dir(SESSION_Y), b"not a directory")
+            .expect("the session's place is taken");
+        assert!(
+            sink.rekey(Some(SESSION_Y)).is_err(),
+            "Y's adoption fails, and the sink stays staging for Y"
+        );
+        sink.write_batch(&[record(1, Kind::TurnEnd)])
+            .expect("Y's record, into Y's staging");
+        let orphan = sink.staging_path().expect("Y's staging file");
+        sink.rekey(None).expect("returned to staging");
+        (sink, orphan)
+    }
+
+    #[test]
+    fn an_empty_unnamed_file_stands_for_the_fallback_until_the_orphan_opens() {
+        // The fresh unnamed file is empty, and the orphan cannot be opened —
+        // a directory sits where its file goes. The unnamed file is not
+        // removed before that is known: it stands, and the fallback adopts
+        // it as Y's file, empty and whole. Before, its directory went before
+        // the open was tried, and the fallback's adoption failed on a path
+        // that was gone.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let (mut sink, orphan) = orphaned_for_y(&root, dir.path());
+        std::fs::remove_file(&orphan).expect("the orphan's file goes");
+        std::fs::create_dir(&orphan)
+            .expect("and a directory takes its place, which cannot be opened as a file");
+        std::fs::remove_file(sink.session_dir(SESSION_Y)).expect("the way cleared");
+        sink.rekey(Some(SESSION_Y))
+            .expect("the orphan cannot open, and the unnamed file is adopted for Y");
+        assert_eq!(sink.session(), Some(SESSION_Y));
+        assert_eq!(
+            seqs(&sink.session_dir(SESSION_Y).join(EVENTS_FILE)),
+            Vec::<u64>::new(),
+            "Y's file is the empty unnamed file, adopted"
+        );
+        assert!(
+            !root
+                .join(PENDING_DIR)
+                .join(format!("{INSTANCE}.1"))
+                .exists(),
+            "and its directory went into Y's with it"
+        );
+    }
+
+    #[test]
+    fn a_reclaimed_orphan_is_a_stale_entry_and_the_unnamed_file_is_adopted() {
+        // Another recorder's retention reclaims the orphan's directory while
+        // its entry stands, and the unnamed file holds a record. The orphan
+        // is confirmed missing — its directory gone — and dropped as the
+        // stale entry it is: the unnamed file is adopted for Y with its
+        // record.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let (mut sink, orphan) = orphaned_for_y(&root, dir.path());
+        sink.write_batch(&[record(2, Kind::TurnEnd)])
+            .expect("an unnamed record, into the fresh staging");
+        let reclaimed = orphan
+            .parent()
+            .expect("the orphan's directory")
+            .to_path_buf();
+        std::fs::remove_dir_all(&reclaimed).expect("the retention reclaims the orphan's directory");
+        std::fs::remove_file(sink.session_dir(SESSION_Y)).expect("the way cleared");
+        sink.rekey(Some(SESSION_Y))
+            .expect("a stale entry is no input: the unnamed file is adopted for Y");
+        assert_eq!(
+            seqs(&sink.session_dir(SESSION_Y).join(EVENTS_FILE)),
+            [2],
+            "Y's file is the unnamed file, with its record"
+        );
+        assert!(
+            !reclaimed.exists(),
+            "and the stale entry is gone with its directory"
+        );
+    }
+
+    #[test]
+    fn an_orphan_that_cannot_open_keeps_the_unnamed_file_for_the_retry() {
+        // The unnamed file holds a record, and a directory sits where the
+        // orphan's file goes. The carry cannot open the orphan, and that is
+        // no stale entry: the rekey fails with the sink as it was, the
+        // orphan still set aside and the unnamed file still current — and
+        // once the way is clear, the carry takes place as ever.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let (mut sink, orphan) = orphaned_for_y(&root, dir.path());
+        sink.write_batch(&[record(2, Kind::TurnEnd)])
+            .expect("an unnamed record, into the fresh staging");
+        std::fs::remove_file(&orphan).expect("the orphan's file goes");
+        std::fs::create_dir(&orphan)
+            .expect("and a directory takes its place, which cannot be opened as a file");
+        std::fs::remove_file(sink.session_dir(SESSION_Y)).expect("the way cleared");
+        assert!(
+            sink.rekey(Some(SESSION_Y)).is_err(),
+            "the carry fails on the orphan it cannot open"
+        );
+        assert_eq!(sink.session(), None, "and the sink stays as it was");
+        std::fs::remove_dir(&orphan).expect("the way cleared for the orphan too");
+        sink.rekey(Some(SESSION_Y))
+            .expect("the orphan opens, and the carry takes the unnamed record in");
+        assert_eq!(
+            seqs(&sink.session_dir(SESSION_Y).join(EVENTS_FILE)),
+            [2],
+            "Y's file holds the unnamed record, carried in"
         );
     }
 
