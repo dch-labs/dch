@@ -155,6 +155,14 @@ pub(crate) struct Shared {
     /// session numbers alike.
     history_delivered: std::sync::Mutex<Option<u64>>,
 
+    /// Whether a return to staging is owed that its boundary could not be queued.
+    ///
+    /// Set when the handles return to no session and the queue, full or
+    /// closed, refused the boundary; the recorder's next tick makes the
+    /// return itself, behind what its drain wrote, and clears it by the
+    /// reading. A queue that took the boundary never sets it.
+    stage_owed: AtomicBool,
+
     /// The session the host keys its transcript by, when it differs from the engine's own.
     ///
     /// A resumed session's transcript keeps the restored id while the rebuilt
@@ -265,6 +273,7 @@ impl Shared {
             lossy: AtomicBool::new(false),
             history_lost: AtomicBool::new(false),
             history_delivered: std::sync::Mutex::new(None),
+            stage_owed: AtomicBool::new(false),
             session_override: Mutex::new(None),
             drops: std::array::from_fn(|_| AtomicU64::new(0)),
             langfuse_losses: AtomicU64::new(0),
@@ -475,6 +484,14 @@ impl Shared {
         self.sending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Take the return to staging a refused boundary left owed, if one stands.
+    ///
+    /// Read once by the recorder's tick and cleared by the reading, so the
+    /// return is made exactly once.
+    pub(crate) fn take_stage_owed(&self) -> bool {
+        self.stage_owed.swap(false, Ordering::Relaxed)
     }
 
     /// Count a record the queue took, after a successful `try_send` and before the lock goes.
@@ -1116,9 +1133,14 @@ impl TelemetryHandle {
     /// What a host does when an adoption it made ahead of a run did not
     /// commit — the session it named is not the one the run will be — so
     /// the records that follow are stamped with none, as the opening
-    /// records are, and adopted into the session that names one. The
-    /// recorder keeps whatever session its sinks are keyed to until a
-    /// record names one again. A disabled handle names nothing.
+    /// records are, and adopted into the session that names one. The return
+    /// is the recorder's too, in the queue's order: a boundary stands behind
+    /// every record stamped with the session and ahead of every record
+    /// stamped with none, and the sinks take a fresh staging file once it is
+    /// read, so no record stamped with none lands in the file of the session
+    /// that was not resumed. A queue too full to take the boundary has the
+    /// return made at the recorder's next tick instead. A disabled handle
+    /// names nothing.
     pub fn unadopt_session(&self) {
         if let Some(inner) = &self.inner {
             let _sending = inner
@@ -1127,6 +1149,9 @@ impl TelemetryHandle {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             inner.shared.set_session(None);
+            if inner.tx.try_send(Item::Stage).is_err() {
+                inner.shared.stage_owed.store(true, Ordering::Relaxed);
+            }
         }
     }
 

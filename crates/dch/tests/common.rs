@@ -79,6 +79,19 @@ struct Gate {
     open: bool,
 }
 
+/// The guard [`Latch::open_on_drop`] returns: the latch opens when it drops.
+///
+/// Held across a scoped run from before the run's thread is spawned, its
+/// drop is the scope body's last act on every exit, a panic's included, and
+/// it precedes the scope's join of the run's thread.
+pub struct OpenOnDrop(Latch);
+
+impl Drop for OpenOnDrop {
+    fn drop(&mut self) {
+        self.0.open();
+    }
+}
+
 impl Latch {
     /// A latch closed: every answer is held until the first release.
     pub fn new() -> Self {
@@ -151,6 +164,18 @@ impl Latch {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         gate.open = true;
         released.notify_all();
+    }
+
+    /// A guard that opens the latch when it drops, on a pin's every exit.
+    ///
+    /// Taken in a scope's body before the run's thread is spawned: a pin
+    /// that panics between two holds leaves its child waiting on the latch,
+    /// and the scope joins the run's thread before it resumes the panic —
+    /// the suite hangs where the assertion failed. The guard's drop opens
+    /// the latch first, so the held answer arrives, the run ends and the
+    /// thread joins, and the failure is the assertion's own.
+    pub fn open_on_drop(&self) -> OpenOnDrop {
+        OpenOnDrop(self.clone())
     }
 
     /// The requests taken and held so far.

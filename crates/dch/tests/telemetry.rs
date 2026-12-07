@@ -361,17 +361,31 @@ fn a_child_whose_descendant_holds_its_output_still_returns_within_the_bound() {
 ///
 /// Adopted into the session's own directory once the run names it, as a
 /// headless run's is at its `run.start`; under `pending/` before that.
-fn live_events(root: &std::path::Path) -> Option<String> {
+fn live_events_path(root: &std::path::Path) -> Option<std::path::PathBuf> {
     std::fs::read_dir(root)
         .ok()?
         .flatten()
-        .find_map(|entry| std::fs::read_to_string(entry.path().join("events.jsonl")).ok())
+        .map(|entry| entry.path().join("events.jsonl"))
+        .find(|path| path.is_file())
         .or_else(|| {
             std::fs::read_dir(root.join("pending"))
                 .ok()?
                 .flatten()
-                .find_map(|entry| std::fs::read_to_string(entry.path().join("events.jsonl")).ok())
+                .map(|entry| entry.path().join("events.jsonl"))
+                .find(|path| path.is_file())
         })
+}
+
+/// The live events file's text with its modification time, read after the text.
+///
+/// The time therefore belongs to no write earlier than the one the text
+/// holds: a later one on the same file is a write or a touch made after
+/// everything the text shows was on the disk.
+fn live_events_stamped(root: &std::path::Path) -> Option<(String, std::time::SystemTime)> {
+    let path = live_events_path(root)?;
+    let text = std::fs::read_to_string(&path).ok()?;
+    let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
+    Some((text, modified))
 }
 
 #[test]
@@ -382,10 +396,14 @@ fn a_headless_run_writes_its_story_in_order() {
     // answers, the turn ends and its history is written, the run ends —
     // with the sequence contiguous and the last line complete. The second
     // turn's history is a delta over the first's three messages when the
-    // first is on record in the sinks by the time the second turn ends;
-    // the provider's second answer is held until it is — the line in the
-    // file, which the recorder writes only after it has confirmed the
-    // history — so the delta is the story whatever the machine's load.
+    // first is on record in the sinks by the time the second turn ends.
+    // The provider's second answer is held until the recorder has confirmed
+    // the first history to the observer: the line in the file is written
+    // before that note, and the flush after it is what stands later in the
+    // file's modification time, so the wait is for a time past the one the
+    // line came with. A guard opens the latch on every exit from the scope,
+    // a failing assertion's included, and the run is bounded, so a failed
+    // wait fails the test rather than hanging it on the held answer.
     let latch = Latch::new();
     let sandbox = Sandbox::with_server(CannedServer::sse_latched(
         vec![
@@ -395,7 +413,14 @@ fn a_headless_run_writes_its_story_in_order() {
         latch.clone(),
     ));
     let out = std::thread::scope(|scope| {
-        let run = scope.spawn(|| sandbox.dch(&["--telemetry", "do the thing"]));
+        let _released = latch.open_on_drop();
+        let run = scope.spawn(|| {
+            sandbox.dch_env_within(
+                &["--telemetry", "do the thing"],
+                &[],
+                Duration::from_secs(60),
+            )
+        });
         assert!(
             latch.wait_taken(1, Duration::from_secs(20)),
             "the provider took the first turn"
@@ -408,20 +433,34 @@ fn a_headless_run_writes_its_story_in_order() {
         let deadline = std::time::Instant::now()
             .checked_add(Duration::from_secs(20))
             .expect("a deadline");
-        loop {
-            let history_on_record = live_events(&sandbox.telemetry_dir())
-                .is_some_and(|text| text.contains("\"turn.history\""));
-            if history_on_record {
-                break;
+        let line_came_with = loop {
+            if let Some((text, modified)) = live_events_stamped(&sandbox.telemetry_dir())
+                && text.contains("\"turn.history\"")
+            {
+                break modified;
             }
             assert!(
                 std::time::Instant::now() < deadline,
                 "the first history reaches the sinks while the second turn is held"
             );
             std::thread::sleep(Duration::from_millis(10));
+        };
+        loop {
+            let flushed_past = live_events_stamped(&sandbox.telemetry_dir())
+                .is_some_and(|(_, modified)| modified > line_came_with);
+            if flushed_past {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the recorder flushes past the history's confirmation while the second turn is held"
+            );
+            std::thread::sleep(Duration::from_millis(10));
         }
         latch.open();
-        run.join().expect("the run's thread")
+        run.join()
+            .expect("the run's thread")
+            .expect("the run returns within its bound")
     });
     assert!(
         out.status.success(),

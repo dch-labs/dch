@@ -93,10 +93,10 @@ pub fn create_new_private(path: &Path) -> io::Result<File> {
 /// The file is created if absent, opened to read and append, and given
 /// the owner-only mode both at creation and after the open — the second
 /// call is what tightens a file an earlier, looser creation left behind.
-/// Appending is the only write the telemetry files ever do, so nothing
+/// Appending is the only write the log file ever does through it, so nothing
 /// here can truncate what a previous run wrote. The read access is for the
-/// lock: Windows refuses to lock a handle opened for append alone, and the
-/// sinks lock the handle they write through.
+/// lock and the reader: Windows refuses to lock a handle opened for append
+/// alone, and a reader reads through the handle it locks.
 ///
 /// # Errors
 ///
@@ -104,8 +104,38 @@ pub fn create_new_private(path: &Path) -> io::Result<File> {
 /// be set. It reaches the caller on purpose: an unwritable file must cost
 /// the run that file and nothing else.
 pub fn open_append_private(path: &Path) -> io::Result<File> {
+    open_private_with(path, |options| {
+        options.create(true).read(true).append(true);
+    })
+}
+
+/// Open `path` to read and write at its cursor, creating it private to the owner and tightening an existing file's mode.
+///
+/// The open for a live file whose length its holder must be able to change:
+/// a rotation empties it in place, and a failed adoption's rollback sets its
+/// length back. It is taken where the append mode cannot do either —
+/// Windows' withholds from every append open the right `set_len` needs —
+/// and the writer through it sends the cursor to the end before each write,
+/// since a write lands where the cursor stands.
+///
+/// # Errors
+///
+/// As [`open_append_private`].
+pub fn open_writable_private(path: &Path) -> io::Result<File> {
+    open_private_with(path, |options| {
+        options.create(true).read(true).write(true);
+    })
+}
+
+/// Either open over the access `shape` gives, private to the owner at creation and after.
+///
+/// # Errors
+///
+/// The OS error behind a file that cannot be opened or a mode that cannot
+/// be set.
+fn open_private_with(path: &Path, shape: impl FnOnce(&mut OpenOptions)) -> io::Result<File> {
     let mut options = OpenOptions::new();
-    options.create(true).read(true).append(true);
+    shape(&mut options);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;

@@ -336,6 +336,13 @@ pub struct RecordingSink {
     /// recorder has left.
     rekey_sessions: Mutex<Vec<String>>,
 
+    /// The session a test has the sink say its writes land in, over the recorder's reading.
+    ///
+    /// `None` until `writing_into` sets one: then the sink answers that
+    /// session wherever the recorder keys it, as the file sink does from the
+    /// staging file of a session whose adoption failed.
+    destination: Mutex<Option<Uuid>>,
+
     /// How many batches the sink was handed, taken or refused.
     ///
     /// Counted before the behaviour is applied, so a failed batch counts
@@ -371,7 +378,20 @@ impl RecordingSink {
             rekey_allowed: OnceLock::new(),
             rekeys: Mutex::new((0, 0)),
             rekey_sessions: Mutex::new(Vec::new()),
+            destination: Mutex::new(None),
         }
+    }
+
+    /// Have the sink say its writes land in `session`'s file, whatever the recorder keys it to.
+    ///
+    /// The file sink's answer after a failed adoption: on the named
+    /// session's staging file with no session of its own. `None` restores
+    /// the recorder's own reading.
+    pub fn writing_into(&self, session: Option<Uuid>) {
+        *self
+            .destination
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = session;
     }
 
     /// A healthy sink called `name` whose first rekeys answer `Io` with
@@ -784,6 +804,17 @@ impl Sink for RecordingSink {
         self.exporting.get()
     }
 
+    /// The session `writing_into` set, else the recorder's own reading.
+    ///
+    /// Answered from behind the lock, since a test sets it while the
+    /// recorder may be between two deliveries.
+    fn destination(&self, keyed: Option<Uuid>) -> Option<Uuid> {
+        self.destination
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .or(keyed)
+    }
+
     /// Take one batch under the current behaviour.
     ///
     /// Delegates to `take`; the `&mut self` is the trait's, and the sink
@@ -852,6 +883,14 @@ impl Sink for SharedSink {
     /// stands in for.
     fn export(&self) -> Option<&crate::config::ContentPolicy> {
         self.0.export()
+    }
+
+    /// The place the shared recording sink says its writes land in.
+    ///
+    /// Forwarded with the recorder's reading, so a sink set through
+    /// `writing_into` answers the same through this wrapper.
+    fn destination(&self, keyed: Option<Uuid>) -> Option<Uuid> {
+        self.0.destination(keyed)
     }
 
     /// Hand the batch to the shared recording sink, under its behaviour.

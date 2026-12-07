@@ -204,15 +204,24 @@ pub struct ShutdownReport {
     pub flushed: bool,
 }
 
-/// What travels down the queue: a record, or the request to stop.
+/// What travels down the queue: a record, the return to no session, or the request to stop.
 ///
-/// One channel, so the stop request takes its place behind the records already
-/// queued, and the drain is simply everything that precedes it.
+/// One channel, so each takes its place behind the records already queued,
+/// and the drain is simply everything that precedes it.
 pub(crate) enum Item {
     /// One record, stamped by its producer.
     ///
     /// Complete except for the scrubbing and capping the recorder does.
     Record(Record),
+
+    /// Return every sink to staging: the session adopted ahead of a run did not commit.
+    ///
+    /// Sent under the lock hold that clears the handles' session, so it
+    /// stands behind every record stamped with that session and ahead of
+    /// every record stamped with none. The recorder reads it in that order:
+    /// the session's records reach its file first, and the unnamed ones after
+    /// it land in a fresh staging file, for whichever session names one.
+    Stage,
 
     /// Stop, drain, finish, and answer here.
     ///
@@ -554,6 +563,15 @@ struct SinkState {
     /// could put them — the staging directory, or the session before — and
     /// [`Runner::retry_rekeys`] keeps asking, at most once a tick.
     needs_rekey: Option<Uuid>,
+
+    /// Whether the sink still owes the return to staging a boundary asked for.
+    ///
+    /// Set when `rekey(None)` answered an error other than `Disabled`, and
+    /// cleared when a retry succeeds or a later session names itself and the
+    /// sink rekeys there — the return is moot once a session is named again.
+    /// Until then the sink's records go where it can put them, and
+    /// [`Runner::retry_rekeys`] keeps asking.
+    staging_owed: bool,
 }
 
 /// How one drain of the queue ended.
@@ -573,6 +591,13 @@ enum Drained {
     /// through [`Runner::take_stop`], so a forced stop's close never lands
     /// ahead of a boundary the batch carries. The queue may hold more.
     Stop(StopRequest),
+
+    /// The return to no session came off the queue, not yet acted on.
+    ///
+    /// The batch before it is dispatched first, into the session's file;
+    /// then the sinks return to staging through [`Runner::stage_afresh`].
+    /// The queue may hold more.
+    Stage,
 
     /// The queue is empty or closed.
     ///
@@ -743,6 +768,7 @@ impl Runner {
                     pending: Vec::new(),
                     keyed: None,
                     needs_rekey: None,
+                    staging_owed: false,
                 })
                 .collect(),
             redactor: settings.redactor,
@@ -785,13 +811,18 @@ impl Runner {
         while self.stop.is_none() {
             match self.rx.recv_timeout(TICK) {
                 Ok(Item::Stop(stop)) => self.take_stop(stop),
+                Ok(Item::Stage) => self.stage_afresh(),
                 Ok(Item::Record(record)) => {
                     let mut batch = vec![record];
-                    let stopped = match self.drain(&mut batch) {
-                        Drained::Stop(stop) => Some(stop),
-                        _ => None,
+                    let (stopped, staged) = match self.drain(&mut batch) {
+                        Drained::Stop(stop) => (Some(stop), false),
+                        Drained::Stage => (None, true),
+                        Drained::Full | Drained::Exhausted => (None, false),
                     };
                     self.dispatch(&mut batch);
+                    if staged {
+                        self.stage_afresh();
+                    }
                     if let Some(stop) = stopped {
                         self.take_stop(stop);
                     }
@@ -853,18 +884,26 @@ impl Runner {
     /// lock finished its send before the drain began, and one that takes it
     /// after finds admission closed and books the refusal itself. A stop in
     /// the same window is answered with the rest instead of waiting out
-    /// its bound.
+    /// its bound, and a boundary in it returns the sinks to staging once
+    /// the lock is let go.
     fn book_the_late(&mut self) {
-        let _sending = self.shared.hold_sending();
         let mut late = 0_u64;
-        while let Ok(item) = self.rx.try_recv() {
-            match item {
-                Item::Record(_) => late = late.saturating_add(1),
-                Item::Stop(stop) => self.surplus_stops.push(stop),
+        let mut staged = false;
+        {
+            let _sending = self.shared.hold_sending();
+            while let Ok(item) = self.rx.try_recv() {
+                match item {
+                    Item::Record(_) => late = late.saturating_add(1),
+                    Item::Stage => staged = true,
+                    Item::Stop(stop) => self.surplus_stops.push(stop),
+                }
             }
         }
         for _ in 0..late {
             self.shared.count_late();
+        }
+        if staged {
+            self.stage_afresh();
         }
     }
 
@@ -938,6 +977,7 @@ impl Runner {
         while batch.len() < MAX_BATCH {
             match self.rx.try_recv() {
                 Ok(Item::Record(record)) => batch.push(record),
+                Ok(Item::Stage) => return Drained::Stage,
                 Ok(Item::Stop(stop)) => return Drained::Stop(stop),
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => return Drained::Exhausted,
             }
@@ -957,6 +997,12 @@ impl Runner {
             match self.drain(&mut batch) {
                 Drained::Full => {
                     self.dispatch(&mut batch);
+                }
+                Drained::Stage => {
+                    if !batch.is_empty() {
+                        self.dispatch(&mut batch);
+                    }
+                    self.stage_afresh();
                 }
                 Drained::Stop(stop) => {
                     if !batch.is_empty() {
@@ -989,6 +1035,14 @@ impl Runner {
             let stopped = match self.drain(&mut batch) {
                 Drained::Full => None,
                 Drained::Stop(stop) => Some(stop),
+                Drained::Stage => {
+                    if !batch.is_empty() {
+                        self.dispatch(&mut batch);
+                        dispatched = true;
+                    }
+                    self.stage_afresh();
+                    continue;
+                }
                 Drained::Exhausted => {
                     if !batch.is_empty() {
                         self.dispatch(&mut batch);
@@ -1335,13 +1389,16 @@ impl Runner {
     /// where it can put them until the retry succeeds. A success clears
     /// any rekey the sink still owed from an earlier session: the sink is
     /// keyed to the session the recorder is writing under now, and a
-    /// stale debt replayed later would move it back.
+    /// stale debt replayed later would move it back. Any return to staging
+    /// the sink owed goes too, whether the rekey succeeds or not: a session
+    /// is named again, and the sink's place is that session's.
     fn rekey_sinks(&mut self, session: Uuid) {
         let mut said: Vec<Record> = Vec::new();
         for state in &mut self.sinks {
             if !state.active {
                 continue;
             }
+            state.staging_owed = false;
             match state.sink.rekey(Some(session)) {
                 Ok(()) => {
                     state.needs_rekey = None;
@@ -1425,17 +1482,19 @@ impl Runner {
 
     /// Whether a pending record is a snapshot whose session the sink left.
     ///
-    /// A run's closing snapshot is that run's: a sink keyed to another
-    /// session, owing no rekey to the snapshot's, no longer holds the file
-    /// the snapshot belongs in, and a retry would file the old run's metrics
-    /// under the new session. A sink owing the rekey to the snapshot's own
-    /// session has not left it — that one waits ([`Self::snapshot_waiting`]).
-    /// A close or a drop notice is the recorder's own word, and goes where
-    /// the sink is now — never this.
-    fn snapshot_outlived(record: &Record, keyed: Option<Uuid>, owed: Option<Uuid>) -> bool {
+    /// A run's closing snapshot is that run's: a sink writing into another
+    /// session's place — its file, or the staging file of a session whose
+    /// adoption failed, which the sink itself names through
+    /// [`Sink::destination`] — no longer
+    /// holds the file the snapshot belongs in, and a retry would file the old
+    /// run's metrics under the new session. A sink owing the rekey to the
+    /// snapshot's own session has not left it — that one waits
+    /// ([`Self::snapshot_waiting`]). A close or a drop notice is the
+    /// recorder's own word, and goes where the sink is now — never this.
+    fn snapshot_outlived(record: &Record, destination: Option<Uuid>, owed: Option<Uuid>) -> bool {
         record.kind == Kind::MetricsSnapshot
             && record.session.is_some()
-            && record.session != keyed
+            && record.session != destination
             && owed != record.session
     }
 
@@ -1445,27 +1504,30 @@ impl Runner {
     /// not yet: it is held back until the rekey lands, then written into the
     /// file it belongs in — neither discarded as outlived nor filed under
     /// the key the sink still holds.
-    fn snapshot_waiting(record: &Record, keyed: Option<Uuid>, owed: Option<Uuid>) -> bool {
+    fn snapshot_waiting(record: &Record, destination: Option<Uuid>, owed: Option<Uuid>) -> bool {
         record.kind == Kind::MetricsSnapshot
             && record.session.is_some()
-            && record.session != keyed
+            && record.session != destination
             && owed == record.session
     }
 
-    /// Ask again for the rekey a sink could not make, at most once a tick.
+    /// Ask again for the rekey, or the return to staging, a sink could not make, at most once a tick.
     ///
     /// A sink that failed to key to its session keeps writing where it
     /// could — the staging directory, or the session before — until this
     /// succeeds, and the records it took meanwhile are adopted with the
-    /// rekey. Tried once a tick at most, so a disk that stays broken costs
-    /// one attempt a tick and not one a batch; each failed attempt is
-    /// counted like the first and said as any failure is. A sink disabled
-    /// since owes nothing. Whatever the sinks refused while they could not
-    /// rekey is reported and written first, under the session they are
-    /// still keyed to: a retry that succeeds resets a sink's cap, and a
-    /// reading taken after it would never see those refusals.
+    /// rekey; one that failed to return to staging for no session is asked
+    /// for that first, a debt to a session being none for it then. Tried
+    /// once a tick at most, so a disk that stays broken costs one attempt a
+    /// tick and not one a batch; each failed attempt is counted like the
+    /// first and said as any failure is. A sink disabled since owes nothing.
+    /// Whatever the sinks refused while they could not rekey is reported
+    /// and written first, under the session they are still keyed to: a
+    /// retry that succeeds resets a sink's cap, and a reading taken after
+    /// it would never see those refusals.
     fn retry_rekeys(&mut self, now: u64) {
-        if now < self.next_rekey_try || self.sinks.iter().all(|state| state.needs_rekey.is_none()) {
+        let owed = |state: &SinkState| state.needs_rekey.is_some() || state.staging_owed;
+        if now < self.next_rekey_try || self.sinks.iter().all(|state| !owed(state)) {
             return;
         }
         self.next_rekey_try = now.saturating_add(TICK_NANOS);
@@ -1473,17 +1535,23 @@ impl Runner {
         self.deliver_pending();
         let mut said: Vec<Record> = Vec::new();
         for state in &mut self.sinks {
-            let Some(session) = state.needs_rekey else {
-                continue;
-            };
             if !state.active {
                 state.needs_rekey = None;
+                state.staging_owed = false;
                 continue;
             }
-            match state.sink.rekey(Some(session)) {
+            let request = if state.staging_owed {
+                None
+            } else if let Some(session) = state.needs_rekey {
+                Some(session)
+            } else {
+                continue;
+            };
+            match state.sink.rekey(request) {
                 Ok(()) => {
                     state.needs_rekey = None;
-                    state.keyed = Some(session);
+                    state.staging_owed = false;
+                    state.keyed = request;
                     state.reported_refused = state.sink.refused();
                 }
                 Err(error) => sink_failed(
@@ -1501,6 +1569,54 @@ impl Runner {
             }
         }
         self.settle_keyed(self.session);
+        self.distribute(&said);
+    }
+
+    /// Return every sink to staging for no session in particular.
+    ///
+    /// What [`Item::Stage`] asks once the records before it are written: the
+    /// session a host adopted ahead of a run did not commit, and the records
+    /// after it are stamped with none. A sink finishes its current file where
+    /// it is — a session's own, whole on disk — and takes a fresh staging
+    /// file, so those records land there and are adopted into the session
+    /// that names one, never in the file of the session that was not
+    /// resumed. A sink that cannot return owes it to
+    /// [`retry_rekeys`](Self::retry_rekeys), and its records go where it can
+    /// put them meanwhile; a debt to a session is dropped, since no run will
+    /// name it. The recorder's own session is none from here, and its
+    /// notices are stamped to match.
+    fn stage_afresh(&mut self) {
+        let mut said: Vec<Record> = Vec::new();
+        for state in &mut self.sinks {
+            if !state.active {
+                continue;
+            }
+            state.needs_rekey = None;
+            match state.sink.rekey(None) {
+                Ok(()) => {
+                    state.staging_owed = false;
+                    state.keyed = None;
+                    state.reported_refused = state.sink.refused();
+                }
+                Err(error) => {
+                    state.staging_owed = true;
+                    sink_failed(
+                        &mut FailureContext {
+                            shared: &self.shared,
+                            reporter: self.reporter.as_ref(),
+                            redactor: &self.redactor,
+                            closed: self.closed,
+                            metrics: &mut self.metrics,
+                        },
+                        &mut said,
+                        state,
+                        &error,
+                    );
+                }
+            }
+        }
+        self.session = None;
+        self.keyed = None;
         self.distribute(&said);
     }
 
@@ -1545,14 +1661,15 @@ impl Runner {
             if !state.active || state.pending.is_empty() {
                 continue;
             }
+            let destination = state.sink.destination(state.keyed);
             let pending = std::mem::take(&mut state.pending);
             let mut stale = Vec::new();
             let mut waiting = Vec::new();
             let mut kept = Vec::new();
             for record in pending {
-                if Self::snapshot_outlived(&record, state.keyed, state.needs_rekey) {
+                if Self::snapshot_outlived(&record, destination, state.needs_rekey) {
                     stale.push(record);
-                } else if Self::snapshot_waiting(&record, state.keyed, state.needs_rekey) {
+                } else if Self::snapshot_waiting(&record, destination, state.needs_rekey) {
                     waiting.push(record);
                 } else {
                     kept.push(record);
@@ -1564,8 +1681,8 @@ impl Runner {
             drop(stale);
             let mut pending = kept;
             for record in &mut pending {
-                if record.kind != Kind::TelemetryDropped {
-                    record.session = state.keyed;
+                if record.kind != Kind::TelemetryDropped && record.kind != Kind::MetricsSnapshot {
+                    record.session = destination;
                 }
             }
             if pending.is_empty() {
@@ -1748,9 +1865,13 @@ impl Runner {
     /// dispatch delays the next firing by its own length rather than
     /// catching up in a burst. The drain comes first so that a record the
     /// recorder stamps here has no queued record behind it with a smaller
-    /// number.
+    /// number. A return to staging its boundary could not queue is made here
+    /// too, behind what the drain wrote.
     fn on_tick(&mut self, last_flush: &mut u64, last_snapshot: &mut u64) {
         self.drain_bounded();
+        if self.shared.take_stage_owed() {
+            self.stage_afresh();
+        }
         let now = self.shared.mono();
         self.retry_rekeys(now);
         if now.saturating_sub(*last_flush) >= self.flush_every {
@@ -2325,6 +2446,71 @@ mod tests {
             runner.shared.dropped(),
             1,
             "the stale snapshot is booked undelivered"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_of_the_session_a_sink_left_for_a_failed_adoption_is_booked_not_written_into_its_staging()
+     {
+        // The sink is keyed to X and owes Y: its adoption of Y failed, and
+        // it writes into Y's staging file with no session of its own, which
+        // it says through `destination`. An X snapshot still pending must
+        // not land there — the next rekey for Y would adopt it into Y's
+        // file — so it is booked undelivered as outlived, judged by where
+        // the sink writes rather than by the key the recorder holds. On the
+        // sink's own place, X's file, the same snapshot is written.
+        let sink = Arc::new(RecordingSink::new("staging for Y"));
+        sink.writing_into(Some(SESSION_Y));
+        let mut runner = runner_over(Arc::clone(&sink));
+        let mut stale = crate::test_support::record(7, Kind::MetricsSnapshot);
+        stale.session = Some(SESSION_X);
+        runner.sinks[0].pending = vec![stale];
+        runner.sinks[0].keyed = Some(SESSION_X);
+        runner.sinks[0].needs_rekey = Some(SESSION_Y);
+        runner.deliver_pending();
+        assert_eq!(
+            sink.batches(),
+            0,
+            "nothing is offered into Y's staging file"
+        );
+        assert_eq!(
+            runner.shared.dropped(),
+            1,
+            "the X snapshot is booked undelivered"
+        );
+        sink.writing_into(None);
+        let mut due = crate::test_support::record(8, Kind::MetricsSnapshot);
+        due.session = Some(SESSION_X);
+        runner.sinks[0].pending = vec![due];
+        runner.deliver_pending();
+        assert_eq!(
+            sink.records().len(),
+            1,
+            "into X's own file the snapshot is written"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_made_under_no_session_keeps_its_own_stamp_wherever_it_lands() {
+        // A snapshot taken before any run named a session is stamped with
+        // none, and a failed write can leave it pending until a session is
+        // keyed. Delivered then, it keeps the stamp it was made under — as
+        // the staged records beside it keep theirs — rather than being
+        // relabelled with a session it was not made for.
+        let sink = Arc::new(RecordingSink::new("late"));
+        let mut runner = runner_over(Arc::clone(&sink));
+        let mut snapshot = crate::test_support::record(7, Kind::MetricsSnapshot);
+        snapshot.session = None;
+        runner.sinks[0].pending = vec![snapshot];
+        runner.sinks[0].keyed = Some(SESSION_X);
+        runner.deliver_pending();
+        assert_eq!(
+            sink.records()
+                .iter()
+                .map(|record| record.session)
+                .collect::<Vec<_>>(),
+            [None],
+            "stamped with none, as it was made"
         );
     }
 
@@ -5076,6 +5262,60 @@ mod tests {
             "nothing left under pending/"
         );
         assert_eq!(said.lock().unwrap().len(), 1, "said once");
+    }
+
+    #[test]
+    fn a_rolled_back_adoption_stages_the_unnamed_records_after_it_for_the_next_session() {
+        // A resumed session Y is adopted ahead of its build, and the build's
+        // records name Y: the sink files them under Y. The resume does not
+        // commit. The host returns to no session, and the boundary it sends
+        // stands in the queue behind Y's records: read, it leaves Y's file
+        // whole and stages afresh, so the records stamped with none that
+        // follow land in a fresh staging file — not in the file of the
+        // session that was not resumed — until a run names X, which adopts
+        // them into X's file with its own.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let file = FileSinkOptions {
+            dir: Some(root.clone()),
+            ..FileSinkOptions::new("rollback".to_string())
+        };
+        let sink = FileSink::new(&file, dir.path()).expect("the file sink opens");
+        let (handle, join) = spawn_saying(on_options(), vec![Box::new(sink)], None);
+        handle.adopt_session(SESSION_Y);
+        let _taken = handle.record(one(Kind::RunStart));
+        let _taken = handle.record(one(Kind::ToolResult));
+        handle.unadopt_session();
+        let _taken = handle.record(one(Kind::TurnEnd));
+        let _taken = handle.record(run_start_for(SESSION_X));
+        let _taken = handle.record(one(Kind::TurnEnd));
+        assert!(
+            handle.shutdown(Duration::from_secs(5)).flushed,
+            "the recorder drains"
+        );
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+        let kinds = |session: Uuid| -> Vec<Kind> {
+            lines_of(&root.join(session.to_string()).join("events.jsonl"))
+                .iter()
+                .map(|record| record.kind)
+                .collect()
+        };
+        assert_eq!(
+            kinds(SESSION_Y),
+            [Kind::RunStart, Kind::ToolResult],
+            "Y's file holds the build's records, and no record stamped with none"
+        );
+        assert_eq!(
+            kinds(SESSION_X),
+            [Kind::TurnEnd, Kind::RunStart, Kind::TurnEnd],
+            "the unnamed record, then X's run, in X's file"
+        );
+        assert!(
+            !root.join("pending").join("rollback.1").exists(),
+            "the fresh staging file went into X's file with them"
+        );
     }
 
     #[test]

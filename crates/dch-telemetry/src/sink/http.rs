@@ -115,10 +115,11 @@ pub(crate) struct Answer {
 
     /// The body, as far as the poster read it.
     ///
-    /// Kept for a rejection's text, where its first 200 bytes are shown; an
-    /// accepted body is not read at all, and a refused one no further than
-    /// the poster's cap — nor held up by a body that stops coming: what came
-    /// of it is kept, and the status is the answer's whatever it holds.
+    /// Kept for a rejection's text, where its first 200 bytes are shown less
+    /// every configured header value; an accepted body is not read at all,
+    /// and a refused one no further than the poster's cap — nor held up by a
+    /// body that stops coming: what came of it is kept, and the status is
+    /// the answer's whatever it holds.
     pub body: String,
 }
 
@@ -154,8 +155,9 @@ fn later(by: Duration) -> Instant {
 ///
 /// Boxed and `Send` because the batcher's task must be one: the future
 /// stands on owned copies of the headers and the body, never on a borrow of
-/// the batcher that made it.
-type Post = Pin<Box<dyn Future<Output = Result<Answer, String>> + Send>>;
+/// the batcher that made it. `None` is the answer of a request that never
+/// started, first polled past a finish's deadline ([`started_request`]).
+type Post = Pin<Box<dyn Future<Output = Option<Result<Answer, String>>> + Send>>;
 
 /// What the recorder's thread hands the batcher.
 ///
@@ -219,9 +221,11 @@ pub struct HttpSink {
     ///
     /// Set by the batcher when the destination answers 4xx or a 3xx — a
     /// rejection no retry recovers from — as the status and the first 200
-    /// bytes of the body; every call after it reads the slot through
-    /// `failure` and answers [`SinkError::Disabled`] with the destination's
-    /// own words rather than a guess.
+    /// bytes of the body with every configured header value taken out first:
+    /// a collector may echo a request's credential back as bare text, the
+    /// shape none of the redactor's patterns knows. Every call after it reads
+    /// the slot through `failure` and answers [`SinkError::Disabled`] with
+    /// the destination's own words rather than a guess.
     failed: Arc<Mutex<Option<String>>>,
 
     /// The bytes of the bodies the destination accepted.
@@ -614,6 +618,70 @@ struct Published {
     queued: bool,
 }
 
+/// A finish's budget as an installed request reads it: the published deadline and the command's own.
+///
+/// Copied from the batcher when a request is installed, since the request's
+/// future cannot borrow the batcher. The command's own deadline is fixed by
+/// then — a finish sets it before it starts the attempt — and the published
+/// one is read live, so a finish published between the install and the first
+/// poll is honoured on that poll.
+#[derive(Clone)]
+struct Deadline {
+    /// The handle's publication of the finish's deadline, read live.
+    ///
+    /// Shared with the batcher; a finish published after the request was
+    /// installed is seen here on the first poll.
+    published: Arc<std::sync::Mutex<Option<Published>>>,
+
+    /// The deadline of the finish command the batcher has read.
+    ///
+    /// `None` until one was read; a finish sets it before the attempt it
+    /// starts, so a request is installed with the final value.
+    by: Option<Instant>,
+}
+
+impl Deadline {
+    /// Whether the budget is spent: a published deadline whose finish was queued, or the command's own, is past.
+    ///
+    /// Read on the clock each time it is asked, so the copy an installed
+    /// request keeps is judged live at its first poll, as the batcher judges
+    /// its own before a send.
+    fn passed(&self) -> bool {
+        let published = self
+            .published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some_and(|published| {
+                published.queued && Instant::now() >= Instant::from_std(published.deadline)
+            });
+        published || self.by.is_some_and(|at| Instant::now() >= at)
+    }
+}
+
+/// One request's future: the finish's deadline read on its first poll, before the poster is asked.
+///
+/// `send` reads the deadline before it installs this future, and the few
+/// instructions from there to the first poll are a window a finish's budget
+/// can run out in: a batcher resumed on its biased answer branch would begin
+/// a POST past the deadline. `None` answers a request that never started —
+/// the batcher gives its flight up under `http_shutdown`, as it does any
+/// other unfinished work. A request whose first poll came in time is polled
+/// on to its answer whatever the clock says afterwards: it started, and its
+/// answer is judged as every answer is.
+fn started_request<P: Poster + 'static>(
+    poster: Arc<P>,
+    headers: Vec<(String, String)>,
+    body: String,
+    deadline: Deadline,
+) -> Post {
+    Box::pin(async move {
+        if deadline.passed() {
+            return None;
+        }
+        Some(poster.post(&headers, &body).await)
+    })
+}
+
 /// The production poster: one `POST` per attempt, no redirects followed.
 ///
 /// rustls only, the environment's proxies as reqwest reads them, and a
@@ -851,7 +919,10 @@ impl<P: Poster + 'static> Batcher<P> {
                     }
                 }, if request.is_some() => {
                     answered = true;
-                    self.on_answer(answer);
+                    match answer {
+                        Some(answer) => self.on_answer(answer),
+                        None => self.give_up_for_the_deadline(),
+                    }
                 },
                 command = rx.recv(), if self.finishing.is_none() && !self.closing => match command {
                     None => {
@@ -995,20 +1066,24 @@ impl<P: Poster + 'static> Batcher<P> {
         self.send();
     }
 
+    /// The finish's budget as a request reads it.
+    ///
+    /// The batcher's own reading, and the copy an installed request keeps
+    /// from its install to its first poll ([`started_request`]).
+    fn deadline(&self) -> Deadline {
+        Deadline {
+            published: Arc::clone(&self.stop_shared),
+            by: self.stop_by,
+        }
+    }
+
     /// Whether a finish's budget is spent, published or read.
     ///
     /// The handle publishes the deadline before it queues the finish, so a
     /// batcher that has not yet read the command still knows the budget;
     /// once the command is read, its own copy is the same instant.
     fn stop_passed(&self) -> bool {
-        let published = self
-            .stop_shared
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some_and(|published| {
-                published.queued && Instant::now() >= Instant::from_std(published.deadline)
-            });
-        published || self.stop_by.is_some_and(|at| Instant::now() >= at)
+        self.deadline().passed()
     }
 
     /// Give up everything unfinished as a finish's budget ran out.
@@ -1037,19 +1112,22 @@ impl<P: Poster + 'static> Batcher<P> {
     /// Send the flight's next attempt.
     ///
     /// The request future stands on owned copies of the headers and the
-    /// body, so it outlives the iteration that made it.
+    /// body, so it outlives the iteration that made it, and reads the finish's
+    /// deadline again on its first poll ([`started_request`]): the budget can
+    /// run out in the few instructions between this check and that poll.
     fn send(&mut self) {
         let Some(flight) = self.flight.as_ref() else {
             return;
         };
-        if self.stop_passed() {
+        let deadline = self.deadline();
+        if deadline.passed() {
             self.give_up_for_the_deadline();
             return;
         }
         let poster = Arc::clone(&self.poster);
         let headers = self.headers.clone();
         let body = flight.body.clone();
-        self.request = Some(Box::pin(async move { poster.post(&headers, &body).await }));
+        self.request = Some(started_request(poster, headers, body, deadline));
     }
 
     /// Judge one attempt's answer.
@@ -1058,10 +1136,11 @@ impl<P: Poster + 'static> Batcher<P> {
     /// closing, a failed attempt is given up at once under `http_shutdown`,
     /// with no ladder. A rejection — every
     /// 4xx but 429, and every 3xx, since a redirect is never followed —
-    /// disables the sink with the status and the body's first 200 bytes,
-    /// and the next call the recorder makes reports it. Everything else
-    /// retries on the ladder, honouring a numeric `Retry-After` up to its
-    /// cap, and the last attempt's failure gives the batch up: booked under
+    /// disables the sink with the status and the body's first 200 bytes, every
+    /// configured header value taken out of them first, and the next call the
+    /// recorder makes reports it. Everything else retries on the ladder,
+    /// honouring a numeric `Retry-After` up to its cap, and the last
+    /// attempt's failure gives the batch up: booked under
     /// `http_retry_exhausted` and said in one `telemetry.sink` record.
     fn on_answer(&mut self, answer: Result<Answer, String>) {
         let Some(flight) = self.flight.as_mut() else {
@@ -1084,7 +1163,11 @@ impl<P: Poster + 'static> Batcher<P> {
                 self.retry_or_drop(retry_after);
             }
             Ok(answer) => {
-                let text = format!("{} {}", answer.status, head_of(&answer.body));
+                let text = format!(
+                    "{} {}",
+                    answer.status,
+                    without_header_values(&self.headers, head_of(&answer.body))
+                );
                 flight.last.clone_from(&text);
                 *self
                     .failed
@@ -1255,6 +1338,34 @@ fn body_of(records: &[Record]) -> String {
         }
     }
     body
+}
+
+/// The placeholder a configured header value leaves in a rejection's text.
+///
+/// The redactor's own spelling, so a reader of the failure tells a value
+/// withheld by the sink from the destination's words.
+const HEADER_VALUE_REDACTED: &str = "[REDACTED:header]";
+
+/// A rejection's body head with every configured header value taken out.
+///
+/// A collector that refuses a batch may echo the request back in its body,
+/// a configured credential among it as bare text — the shape none of the
+/// redactor's patterns knows, since they read by kind and never by the
+/// configuration. Each header's value is replaced whole, and the credential
+/// a scheme precedes — the key in `Bearer <key>` — on its own too, since
+/// that is the part a collector echoes without its scheme. The status is
+/// never touched: it is the batcher's, not the body's.
+fn without_header_values(headers: &[(String, String)], head: String) -> String {
+    let mut text = head;
+    for (_, value) in headers {
+        let bare = value.split_once(' ').map_or("", |(_, bare)| bare);
+        for part in [value.as_str(), bare] {
+            if !part.is_empty() {
+                text = text.replace(part, HEADER_VALUE_REDACTED);
+            }
+        }
+    }
+    text
 }
 
 /// The first 200 bytes of a body, as text, with no trailing newline.
@@ -1853,6 +1964,56 @@ mod tests {
         );
         let _report = handle.shutdown(Duration::from_secs(5));
         drop(join);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rejection_echoing_a_configured_credential_keeps_it_out_of_its_text() {
+        // The collector refuses the batch and echoes the request's headers
+        // back in its body as bare text — a key in no pattern's shape. The
+        // failure names the status and the body's other words, each
+        // configured value — whole, and the key its scheme precedes — in
+        // the redactor's placeholder.
+        let poster = ScriptedPoster::new(vec![Scripted::status(403).body(
+            "rejected: Authorization=Bearer hunter2-token, key sk-live-0123456789, \
+             tenant acme-prod (hunter2-token)",
+        )]);
+        let mut configured = options("http://127.0.0.1:1/", 1, 60);
+        configured.headers = vec![
+            (
+                "Authorization".to_owned(),
+                "Bearer hunter2-token".to_owned(),
+            ),
+            ("X-Api-Key".to_owned(), "sk-live-0123456789".to_owned()),
+            ("X-Tenant".to_owned(), "acme-prod".to_owned()),
+        ];
+        let mut sink = start(Arc::clone(&poster), &configured);
+        sink.write_batch(&records(1))
+            .expect("taken into the outbox");
+        settle().await;
+        match sink.write_batch(&records(1)) {
+            Err(SinkError::Disabled(text)) => {
+                assert!(
+                    text.starts_with("403 rejected:"),
+                    "the status and the body's head: {text}"
+                );
+                assert!(
+                    text.contains("tenant "),
+                    "the body's other words stay: {text}"
+                );
+                for value in ["hunter2-token", "sk-live-0123456789", "acme-prod", "Bearer"] {
+                    assert!(
+                        !text.contains(value),
+                        "the configured value {value:?} is not in the failure: {text}"
+                    );
+                }
+                assert_eq!(
+                    text.matches(HEADER_VALUE_REDACTED).count(),
+                    4,
+                    "each echo, in the placeholder: {text}"
+                );
+            }
+            other => panic!("disabled, not {other:?}"),
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -3070,6 +3231,69 @@ mod tests {
             bytes: Arc::new(AtomicU64::new(0)),
             side: Arc::new(OnceLock::new()),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_first_polled_past_the_finish_deadline_never_starts() {
+        // A request is installed while the finish's budget stands, and the
+        // budget runs out before the batcher's next poll reaches it — the
+        // window between an install and the first poll, a few instructions
+        // the batcher may be resumed from by an answer already in hand. The
+        // future reads the deadline on that first poll, before the poster is
+        // asked: it answers that it never started, and the destination sees
+        // no POST. First polled inside the budget, the same request is
+        // posted, and its answer is the destination's.
+        let poster = ScriptedPoster::new(vec![Scripted::status(200); 2]);
+        let mut batcher = batcher_over(Arc::clone(&poster));
+        let budget = Instant::now()
+            .checked_add(Duration::from_secs(1))
+            .expect("a deadline")
+            .into_std();
+        *batcher
+            .stop_shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Published {
+            deadline: budget,
+            queued: true,
+        });
+        batcher.held.extend(records(2));
+        batcher.start_attempt();
+        let expired = batcher
+            .request
+            .take()
+            .expect("the attempt's request is installed");
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(
+            expired.await.is_none(),
+            "first polled past the deadline, the request never started"
+        );
+        assert!(
+            bodies(&poster).is_empty(),
+            "the destination sees no POST: {:?}",
+            bodies(&poster)
+        );
+        batcher.give_up_for_the_deadline();
+        *batcher
+            .stop_shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        batcher.held.extend(records(2));
+        batcher.start_attempt();
+        let in_time = batcher
+            .request
+            .take()
+            .expect("the next attempt's request is installed");
+        let answer = in_time
+            .await
+            .expect("first polled inside the budget, the request is posted")
+            .expect("the destination answers");
+        assert_eq!(answer.status, 200, "the answer is the destination's");
+        assert_eq!(
+            bodies(&poster).len(),
+            1,
+            "one POST, the one that started in time: {:?}",
+            bodies(&poster)
+        );
     }
 
     #[test]

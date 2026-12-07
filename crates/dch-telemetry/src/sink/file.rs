@@ -15,7 +15,9 @@ use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
 use crate::config::FileSinkOptions;
-use crate::private_file::{create_new_private, create_private_dir_all, open_append_private};
+use crate::private_file::{
+    create_new_private, create_private_dir_all, open_append_private, open_writable_private,
+};
 use crate::record::{Kind, Record};
 use crate::sink::{SessionCap, Sink, SinkError};
 
@@ -137,6 +139,37 @@ fn roll_back_to(file: &mut File, prior: u64) {
     }
 }
 
+/// Send `file`'s cursor to its end, where its next write belongs.
+///
+/// An append-mode handle lands a write at the end whatever its cursor says;
+/// one opened to write at its cursor — a live file's where the platform's
+/// append mode cannot change its length — writes where the cursor stands,
+/// which a fresh open, a rotation's emptying and a read all leave
+/// elsewhere. Every write through a live file takes this first, under the
+/// write lock, so the two opens write alike.
+///
+/// # Errors
+///
+/// The OS error behind a file that cannot be sought.
+fn to_end(file: &mut File) -> std::io::Result<()> {
+    file.seek(SeekFrom::End(0)).map(|_| ())
+}
+
+/// The open every live file of the file sink takes on this platform.
+///
+/// Where the platform has an append mode the file is opened for append. On
+/// Windows that mode withholds from every open the right `set_len` needs,
+/// and a rotation's emptying would fail after the part was published; there
+/// the file is opened to read and write at its cursor, and every write
+/// through it is sent to the end first ([`to_end`]).
+fn live_opener() -> fn(&Path) -> std::io::Result<File> {
+    if cfg!(windows) {
+        open_writable_private
+    } else {
+        open_append_private
+    }
+}
+
 /// The file being appended to, and where it lives.
 ///
 /// One at a time: the staging file, then the session's.
@@ -207,6 +240,14 @@ pub struct FileSink {
     /// losing every record past it. The binary says the reason once at
     /// configure, through [`Self::rotation_off_reason`].
     rotation_off: Option<String>,
+
+    /// The open every live file of this sink takes.
+    ///
+    /// The platform's own ([`live_opener`]): for append where the platform
+    /// has an append mode, and to write at the cursor where that mode cannot
+    /// change a file's length, every write through it sent to the end first
+    /// ([`to_end`]).
+    open: fn(&Path) -> std::io::Result<File>,
 
     /// The per-session cap: what the current session has written against its limit.
     ///
@@ -324,14 +365,21 @@ impl FileSink {
     /// cannot be opened; a sink that cannot open its own file is not
     /// returned.
     pub fn new(options: &FileSinkOptions, config_dir: &Path) -> Result<Self, SinkError> {
-        Self::with_rotation_probe(options, config_dir, |from, to| fs::hard_link(from, to))
+        Self::with_rotation_probe(
+            options,
+            config_dir,
+            |from, to| fs::hard_link(from, to),
+            live_opener(),
+        )
     }
 
-    /// [`Self::new`] over a `link` the caller names, the pin's seam.
+    /// [`Self::new`] over a `link` and an `open` the caller names, the pin's seams.
     ///
     /// The one call the open makes to learn whether the root can publish a
-    /// part; a pin hands a refusing one. Everything else is as [`Self::new`]
-    /// describes.
+    /// part — a pin hands a refusing one — and the open every live file of the
+    /// sink takes, which a pin hands the positioned one to exercise where the
+    /// platform has an append mode of its own. Everything else is as
+    /// [`Self::new`] describes.
     ///
     /// # Errors
     ///
@@ -340,6 +388,7 @@ impl FileSink {
         options: &FileSinkOptions,
         config_dir: &Path,
         link: fn(&Path, &Path) -> std::io::Result<()>,
+        open: fn(&Path) -> std::io::Result<File>,
     ) -> Result<Self, SinkError> {
         if !is_directory_name(&options.instance) {
             return Err(SinkError::Disabled(format!(
@@ -352,7 +401,7 @@ impl FileSink {
             .clone()
             .unwrap_or_else(|| config_dir.join("telemetry"));
         create_private_dir_all(&root)?;
-        let rotation_off = hard_links_unsupported(&root, &options.instance, link);
+        let rotation_off = hard_links_unsupported(&root, link);
         let rotate_at = if rotation_off.is_some() {
             0
         } else {
@@ -364,6 +413,7 @@ impl FileSink {
             staging_seq: 0,
             rotate_at,
             rotation_off,
+            open,
             cap_limit: options.max_session_mb.saturating_mul(MIB),
             cap: SessionCap::new(options.max_session_mb.saturating_mul(MIB)),
             keep_sessions: options.keep_sessions,
@@ -383,6 +433,21 @@ impl FileSink {
         };
         sink.open_staging()?;
         Ok(sink)
+    }
+
+    /// [`Self::new`] with every live file opened to write at its cursor, the pin's seam.
+    ///
+    /// The open a platform without a usable append mode takes, exercised
+    /// where the platform has one: a pin through it proves the writes land at
+    /// the end without the append mode's help.
+    #[cfg(test)]
+    fn positioned(options: &FileSinkOptions, config_dir: &Path) -> Result<Self, SinkError> {
+        Self::with_rotation_probe(
+            options,
+            config_dir,
+            |from, to| fs::hard_link(from, to),
+            open_writable_private,
+        )
     }
 
     /// The session the live file belongs to, once one has been named.
@@ -476,7 +541,7 @@ impl FileSink {
         let dir = self.staging_dir();
         create_private_dir_all(&dir)?;
         let path = dir.join(EVENTS_FILE);
-        let file = open_staging_file(&dir, &path, open_append_private)?;
+        let file = open_staging_file(&dir, &path, self.open)?;
         Ok(SessionFile {
             dir,
             path,
@@ -530,7 +595,7 @@ impl FileSink {
                 Some(file) => Box::new(file),
                 None => Box::new(std::io::empty()),
             };
-            let (prior, writer) = resume_into(&target, staged)?;
+            let (prior, writer) = resume_into(&target, staged, self.open)?;
             (prior, Some(writer))
         } else {
             fs::rename(&staging_dir, &target_dir)?;
@@ -677,7 +742,7 @@ impl FileSink {
         };
         let dir = dir.clone();
         let path = dir.join(EVENTS_FILE);
-        let Ok(file) = open_append_private(&path) else {
+        let Ok(file) = (self.open)(&path) else {
             return false;
         };
         self.orphans.retain(|(owner, _)| *owner != session);
@@ -695,6 +760,80 @@ impl FileSink {
         });
         self.staging_owner = Some(session);
         true
+    }
+
+    /// Flush the current file and make it durable, as a switch away from it begins.
+    ///
+    /// A file left behind — set aside, closed for another session, or
+    /// returned to staging for none — is whole on disk from here, and no
+    /// longer counts as holding unsynced writes.
+    ///
+    /// # Errors
+    ///
+    /// [`SinkError::Io`] when the buffer cannot be written out or the file
+    /// synced.
+    fn settle_current(&mut self) -> Result<(), SinkError> {
+        let Some(current) = self.writer.as_mut() else {
+            return Ok(());
+        };
+        current.writer.flush()?;
+        current.writer.get_ref().sync_all()?;
+        self.unsynced = false;
+        Ok(())
+    }
+
+    /// Return to a fresh staging file for no session in particular.
+    ///
+    /// What a rekey to no session asks: the session adopted ahead of a run
+    /// did not commit, and the records that follow are stamped with none.
+    /// The current file is finished where it is — a session's own, whole on
+    /// disk; a staging file a failed adoption left its session's, set aside
+    /// for it as any other, so a later rekey for that session takes it back
+    /// — and a fresh staging file is opened for whichever session names one
+    /// next. A sink already staging for no session changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::settle_current`] and then [`Self::switch_to_fresh_staging`]
+    /// give them, the sink left as it was.
+    fn stage_afresh(&mut self) -> Result<(), SinkError> {
+        if self.session.is_none() && self.staging_owner.is_none() {
+            return Ok(());
+        }
+        self.settle_current()?;
+        self.switch_to_fresh_staging(None)
+    }
+
+    /// Leave the current file for a fresh staging file opened for `owner`.
+    ///
+    /// The fresh file is opened before anything changes, so a failure
+    /// leaves the sink exactly as it was. A staging file the sink was
+    /// writing for a session is set aside for it, and a session's own file
+    /// only closed, whole on disk; the cap starts over with the new file.
+    ///
+    /// # Errors
+    ///
+    /// [`SinkError::Io`] as [`Self::fresh_staging`] gives it, with the sink
+    /// as it was.
+    fn switch_to_fresh_staging(&mut self, owner: Option<Uuid>) -> Result<(), SinkError> {
+        let earlier_seq = self.staging_seq;
+        self.staging_seq = self.staging_seq.saturating_add(1);
+        let fresh = match self.fresh_staging() {
+            Ok(fresh) => fresh,
+            Err(error) => {
+                self.staging_seq = earlier_seq;
+                return Err(error);
+            }
+        };
+        match self.staging_owner {
+            Some(owner) => self.orphan_staging(owner),
+            None => self.writer = None,
+        }
+        self.session = None;
+        self.writer = Some(fresh);
+        self.staging_owner = owner;
+        self.cap = SessionCap::new(self.cap_limit);
+        Ok(())
     }
 
     /// Rename the live file to the next part and start a fresh one.
@@ -716,9 +855,13 @@ impl FileSink {
     /// name is taken — then the next name is tried, the copy made again —
     /// so a numbered part is never a file still being written, and a copy
     /// that fails partway publishes nothing and leaves the live file as it
-    /// is. The live file is emptied in place, and its byte count restarts
-    /// at zero — the session cap's count does not — so every writer's open
-    /// handle stays on the live file and nothing is renamed from under it.
+    /// is. The copy and the tail's read both go through the writer's own
+    /// handle, the one that holds the lock: a second open of the path reads
+    /// none of the locked bytes where the platform enforces its locks
+    /// against every other handle. The live file is emptied in place, and its
+    /// byte count restarts at zero — the session cap's count does not — so
+    /// every writer's open handle stays on the live file and nothing is
+    /// renamed from under it.
     ///
     /// The whole rotation runs under the live file's lock, which the
     /// caller holds: a writer that takes it cannot append between the
@@ -762,25 +905,27 @@ impl FileSink {
     /// [`Self::rotate_between`] over the `claim` that copies the live file into its part.
     ///
     /// The pin's seam for a copy another writer's line lands in the middle of,
-    /// which the tail must keep.
+    /// which the tail must keep. `claim` is handed the live file's own handle
+    /// and reads it from its first byte to its end.
     ///
     /// # Errors
     ///
     /// As [`Self::rotate`], and as `claim` gives them.
     fn rotate_with(
         &mut self,
-        claim: impl FnOnce(&Path, &Path) -> Result<(PathBuf, u64), SinkError>,
+        claim: impl FnOnce(&mut File, &Path) -> Result<(PathBuf, u64), SinkError>,
         between: impl FnOnce(&Path),
     ) -> Result<(), SinkError> {
         let Some(current) = self.writer.as_mut() else {
             return Ok(());
         };
         current.writer.flush()?;
-        let (_part, copied) = claim(&current.path, &current.dir)?;
-        let tail = tail_of(&current.path, copied)?;
-        between(&current.path);
         let live = current.writer.get_mut();
+        let (_part, copied) = claim(live, &current.dir)?;
+        let tail = tail_of(live, copied)?;
+        between(&current.path);
         live.set_len(0)?;
+        to_end(live)?;
         live.write_all(&tail)?;
         current.bytes = u64::try_from(tail.len()).unwrap_or(u64::MAX);
         Ok(())
@@ -895,6 +1040,7 @@ impl FileSink {
             None => None,
         };
         let file = current.writer.get_mut();
+        to_end(file)?;
         let prior = file.metadata()?.len();
         let outcome = {
             #[cfg(test)]
@@ -1058,7 +1204,8 @@ impl Sink for FileSink {
 
     /// Move the live file to the session the recorder learned.
     ///
-    /// `None` changes nothing. The first id moves the staging file into
+    /// `None` returns the sink to no session, through `stage_afresh`.
+    /// The first id moves the staging file into
     /// the session's directory — or appends to the file a resumed session
     /// already has — and a later, different id finishes the current file
     /// and opens a fresh staging one for the new session, so two sessions
@@ -1079,25 +1226,16 @@ impl Sink for FileSink {
     /// As `adopt` gives it, after the switch; as `fresh_staging` gives it
     /// before it, which leaves the sink exactly as it was. A failed
     /// adoption leaves the sink staging with no session, the records with
-    /// their own session, and the next rekey for it retries.
+    /// their own session, and the next rekey for it retries. As
+    /// `stage_afresh` gives it for no session.
     fn rekey(&mut self, session: Option<Uuid>) -> Result<(), SinkError> {
         let Some(session) = session else {
-            return Ok(());
+            return self.stage_afresh();
         };
         if self.session == Some(session) {
             return Ok(());
         }
-        let synced = match self.writer.as_mut() {
-            Some(current) => {
-                current.writer.flush()?;
-                current.writer.get_ref().sync_all()?;
-                true
-            }
-            None => false,
-        };
-        if synced {
-            self.unsynced = false;
-        }
+        self.settle_current()?;
         if self.take_orphan(session) {
             let staged = self.writer.as_ref().map_or(0, |current| current.bytes);
             self.cap = SessionCap::resumed(self.cap_limit, staged);
@@ -1109,24 +1247,20 @@ impl Sink for FileSink {
             self.staging_owner = Some(session);
             return self.adopt(session);
         }
-        let earlier_seq = self.staging_seq;
-        self.staging_seq = self.staging_seq.saturating_add(1);
-        let fresh = match self.fresh_staging() {
-            Ok(fresh) => fresh,
-            Err(error) => {
-                self.staging_seq = earlier_seq;
-                return Err(error);
-            }
-        };
-        match self.staging_owner {
-            Some(owner) => self.orphan_staging(owner),
-            None => self.writer = None,
-        }
-        self.session = None;
-        self.writer = Some(fresh);
-        self.staging_owner = Some(session);
-        self.cap = SessionCap::new(self.cap_limit);
+        self.switch_to_fresh_staging(Some(session))?;
         self.adopt(session)
+    }
+
+    /// Where the next write lands: the current file's session, or the session its staging file is for.
+    ///
+    /// A session's own file answers its session. A staging file a rekey
+    /// named — adopted since, or left staging by a failed adoption — answers
+    /// that session, since what lands in it is adopted into that session's
+    /// file; the process's first staging file, before any session is named,
+    /// answers none. The recorder's reading is not consulted: after a failed
+    /// adoption it names a session whose file this sink no longer holds.
+    fn destination(&self, _keyed: Option<Uuid>) -> Option<Uuid> {
+        self.session.or(self.staging_owner)
     }
 
     /// Flush, and make everything written durable.
@@ -1310,12 +1444,13 @@ impl From<std::io::Error> for SinkError {
 fn resume_into(
     target: &Path,
     staged: impl std::io::Read,
+    open: fn(&Path) -> std::io::Result<File>,
 ) -> Result<(u64, BufWriter<File>), SinkError> {
     let mut staged = staged;
-    resume_into_with(target, &mut staged, append_and_sync)
+    resume_into_with(target, &mut staged, open, append_and_sync)
 }
 
-/// [`resume_into`] over an `append` the caller names, answering the bytes it copied.
+/// [`resume_into`] over the live file's `open` and an `append` the caller names, answering the bytes it copied.
 ///
 /// The production `append` copies and syncs; a test's fails partway, so
 /// the rollback after a partial write is reached by a pin.
@@ -1329,9 +1464,10 @@ fn resume_into(
 fn resume_into_with(
     target: &Path,
     staged: &mut dyn std::io::Read,
+    open: fn(&Path) -> std::io::Result<File>,
     append: impl FnOnce(&mut File, &mut dyn std::io::Read) -> std::io::Result<u64>,
 ) -> Result<(u64, BufWriter<File>), SinkError> {
-    let mut resumed = open_append_private(target)?;
+    let mut resumed = open(target)?;
     let lock = FileLock::hold(&resumed)?;
     let prior = resumed.metadata()?.len();
     let newline_first = prior > 0 && !ends_on_newline(&mut resumed)?;
@@ -1377,8 +1513,8 @@ fn append_and_sync(file: &mut File, staged: &mut dyn std::io::Read) -> std::io::
 /// Read through the appender's own handle, the one the adoption holds the
 /// lock on: a second open could read no byte the lock covers where the
 /// platform enforces its locks against every other handle. The read leaves
-/// the cursor at the file's end, which the append that follows does not
-/// consult — an append lands at the end whatever the cursor says.
+/// the cursor at the file's end, where the newline and the append that
+/// follow land under either open.
 ///
 /// # Errors
 ///
@@ -1405,31 +1541,45 @@ fn is_directory_name(name: &str) -> bool {
 /// Whether the root's file system cannot carry the hard link a rotation
 /// publishes a part by, with the reason when it cannot.
 ///
-/// A private probe file is made in the root, linked once under a second
-/// name, and both are removed; `link` is the call, a parameter so a pin can
-/// refuse it. The names carry the instance, so two processes probing one
-/// root at once never remove each other's file. `Some` when the link fails,
-/// and when the probe itself cannot be made — a root that cannot hold a
-/// probe file is not one to trust with a part; the reason names the call
-/// and the system's words, never a session's file.
+/// The probe lives in a directory of its own under the root, named by a
+/// fresh id and made private: nothing else stands in it, so neither of its
+/// two names is ever a file to remove first, and the link is made between
+/// two files the probe alone created. The directory is removed afterwards,
+/// whatever the link answered — nothing of the probe stays in the root.
+/// `link` is the call, a parameter so a pin can refuse it. `Some` when the
+/// link fails, and when the probe's directory or file cannot be made — a
+/// root that cannot hold a probe is not one to trust with a part; the
+/// reason names the call and the system's words, never a session's file.
 fn hard_links_unsupported(
     root: &Path,
-    instance: &str,
     link: fn(&Path, &Path) -> std::io::Result<()>,
 ) -> Option<String> {
-    let probe = root.join(format!(".hard-link-probe-{instance}"));
-    let linked = root.join(format!(".hard-link-probe-{instance}.link"));
-    drop(fs::remove_file(&linked));
-    drop(fs::remove_file(&probe));
+    let probe = root.join(format!(".hard-link-probe-{}", Uuid::new_v4()));
+    if let Err(error) = create_private_dir_all(&probe) {
+        return Some(format!(
+            "a probe directory could not be made in the telemetry directory: {error}"
+        ));
+    }
+    let outcome = probe_the_link(&probe, link);
+    drop(fs::remove_dir_all(&probe));
+    outcome
+}
+
+/// Make the probe's two files in `dir` and link one under the other.
+///
+/// The file is created new under a name the probe's directory holds for it
+/// alone, so a file that already stands there is refused rather than
+/// replaced, and rotation is switched off for a root that cannot carry the
+/// probe. `None` when the link was made.
+fn probe_the_link(dir: &Path, link: fn(&Path, &Path) -> std::io::Result<()>) -> Option<String> {
+    let probe = dir.join("probe");
+    let linked = dir.join("probe.link");
     if let Err(error) = create_new_private(&probe) {
         return Some(format!(
             "a probe file could not be made in the telemetry directory: {error}"
         ));
     }
-    let outcome = link(&probe, &linked);
-    drop(fs::remove_file(&linked));
-    drop(fs::remove_file(&probe));
-    outcome.err().map(|error| {
+    link(&probe, &linked).err().map(|error| {
         format!(
             "the directory's file system does not carry the link a rotated part is published by: {error}"
         )
@@ -1482,24 +1632,26 @@ pub(crate) fn parts_bytes_with(dir: &Path, mut between: impl FnMut(&Path)) -> Op
 
 /// Copy `live` into a new part under the next free name in `dir`, claiming the name exclusively.
 ///
-/// The copy lands in a private temporary beside the part and is synced;
-/// the temporary is then published under the part's name by a link, which
-/// fails with `AlreadyExists` where a rename would replace — so a part
-/// another process claimed between the listing and the link sends this to
-/// the next name, copied again from the first byte; the listing is taken
-/// again each time, since the other's part is in it by then. A numbered
-/// part is therefore never a file still being written, and a copy that
-/// fails partway publishes nothing. The part is private like the live
-/// file, and the answer is its path with the byte count copied. Bounded,
-/// so a directory that fills names as fast as they are listed ends in an
-/// error rather than a loop.
+/// `live` is the writer's own handle, the one that holds the lock the
+/// rotation runs under: the copy reads it from its first byte and leaves its
+/// cursor at its end. The copy lands in a private temporary beside the part
+/// and is synced; the temporary is then published under the part's name by a
+/// link, which fails with `AlreadyExists` where a rename would replace — so
+/// a part another process claimed between the listing and the link sends
+/// this to the next name, copied again from the first byte; the listing is
+/// taken again each time, since the other's part is in it by then. A
+/// numbered part is therefore never a file still being written, and a copy
+/// that fails partway publishes nothing. The part is private like the live
+/// file, and the answer is its path with the byte count copied. Bounded, so
+/// a directory that fills names as fast as they are listed ends in an error
+/// rather than a loop.
 ///
 /// # Errors
 ///
-/// [`SinkError::Io`] when the live file cannot be opened or read, a part
-/// cannot be created, written or synced, the directory cannot be listed, or
-/// every name tried was taken.
-fn claim_part(live: &Path, dir: &Path) -> Result<(PathBuf, u64), SinkError> {
+/// [`SinkError::Io`] when the live file cannot be read, a part cannot be
+/// created, written or synced, the directory cannot be listed, or every name
+/// tried was taken.
+fn claim_part(live: &mut File, dir: &Path) -> Result<(PathBuf, u64), SinkError> {
     claim_part_with(live, dir, |_| {})
 }
 
@@ -1512,7 +1664,7 @@ fn claim_part(live: &Path, dir: &Path) -> Result<(PathBuf, u64), SinkError> {
 ///
 /// As for [`claim_part`].
 fn claim_part_with(
-    live: &Path,
+    live: &mut File,
     dir: &Path,
     between: impl FnMut(&Path),
 ) -> Result<(PathBuf, u64), SinkError> {
@@ -1523,26 +1675,27 @@ fn claim_part_with(
 ///
 /// The pin's seams: another writer's part is put under the offered name
 /// in that gap, the interleave a listing alone cannot see, and a copy
-/// that fails partway, which must publish nothing.
+/// that fails partway, which must publish nothing. `copy` reads the live
+/// file through the writer's own handle.
 ///
 /// # Errors
 ///
 /// As for [`claim_part`].
 fn claim_part_copying(
-    live: &Path,
+    live: &mut File,
     dir: &Path,
     mut between: impl FnMut(&Path),
     mut copy: impl FnMut(&mut File, &mut File) -> std::io::Result<u64>,
 ) -> Result<(PathBuf, u64), SinkError> {
     for _ in 0..64 {
-        let mut input = File::open(live)?;
+        live.rewind()?;
         let part = next_part(dir)?;
         between(&dir.join(&part));
         let published = dir.join(&part);
         let temporary = dir.join(format!(".{part}.copying"));
         drop(fs::remove_file(&temporary));
         let mut out = create_new_private(&temporary)?;
-        let copied = match copy(&mut input, &mut out).and_then(|copied| {
+        let copied = match copy(live, &mut out).and_then(|copied| {
             out.sync_all()?;
             Ok(copied)
         }) {
@@ -1575,21 +1728,21 @@ fn claim_part_copying(
 /// The bytes of `live` past its first `copied` ones, as written to the part.
 ///
 /// What another process appended while the copy ran, kept for the emptied
-/// live file's head; nothing when the file grew by none.
+/// live file's head; nothing when the file grew by none. Read through the
+/// writer's own handle, which leaves its cursor at the file's end.
 ///
 /// # Errors
 ///
-/// [`SinkError::Io`] when the live file cannot be measured, opened or read
-/// past `copied`.
-fn tail_of(live: &Path, copied: u64) -> Result<Vec<u8>, SinkError> {
-    let len = fs::metadata(live)?.len();
+/// [`SinkError::Io`] when the live file cannot be measured or read past
+/// `copied`.
+fn tail_of(live: &mut File, copied: u64) -> Result<Vec<u8>, SinkError> {
+    let len = live.metadata()?.len();
     if len <= copied {
         return Ok(Vec::new());
     }
-    let mut file = File::open(live)?;
-    file.seek(std::io::SeekFrom::Start(copied))?;
+    live.seek(SeekFrom::Start(copied))?;
     let mut tail = Vec::new();
-    std::io::Read::read_to_end(&mut file, &mut tail)?;
+    live.read_to_end(&mut tail)?;
     Ok(tail)
 }
 
@@ -2042,8 +2195,9 @@ mod tests {
             text.push(b'\n');
         }
         std::fs::write(&live, &text).expect("a live file past the rotation size");
+        let mut handle = open_append_private(&live).expect("the live file's handle");
         let mut claims = 0;
-        let (part, copied) = claim_part_with(&live, &session_dir, |offered| {
+        let (part, copied) = claim_part_with(&mut handle, &session_dir, |offered| {
             claims += 1;
             if claims == 1 {
                 std::fs::write(offered, b"the other process's part\n")
@@ -2418,6 +2572,188 @@ mod tests {
         assert!(!sink.unsynced, "made durable by the finish after");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_rotation_reads_the_live_file_through_its_own_handle_never_the_path() {
+        // The live file is made unreadable through its path — owner-write
+        // only — while the sink's handle, open already, still reads it. On a
+        // platform that enforces a file's lock against every other handle,
+        // the lock the batch holds refuses a second open of the path the
+        // same way. The rotation copies the live file's bytes into the part
+        // and reads its tail through the handle that holds the lock.
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let mut sink = FileSink::new(&options(&root), dir.path()).expect("the sink opens");
+        sink.rekey(Some(SESSION_X)).expect("rekeyed");
+        sink.write_batch(&[record(1, Kind::TurnEnd), record(2, Kind::TurnEnd)])
+            .expect("the live file's lines");
+        sink.flush().expect("flushed");
+        let live = sink.session_dir(SESSION_X).join(EVENTS_FILE);
+        let before = std::fs::read(&live).expect("read while the path allows it");
+        std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o200))
+            .expect("unreadable through its path");
+        sink.rotate()
+            .expect("the rotation needs no second open of the path");
+        std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o600))
+            .expect("readable again");
+        assert_eq!(
+            std::fs::read(sink.session_dir(SESSION_X).join("events.0001.jsonl"))
+                .expect("the part reads"),
+            before,
+            "the part holds the live file's bytes"
+        );
+        assert_eq!(
+            std::fs::read(&live).expect("the live file reads"),
+            Vec::<u8>::new(),
+            "and the live file is emptied"
+        );
+    }
+
+    #[test]
+    fn a_positioned_live_file_taken_back_appends_behind_what_it_holds() {
+        // The live file is opened to write at its cursor — the open a
+        // platform whose append mode cannot change a file's length takes.
+        // The first session's adoption fails, its staging file is set aside
+        // for a second session, and the first session's next rekey takes it
+        // back: a fresh open, its cursor at the start of a file that already
+        // holds a line. The write lands behind that line, not over it.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let mut sink = FileSink::positioned(&options(&root), dir.path()).expect("the sink opens");
+        std::fs::create_dir_all(&root).expect("the root");
+        std::fs::write(sink.session_dir(SESSION_X), b"not a directory")
+            .expect("the session's place is taken");
+        assert!(
+            sink.rekey(Some(SESSION_X)).is_err(),
+            "the first adoption fails, and the sink stays staging"
+        );
+        sink.write_batch(&[record(1, Kind::TurnEnd)])
+            .expect("written into the staging file");
+        sink.rekey(Some(SESSION_Y))
+            .expect("the second session stages afresh");
+        std::fs::remove_file(sink.session_dir(SESSION_X)).expect("the session's place is free");
+        sink.rekey(Some(SESSION_X))
+            .expect("the first session's staging file is taken back");
+        sink.write_batch(&[record(2, Kind::TurnEnd)])
+            .expect("written behind the first line");
+        assert_eq!(
+            seqs(&sink.session_dir(SESSION_X).join(EVENTS_FILE)),
+            [1, 2],
+            "the line the file held, then the new one"
+        );
+    }
+
+    #[test]
+    fn a_positioned_live_file_emptied_by_a_rotation_holds_its_tail_and_nothing_before_it() {
+        // The same rotation through a live file opened to write at its
+        // cursor. The emptying leaves the cursor where the old end was, and
+        // a tail written there would stand past a hole of nothing: the tail
+        // — a line another writer appended during the copy — is the file's
+        // first bytes, and the file holds nothing before it.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let mut sink = FileSink::positioned(&options(&root), dir.path()).expect("the sink opens");
+        sink.rekey(Some(SESSION_X)).expect("rekeyed");
+        sink.write_batch(&[record(1, Kind::TurnEnd), record(2, Kind::TurnEnd)])
+            .expect("the live file's lines");
+        sink.flush().expect("flushed");
+        let live = sink.session_dir(SESSION_X).join(EVENTS_FILE);
+        let mut late = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&live)
+            .expect("a writer that takes no lock");
+        let late_line = format!(
+            "{}\n",
+            serde_json::to_string(&record(3, Kind::TurnEnd)).expect("serializes")
+        );
+        sink.rotate_with(
+            |live, dir| {
+                claim_part_copying(
+                    live,
+                    dir,
+                    |_| {},
+                    |input, out| {
+                        let copied = std::io::copy(input, out)?;
+                        late.write_all(late_line.as_bytes())
+                            .expect("appended after the copy read its fill");
+                        Ok(copied)
+                    },
+                )
+            },
+            |_| {},
+        )
+        .expect("the rotation");
+        drop(late);
+        assert_eq!(
+            std::fs::read(&live).expect("the live file reads"),
+            late_line.as_bytes(),
+            "the tail at the head, and no hole before it"
+        );
+        assert_eq!(
+            sink.writer.as_ref().map(|current| current.bytes),
+            Some(u64::try_from(late_line.len()).expect("a length")),
+            "the byte count restarts at the tail's"
+        );
+    }
+
+    #[test]
+    fn a_rekey_to_no_session_finishes_the_session_s_file_and_stages_afresh() {
+        // The session's file holds a record of its own. A rekey to no
+        // session — the rollback of an adoption that did not commit —
+        // finishes that file where it is and opens a fresh staging file: the
+        // record after it lands there, for whichever session names one, and
+        // the session's file holds nothing of it. A staging file a failed
+        // adoption left its session's is set aside the same way, and a later
+        // rekey for that session takes it back with its records.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let mut sink = FileSink::new(&options(&root), dir.path()).expect("the sink opens");
+        sink.rekey(Some(SESSION_X)).expect("adopted");
+        sink.write_batch(&[record(1, Kind::TurnEnd)])
+            .expect("X's record");
+        sink.rekey(None).expect("returned to staging");
+        assert_eq!(
+            sink.destination(None),
+            None,
+            "no session's file is where the next write lands"
+        );
+        sink.write_batch(&[record(2, Kind::TurnEnd)])
+            .expect("an unnamed record");
+        assert_eq!(
+            seqs(&sink.session_dir(SESSION_X).join(EVENTS_FILE)),
+            [1],
+            "X's file, whole, and holding nothing of the unnamed record"
+        );
+        assert_eq!(
+            seqs(&staging(&root).with_extension("1").join(EVENTS_FILE)),
+            [2],
+            "the fresh staging file, named after the first"
+        );
+        std::fs::write(sink.session_dir(SESSION_Y), b"not a directory")
+            .expect("the session's place is taken");
+        assert!(
+            sink.rekey(Some(SESSION_Y)).is_err(),
+            "Y's adoption fails, and the sink stays staging"
+        );
+        sink.write_batch(&[record(3, Kind::TurnEnd)])
+            .expect("Y's record, into Y's staging");
+        assert_eq!(
+            sink.destination(None),
+            Some(SESSION_Y),
+            "the next write lands in Y's staging, wherever the recorder keys it"
+        );
+        sink.rekey(None).expect("returned to staging again");
+        std::fs::remove_file(sink.session_dir(SESSION_Y)).expect("the way cleared");
+        sink.rekey(Some(SESSION_Y))
+            .expect("Y's staging file is taken back");
+        assert_eq!(
+            seqs(&sink.session_dir(SESSION_Y).join(EVENTS_FILE)),
+            [2, 3],
+            "Y's file holds what was staged for Y, the unnamed record with it"
+        );
+    }
+
     #[test]
     fn a_root_that_cannot_carry_a_link_never_rotates_and_says_why() {
         // The probe at open is refused: rotation is off for the run — a
@@ -2428,9 +2764,12 @@ mod tests {
         let mut file = FileSinkOptions::new("probe".to_owned());
         file.dir = Some(dir.path().join("telemetry"));
         file.rotate_mb = 1;
-        let mut refused = FileSink::with_rotation_probe(&file, dir.path(), |_, _| {
-            Err(std::io::Error::other("Operation not permitted"))
-        })
+        let mut refused = FileSink::with_rotation_probe(
+            &file,
+            dir.path(),
+            |_, _| Err(std::io::Error::other("Operation not permitted")),
+            live_opener(),
+        )
         .expect("the sink opens with rotation off");
         let reason = refused.rotation_off_reason().expect("the reason is kept");
         assert!(
@@ -2468,6 +2807,50 @@ mod tests {
             probes.is_empty(),
             "no probe file is left behind: {probes:?}"
         );
+    }
+
+    #[test]
+    fn the_link_probe_removes_nothing_that_stands_in_the_root() {
+        // Two files stand in the root under the names a probe once spelled
+        // from the instance. The probe at open makes a directory of its own
+        // and removes that alone, the link carried or refused, so both files
+        // keep their bytes and nothing of the probe remains beside them.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let mut file = FileSinkOptions::new("planted".to_owned());
+        let root = dir.path().join("telemetry");
+        file.dir = Some(root.clone());
+        create_private_dir_all(&root).expect("the root is made");
+        let planted = [".hard-link-probe-planted", ".hard-link-probe-planted.link"];
+        for name in planted {
+            std::fs::write(root.join(name), b"an operator's own file").expect("planted");
+        }
+        let _carried = FileSink::new(&file, dir.path()).expect("the sink opens");
+        let refused = FileSink::with_rotation_probe(
+            &file,
+            dir.path(),
+            |_, _| Err(std::io::Error::other("Operation not permitted")),
+            live_opener(),
+        )
+        .expect("the sink opens with rotation off");
+        assert!(
+            refused.rotation_off_reason().is_some(),
+            "the refusal is the probe's own"
+        );
+        for name in planted {
+            assert_eq!(
+                std::fs::read_to_string(root.join(name)).ok().as_deref(),
+                Some("an operator's own file"),
+                "the file under {name} keeps its bytes"
+            );
+        }
+        let mut probes: Vec<String> = std::fs::read_dir(&root)
+            .expect("the root is listed")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".hard-link-probe"))
+            .collect();
+        probes.sort();
+        assert_eq!(probes, planted, "nothing of the probe remains");
     }
 
     #[cfg(unix)]
@@ -2812,10 +3195,12 @@ mod tests {
             serde_json::to_string(&record(2, Kind::TurnEnd)).expect("serializes")
         );
         std::fs::write(&live, &text).expect("the live file");
-        let error = claim_part_with(&live, &session_dir, |_| {}).expect("a whole copy stands");
+        let mut handle = open_append_private(&live).expect("the live file's handle");
+        let error =
+            claim_part_with(&mut handle, &session_dir, |_| {}).expect("a whole copy stands");
         assert_eq!(error.1, text.len() as u64);
         std::fs::remove_file(session_dir.join("events.0001.jsonl")).expect("the part goes");
-        let failing = copy_failing_part(&live, &session_dir);
+        let failing = copy_failing_part(&mut handle, &session_dir);
         assert!(failing.is_err(), "the copy fails partway: {failing:?}");
         let shown: Vec<String> = std::fs::read_dir(&session_dir)
             .expect("the directory lists")
@@ -2835,7 +3220,7 @@ mod tests {
     }
 
     /// [`claim_part`] over a copy that fails partway: the pin's seam.
-    fn copy_failing_part(live: &Path, dir: &Path) -> Result<(), SinkError> {
+    fn copy_failing_part(live: &mut File, dir: &Path) -> Result<(), SinkError> {
         claim_part_copying(
             live,
             dir,
@@ -3010,12 +3395,17 @@ mod tests {
         });
         saw_started.recv().expect("the other writer holds the lock");
         let staged = b"{\"seq\":9}\n{\"seq\":10}\n";
-        let result = resume_into_with(&target, &mut staged.as_slice(), |file, staged| {
-            let mut bytes = Vec::new();
-            staged.read_to_end(&mut bytes)?;
-            file.write_all(&bytes[..bytes.len() / 2])?;
-            Err(std::io::Error::other("the disk filled mid-write"))
-        });
+        let result = resume_into_with(
+            &target,
+            &mut staged.as_slice(),
+            open_append_private,
+            |file, staged| {
+                let mut bytes = Vec::new();
+                staged.read_to_end(&mut bytes)?;
+                file.write_all(&bytes[..bytes.len() / 2])?;
+                Err(std::io::Error::other("the disk filled mid-write"))
+            },
+        );
         assert!(result.is_err(), "the append fails partway");
         let text = std::fs::read_to_string(&target).expect("the file reads");
         let lines: Vec<&str> = text.lines().collect();
@@ -3041,15 +3431,20 @@ mod tests {
             .open(&target)
             .expect("a writer that takes no lock");
         let staged = b"{\"seq\":9}\n{\"seq\":10}\n";
-        let result = resume_into_with(&target, &mut staged.as_slice(), |file, staged| {
-            let mut bytes = Vec::new();
-            staged.read_to_end(&mut bytes)?;
-            file.write_all(&bytes[..5])?;
-            other
-                .write_all(b"{\"seq\":8,\"kind\":\"other writer\"}\n")
-                .expect("the other writer's line");
-            Err(std::io::Error::other("the disk filled mid-write"))
-        });
+        let result = resume_into_with(
+            &target,
+            &mut staged.as_slice(),
+            open_append_private,
+            |file, staged| {
+                let mut bytes = Vec::new();
+                staged.read_to_end(&mut bytes)?;
+                file.write_all(&bytes[..5])?;
+                other
+                    .write_all(b"{\"seq\":8,\"kind\":\"other writer\"}\n")
+                    .expect("the other writer's line");
+                Err(std::io::Error::other("the disk filled mid-write"))
+            },
+        );
         assert!(result.is_err(), "the append fails partway");
         assert_eq!(
             std::fs::read_to_string(&target).expect("the file reads"),
@@ -3560,7 +3955,7 @@ mod tests {
             Err(std::io::Error::other("the disk filled mid-write"))
         };
         assert!(
-            resume_into_with(&target, &mut staged.as_slice(), half).is_err(),
+            resume_into_with(&target, &mut staged.as_slice(), open_append_private, half).is_err(),
             "the append fails partway"
         );
         assert_eq!(

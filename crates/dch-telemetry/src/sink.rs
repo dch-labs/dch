@@ -81,19 +81,34 @@ pub trait Sink: Send {
     /// The destination's error.
     fn flush(&mut self) -> Result<(), SinkError>;
 
-    /// Learn the session the following records belong to; `None` keeps the current one.
+    /// Learn the session the following records belong to; `None` returns the sink to no session.
     ///
     /// Called when a record names a session different from the one the
     /// recorder last passed — a `run.start`, or any record's envelope —
     /// and again — at most once a tick — while a
-    /// sink cannot make the switch, until it does; `None` means the
-    /// recorder has no session to name and the sink keeps its current one.
-    /// The records that follow belong to the new session once it is made.
+    /// sink cannot make the switch, until it does. `None` is the rollback of
+    /// a session a host adopted ahead of a run that did not commit: the
+    /// records that follow are stamped with none, and a sink that files by
+    /// session stages afresh for whichever session names one; a sink that
+    /// files nothing by session keeps writing as it was. The records that
+    /// follow belong to the new session once it is made.
     ///
     /// # Errors
     ///
     /// The destination's error — a file that cannot be moved or opened.
     fn rekey(&mut self, session: Option<Uuid>) -> Result<(), SinkError>;
+
+    /// The session whose file the sink's next write lands in, as the sink itself knows it.
+    ///
+    /// `keyed` is the recorder's reading — the session of the last rekey that
+    /// succeeded — and is the answer of every sink whose writes land where
+    /// that reading says. A sink whose writes can land elsewhere answers the
+    /// place: the file sink after a failed adoption is on the named
+    /// session's staging file, not on the file of the key the recorder still
+    /// holds, and a record of another session must not be written there.
+    fn destination(&self, keyed: Option<Uuid>) -> Option<Uuid> {
+        keyed
+    }
 
     /// Flush and make everything written durable: what [`Self::finish_within`] asks by default.
     ///

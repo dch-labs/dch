@@ -2192,7 +2192,8 @@ struct Follow {
     ///
     /// Counted for a pending session whose staging directory went, and for a
     /// session by id whose directory another process reclaimed; a tick that
-    /// finds a file resets it, and at the patience the session is lost.
+    /// finds the file — read, or found back under its writer's lock — resets
+    /// it, and at the patience the session is lost.
     gone_for: usize,
 
     /// The reference the verb was given, for the lost message.
@@ -2442,7 +2443,10 @@ impl Follow {
         let earlier: &[PathBuf] = files.get(..files.len().saturating_sub(1)).unwrap_or(&[]);
         let live_head = match live_head_locked(live) {
             Ok(Head::Read(head)) => head,
-            Ok(Head::Busy) => return Tick::Open,
+            Ok(Head::Busy) => {
+                self.gone_for = 0;
+                return Tick::Open;
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return self.stand();
             }
@@ -5790,6 +5794,51 @@ telemetry  dropped 3  queue_full 3  session_cap 0  sink errors 0  exit normal  q
             follow.tick(&options, &mut out),
             Tick::Lost(SessionRef::Session(id)),
             "then lost, naming the session"
+        );
+    }
+
+    #[test]
+    fn a_live_file_found_back_under_its_writer_s_lock_starts_the_patience_afresh() {
+        // The live file is gone for one tick short of the patience, and then
+        // it is back — held by its writer when the tick asks, so the tick
+        // reads none of it. The file stands again, so the absence is over:
+        // a disappearance from here is counted from this tick and runs the
+        // whole patience, not the one tick the last absence left.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let open = at(1, 0, Kind::RunStart, json!({}));
+        let id = uuid::Uuid::from_u128(12);
+        let mut follow = follow_over(dir.path(), &[open], SessionRef::Session(id));
+        let live = dir.path().join("events.jsonl");
+        let bytes = std::fs::read(&live).expect("the live file's bytes");
+        let options = options(None, false);
+        let mut out = Vec::new();
+        std::fs::remove_file(&live).expect("the live file reclaimed");
+        for _ in 0..ADOPTION_PATIENCE.saturating_sub(1) {
+            assert_eq!(follow.tick(&options, &mut out), Tick::Open);
+        }
+        std::fs::write(&live, &bytes).expect("the live file is back");
+        let writer = std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&live)
+            .expect("the writer's open");
+        let held = dch_telemetry::read::RotationLock::hold(&writer)
+            .expect("the writer holds the lock on this platform");
+        assert_eq!(follow.tick(&options, &mut out), Tick::Open);
+        drop(held);
+        drop(writer);
+        std::fs::remove_file(&live).expect("and gone again");
+        for _ in 0..ADOPTION_PATIENCE.saturating_sub(1) {
+            assert_eq!(
+                follow.tick(&options, &mut out),
+                Tick::Open,
+                "the patience counts afresh from the file the tick found back"
+            );
+        }
+        assert_eq!(
+            follow.tick(&options, &mut out),
+            Tick::Lost(SessionRef::Session(id)),
+            "lost at the patience, and not before"
         );
     }
 
