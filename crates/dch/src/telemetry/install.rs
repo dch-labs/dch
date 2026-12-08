@@ -18,12 +18,19 @@
 //! in the registry as it is built — that is where it is given its filter
 //! identity — so the filter stays on the slot and only the fmt layer inside
 //! it is ever replaced.
+//!
+//! The log layer never writes on the thread that emits: in the TUI the
+//! lines go through [`LogWriter`]'s thread, since the runtime's one thread
+//! is the display's, and a log file that stalls must stall the log alone.
 
 use std::ffi::{OsStr, OsString};
 use std::io::{IsTerminal as _, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use tracing_subscriber::Layer as _;
 use tracing_subscriber::filter::EnvFilter;
@@ -32,6 +39,7 @@ use tracing_subscriber::layer::Layered;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::{Registry, fmt, reload};
 
+use super::Mode;
 use super::export::SharedOtel;
 
 /// The log layer, boxed for its slot over the registry behind the
@@ -133,6 +141,38 @@ const LOG_FALLBACK: &str = "info";
 /// unset and the level at `off`, nothing is installed and nothing prints.
 const LOG_OFF: &str = "off";
 
+/// The targets a bare `level` names.
+///
+/// The workspace's own crates and the engine under them. A bare level is
+/// dch's knob, so it names what dch and its engine have to say; the HTTP
+/// stack's frames — four thousand a second under one streamed answer — stay
+/// with `RUST_LOG`, which names them when an operator wants them.
+const OWN_TARGETS: [&str; 5] = ["dch", "dch_loop", "dch_tools", "dch_tui", "loopctl"];
+
+/// The name of the thread that writes the TUI's log.
+///
+/// Named, so a stalled write shows where it went: `/proc/<pid>/task/*/comm`.
+const LOG_THREAD_NAME: &str = "dch-log";
+
+/// How many lines the log writer's queue holds.
+///
+/// The longest line seen is eight kilobytes and a field may carry sixty-four;
+/// four thousand lines are a second of the loudest burst, and past them the
+/// emitter drops rather than waits.
+const LOG_QUEUE_LINES: usize = 4_096;
+
+/// How many bytes the log writer's queue may hold.
+///
+/// Sixteen mebibytes: the bound in lines alone would let a long stall on a
+/// slow disk hold a quarter of a gigabyte of lines in memory.
+const LOG_QUEUE_BYTES: usize = 16 * 1024 * 1024;
+
+/// How long a normal exit waits for its log to land.
+///
+/// The exporters' share of the forced bound. A stalled filesystem keeps its
+/// tail and the process leaves on time.
+const LOG_FLUSH_BOUND: Duration = Duration::from_millis(250);
+
 /// The installed subscriber's handle: the three slots, and what the log
 /// slot needs to rebuild its layer.
 ///
@@ -173,12 +213,13 @@ pub(crate) struct TracingInstall {
     #[cfg(feature = "telemetry-otel")]
     otel: reload::Handle<Option<SharedOtel>, Registry>,
 
-    /// Whether this invocation hosts the TUI.
+    /// The mode this invocation runs in.
     ///
-    /// Decides the log's sink: a TUI on a terminal writes its log to a
-    /// file, every other case to stderr, and a layer rebuilt later must
-    /// make the same choice.
-    tui_mode: bool,
+    /// Decides the log's sink and its writer: a TUI on a terminal writes
+    /// its log to a file and every TUI sink through the writer's thread,
+    /// a headless run writes stderr directly, and a layer rebuilt later
+    /// must make the same choice.
+    mode: Mode,
 
     /// The `RUST_LOG` value as it stood at install.
     ///
@@ -194,6 +235,14 @@ pub(crate) struct TracingInstall {
     /// reason as the variable beside it: a rebuilt log layer writes where
     /// the first one did.
     config_dir: PathBuf,
+
+    /// The writer behind the log layer standing in the slot, when one threads.
+    ///
+    /// Kept so the exit can flush the lines sent and say what was dropped;
+    /// a rebuilt layer replaces it, and the old writer's thread drains what
+    /// was sent to it and goes — nothing joins it. `None` when no layer
+    /// stands or the headless run writes stderr directly.
+    log_writer: Mutex<Option<LogWriter>>,
 
     /// How many swaps the slots have taken.
     ///
@@ -267,7 +316,7 @@ impl TracingInstall {
         let filter = if log_requested(self.rust_log.as_deref()) {
             log_filter(self.rust_log.as_deref())
         } else if dch_config::is_log_level(level) && level != LOG_OFF {
-            EnvFilter::new(level)
+            own_filter(level)
         } else {
             if level != LOG_OFF {
                 crate::signals::report(&format!(
@@ -277,7 +326,7 @@ impl TracingInstall {
             return;
         };
         let (sink, ansi) = log_sink_for(
-            self.tui_mode,
+            self.mode == Mode::Tui,
             std::io::stderr().is_terminal(),
             &self.config_dir,
         );
@@ -289,19 +338,31 @@ impl TracingInstall {
     ///
     /// The body apart from the two decisions the process makes from the
     /// environment, so the tests can drive the branches a cargo test cannot
-    /// reach — a terminal, an unopenable file.
+    /// reach — a terminal, an unopenable file. In the TUI every sink goes
+    /// through the writer's thread; a headless run writes stderr directly.
     fn rebuild_log_layer_into(&self, sink: LogSink, ansi: bool, json: bool, filter: EnvFilter) {
-        self.set_log_layer(log_layer_into(sink, ansi, json), filter);
+        let (layer, writer) = log_layer_into(sink, ansi, json, self.mode);
+        self.set_log_layer(layer, writer, filter);
     }
 
-    /// Replace the log slot's layer, and the directive it filters by.
+    /// Replace the log slot's layer and its writer, and the directive it filters by.
     ///
     /// Nothing when nothing asks for a log, and when the rebuilt layer
     /// could not be opened — the old layer goes either way, so the slot
-    /// never keeps writing a layer the run has been told is off.
-    fn set_log_layer(&self, layer: Option<BoxedLayer>, directive: EnvFilter) {
+    /// never keeps writing a layer the run has been told is off. The old
+    /// writer's thread is never joined here: the last of its emitters gone,
+    /// it drains what was sent to it and leaves on its own.
+    fn set_log_layer(
+        &self,
+        layer: Option<BoxedLayer>,
+        writer: Option<LogWriter>,
+        directive: EnvFilter,
+    ) {
         if let Ok(mut current) = self.directive.write() {
             *current = directive;
+        }
+        if let Ok(mut held) = self.log_writer.lock() {
+            *held = writer;
         }
         match self.log.modify(move |slot| *slot = layer) {
             Ok(()) => {
@@ -309,6 +370,40 @@ impl TracingInstall {
             }
             Err(err) => crate::signals::report(&format!("dch: log layer not loaded: {err}")),
         }
+    }
+
+    /// Wait for the log's sent lines to land, no longer than the bound, and say what was dropped.
+    ///
+    /// The normal exits' call, once the terminal is restored: the writer
+    /// behind the slot is asked, and a run with no threaded writer — nothing
+    /// asked, or a headless run — returns at once. A stalled file keeps its
+    /// tail and the process leaves on time. The dropped count is said here
+    /// and nowhere earlier: mid-run the line would land in the drawing.
+    pub(crate) fn flush_log(&self) {
+        if let Ok(held) = self.log_writer.lock()
+            && let Some(writer) = held.as_ref()
+        {
+            writer.flush(LOG_FLUSH_BOUND);
+        }
+    }
+
+    /// The slot takes a text layer over the writer as a rebuild would build one,
+    /// so a pin can stall, gate or fail the destination and read the swap's
+    /// conduct.
+    #[cfg(test)]
+    fn set_log_layer_over(&self, writer: LogWriter, filter: EnvFilter) {
+        self.set_log_layer(
+            Some(shaped(writer.clone(), false, false)),
+            Some(writer),
+            filter,
+        );
+    }
+
+    /// The quiet contract's reading: a run that asked for no log threads
+    /// nothing, and a headless run writes stderr directly.
+    #[cfg(test)]
+    fn log_threaded(&self) -> bool {
+        self.log_writer.lock().is_ok_and(|held| held.is_some())
     }
 
     /// Replace the telemetry slot's content wholesale.
@@ -400,12 +495,13 @@ impl TracingInstall {
         rust_log: Option<OsString>,
     ) -> (OtelSlot, FilteredLog, TelemetrySlot, Self) {
         let config_dir = dch_config::config_dir();
+        let mode = if tui_mode { Mode::Tui } else { Mode::Headless };
         let asked = log_requested(rust_log.as_deref());
-        let initial = if asked {
+        let (initial, writer) = if asked {
             let (sink, ansi) = log_sink_for(tui_mode, std::io::stderr().is_terminal(), &config_dir);
-            log_layer_into(sink, ansi, false)
+            log_layer_into(sink, ansi, false, mode)
         } else {
-            None
+            (None, None)
         };
         let (log_slot, log): (LogSlot, _) = reload::Layer::new(initial);
         let directive = Arc::new(RwLock::new(if asked {
@@ -423,9 +519,10 @@ impl TracingInstall {
             layers,
             #[cfg(feature = "telemetry-otel")]
             otel,
-            tui_mode,
+            mode,
             rust_log,
             config_dir,
+            log_writer: Mutex::new(writer),
             swaps: AtomicUsize::new(0),
             #[cfg(test)]
             slots: None,
@@ -560,29 +657,294 @@ fn try_set_global(subscriber: impl tracing::Subscriber + Send + Sync + 'static) 
     }
 }
 
-/// The log layer for a run over `sink`, or `None` when its file cannot be
-/// opened.
+/// The log layer for a run over `sink`, with the writer behind it when one threads; no layer when its file cannot be opened.
 ///
 /// The layer the binary builds for the sink the mode decided — stderr, or
 /// the file a TUI on a terminal picks — with colours only on a terminal
 /// stderr and the filter set on the slot by the callers, since whether
 /// `RUST_LOG` or the configuration's level asks for a log is decided
-/// before this. `json` switches the shape of every line. A TUI on a
-/// terminal whose log file cannot be opened gets no layer
-/// at all: stderr is the screen there, and a line written into the
-/// drawing is the one thing the file sink exists to prevent, so the run
-/// loses its log and keeps its frame. A headless run cannot meet the case
-/// — it never picks the file — and keeps stderr whatever the directory.
-fn log_layer_into(sink: LogSink, ansi: bool, json: bool) -> Option<BoxedLayer> {
+/// before this. `json` switches the shape of every line. In the TUI every
+/// sink goes through [`LogWriter`]'s thread, since the thread that emits is
+/// the display's one thread and a write that stalls must stall the log
+/// alone; a headless run keeps stderr direct, where a pipe's backpressure is
+/// expected and the lines must be whole when the process ends, and so hands
+/// back no writer — a file is threaded whatever the mode, since a file is
+/// where a stall comes from. A TUI on a terminal whose log file cannot be
+/// opened gets no layer at all: stderr is the screen there, and a line
+/// written into the drawing is the one thing the file sink exists to
+/// prevent, so the run loses its log and keeps its frame. A headless run
+/// cannot meet the case — it never picks the file — and keeps stderr
+/// whatever the directory.
+fn log_layer_into(
+    sink: LogSink,
+    ansi: bool,
+    json: bool,
+    mode: Mode,
+) -> (Option<BoxedLayer>, Option<LogWriter>) {
     match sink {
-        LogSink::Stderr => Some(shaped(std::io::stderr, ansi, json)),
+        LogSink::Stderr if mode == Mode::Headless => {
+            (Some(shaped(std::io::stderr, ansi, json)), None)
+        }
+        LogSink::Stderr => {
+            let writer = LogWriter::over(
+                Box::new(std::io::stderr()),
+                LOG_QUEUE_LINES,
+                LOG_QUEUE_BYTES,
+            );
+            (Some(shaped(writer.clone(), ansi, json)), Some(writer))
+        }
         LogSink::File(path) => match open_log_file(&path) {
-            Ok(file) => Some(shaped(file_writer(file, path), ansi, json)),
+            Ok(file) => {
+                let writer = LogWriter::over(Box::new(file), LOG_QUEUE_LINES, LOG_QUEUE_BYTES);
+                (Some(shaped(writer.clone(), ansi, json)), Some(writer))
+            }
             Err(err) => {
                 crate::signals::report(&log_open_failure_notice(&path, &err));
-                None
+                (None, None)
             }
         },
+    }
+}
+
+/// The log's writer: a thread that owns the destination, fed by the emitting thread without a wait.
+///
+/// The fmt layer makes a writer per event ([`LineWriter`]), which gathers
+/// what the layer writes for that one event and hands it to the thread as one
+/// message when it drops: a line is never sent in pieces, and two threads'
+/// lines never interleave. The queue is bounded in lines and in bytes, and a
+/// line that finds it full is dropped and counted — the emitter never waits
+/// for the file, only for the channel's own lock. The thread owns the one
+/// destination handle, so no descriptor is cloned per event. A destination
+/// that fails is said once and the thread leaves; the lines sent after that
+/// are discarded uncounted, since the log is already said to be off. The
+/// thread is detached: the last `LogWriter` closes the queue, and the thread
+/// drains what was sent before it goes — a rebuild never joins it. A thread
+/// the OS refuses to start leaves a discarding writer, said once, rather than
+/// stderr: the file was chosen because stderr is the screen.
+#[derive(Clone)]
+struct LogWriter {
+    /// One `Arc` per log layer: the `MakeWriter` the layer holds, every
+    /// [`LineWriter`] it lends and the install's own handle all share it, and
+    /// the last one to go closes the queue.
+    queue: Arc<Queue>,
+}
+
+/// Held by the writer behind the layer and by every per-event writer it
+/// lends; the thread keeps a handle on the counts alone, never on the sender,
+/// so the queue closes when the last emitter is gone.
+struct Queue {
+    /// `try_send` is the only call made on it. A writer whose thread could not
+    /// start keeps `None`, and its lines go nowhere, uncounted.
+    tx: Option<SyncSender<Vec<u8>>>,
+
+    /// A line that would take the queue past it is dropped and counted,
+    /// whatever the count in lines: the bound in lines alone would let a long
+    /// stall hold a quarter of a gigabyte.
+    bytes_cap: usize,
+
+    /// Dropped and sent are the emitter's to move, written and finished the
+    /// thread's, and the bytes both's.
+    progress: Arc<Progress>,
+}
+
+/// Behind one `Arc` so the thread can keep its counts without keeping the
+/// sender alive: the emitter drops, the queue closes, the thread drains and
+/// leaves.
+struct Progress {
+    /// Taken at the send and returned when the line is written, and judged
+    /// against the cap before a line is sent.
+    bytes: AtomicUsize,
+
+    /// Said once at the exit's flush, where the terminal is restored, and
+    /// cleared by the saying.
+    dropped: AtomicUsize,
+
+    /// Together with the lines written, what the exit's flush waits on: the
+    /// two equal once every line sent has landed.
+    sent: AtomicUsize,
+
+    /// A line the destination refused is not among them, and ends the count:
+    /// the thread leaves at the first failure.
+    written: AtomicUsize,
+
+    /// What ends the exit's wait when nothing more will be written, and what
+    /// a swap never waits on.
+    finished: AtomicBool,
+}
+
+impl LogWriter {
+    /// A writer over `destination` on a thread of its own, holding at most `lines` lines and `bytes_cap` bytes.
+    ///
+    /// The thread owns the one destination handle, so no descriptor is
+    /// cloned per line. A write that fails is said once through the reporter
+    /// and ends the thread: the lines sent after that find the queue closed
+    /// and are discarded, the log being already said to be off. The queue's
+    /// close — every emitter gone — ends it too, once the lines sent have
+    /// been written. A thread the OS refuses to start leaves a discarding
+    /// writer, said once: the log is lost for the run, and never redirected
+    /// to the screen.
+    fn over(mut destination: Box<dyn Write + Send>, lines: usize, bytes_cap: usize) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(lines);
+        let progress = Arc::new(Progress {
+            bytes: AtomicUsize::new(0),
+            dropped: AtomicUsize::new(0),
+            sent: AtomicUsize::new(0),
+            written: AtomicUsize::new(0),
+            finished: AtomicBool::new(false),
+        });
+        let threaded = Arc::clone(&progress);
+        let started = thread::Builder::new()
+            .name(LOG_THREAD_NAME.to_string())
+            .spawn(move || {
+                while let Ok(line) = rx.recv() {
+                    let len = line.len();
+                    let landed = destination
+                        .write_all(&line)
+                        .and_then(|()| destination.flush());
+                    if let Err(err) = landed {
+                        crate::signals::report(&format!(
+                            "cannot write the log: {err} — the run's log stops here, since the \
+                             terminal is the screen"
+                        ));
+                        break;
+                    }
+                    threaded.bytes.fetch_sub(len, Ordering::Relaxed);
+                    threaded.written.fetch_add(1, Ordering::Relaxed);
+                }
+                threaded.finished.store(true, Ordering::SeqCst);
+            });
+        match started {
+            Ok(_detached) => Self {
+                queue: Arc::new(Queue {
+                    tx: Some(tx),
+                    bytes_cap,
+                    progress,
+                }),
+            },
+            Err(err) => {
+                crate::signals::report(&format!(
+                    "cannot start the log's writer thread: {err} — the run's log is lost, \
+                     since the terminal is the screen"
+                ));
+                Self {
+                    queue: Arc::new(Queue {
+                        tx: None,
+                        bytes_cap,
+                        progress,
+                    }),
+                }
+            }
+        }
+    }
+
+    /// The pins' reading of the three figures the exit and the swap are
+    /// judged by.
+    #[cfg(test)]
+    fn counts(&self) -> (usize, usize, usize) {
+        let progress = &self.queue.progress;
+        (
+            progress.dropped.load(Ordering::SeqCst),
+            progress.sent.load(Ordering::SeqCst),
+            progress.written.load(Ordering::SeqCst),
+        )
+    }
+
+    /// Wait for the lines sent to be written, no longer than `bound`, then say what was dropped.
+    ///
+    /// The thread's leaving ends the wait too, since nothing more will be
+    /// written. The dropped count is read once and cleared, so a later flush
+    /// says only what was dropped since.
+    fn flush(&self, bound: Duration) {
+        let progress = &self.queue.progress;
+        let deadline = Instant::now()
+            .checked_add(bound)
+            .unwrap_or_else(Instant::now);
+        while progress.sent.load(Ordering::SeqCst) != progress.written.load(Ordering::SeqCst)
+            && !progress.finished.load(Ordering::SeqCst)
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let dropped = progress.dropped.swap(0, Ordering::SeqCst);
+        if dropped > 0 {
+            let plural = if dropped == 1 { "" } else { "s" };
+            crate::signals::report(&format!(
+                "dch: {dropped} log line{plural} dropped — the log could not keep up"
+            ));
+        }
+    }
+}
+
+impl<'a> MakeWriter<'a> for LogWriter {
+    type Writer = LineWriter<'a>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        LineWriter {
+            queue: &self.queue,
+            line: Vec::new(),
+        }
+    }
+}
+
+/// The `MakeWriter`'s writer: the fmt layer writes the event into it and
+/// drops it at the end of `on_event`, and the whole line goes to the queue in
+/// one message, never in pieces — two threads' lines cannot interleave.
+struct LineWriter<'a> {
+    /// Borrowed from the writer for the event's length, so no clone of the
+    /// queue is made per event.
+    queue: &'a Queue,
+
+    /// Empty until the layer's first write and sent whole at the drop; an
+    /// empty line is never sent.
+    line: Vec<u8>,
+}
+
+impl Write for LineWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.line.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for LineWriter<'_> {
+    fn drop(&mut self) {
+        self.queue.send(std::mem::take(&mut self.line));
+    }
+}
+
+impl Queue {
+    /// Hand one line to the thread, or drop and count it at a full queue.
+    ///
+    /// Nothing is waited on but the channel's own lock. A discarding writer
+    /// takes nothing, and a thread already gone is told nothing: the log was
+    /// said to be off when it left.
+    fn send(&self, line: Vec<u8>) {
+        let Some(tx) = &self.tx else {
+            return;
+        };
+        if line.is_empty() {
+            return;
+        }
+        let len = line.len();
+        let progress = &self.progress;
+        if progress.bytes.load(Ordering::Relaxed).saturating_add(len) > self.bytes_cap {
+            progress.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        match tx.try_send(line) {
+            Ok(()) => {
+                progress.bytes.fetch_add(len, Ordering::Relaxed);
+                progress.sent.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(TrySendError::Full(_)) => {
+                progress.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(TrySendError::Disconnected(_)) => {}
+        }
     }
 }
 
@@ -599,34 +961,6 @@ fn log_sink_for(
     let sink = log_sink(tui_mode, stderr_is_terminal, config_dir);
     let ansi = matches!(sink, LogSink::Stderr) && stderr_is_terminal;
     (sink, ansi)
-}
-
-/// The writer over the log file: a fresh handle per write.
-///
-/// A handle that cannot be cloned — a process out of descriptors — gives
-/// a discarding writer, not stderr: the file was chosen because stderr is
-/// the screen. The first such failure is reported, once, and the run's
-/// log is lost from there rather than its frame.
-fn file_writer(
-    file: std::fs::File,
-    path: PathBuf,
-) -> impl for<'writer> MakeWriter<'writer> + Send + Sync + 'static {
-    let reported = std::sync::Arc::new(AtomicBool::new(false));
-    move || -> Box<dyn Write> {
-        match file.try_clone() {
-            Ok(clone) => Box::new(clone),
-            Err(err) => {
-                if !reported.swap(true, Ordering::SeqCst) {
-                    crate::signals::report(&format!(
-                        "cannot write the log at {}: {err} — the run's log stops here, \
-                         since the terminal is the screen",
-                        path.display()
-                    ));
-                }
-                Box::new(std::io::sink())
-            }
-        }
-    }
 }
 
 /// The log layer over `writer`: JSON lines or text, coloured only as `ansi` says.
@@ -738,6 +1072,20 @@ fn log_filter(rust_log: Option<&OsStr>) -> EnvFilter {
         .and_then(|value| value.to_str())
         .unwrap_or(LOG_FALLBACK);
     EnvFilter::try_new(directive).unwrap_or_else(|_| EnvFilter::new(LOG_FALLBACK))
+}
+
+/// The filter the configuration's bare `level` names: dch's own crates and the engine, at that level.
+///
+/// Every target of [`OWN_TARGETS`] at the level, and nothing else: the HTTP
+/// stack's frames are `RUST_LOG`'s to ask for, and a bare level must not
+/// open a log that four thousand of them a second fill.
+fn own_filter(level: &str) -> EnvFilter {
+    let directive = OWN_TARGETS
+        .iter()
+        .map(|target| format!("{target}={level}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    EnvFilter::new(directive)
 }
 
 /// The word about a TUI's log file that could not be opened.
@@ -1184,12 +1532,12 @@ mod tests {
             "a TUI on a terminal picks the file"
         );
         assert!(
-            log_layer_into(sink, ansi, false).is_none(),
+            log_layer_into(sink, ansi, false, Mode::Tui).0.is_none(),
             "no layer when the file cannot be opened on a terminal"
         );
         let (sink, ansi) = log_sink_for(true, true, home.path());
         assert!(
-            log_layer_into(sink, ansi, false).is_some(),
+            log_layer_into(sink, ansi, false, Mode::Tui).0.is_some(),
             "and one when it can"
         );
         let (sink, ansi) = log_sink_for(false, true, &blocked);
@@ -1198,7 +1546,9 @@ mod tests {
             "a headless run never picks the file"
         );
         assert!(
-            log_layer_into(sink, ansi, false).is_some(),
+            log_layer_into(sink, ansi, false, Mode::Headless)
+                .0
+                .is_some(),
             "every sink but an unopenable file yields a layer"
         );
     }
@@ -1219,10 +1569,554 @@ mod tests {
         assert_eq!(install.layer_count(), 2, "replaced, not added to");
         install.set_layers(Vec::new());
         assert_eq!(install.layer_count(), 0, "an empty set empties the slot");
-        install.set_log_layer(Some(fmt::Layer::default().boxed()), EnvFilter::new("info"));
+        install.set_log_layer(
+            Some(fmt::Layer::default().boxed()),
+            None,
+            EnvFilter::new("info"),
+        );
         assert_eq!(install.layer_count(), 1, "the log slot counts too");
-        install.set_log_layer(None, EnvFilter::new(LOG_OFF));
+        install.set_log_layer(None, None, EnvFilter::new(LOG_OFF));
         assert_eq!(install.layer_count(), 0, "an empty set empties the slot");
         assert_eq!(install.swaps(), 5, "five swaps in all");
+    }
+
+    /// Block until `condition` holds, no longer than `limit`; `false` at the limit.
+    fn wait_until(limit: Duration, mut condition: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + limit;
+        while !condition() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        condition()
+    }
+
+    /// A gate the test opens from its own thread.
+    struct Release(Mutex<bool>, std::sync::Condvar);
+
+    impl Release {
+        fn open(&self) {
+            *self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+            self.1.notify_all();
+        }
+
+        fn wait(&self) {
+            let open = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *open {
+                return;
+            }
+            drop(
+                self.1
+                    .wait_timeout_while(open, Duration::from_secs(10), |open| !*open)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+        }
+    }
+
+    /// What the scripted destination does with each line it is handed.
+    struct Script {
+        /// The lines written, one entry per message.
+        lines: Mutex<Vec<String>>,
+
+        /// Whether a line has reached the destination.
+        entered: AtomicBool,
+
+        /// How many lines still take a moment to write, and how long.
+        stall: Mutex<Option<(usize, Duration)>>,
+
+        /// The gate every line waits for, when there is one.
+        gate: Option<Arc<Release>>,
+
+        /// Whether every write fails.
+        fail: bool,
+    }
+
+    /// The log writer's destination as a test scripts it.
+    struct Scripted(Arc<Script>);
+
+    impl Write for Scripted {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.0.fail {
+                return Err(std::io::Error::other("the disk is gone"));
+            }
+            self.0.entered.store(true, Ordering::SeqCst);
+            let mut stall = self
+                .0
+                .stall
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((left, per)) = *stall
+                && left > 0
+            {
+                *stall = Some((left.saturating_sub(1), per));
+                drop(stall);
+                thread::sleep(per);
+            }
+            if let Some(gate) = &self.0.gate {
+                gate.wait();
+            }
+            self.0
+                .lines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(String::from_utf8_lossy(buf).into_owned());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A script that writes at once and keeps every line.
+    fn plain() -> Arc<Script> {
+        Arc::new(Script {
+            lines: Mutex::new(Vec::new()),
+            entered: AtomicBool::new(false),
+            stall: Mutex::new(None),
+            gate: None,
+            fail: false,
+        })
+    }
+
+    /// A writer over `script` with the run's own bounds.
+    fn over(script: &Arc<Script>) -> LogWriter {
+        LogWriter::over(
+            Box::new(Scripted(Arc::clone(script))),
+            LOG_QUEUE_LINES,
+            LOG_QUEUE_BYTES,
+        )
+    }
+
+    /// Emit `count` lines through a layer over `writer` on the calling thread; how long it took.
+    fn emit(writer: &LogWriter, count: usize) -> Duration {
+        let layer = shaped(writer.clone(), false, false);
+        let started = Instant::now();
+        tracing::subscriber::with_default(bare_registry().with(layer), || {
+            for _ in 0..count {
+                tracing::info!(target: "dch::guard", "a line");
+            }
+        });
+        started.elapsed()
+    }
+
+    #[test]
+    fn a_stalled_log_destination_does_not_delay_the_emitter() {
+        // The destination takes 300 ms over each of its first ten lines. A
+        // hundred events from the emitting thread return in well under one
+        // such write: the emitter hands each line to the thread and goes on,
+        // and the thread waits out the disk alone. Before, the line was
+        // written on the emitter's own thread — the display's one thread in
+        // the TUI — and a hundred events took the disk's three seconds.
+        let _capture = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure_benign_global();
+        let stalled = Arc::new(Script {
+            lines: Mutex::new(Vec::new()),
+            entered: AtomicBool::new(false),
+            stall: Mutex::new(Some((10, Duration::from_millis(300)))),
+            gate: None,
+            fail: false,
+        });
+        let writer = over(&stalled);
+        let elapsed = emit(&writer, 100);
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "a stalled destination is the thread's wait, never the emitter's: {elapsed:?}"
+        );
+        let (dropped, sent, _) = writer.counts();
+        assert_eq!(
+            (dropped, sent),
+            (0, 100),
+            "every line handed over, none dropped at a queue this deep"
+        );
+        assert!(
+            wait_until(Duration::from_secs(10), || writer.counts().2 == 100),
+            "the thread writes every line in the end: {:?}",
+            writer.counts()
+        );
+        let lines = stalled
+            .lines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(lines.len(), 100, "one message a line");
+        assert!(
+            lines.iter().all(|line| line.ends_with('\n')),
+            "and every one whole: {:?}",
+            lines.first()
+        );
+    }
+
+    #[test]
+    fn a_full_log_queue_drops_and_counts_and_still_does_not_wait() {
+        // A queue eight lines deep, and the thread held inside its first
+        // write by a gate: one line in its hand, eight queued. A hundred
+        // events behind it, ninety-two dropped and counted, each emit still
+        // microseconds. The exit's flush returns within its bound and says
+        // the count once; the gate opened, the nine land. Before, a full
+        // queue waited for the file.
+        let _capture = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure_benign_global();
+        let release = Arc::new(Release(Mutex::new(false), std::sync::Condvar::new()));
+        let script = Arc::new(Script {
+            lines: Mutex::new(Vec::new()),
+            entered: AtomicBool::new(false),
+            stall: Mutex::new(None),
+            gate: Some(Arc::clone(&release)),
+            fail: false,
+        });
+        let writer = LogWriter::over(Box::new(Scripted(Arc::clone(&script))), 8, LOG_QUEUE_BYTES);
+        let _first = emit(&writer, 1);
+        assert!(
+            wait_until(Duration::from_secs(5), || script
+                .entered
+                .load(Ordering::SeqCst)),
+            "the thread has its first line in hand, held at the gate"
+        );
+        let releaser = {
+            let release = Arc::clone(&release);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_secs(2));
+                release.open();
+            })
+        };
+        let elapsed = emit(&writer, 100);
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "a full queue drops the line and the emitter goes on: {elapsed:?}"
+        );
+        assert_eq!(
+            writer.counts(),
+            (92, 9, 0),
+            "one in the thread's hand, eight queued behind it, the other ninety-two dropped"
+        );
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let said = dir.path().join("stderr");
+        // The clock starts once the capture is held: the redirect takes a
+        // lock every capture in the process shares, and a sibling test
+        // holding it is not the flush's time.
+        let stderr = crate::telemetry::test_support::stderr_to(&said);
+        let started = Instant::now();
+        writer.flush(Duration::from_millis(250));
+        let flush_took = started.elapsed();
+        drop(stderr);
+        assert!(
+            flush_took < Duration::from_secs(1),
+            "the flush returns within its bound while the file is held: {flush_took:?}"
+        );
+        let text = std::fs::read_to_string(&said).expect("the terminal line's file");
+        assert_eq!(
+            text.matches("92 log lines dropped").count(),
+            1,
+            "the dropped count is said once, at the flush: {text}"
+        );
+        assert_eq!(
+            writer.counts().0,
+            0,
+            "and cleared, so a later flush says only what was dropped since"
+        );
+        releaser.join().expect("the releaser ends");
+        assert!(
+            wait_until(Duration::from_secs(10), || writer.counts().2 == 9),
+            "the gate opened, the nine queued lines land: {:?}",
+            writer.counts()
+        );
+    }
+
+    #[test]
+    fn one_message_per_event_whole() {
+        // The layer writes an event in pieces — the message, then the
+        // newline. The per-event writer gathers them and sends one message
+        // when the event is over, so a line never travels in halves and two
+        // threads' lines cannot interleave.
+        let script = plain();
+        let writer = over(&script);
+        {
+            let mut line = writer.make_writer();
+            line.write_all(b"half ").expect("the first piece");
+            line.write_all(b"a line\n").expect("the second piece");
+        }
+        assert!(
+            wait_until(Duration::from_secs(5), || writer.counts().2 == 1),
+            "one message reached the thread: {:?}",
+            writer.counts()
+        );
+        let lines = script
+            .lines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(
+            *lines,
+            ["half a line\n"],
+            "the two pieces as one whole line"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_exit_flush_is_bounded() {
+        // Fifty lines and the gate open: the flush waits for every one, and
+        // they land. The gate closed: the flush returns within its bound and
+        // the thread is left to finish on its own — the process leaves on
+        // time, and a stalled file keeps its tail. Before, a flush could
+        // wait for the file as long as the file took.
+        let _capture = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure_benign_global();
+        let open = plain();
+        let writer = over(&open);
+        let _took = emit(&writer, 50);
+        let started = Instant::now();
+        writer.flush(Duration::from_millis(250));
+        assert!(
+            wait_until(Duration::from_secs(5), || writer.counts().2 == 50),
+            "an open destination lands every line: {:?}",
+            writer.counts()
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "and the flush is back long before a bound would matter: {:?}",
+            started.elapsed()
+        );
+
+        let release = Arc::new(Release(Mutex::new(false), std::sync::Condvar::new()));
+        let held = Arc::new(Script {
+            lines: Mutex::new(Vec::new()),
+            entered: AtomicBool::new(false),
+            stall: Mutex::new(None),
+            gate: Some(Arc::clone(&release)),
+            fail: false,
+        });
+        let writer = over(&held);
+        let _took = emit(&writer, 50);
+        let releaser = {
+            let release = Arc::clone(&release);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_secs(2));
+                release.open();
+            })
+        };
+        let started = Instant::now();
+        writer.flush(Duration::from_millis(250));
+        let flush_took = started.elapsed();
+        assert!(
+            flush_took < Duration::from_secs(1) && flush_took >= Duration::from_millis(200),
+            "the flush gives the file its bound and no more: {flush_took:?}"
+        );
+        assert!(
+            writer.counts().2 < 50,
+            "the tail is the thread's to finish: {:?}",
+            writer.counts()
+        );
+        releaser.join().expect("the releaser ends");
+        assert!(
+            wait_until(Duration::from_secs(10), || writer.counts().2 == 50),
+            "and it does, once the file lets it: {:?}",
+            writer.counts()
+        );
+    }
+
+    #[test]
+    fn a_rebuild_does_not_wait_for_the_old_writer() {
+        // The old writer stands in the slot, its destination stalls over
+        // its lines, and twenty stand queued behind the one in its hand. The
+        // rebuild swaps a new writer in and returns at once: the old thread
+        // drains what was sent to it and leaves on its own, never joined.
+        // Before, a swap could wait for the old file.
+        let _capture = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure_benign_global();
+        let install = TracingInstall::detached(true, None);
+        let old_script = Arc::new(Script {
+            lines: Mutex::new(Vec::new()),
+            entered: AtomicBool::new(false),
+            stall: Mutex::new(Some((10, Duration::from_millis(300)))),
+            gate: None,
+            fail: false,
+        });
+        let old = over(&old_script);
+        install.set_log_layer_over(old.clone(), EnvFilter::new("info"));
+        let _took = emit(&old, 20);
+        assert!(
+            wait_until(Duration::from_secs(5), || old_script
+                .entered
+                .load(Ordering::SeqCst)),
+            "the old thread is inside its stalled destination"
+        );
+        let started = Instant::now();
+        let new = over(&plain());
+        install.set_log_layer_over(new, EnvFilter::new("info"));
+        let swap_took = started.elapsed();
+        assert!(
+            swap_took < Duration::from_millis(50),
+            "the swap returns without waiting for the old thread: {swap_took:?}"
+        );
+        assert_eq!(install.swaps(), 2, "the rebuild over the first swap");
+        assert!(
+            wait_until(Duration::from_secs(10), || old.counts().2 == 20),
+            "the old thread drains its queue on its own: {:?}",
+            old.counts()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_log_destination_is_said_once_and_the_log_stops() {
+        // The destination fails every write. The emitter is never held by
+        // it; the thread says the failure once and leaves; the lines sent
+        // after that are discarded uncounted, since the log is already said
+        // to be off. Before, the error was the thread's panic.
+        let _capture = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure_benign_global();
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let said = dir.path().join("stderr");
+        let stderr = crate::telemetry::test_support::stderr_to(&said);
+        let script = Arc::new(Script {
+            lines: Mutex::new(Vec::new()),
+            entered: AtomicBool::new(false),
+            stall: Mutex::new(None),
+            gate: None,
+            fail: true,
+        });
+        let writer = over(&script);
+        let elapsed = emit(&writer, 100);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "the emitter is not held by a failing destination: {elapsed:?}"
+        );
+        assert!(
+            wait_until(Duration::from_secs(5), || writer
+                .queue
+                .progress
+                .finished
+                .load(Ordering::SeqCst)),
+            "the thread leaves at the first failure"
+        );
+        drop(stderr);
+        let text = std::fs::read_to_string(&said).expect("the terminal line's file");
+        assert_eq!(
+            text.matches("the run's log stops here").count(),
+            1,
+            "the failure is said once: {text}"
+        );
+        assert_eq!(
+            writer.counts().2,
+            0,
+            "and nothing was written: {:?}",
+            writer.counts()
+        );
+        assert_eq!(
+            writer.counts().0,
+            0,
+            "the lines after the failure are discarded, not counted as dropped: {:?}",
+            writer.counts()
+        );
+    }
+
+    #[test]
+    fn nothing_asked_nothing_threaded() {
+        // The quiet contract: a run that asked for no log has no writer
+        // thread behind its slot, before and after a `configure` at `off`.
+        // A level in the configuration threads the TUI's writer — stderr is
+        // the screen there, whichever sink it picked — while a headless run
+        // writes stderr directly and threads nothing.
+        let install = TracingInstall::detached(true, None);
+        assert!(
+            !install.log_threaded(),
+            "no writer thread for a run that asked for none"
+        );
+        install.rebuild_log_layer(true, LOG_OFF);
+        assert!(!install.log_threaded(), "`off` alone wakes nothing");
+        assert_eq!(install.swaps(), 0, "and swaps nothing");
+        install.rebuild_log_layer(false, "debug");
+        assert!(
+            install.log_threaded(),
+            "a level in the configuration threads the TUI's writer"
+        );
+        assert_eq!(install.swaps(), 1, "one swap, for the configured level");
+        let headless = TracingInstall::detached(false, None);
+        headless.rebuild_log_layer(false, "debug");
+        assert!(
+            !headless.log_threaded(),
+            "a headless run writes stderr directly and threads nothing"
+        );
+    }
+
+    #[test]
+    fn a_bare_level_names_the_workspace_and_the_engine_alone() {
+        // `level = "debug"` with `RUST_LOG` unset: dch's own crates and the
+        // engine log at debug, and the HTTP stack's frames do not — they
+        // are `RUST_LOG`'s to ask for. Before, the bare level named every
+        // target in the process, and the frames filled the file.
+        let _capture = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure_benign_global();
+        let buffer = Buffer::default();
+        let layer = shaped(buffer.clone(), false, false)
+            .with_filter(Directive(Arc::new(RwLock::new(own_filter("debug")))));
+        tracing::subscriber::with_default(bare_registry().with(layer), || {
+            tracing::debug!(target: "dch::guard", "a line from dch");
+            tracing::debug!(target: "dch_loop::runner", "a line from dch_loop");
+            tracing::debug!(target: "dch_tools::bash", "a line from dch_tools");
+            tracing::debug!(target: "dch_tui::app", "a line from dch_tui");
+            tracing::debug!(target: "loopctl::engine", "a line from loopctl");
+            tracing::debug!(target: "h2", "a line from h2");
+            tracing::debug!(target: "hyper", "a line from hyper");
+            tracing::debug!(target: "rustls", "a line from rustls");
+            tracing::debug!(target: "reqwest", "a line from reqwest");
+        });
+        let text = buffer.text();
+        for own in OWN_TARGETS {
+            assert!(
+                text.contains(&format!("a line from {own}\n")),
+                "{own} logs at the bare level: {text}"
+            );
+        }
+        for other in ["h2", "hyper", "rustls", "reqwest"] {
+            assert!(
+                !text.contains(&format!("a line from {other}\n")),
+                "and the HTTP stack does not: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_level_document_names_what_a_bare_level_scopes_to() {
+        // The knob's document says what a bare level names — every target
+        // of the rule and where the HTTP stack's frames are left — so the
+        // rule and its document cannot drift apart.
+        let sample =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../example.config"))
+                .expect("example.config is readable");
+        let telemetry = sample
+            .split("[telemetry]")
+            .nth(1)
+            .expect("the telemetry table");
+        let level = telemetry
+            .split("# json_logs")
+            .next()
+            .expect("the level's paragraph");
+        for target in OWN_TARGETS {
+            assert!(
+                level.contains(target),
+                "the document names `{target}`: {level}"
+            );
+        }
+        assert!(
+            level.contains("RUST_LOG"),
+            "and where the HTTP stack's frames are left: {level}"
+        );
     }
 }

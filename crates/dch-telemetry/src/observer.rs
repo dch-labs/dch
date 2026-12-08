@@ -3574,11 +3574,12 @@ mod tests {
         // other is held off its rekey and stays on X — so the recorder's
         // own reading of the keys stays X. The run names X again: the sink
         // that switched is held off and stays on Y, the other takes X. The
-        // recorder still reads X, and a history of X is written by both —
-        // one of them into Y's file. Written by every sink is not delivered
-        // to X's reader: each sink's own key and rekey debt are read, and
-        // nothing is confirmed until the sink still on Y takes X and a
-        // later history is written everywhere under X.
+        // recorder still reads X, and a history of X is written by the sink
+        // on X and held by the one on Y, which owes X the rekey — written
+        // nowhere until it takes X. Written by one sink is not delivered to
+        // X's reader: each sink's own key and rekey debt are read, and
+        // nothing is confirmed until the sink on Y takes X and a later
+        // history is written by both under X.
         let a_allowed = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let b_allowed = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let a = Arc::new(RecordingSink::rekeying_once_allowed(
@@ -3681,20 +3682,28 @@ mod tests {
                 .count()
         };
         assert!(
-            wait_until(Duration::from_secs(5), || {
-                histories(&a) == 1 && histories(&b) == 1
-            }),
-            "both sinks wrote the history"
+            wait_until(Duration::from_secs(5), || histories(&b) == 1),
+            "the sink on X wrote the history"
+        );
+        assert_eq!(
+            histories(&a),
+            0,
+            "and the one on Y, owing X the rekey, holds it — written nowhere: {:?}",
+            a.records()
         );
         assert_eq!(
             handle.history_delivered_seq(),
             None,
-            "and nothing is confirmed: one sink wrote it under the key it still holds"
+            "and nothing is confirmed: one sink holds the history back"
         );
         a_allowed.store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(
             wait_until(Duration::from_secs(5), || a.rekeys() == 3),
             "the held sink takes X once let in"
+        );
+        assert!(
+            wait_until(Duration::from_secs(5), || histories(&a) == 1),
+            "and the held history lands in X's file once it does"
         );
         observer.on_turn_start(&turn_start());
         let (text, thinking, snapshot) = observer.gather_for_end();
@@ -3721,16 +3730,18 @@ mod tests {
 
     #[test]
     fn a_history_written_under_a_session_the_sinks_are_not_keyed_to_is_not_confirmed() {
-        // A run names a new session, and the sink's rekey to it fails: the
-        // history the recorder writes meanwhile lands under the sink's old
-        // key, in the previous session's file, and the new session's reader
-        // never gets it. Written is not delivered: the recorder confirms a
-        // history only when its session is the one the sinks are keyed to.
-        // The rekey is held off until the first history is seen in the
-        // sink — the recorder retries a failed rekey once a tick, and a
-        // retry landing before the history is queued would key the sink in
-        // time and make the history's confirmation the right answer. Once
-        // let in and seen to take, the next history is confirmed.
+        // A run names its session, and the sink's rekey to it fails: the
+        // history the recorder writes meanwhile is held for the sink, since
+        // it names a session the sink does not hold and owes the rekey to —
+        // written nowhere until the rekey lands, and then delivered without
+        // being confirmed, a confirmation being the dispatch's own. Held is
+        // not delivered: the recorder confirms a history only when its
+        // session is the one the sinks are keyed to as it is written. The
+        // rekey is held off until the turn's end is seen to flush — the
+        // recorder retries a failed rekey once a tick, and a retry landing
+        // before the history is dispatched would key the sink in time and
+        // make the history's confirmation the right answer. Once let in and
+        // seen to take, the next history is confirmed.
         let allowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let disk = Arc::new(RecordingSink::rekeying_once_allowed(
             "disk",
@@ -3762,12 +3773,15 @@ mod tests {
             &snapshot,
         );
         assert!(
-            wait_until(Duration::from_secs(5), || {
-                disk.records()
-                    .iter()
-                    .any(|record| record.kind == Kind::TurnHistory)
-            }),
-            "the history was written under the old key"
+            wait_until(Duration::from_secs(5), || disk.flushes() >= 1),
+            "the turn's end was dispatched: its flush reached the sink"
+        );
+        assert!(
+            disk.records()
+                .iter()
+                .all(|record| record.kind != Kind::TurnHistory),
+            "and the history was held for the rekey, written nowhere: {:?}",
+            disk.records()
         );
         assert_eq!(
             handle.history_delivered_seq(),
@@ -3778,6 +3792,19 @@ mod tests {
         assert!(
             wait_until(Duration::from_secs(5), || disk.rekeys() >= 1),
             "the rekey takes once the sink lets it"
+        );
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                disk.records()
+                    .iter()
+                    .any(|record| record.kind == Kind::TurnHistory)
+            }),
+            "and the held history is delivered into its session's file"
+        );
+        assert_eq!(
+            handle.history_delivered_seq(),
+            None,
+            "a delivery is not a confirmation: the next history decides"
         );
         observer.on_turn_start(&turn_start());
         let (text, thinking, snapshot) = observer.gather_for_end();

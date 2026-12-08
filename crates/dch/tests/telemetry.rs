@@ -510,35 +510,124 @@ fn the_spawner_asks_again_while_busy_and_spawns_once_the_answer_changes() {
 #[test]
 fn the_spawner_gives_up_with_the_busy_answer_when_its_budget_passes() {
     // Always busy, and a budget of thirty milliseconds — far under the five
-    // seconds the spawner spends on an ordinary run: it asks again while the
-    // budget lasts, then answers the busy error itself, well inside the time
-    // it would otherwise spend.
-    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let asked = std::sync::Arc::clone(&attempts);
+    // seconds the spawner spends on an ordinary run: the busy error comes
+    // back well inside the time the spawner would otherwise spend. How many
+    // attempts fit in a real-time budget is the clock's to say on a loaded
+    // runner; the scripted test below holds the count.
     let started = std::time::Instant::now();
-    let error = common::spawn_retrying_while_busy(
-        move || {
-            asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Err(busy_answer())
-        },
-        Duration::from_millis(30),
-        || {},
-    )
-    .expect_err("a spawn that stays busy is an error once the budget passes");
+    let error =
+        common::spawn_retrying_while_busy(|| Err(busy_answer()), Duration::from_millis(30), || {})
+            .expect_err("a spawn that stays busy is an error once the budget passes");
     assert_eq!(
         error.kind(),
         std::io::ErrorKind::ExecutableFileBusy,
         "the busy answer, as it came"
     );
     assert!(
-        attempts.load(std::sync::atomic::Ordering::SeqCst) >= 2,
-        "asked again at least once: {}",
-        attempts.load(std::sync::atomic::Ordering::SeqCst)
-    );
-    assert!(
         started.elapsed() < Duration::from_secs(2),
         "and it gives up well inside the spawner's own budget: {:?}",
         started.elapsed()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_spawner_gives_up_at_the_deadline_before_asking_again() {
+    // A budget shorter than the pause between two attempts: the first answer
+    // is busy, the pause runs to the budget, and the spawner answers the
+    // error it slept on rather than asking once more — the next attempt
+    // would have started a child past the deadline. Before, the loop came
+    // round to the spawn without looking at the clock again.
+    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let asked = std::sync::Arc::clone(&attempts);
+    let error = common::spawn_retrying_while_busy(
+        move || {
+            if asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                return Err(busy_answer());
+            }
+            std::process::Command::new("true").spawn()
+        },
+        Duration::from_millis(5),
+        || {},
+    )
+    .expect_err("a budget spent over the pause answers the busy error");
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::ExecutableFileBusy,
+        "the error the pause slept on"
+    );
+    assert_eq!(
+        attempts.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "and no second attempt past the deadline"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_exit_first_seen_after_the_deadline_is_not_in_time() {
+    // A child held open on stdin and let go at a hundred and fifty
+    // milliseconds, against a bound of a hundred: still running at the
+    // deadline, it is killed and the wait answers `TimedOut`. The same child
+    // let go at ninety-five: gone by the deadline, but between the last poll
+    // inside the bound and the bound itself, so first seen by the poll at
+    // the deadline — the wait answers the same, the child reaped by the
+    // look, since an exit observed past the bound is not an exit in time.
+    // Before, the pause ran a flat twenty milliseconds past the deadline and
+    // whatever it then found was taken.
+    let wait_on = |release_after: Duration| -> std::io::Result<std::process::ExitStatus> {
+        let mut child = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("the stand-in starts");
+        let stdin = child.stdin.take().expect("the pipe to close");
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(release_after);
+            drop(stdin);
+        });
+        let waited = common::wait_within(
+            child,
+            std::time::Instant::now() + Duration::from_millis(100),
+        );
+        releaser.join().expect("the releaser ends");
+        waited
+    };
+    let late = wait_on(Duration::from_millis(150)).expect_err("a child past its bound");
+    assert_eq!(
+        late.kind(),
+        std::io::ErrorKind::TimedOut,
+        "killed at the deadline, its output so far kept"
+    );
+    let unseen =
+        wait_on(Duration::from_millis(95)).expect_err("an exit first seen at the deadline");
+    assert_eq!(
+        unseen.kind(),
+        std::io::ErrorKind::TimedOut,
+        "an exit observed past the bound is not in time"
+    );
+}
+
+#[test]
+fn the_spawn_budget_is_the_time_left_capped_at_the_spawn_s_own() {
+    // An hour left is the spawner's own five seconds and no more; nothing
+    // left is nothing, which the spawner turns into one attempt; thirty
+    // milliseconds left is at most that. The budget is taken after the run's
+    // setup, so the setup's share of the bound is never spent twice — the
+    // call's placement, read rather than timed.
+    let budget = |left: Duration| common::spawn_budget(std::time::Instant::now() + left);
+    assert_eq!(
+        budget(Duration::from_secs(3_600)),
+        Duration::from_secs(5),
+        "an hour left is the spawner's own budget"
+    );
+    assert_eq!(
+        budget(Duration::ZERO),
+        Duration::ZERO,
+        "nothing left is nothing"
+    );
+    assert!(
+        budget(Duration::from_millis(30)) <= Duration::from_millis(30),
+        "and a short remainder is at most itself"
     );
 }
 

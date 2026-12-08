@@ -631,8 +631,10 @@ const SPAWN_BUSY_RETRY: std::time::Duration = std::time::Duration::from_millis(1
 /// every 10 ms until the answer changes or `budget` passes. `on_busy` hears
 /// of each busy answer as it comes — the ear a pin holds its writer on until
 /// the spawner's own first refusal — and the budget is spent from before the
-/// first attempt, so one attempt is made whatever it says. Any other error is
-/// the spawn's own, returned as it is.
+/// first attempt, so one attempt is made whatever it says, and looked at again
+/// after every pause: a pause that ends at the budget answers the busy error
+/// it slept on, rather than asking once more past the budget. Any other error
+/// is the spawn's own, returned as it is.
 ///
 /// # Errors
 ///
@@ -655,6 +657,12 @@ pub(crate) fn spawn_retrying_while_busy(
                     return Err(error);
                 }
                 std::thread::sleep(SPAWN_BUSY_RETRY.min(left));
+                if deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .is_zero()
+                {
+                    return Err(error);
+                }
             }
             outcome => return outcome,
         }
@@ -682,26 +690,41 @@ fn spawn_asking_again_while_busy(
 /// Wait for the child to exit, no later than `deadline`.
 ///
 /// The run's own bound, spent from before its spawn: the wait polls every
-/// 20 ms while time is left, and a child still running at the deadline is
-/// killed and reaped, its output so far kept — a scenario whose exit hangs
-/// on a destination it cannot see would otherwise wait for the fixture's
-/// own patience, and its bound never be judged. The deadline is one absolute
-/// moment for the whole run, so a spawn that spent part of the bound leaves
-/// the wait only the rest.
+/// 20 ms while time is left, the pause never crossing the deadline, and a
+/// child still running at the deadline is killed and reaped, its output so
+/// far kept — a scenario whose exit hangs on a destination it cannot see
+/// would otherwise wait for the fixture's own patience, and its bound never
+/// be judged. An exit the wait first sees at or past the deadline is not in
+/// time either: it answers the same `TimedOut`, the child reaped by the look
+/// rather than killed, since a deadline-sensitive scenario must not pass on
+/// a run that went past its bound between two polls. The deadline is one
+/// absolute moment for the whole run, so a spawn that spent part of the
+/// bound leaves the wait only the rest.
 ///
 /// # Errors
 ///
 /// [`std::io::ErrorKind::TimedOut`] when the child outlived the deadline,
-/// killed and reaped; the wait's own error otherwise.
+/// killed and reaped, or when its exit was first seen past it, reaped; the
+/// wait's own error otherwise.
 pub(crate) fn wait_within(
     mut child: std::process::Child,
     deadline: std::time::Instant,
 ) -> std::io::Result<std::process::ExitStatus> {
     loop {
+        let now = std::time::Instant::now();
         match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(20));
+            Ok(Some(status)) if now < deadline => return Ok(status),
+            Ok(Some(_)) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the child's exit was first seen past the run's deadline",
+                ));
+            }
+            Ok(None) if now < deadline => {
+                std::thread::sleep(
+                    std::time::Duration::from_millis(20)
+                        .min(deadline.saturating_duration_since(now)),
+                );
             }
             Ok(None) => {
                 let _killed = child.kill();
@@ -714,6 +737,17 @@ pub(crate) fn wait_within(
             Err(error) => return Err(error),
         }
     }
+}
+
+/// The budget a run's spawn may spend asking again while busy: the time left
+/// before `deadline`, capped at [`SPAWN_BUSY_BUDGET`].
+///
+/// Taken after the command and its capture files are set up, so the setup's
+/// own share of the run's bound is not spent twice: a bound nearly spent
+/// leaves the spawn nearly nothing, and a child is never started past the
+/// deadline. Nothing left is zero, which the spawner turns into one attempt.
+pub(crate) fn spawn_budget(deadline: std::time::Instant) -> std::time::Duration {
+    SPAWN_BUSY_BUDGET.min(deadline.saturating_duration_since(std::time::Instant::now()))
 }
 
 /// An isolated environment for one acceptance scenario.
@@ -1122,7 +1156,7 @@ impl Sandbox {
         ));
         command.stdin(std::process::Stdio::null());
         let on_busy = self.spawn_busy.as_deref();
-        let budget = SPAWN_BUSY_BUDGET.min(deadline.saturating_duration_since(started));
+        let budget = spawn_budget(deadline);
         let status = wait_within(
             spawn_asking_again_while_busy(&mut command, budget, || {
                 if let Some(hook) = on_busy {

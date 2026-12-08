@@ -598,9 +598,11 @@ struct SinkState {
     /// The session a rekey could not deliver, kept until a retry can.
     ///
     /// Set when `rekey` answers an error other than `Disabled` and cleared
-    /// when a retry succeeds; until then the sink's records go where it
-    /// could put them — the staging directory, or the session before — and
-    /// [`Runner::retry_rekeys`] keeps asking, at most once a tick.
+    /// when a retry succeeds or a later session names itself and the sink
+    /// rekeys there. Until then the records naming that session are held in
+    /// the sink's list, written nowhere — a record only goes where the sink's
+    /// destination already says it belongs — and [`Runner::retry_rekeys`]
+    /// keeps asking, at most once a tick.
     needs_rekey: Option<Uuid>,
 
     /// Whether the sink still owes the return to staging a boundary asked for.
@@ -608,8 +610,9 @@ struct SinkState {
     /// Set when `rekey(None)` answered an error other than `Disabled`, and
     /// cleared when a retry succeeds or a later session names itself and the
     /// sink rekeys there — the return is moot once a session is named again.
-    /// Until then the sink's records go where it can put them, and
-    /// [`Runner::retry_rekeys`] keeps asking.
+    /// Until then the file the sink holds is the one the rollback left, every
+    /// record it is offered is held for it, and [`Runner::retry_rekeys`]
+    /// keeps asking.
     staging_owed: bool,
 }
 
@@ -839,14 +842,17 @@ impl Runner {
     ///
     /// On the way out the queue is drained dry, the owed session word is
     /// applied once nothing counted stands in it, the drops are reported,
-    /// whatever was queued behind that report is drained too, the pending
-    /// notices are delivered, and every record a sink still holds for a
-    /// destination it never got is booked undelivered. A normal close then
-    /// flushes, delivers once more, takes one last look at the queue — so no
-    /// session word sent during those deliveries is left behind — and books
-    /// whatever that look left a sink holding for a destination it never
-    /// got, before the close is written; a forced close was written the
-    /// moment its stop was taken.
+    /// whatever was queued behind that report is drained too, and the pending
+    /// notices are delivered; a sink that still owes its return to staging
+    /// has its held list booked then, since no destination is left to write
+    /// it to, and every other sink keeps its held records for the replays
+    /// still to come. A normal close then flushes, delivers once more, takes
+    /// one last look at the queue — so no session word sent during those
+    /// deliveries is left behind — and books whatever that look left a sink
+    /// holding, before the close is written; a forced close was written the
+    /// moment its stop was taken. After the last delivery every held record
+    /// is booked, whatever the sink owes, so a sink whose writes kept failing
+    /// to the end is counted undelivered and the report's figures add up.
     /// Every sink is flushed and then finished, the records that landed
     /// during the finish are booked, and every stop request is answered with
     /// the final counters. A caller that stopped waiting before the answer
@@ -887,7 +893,7 @@ impl Runner {
         self.report_drops();
         self.drain_all();
         self.deliver_pending();
-        self.book_the_held();
+        self.book_the_held(true);
         if matches!(
             self.stop.as_ref().and_then(|stop| stop.closing),
             Some(Closing::Normal)
@@ -895,11 +901,12 @@ impl Runner {
             self.flush_all();
             self.deliver_pending();
             self.last_look();
-            self.book_the_held();
+            self.book_the_held(false);
             self.close("normal");
         }
         self.flush_all();
         self.deliver_pending();
+        self.book_the_held(false);
         let deadline = self.stop.as_ref().map_or_else(
             || {
                 Instant::now()
@@ -923,28 +930,30 @@ impl Runner {
         }
     }
 
-    /// Book the records a sink still holds at the exit, which no destination is left to write them to.
+    /// Book the records a sink still holds at the exit, by one of two rules.
     ///
-    /// Run on the exit before the close, and twice when the close is normal:
-    /// after the last replay, and again after the last look, whose dispatch
-    /// may leave a sink holding a record nothing else would look at. A sink
-    /// whose return never succeeded takes none of its held records — they are
-    /// not written into the file it still holds to clear the list — and a sink
-    /// that owes nothing but whose writes kept failing keeps its producer
-    /// records no longer. Each is counted undelivered, as one evicted from
-    /// the list would have been, and leaves the list, so the deliveries after
-    /// a booking find only notices and the report's and the close's dropped
-    /// figures hold them. A sink that owes its return loses its notices with
-    /// its records; any other keeps its notices, which a later delivery may
-    /// still write.
-    fn book_the_held(&mut self) {
+    /// Under the first, `staging_owed_only`, a sink that still owes its
+    /// return to staging loses its whole held list — the file it holds is the
+    /// one the rollback left, no destination is left to write to, and nothing
+    /// is written there to clear the list; every other sink keeps its records
+    /// for the replays still to come, since a write that failed once may land
+    /// on the next. Under the second, every sink loses its producer records —
+    /// a sink that owes nothing and whose writes kept failing to the end
+    /// included — and keeps its notices, which a later delivery may still
+    /// write. Each record is counted undelivered, as one evicted from the
+    /// list would have been, and leaves the list, so the report's and the
+    /// close's dropped figures hold it. Run on the exit under the first rule
+    /// after the first replay, and under the second after the last look —
+    /// whose dispatch may leave a sink holding a record nothing else would
+    /// look at — and again after the last delivery.
+    fn book_the_held(&mut self, staging_owed_only: bool) {
         for state in &mut self.sinks {
             if state.staging_owed {
                 for _ in 0..state.pending.len() {
                     self.shared.count_undelivered();
                 }
                 state.pending.clear();
-            } else {
+            } else if !staging_owed_only {
                 let held = state
                     .pending
                     .iter()
@@ -972,7 +981,10 @@ impl Runner {
     /// after finds admission closed and books the refusal itself. A stop in
     /// the same window is answered with the rest instead of waiting out
     /// its bound; a session item in it is dropped, since the sinks have had
-    /// their last call and nothing more is dispatched.
+    /// their last call and nothing more is dispatched, and a word the queue
+    /// refused is dropped with it, for the same reason and under the same
+    /// lock: left standing, it would hold a later stop behind a recorder
+    /// that is gone for the whole of the stop's bound.
     fn book_the_late(&mut self) {
         let mut late = 0_u64;
         {
@@ -984,6 +996,7 @@ impl Runner {
                     Item::Stop(stop) => self.surplus_stops.push(stop),
                 }
             }
+            let _dropped = self.shared.take_owed_locked();
         }
         for _ in 0..late {
             self.shared.count_late();
@@ -1052,14 +1065,16 @@ impl Runner {
         self.deliver_pending();
     }
 
-    /// Take one item off the queue, counted out of the producers' admission.
+    /// Take one item off the queue, counted out of what its sender counted it into.
     ///
-    /// A stop is not counted in, so it is not counted out; every other item
-    /// was, by the producer or the handle that sent it under the sending
-    /// lock.
+    /// A record or a session item leaves the producers' admission; a stop
+    /// leaves the stops' own count, which the owed word's taking waits on
+    /// beside it. Each was counted in by the producer or the handle that
+    /// sent it under the sending lock.
     fn received(&self, item: Item) -> Item {
-        if !matches!(item, Item::Stop(_)) {
-            self.shared.count_taken();
+        match item {
+            Item::Stop(_) => self.shared.count_stop_taken(),
+            _ => self.shared.count_taken(),
         }
         item
     }
@@ -1322,6 +1337,19 @@ impl Runner {
     /// sink's error is counted and reported through [`sink_failed`]; the
     /// batch is not retried, and no other sink is affected.
     ///
+    /// A sink that owes a rekey to a session writes a record only when its
+    /// destination already answers the record's own session — the file it
+    /// holds, or a staging file owned by that session — judged as a held
+    /// record is at delivery ([`held_verdict`]): a record naming the session
+    /// it owes is held in its list for the retry, bounded as any pending
+    /// list is, and one naming a session the sink neither holds nor owes is
+    /// booked undelivered there and then. Nothing is written into a file the
+    /// record does not belong to — a staging file of no session, or the
+    /// session before's live file — since a later rekey would carry it into
+    /// another session's file or leave it in a stranger's. A sink owing
+    /// nothing is not judged: the recorder keyed it to the records' session
+    /// before this, and every record belongs where it writes.
+    ///
     /// The by-kind totals count each record some active sink wrote: a
     /// whole batch on `Ok`, the batch less the positions a
     /// [`SinkError::Full`] names, the head a [`SinkError::Partial`] says it
@@ -1347,10 +1375,7 @@ impl Runner {
                 withhold(&self.shared, state, records);
                 continue;
             }
-            let accepts: Vec<bool> = records
-                .iter()
-                .map(|record| state.sink.takes(record))
-                .collect();
+            let accepts = hold_for_the_rekey(&self.shared, state, records);
             let accepted = accepts.iter().filter(|takes| **takes).count();
             if accepted == 0 {
                 continue;
@@ -1493,8 +1518,10 @@ impl Runner {
     /// on this call, so anything said about the old session must reach the
     /// old session's file first. A sink that cannot rekey is counted and
     /// reported like any other failure and keeps the rekey owed for
-    /// [`Runner::retry_rekeys`]; the run goes on, and the sink's records go
-    /// where it can put them until the retry succeeds. A success clears
+    /// [`Runner::retry_rekeys`]; the run goes on, and the records naming the
+    /// session it owes are held for the sink until the retry succeeds,
+    /// written nowhere meanwhile, since where the sink still writes is
+    /// another session's file or no session's. A success clears
     /// any rekey the sink still owed from an earlier session: the sink is
     /// keyed to the session the recorder is writing under now, and a
     /// stale debt replayed later would move it back. A success clears any
@@ -1599,12 +1626,13 @@ impl Runner {
 
     /// Ask again for the rekey, or the return to staging, a sink could not make, at most once a tick.
     ///
-    /// A sink that failed to key to its session keeps writing where it
-    /// could — the staging directory, or the session before — until this
-    /// succeeds, and the records it took meanwhile are adopted with the
-    /// rekey; one that failed to return to staging for no session is asked
-    /// for that first, and a debt to a session stands over it — asked next,
-    /// once the return has succeeded. Tried once a tick at most, so a disk
+    /// A sink that failed to key to its session keeps the records naming it
+    /// in its list until this succeeds, and the success delivers them into
+    /// the session's file; a switch to another session first books them
+    /// undelivered, never into that session's file. One that failed to
+    /// return to staging for no session is asked for that first, and a debt
+    /// to a session stands over it — asked next, once the return has
+    /// succeeded. Tried once a tick at most, so a disk
     /// that stays broken costs one attempt a tick and not one a batch; each
     /// failed attempt is counted like the first and said as any failure is.
     /// A sink disabled since owes nothing.
@@ -2391,6 +2419,89 @@ fn withhold(shared: &Shared, state: &mut SinkState, records: &[Record]) {
     }
 }
 
+/// What a batch is to a sink that owes a rekey: written now, held for the retry, or booked.
+///
+/// The answer [`judged_for_the_rekey`] hands the dispatch, in the batch's own order for the
+/// writes and the holds alike, so a sink's list keeps the sequence the records were sent in.
+struct Judged {
+    /// Whether the sink takes each record of the batch, the held and the booked ones out.
+    ///
+    /// One entry per record, at its position: what the sink writes is the batch filtered by it.
+    accepts: Vec<bool>,
+
+    /// The records naming the session the sink owes, held for the retry.
+    ///
+    /// Owned copies, since the dispatch hands them to the sink's list; in the batch's order.
+    waiting: Vec<Record>,
+
+    /// How many name a session the sink neither holds nor owes, booked undelivered.
+    ///
+    /// Counted here and booked by the dispatch before anything is written.
+    outlived: usize,
+}
+
+/// Hold a batch's records for the sink's rekey as its verdict says, and answer what is written.
+///
+/// The judged batch's held records join the sink's list through [`withhold`]
+/// and its outlived ones are booked undelivered, before anything is written;
+/// the answer is the `accepts` the dispatch writes by.
+fn hold_for_the_rekey(shared: &Shared, state: &mut SinkState, records: &[Record]) -> Vec<bool> {
+    let judged = judged_for_the_rekey(state, records);
+    if !judged.waiting.is_empty() {
+        withhold(shared, state, &judged.waiting);
+    }
+    for _ in 0..judged.outlived {
+        shared.count_undelivered();
+    }
+    judged.accepts
+}
+
+/// Judge a batch for a sink as a delivery would judge its held list, while the sink owes a rekey.
+///
+/// Every record is asked of the sink's policy and, when the sink owes a
+/// session its rekey, of [`held_verdict`] against the destination the sink
+/// writes to now: a record the destination answers is written, one naming
+/// the owed session waits in the list, and one naming any other is booked.
+/// A sink owing nothing takes as it did before the judge existed, since the
+/// recorder keyed it to the batch's session and every record belongs where
+/// it writes.
+fn judged_for_the_rekey(state: &SinkState, records: &[Record]) -> Judged {
+    let Some(owed) = state.needs_rekey else {
+        return Judged {
+            accepts: records
+                .iter()
+                .map(|record| state.sink.takes(record))
+                .collect(),
+            waiting: Vec::new(),
+            outlived: 0,
+        };
+    };
+    let destination = state.sink.destination(state.keyed);
+    let mut judged = Judged {
+        accepts: Vec::with_capacity(records.len()),
+        waiting: Vec::new(),
+        outlived: 0,
+    };
+    for record in records {
+        if !state.sink.takes(record) {
+            judged.accepts.push(false);
+            continue;
+        }
+        match held_verdict(record, destination, Some(owed)) {
+            Verdict::Kept => judged.accepts.push(true),
+            Verdict::Waiting => {
+                judged.waiting.push(record.clone());
+                judged.accepts.push(false);
+            }
+            Verdict::Outlived => {
+                judged.outlived = judged.outlived.saturating_add(1);
+                judged.accepts.push(false);
+            }
+        }
+    }
+    judged
+}
+
 /// Whether the sink still holds producer records an earlier delivery could not write.
 ///
 /// The notices the recorder queues on a sink are not a tail: they are said
@@ -2675,11 +2786,12 @@ struct Held {
     kept: Vec<(usize, Record)>,
 }
 
-/// What a held record is against the destination the sink writes to now.
+/// What a record is against the destination the sink writes to now.
 ///
-/// A record the recorder says about the run — a failure, a drop report, a
-/// close, a switch — goes where the sink is now, whatever session it was
-/// stamped with. Every other record is judged by the session it names: one
+/// Asked of a held record at its delivery and of a dispatched one while the
+/// sink owes a rekey. A record the recorder says about the run — a failure,
+/// a drop report, a close, a switch — goes where the sink is now, whatever
+/// session it was stamped with. Every other record is judged by the session it names: one
 /// naming none follows its next session; one naming the destination's session
 /// is written; one naming a session the sink owes its rekey waits for it; and
 /// one naming a session the sink neither holds nor owes is outlived — a
@@ -2820,7 +2932,7 @@ mod tests {
     use crate::config::{Capture, ContentPolicy, FileSinkOptions};
     use crate::handle::Closing;
     use crate::record::{Parts, Recorded};
-    use crate::sink::file::FileSink;
+    use crate::sink::file::{EVENTS_FILE, FileSink, PENDING_DIR};
     use crate::test_support::{
         Behaviour, Gate, ManualClock, RecordingSink, SESSION_X, SESSION_Y, SESSION_Z, SharedSink,
         permission_bits_enforced, wait_until,
@@ -2914,6 +3026,15 @@ mod tests {
         };
         let runner = Runner::new(Arc::clone(&shared), rx, sinks, settings, Hooks::none());
         (runner, tx)
+    }
+
+    /// Queue `item` by hand as its production path does, a stop counted in as `send_stop` counts it.
+    fn queue_by_hand(tx: &mpsc::SyncSender<Item>, shared: &Shared, item: Item) {
+        let stop = matches!(item, Item::Stop(_));
+        tx.send(item).expect("the item is queued");
+        if stop {
+            shared.count_stop_queued();
+        }
     }
 
     /// A stop request asking `closing` — `None` closes nothing — with the channel its report comes on.
@@ -3203,7 +3324,12 @@ mod tests {
         let mut record = crate::test_support::record(9, Kind::TurnEnd);
         record.session = Some(SESSION_Y);
         let (stop, _answers) = stop_asking(Some(Closing::Normal));
-        tx.send(stop).expect("the stop is queued");
+        queue_by_hand(&tx, &runner.shared, stop);
+        assert_eq!(
+            runner.shared.stops_in_queue(),
+            1,
+            "the stop is counted into the queue as its sender counts it"
+        );
         tx.send(Item::Record(record))
             .expect("and the record behind it");
         runner.shared.count_in_queue();
@@ -3212,6 +3338,11 @@ mod tests {
         let mut last_snapshot = 0;
         runner.on_tick(&mut last_flush, &mut last_snapshot);
         assert!(runner.stop.is_some(), "the stop is taken");
+        assert_eq!(
+            runner.shared.stops_in_queue(),
+            0,
+            "and counted out as the recorder takes it"
+        );
         assert_eq!(
             runner.shared.in_queue(),
             1,
@@ -3269,7 +3400,7 @@ mod tests {
             runner.shared.count_in_queue();
         }
         let (stop, answers) = stop_asking(None);
-        tx.send(stop).expect("the stop is queued behind them");
+        queue_by_hand(&tx, &runner.shared, stop);
         tx.send(Item::Session(SessionItem(Some(SESSION_X))))
             .expect("and one word behind it");
         runner.shared.count_in_queue();
@@ -3326,7 +3457,7 @@ mod tests {
             "the owing sink owes its return"
         );
         let (stop, answers) = stop_asking(Some(Closing::Normal));
-        tx.send(stop).expect("the stop is queued");
+        queue_by_hand(&tx, &shared, stop);
         let exit = thread::spawn(move || runner.run());
         assert!(
             wait_until(Duration::from_secs(5), || owing.flushes() >= 1),
@@ -3352,6 +3483,151 @@ mod tests {
             kinds.contains(&Kind::ToolResult) && kinds.last() == Some(&Kind::SessionClose),
             "the witness holds the record and the close: {kinds:?}"
         );
+        let close = witness
+            .records()
+            .into_iter()
+            .find(|record| record.kind == Kind::SessionClose)
+            .expect("the witness takes the close");
+        assert_eq!(
+            close.data.get("dropped"),
+            Some(&json!(1)),
+            "and the close's own figure holds the booking, which ran before it: {}",
+            close.data
+        );
+    }
+
+    #[test]
+    fn an_owed_word_waits_behind_a_stop_the_tick_left_in_the_queue() {
+        // Seventeen session words, then a forced stop, fill the channel; a
+        // word is owed behind them. The tick reads one word itself and
+        // drains sixteen — every pass it has — and the stop stays queued.
+        // The word is not applied on the records' count alone: a stop in
+        // the queue is an item older than it, and the forced close the stop
+        // carries must land under the session the last word named. Read
+        // next, the stop writes it there, and the word is applied after it,
+        // in that tick. Before, the stop was not counted, and the close
+        // landed under the owed word's session.
+        let sink = Arc::new(RecordingSink::new("deep"));
+        let (runner, tx) = runner_with_queue_depth(
+            vec![Box::new(SharedSink(Arc::clone(&sink)))],
+            MAX_PASSES.saturating_add(2),
+            0,
+        );
+        let alternating = [SessionItem(Some(SESSION_X)), SessionItem(Some(SESSION_Y))];
+        for word in alternating
+            .iter()
+            .cycle()
+            .take(MAX_PASSES.saturating_add(1))
+        {
+            tx.send(Item::Session(*word))
+                .expect("the channel holds every word");
+            runner.shared.count_in_queue();
+        }
+        let (stop, answers) = stop_asking(Some(Closing::Forced));
+        queue_by_hand(&tx, &runner.shared, stop);
+        runner.shared.owe(SessionItem(Some(SESSION_Z)));
+        let exit = thread::spawn(move || runner.run());
+        let report = answers
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the exit answers the stop");
+        exit.join().expect("the recorder exits");
+        assert!(report.flushed, "the recorder's own answer: {report:?}");
+        let close = sink
+            .records()
+            .into_iter()
+            .find(|record| record.kind == Kind::SessionClose)
+            .expect("the forced close is written");
+        assert_eq!(
+            close.session,
+            Some(SESSION_X),
+            "the forced close lands under the last word the tick applied, never the owed one: {close:?}"
+        );
+        let asked = sink.rekey_sessions();
+        let z = SESSION_Z.to_string();
+        assert_eq!(
+            asked.len(),
+            MAX_PASSES.saturating_add(2),
+            "every word rekeyed, the owed one after the stop: {asked:?}"
+        );
+        assert_eq!(
+            asked.last().map(String::as_str),
+            Some(z.as_str()),
+            "and the owed word is applied after the stop, in that tick: {asked:?}"
+        );
+    }
+
+    #[test]
+    fn an_owed_word_does_not_outlive_the_recorder() {
+        // A sink stalled in its finish holds the exit open after admission
+        // closed; the flush timer never fires, so the exit's flush is the
+        // sink's first and marks the window. Three adoptions land in it:
+        // none is sent and none owed, since no recorder will ever apply a
+        // word now. After the exit a second stop finds no owed word to wait
+        // behind, and the closed queue answers it at once. Before, an
+        // adoption in that window was owed, the exit left it standing, and
+        // the later stop spent its whole bound on a recorder that was gone.
+        let sink = Arc::new(RecordingSink::with_behaviour(
+            "slow",
+            Behaviour::SlowFinish(Duration::from_millis(600)),
+        ));
+        let options = TelemetryOptions {
+            queue: 1,
+            flush_ms: 3_600_000,
+            ..on_options()
+        };
+        let (handle, join) =
+            spawn_saying(options, vec![Box::new(SharedSink(Arc::clone(&sink)))], None);
+        let stopper = {
+            let handle = handle.clone();
+            thread::spawn(move || handle.shutdown(Duration::from_secs(5)))
+        };
+        assert!(
+            wait_until(Duration::from_secs(5), || handle.stops_queued() == 1),
+            "the stop reached the queue"
+        );
+        assert!(
+            wait_until(Duration::from_secs(5), || sink.flushes() >= 1),
+            "the exit is at its last flush, the stalled finish next"
+        );
+        for session in [SESSION_X, SESSION_Y, SESSION_Z] {
+            handle.adopt_session(session);
+        }
+        assert_eq!(
+            handle.owed_word(),
+            None,
+            "no word is owed once the recorder stopped admitting"
+        );
+        let report = stopper.join().expect("the stopper ends");
+        assert!(report.flushed, "the first stop is answered: {report:?}");
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+        assert_eq!(handle.owed_word(), None, "and none stands after the exit");
+        let started = Instant::now();
+        let late = handle.shutdown_closing(Duration::from_secs(2), Closing::Normal);
+        let elapsed = started.elapsed();
+        assert!(
+            !late.flushed && elapsed < Duration::from_millis(100),
+            "a stop behind a recorder that is gone is answered at once, not after its bound: {late:?} in {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn an_owed_word_is_dropped_with_the_queue_at_the_exit() {
+        // A word still owed as the exit's last drain runs is dropped with
+        // the items read after the sinks finished, under the same lock: the
+        // sinks have had their last call, and a word left standing would
+        // hold every later stop behind a recorder that is gone.
+        let sink = Arc::new(RecordingSink::new("done"));
+        let (mut runner, tx) = runner_with_queue(Arc::clone(&sink));
+        runner.shared.owe(SessionItem(Some(SESSION_X)));
+        runner.book_the_late();
+        assert_eq!(
+            runner.shared.owed(),
+            None,
+            "the owed word goes with the queue"
+        );
+        drop(tx);
     }
 
     #[test]
@@ -3372,7 +3648,7 @@ mod tests {
             runner_with_queue_depth(vec![Box::new(SharedSink(Arc::clone(&sink)))], 4, u64::MAX);
         let shared = Arc::clone(&runner.shared);
         let (stop, answers) = stop_asking(Some(Closing::Normal));
-        tx.send(stop).expect("the stop is queued");
+        queue_by_hand(&tx, &shared, stop);
         let exit = thread::spawn(move || runner.run());
         assert!(
             wait_until(Duration::from_secs(5), || sink.flushes() >= 1),
@@ -5468,6 +5744,23 @@ mod tests {
         }
     }
 
+    /// Every events file under `dir`, at any depth.
+    fn events_files_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                found.extend(events_files_under(&path));
+            } else if path.file_name().is_some_and(|name| name == EVENTS_FILE) {
+                found.push(path);
+            }
+        }
+        found
+    }
+
     fn lines_of(path: &std::path::Path) -> Vec<Record> {
         std::fs::read_to_string(path)
             .expect("the file reads")
@@ -6722,6 +7015,178 @@ mod tests {
         );
     }
 
+    /// The sink that owes Y its rekey on an unnamed staging file, with a Y
+    /// record held for the retry: the recorder over a real file sink and a
+    /// witness, the staging directory obstructed as a disk that cannot be
+    /// looked up would be.
+    ///
+    /// Answers the runner and the witness, with the sink's state asserted on
+    /// the way: Y's first adoption fails on its taken place, the return sets
+    /// that staging aside as Y's orphan, and the second adoption fails on
+    /// the orphan's lookup under the obstruction.
+    fn sink_owing_y_over_an_unnamed_file(
+        dir: &std::path::Path,
+        root: &std::path::Path,
+    ) -> (
+        Runner,
+        Arc<RecordingSink>,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
+        let file = FileSinkOptions {
+            dir: Some(root.to_path_buf()),
+            ..FileSinkOptions::new("held".to_string())
+        };
+        let sink = FileSink::new(&file, dir).expect("the file sink opens");
+        let witness = Arc::new(RecordingSink::new("witness"));
+        let (mut runner, _tx) = runner_with_queue_over(vec![
+            Box::new(sink),
+            Box::new(SharedSink(Arc::clone(&witness))),
+        ]);
+        std::fs::write(root.join(SESSION_Y.to_string()), b"not a directory")
+            .expect("Y's place is taken");
+        runner.switch_to(SessionItem(Some(SESSION_Y)));
+        assert_eq!(
+            runner.sinks[0].needs_rekey,
+            Some(SESSION_Y),
+            "the first adoption fails, and the sink owes Y"
+        );
+        runner.switch_to(SessionItem(None));
+        assert_eq!(
+            runner.sinks[0].needs_rekey, None,
+            "the return clears the debt and sets Y's staging aside as the orphan"
+        );
+        let pending = root.join(PENDING_DIR);
+        let aside = root.join("pending-aside");
+        std::fs::rename(&pending, &aside).expect("the staging directory stands aside");
+        std::fs::write(&pending, b"not a directory").expect("and a file takes its place");
+        runner.switch_to(SessionItem(Some(SESSION_Y)));
+        assert_eq!(
+            runner.sinks[0].needs_rekey,
+            Some(SESSION_Y),
+            "the orphan's lookup fails, and the sink owes Y on the unnamed file"
+        );
+        (runner, witness, pending, aside)
+    }
+
+    #[test]
+    fn a_record_for_a_session_whose_rekey_is_owed_is_held_not_written_into_the_staging_file() {
+        // A Y record dispatched while the sink owes Y its rekey on an
+        // unnamed staging file is held for the retry, written nowhere — not
+        // through the unnamed handle, which a later adoption would carry
+        // into another session's file; the held list is bounded as any
+        // pending list is, the oldest past the bound booked. Z adopted once
+        // the obstruction is lifted, the held records are booked undelivered,
+        // and Z's file holds none of them. Before, the record went through
+        // the unnamed handle and Z's file took it.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let (mut runner, witness, pending, aside) =
+            sink_owing_y_over_an_unnamed_file(dir.path(), &root);
+        let mut held = crate::test_support::record(5, Kind::TurnEnd);
+        held.session = Some(SESSION_Y);
+        let mut batch = vec![held];
+        runner.dispatch(&mut batch);
+        assert!(
+            witness.records().iter().any(|record| record.seq == 5),
+            "the witness wrote the batch, so the dispatch was made"
+        );
+        assert!(
+            runner.sinks[0].pending.iter().any(|record| record.seq == 5),
+            "and the file sink holds the record for the retry"
+        );
+        for path in events_files_under(&aside) {
+            assert!(
+                lines_of(&path).iter().all(|record| record.seq != 5),
+                "no staging file holds it: {}",
+                path.display()
+            );
+        }
+        let mut many: Vec<Record> = (6_u64..76)
+            .map(|seq| {
+                let mut record = crate::test_support::record(seq, Kind::TurnEnd);
+                record.session = Some(SESSION_Y);
+                record
+            })
+            .collect();
+        runner.dispatch(&mut many);
+        assert_eq!(
+            runner.sinks[0].pending.len(),
+            MAX_PENDING_NOTICES,
+            "the held list is bounded as any pending list is"
+        );
+        assert_eq!(
+            runner.shared.dropped(),
+            7,
+            "and the oldest past the bound are booked as they are evicted"
+        );
+        assert!(
+            runner.sinks[0]
+                .pending
+                .iter()
+                .all(|record| record.seq >= 12),
+            "the oldest seven gone, the rest in order: {:?}",
+            runner.sinks[0]
+                .pending
+                .iter()
+                .map(|record| record.seq)
+                .collect::<Vec<_>>()
+        );
+        std::fs::remove_file(&pending).expect("the file goes");
+        std::fs::rename(&aside, &pending).expect("and the staging directory stands again");
+        runner.switch_to(SessionItem(Some(SESSION_Z)));
+        assert_eq!(
+            runner.sinks[0].needs_rekey, None,
+            "Z's adoption succeeds on the unnamed file"
+        );
+        assert_eq!(
+            runner.shared.dropped(),
+            71,
+            "every held Y record is booked undelivered, never written into Z's file"
+        );
+        assert!(
+            runner.sinks[0]
+                .pending
+                .iter()
+                .all(|record| record.session != Some(SESSION_Y)),
+            "and none is left in the list"
+        );
+        let z = lines_of(&root.join(SESSION_Z.to_string()).join(EVENTS_FILE));
+        assert!(
+            z.iter().all(|record| record.session != Some(SESSION_Y)),
+            "Z's file holds no Y record: {z:?}"
+        );
+    }
+
+    #[test]
+    fn a_record_held_for_an_owed_rekey_is_written_into_its_session_once_the_rekey_lands() {
+        // The same obstruction and the same held record; the way cleared
+        // and Y's place freed, the retry takes the orphan back and the held
+        // record is written into Y's file — nothing booked.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let (mut runner, _witness, pending, aside) =
+            sink_owing_y_over_an_unnamed_file(dir.path(), &root);
+        let mut held = crate::test_support::record(5, Kind::TurnEnd);
+        held.session = Some(SESSION_Y);
+        let mut batch = vec![held];
+        runner.dispatch(&mut batch);
+        std::fs::remove_file(&pending).expect("the file goes");
+        std::fs::rename(&aside, &pending).expect("and the staging directory stands again");
+        std::fs::remove_file(root.join(SESSION_Y.to_string())).expect("Y's place is freed");
+        let mut last_flush = 0;
+        let mut last_snapshot = 0;
+        runner.on_tick(&mut last_flush, &mut last_snapshot);
+        assert_eq!(runner.sinks[0].needs_rekey, None, "the retry lands");
+        assert!(
+            lines_of(&root.join(SESSION_Y.to_string()).join(EVENTS_FILE))
+                .iter()
+                .any(|record| record.seq == 5),
+            "and the held record is written into Y's file"
+        );
+        assert_eq!(runner.shared.dropped(), 0, "with nothing booked");
+    }
+
     #[test]
     fn a_failed_switch_keeps_the_hold_and_the_records_out_of_the_abandoned_file() {
         // Y's file is the abandoned one: the rollback's return failed on a
@@ -7153,6 +7618,93 @@ mod tests {
     }
 
     #[test]
+    fn a_record_a_sink_failed_to_write_once_is_replayed_before_it_is_booked() {
+        // A sink that owes its return holds an unnamed record; the return
+        // succeeds, and the replay's first write fails on a disk that is
+        // back for the next. At the exit the first replay fails once more,
+        // and the record is still held with a destination to write to: the
+        // booking that follows that replay clears only the sinks that owe
+        // their return, so the record survives to the pre-close replay, which
+        // writes it — nothing dropped, in the report or in the close. Before,
+        // the first booking cleared every held producer record, and the
+        // close reported a drop the replay would have avoided. The flush
+        // timer never fires, so the two deliveries before the close are the
+        // ones the exit makes; the sink is picky, so no notice joins its list.
+        let allowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sink = Arc::new(RecordingSink::accepting("flaky", Kind::TurnEnd));
+        sink.holds_return_until(Arc::clone(&allowed));
+        sink.set_behaviour(Behaviour::FailTimes(2, "disk"));
+        let witness = Arc::new(RecordingSink::new("witness"));
+        let options = TelemetryOptions {
+            flush_ms: 3_600_000,
+            ..on_options()
+        };
+        let (handle, join) = spawn_saying(
+            options,
+            vec![
+                Box::new(SharedSink(Arc::clone(&sink))),
+                Box::new(SharedSink(Arc::clone(&witness))),
+            ],
+            None,
+        );
+        handle.adopt_session(SESSION_X);
+        let _taken = handle.record(one(Kind::RunStart));
+        assert!(
+            wait_until(Duration::from_secs(5), || sink.rekeys() >= 1),
+            "the sink keyed to X"
+        );
+        handle.unadopt_session();
+        let held = handle
+            .record_seq(one(Kind::TurnEnd))
+            .expect("the unnamed record is taken");
+        assert!(
+            wait_until(Duration::from_secs(5), || handle.sink_errors() > 0),
+            "the return is held off, and the sink owes it"
+        );
+        let turns = || {
+            witness
+                .records()
+                .iter()
+                .filter(|record| record.kind == Kind::TurnEnd)
+                .count()
+        };
+        assert!(
+            wait_until(Duration::from_secs(5), || turns() >= 1),
+            "the record is dispatched — withheld on the sink that owes its return"
+        );
+        allowed.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            wait_until(Duration::from_secs(5), || sink.refused() >= 1),
+            "the return succeeds, and the replay's write fails once"
+        );
+        let report = handle.shutdown_closing(Duration::from_secs(5), Closing::Normal);
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+        assert!(report.flushed, "the recorder answers: {report:?}");
+        assert_eq!(
+            report.dropped, 0,
+            "a write that failed once is replayed before anything is booked: {report:?}"
+        );
+        assert!(
+            sink.records().iter().any(|record| record.seq == held),
+            "and the pre-close replay writes the held record: {:?}",
+            sink.records()
+        );
+        let close = witness
+            .records()
+            .into_iter()
+            .find(|record| record.kind == Kind::SessionClose)
+            .expect("the witness takes the close");
+        assert_eq!(
+            close.data.get("dropped"),
+            Some(&json!(0)),
+            "and the close says nothing was dropped: {}",
+            close.data
+        );
+    }
+
+    #[test]
     fn a_record_one_sink_writes_and_another_holds_is_counted_once() {
         // One sink writes a turn end while another, owing its return, holds
         // it. The holder returns and replays it. The sequence is counted
@@ -7572,13 +8124,14 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn refusals_piled_up_while_a_rekey_was_owed_are_reported_before_the_retry_resets_the_cap() {
-        // X is adopted, and its cap of zero refuses three calls. A run
-        // then names Y and the switch fails — `pending/` is read-only — so
-        // the sink stays on X and refuses three more under Y's records.
-        // Once `pending/` is writable the retry switches, and a switch
-        // rebuilds the cap: the six refusals reach X's file in two reports
-        // before that, or the last three are lost with the reset.
+    fn y_s_records_while_the_rekey_is_owed_are_held_and_reach_y_s_file_after_the_retry() {
+        // A run names Y and the switch fails — `pending/` is read-only — so
+        // the sink owes Y the rekey and stays on X's file: Y's three records
+        // are held for the retry, not written into a file they do not belong
+        // to. X's file holds the failed switch's notice and no Y record; once
+        // `pending/` is writable the retry switches, and the held records land
+        // in Y's file, nothing dropped. Before, Y's records were written into
+        // X's file while the rekey was owed.
         use std::os::unix::fs::PermissionsExt as _;
         if !permission_bits_enforced() {
             eprintln!("skipped: permission bits are not enforced for this user (root)");
@@ -7588,7 +8141,6 @@ mod tests {
         let root = dir.path().join("telemetry");
         let file = FileSinkOptions {
             dir: Some(root.clone()),
-            max_session_mb: 0,
             ..FileSinkOptions::new("owed".to_string())
         };
         let sink = FileSink::new(&file, dir.path()).expect("the file sink opens");
@@ -7606,71 +8158,55 @@ mod tests {
         std::fs::set_permissions(&pending, std::fs::Permissions::from_mode(0o500))
             .expect("pending left read-only");
         let _taken = handle.record(run_start_for(SESSION_Y));
+        let mut held = Vec::new();
         for _ in 0..3 {
-            let _taken = handle.record(one(Kind::ToolCall));
+            held.push(
+                handle
+                    .record_seq(one(Kind::ToolCall))
+                    .expect("Y's record is taken"),
+            );
         }
-        // The failed switch's consequences, read back, are the precondition:
-        // the rekey's own `failed` notice and the second drop report in X's
-        // file, both written by a tick that ran after the switch failed.
-        // The kind alone would not tell — the three refusals under X leave
-        // a `capped` notice there before the switch is even attempted. A
-        // sleep would only guess at the tick; under load the switch itself
-        // can wait past it, and the retry would then succeed on its first
-        // attempt.
-        let x_holds = |kind: Kind, event: Option<&str>, count: usize| {
-            std::fs::read_to_string(&x_file).is_ok_and(|text| {
-                text.lines()
-                    .filter_map(|line| serde_json::from_str::<Record>(line).ok())
-                    .filter(|record| {
-                        record.kind == kind
-                            && event.is_none_or(|event| record.data["event"] == json!(event))
-                    })
-                    .count()
-                    >= count
-            })
-        };
+        let x_records = || lines_of(&x_file);
         assert!(
             wait_until(Duration::from_secs(5), || {
-                x_holds(Kind::TelemetryDropped, None, 2)
-                    && x_holds(Kind::TelemetrySink, Some("failed"), 1)
+                x_records()
+                    .iter()
+                    .any(|record| record.kind == Kind::TelemetrySink)
             }),
-            "the failed switch is said, and the second report is in X's file, before the retry could reset the cap"
+            "the failed switch is said, in X's file"
+        );
+        assert!(
+            x_records().iter().all(|record| !held.contains(&record.seq)),
+            "and X's file holds no Y record: {:?}",
+            x_records()
+        );
+        assert!(
+            x_records()
+                .iter()
+                .all(|record| record.kind != Kind::TelemetryDropped),
+            "nothing dropped meanwhile: {:?}",
+            x_records()
         );
         std::fs::set_permissions(&pending, std::fs::Permissions::from_mode(0o700))
             .expect("pending writable again");
         let y_file = root.join(SESSION_Y.to_string()).join("events.jsonl");
         assert!(
-            wait_until(Duration::from_secs(5), || y_file.is_file()),
-            "the retry switches to Y"
+            wait_until(Duration::from_secs(5), || y_file.is_file()
+                && held.iter().all(|seq| lines_of(&y_file)
+                    .iter()
+                    .any(|record| record.seq == *seq))),
+            "the retry switches to Y, and the held records land in Y's file"
         );
         assert!(
-            handle.shutdown(Duration::from_secs(5)).flushed,
-            "the recorder drains"
+            x_records().iter().all(|record| !held.contains(&record.seq)),
+            "and X's file still holds none of them"
         );
+        let report = handle.shutdown(Duration::from_secs(5));
+        assert!(report.flushed, "the recorder drains");
+        assert_eq!(report.dropped, 0, "nothing was dropped: {report:?}");
         if let Some(join) = join {
             join.join().expect("the recorder exits");
         }
-        let x = lines_of(&x_file);
-        let reports: Vec<u64> = x
-            .iter()
-            .filter(|record| record.kind == Kind::TelemetryDropped)
-            .map(|record| record.data["session_cap"].as_u64().expect("a figure"))
-            .collect();
-        assert_eq!(
-            reports,
-            vec![3, 3],
-            "the three refusals under X and the three under Y, each reported into X's file before the cap reset: {x:?}"
-        );
-        let stamped: Vec<Option<uuid::Uuid>> = x
-            .iter()
-            .filter(|record| record.kind == Kind::TelemetryDropped)
-            .map(|record| record.session)
-            .collect();
-        assert_eq!(
-            stamped,
-            vec![Some(SESSION_X), Some(SESSION_X)],
-            "both reports under the session whose file they are written into: the recorder had not moved the sinks to Y"
-        );
     }
 
     #[test]

@@ -511,7 +511,11 @@ async fn close_the_session_run(
 /// both the agent's history and the display, the engine runs on the
 /// model the session last ran — the envelope's own record — unless
 /// the CLI names a model outright, and the session id is the loaded
-/// one so auto-saves keep writing the resumed file.
+/// one so auto-saves keep writing the resumed file. At the exit the
+/// exporters are flushed within their bound, the recorder is dropped
+/// off the runtime, and the log is flushed within its own: the lines
+/// the exit logged land too, and the terminal stands restored by then,
+/// so a dropped count is said where the operator reads.
 ///
 /// # Errors
 ///
@@ -547,6 +551,7 @@ pub(crate) async fn run_tui_session(
     tokio::task::spawn_blocking(move || drop(telemetry))
         .await
         .ok();
+    install.flush_log();
     outcome
 }
 

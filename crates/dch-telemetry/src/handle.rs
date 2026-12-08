@@ -119,6 +119,16 @@ pub(crate) struct Shared {
     /// early at worst, and never lets the reserve be taken.
     in_queue: AtomicU64,
 
+    /// The stops in the queue, sent and not yet taken.
+    ///
+    /// Counted apart from `in_queue`, which is the records' admission and
+    /// must stay exact for it: a stop takes a channel slot without taking
+    /// an admission slot. Read by the owed word's taking together with
+    /// `in_queue`, since a stop still queued is an item the word must not
+    /// overtake — the forced close it carries belongs to the session the
+    /// word would move the sinks off.
+    stops_in_queue: AtomicU64,
+
     /// Every record dropped, by any path: a full or closed queue, a sink, or the exit.
     ///
     /// The paths are a full or closed queue's refusals, every record a sink
@@ -296,6 +306,7 @@ impl Shared {
             queued: AtomicU64::new(0),
             record_slots: u64::MAX,
             in_queue: AtomicU64::new(0),
+            stops_in_queue: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             queue_dropped: AtomicU64::new(0),
             closed: AtomicBool::new(false),
@@ -382,12 +393,13 @@ impl Shared {
     /// Called by the recorder at the end of a tick's drain and after the
     /// exit's first drain, holding nothing it has taken. The taking and the
     /// emptiness check are one critical section under the sending lock: a
-    /// word is owed under that lock, every record and session item is
-    /// counted in under it, and nothing is sent while a word stands — so, the
-    /// lock held and the count at zero, every item sent before the word has
-    /// been taken and acted on. The word is read once and cleared by the
-    /// reading, so it is applied exactly once; `None` while anything counted
-    /// is still queued.
+    /// word is owed under that lock, every record, session item and stop is
+    /// counted in under it, and nothing is sent while a word stands — so,
+    /// the lock held and both counts at zero, every item sent before the
+    /// word has been taken and acted on, a queued stop included, whose
+    /// forced close the word must not get ahead of. The word is read once
+    /// and cleared by the reading, so it is applied exactly once; `None`
+    /// while anything counted is still queued.
     pub(crate) fn take_owed(&self) -> Option<SessionItem> {
         let _sending = self.hold_sending();
         self.take_owed_locked()
@@ -398,7 +410,9 @@ impl Shared {
     /// The same reading under the same condition, made without taking the
     /// lock again: the exit's last look holds it while it reads the queue.
     pub(crate) fn take_owed_locked(&self) -> Option<SessionItem> {
-        if self.in_queue.load(Ordering::Relaxed) != 0 {
+        if self.in_queue.load(Ordering::Relaxed) != 0
+            || self.stops_in_queue.load(Ordering::Relaxed) != 0
+        {
             return None;
         }
         self.owed
@@ -414,6 +428,15 @@ impl Shared {
     #[cfg(test)]
     pub(crate) fn in_queue(&self) -> u64 {
         self.in_queue.load(Ordering::Relaxed)
+    }
+
+    /// The stops in the queue, for a pin's reading.
+    ///
+    /// The count the owed word's taking waits on beside `in_queue`; read
+    /// without the sending lock, for a pin that checks what a drain left.
+    #[cfg(test)]
+    pub(crate) fn stops_in_queue(&self) -> u64 {
+        self.stops_in_queue.load(Ordering::Relaxed)
     }
 
     /// Count an item into the queue's admission, as its sender sends it.
@@ -432,6 +455,23 @@ impl Shared {
     /// excepted while a session item still stands in the queue.
     pub(crate) fn count_taken(&self) {
         self.in_queue.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// Count a stop into the queue, as its sender sends it.
+    ///
+    /// Under the sending lock, after the send took and before the lock goes,
+    /// as [`Self::count_queued`] does for a record; the owed word's taking
+    /// waits for it to be counted out.
+    pub(crate) fn count_stop_queued(&self) {
+        self.stops_in_queue.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count a stop out of the queue, as the recorder takes it.
+    ///
+    /// Every stop was counted in by its sender, so the figure returns to
+    /// zero once every queued stop has been read.
+    pub(crate) fn count_stop_taken(&self) {
+        self.stops_in_queue.fetch_sub(1, Ordering::Relaxed);
     }
 
     /// The observer the recorder was spawned with, for a runner to register.
@@ -621,6 +661,19 @@ impl Shared {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Try to hold the sending lock without waiting, for a caller with a deadline.
+    ///
+    /// `None` while another thread holds it; a poisoned lock is taken as
+    /// [`Shared::hold_sending`] takes it, since the figures under it are
+    /// plain counts a panic cannot leave half-written.
+    pub(crate) fn try_hold_sending(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        match self.sending.try_lock() {
+            Ok(sending) => Some(sending),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
     /// Count a record the queue took, after a successful `try_send` and before the lock goes.
     ///
     /// The first figure of the shutdown report; a record dropped for a full
@@ -633,9 +686,11 @@ impl Shared {
         self.in_queue.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Stop taking records: every `record` from here is refused.
+    /// Stop taking records and session words: every `record` from here is refused, and no word is sent or owed.
     ///
-    /// The recorder's doing, as its loop ends.
+    /// The recorder's doing, as its loop ends. A word still owed at that
+    /// point is the exit's to drop, with the queue it drains under the same
+    /// lock.
     pub(crate) fn close_admission(&self) {
         self.closed.store(true, Ordering::Release);
     }
@@ -1252,9 +1307,10 @@ impl TelemetryHandle {
     /// close is written, a forced close first with the word after it in that
     /// tick — and admission stays shut until then, so no record queues
     /// behind it and the close is filed under the host's session for want of
-    /// no room. A disabled handle names nothing. On a queue its recorder has
-    /// left the handles' session is set all the same, as the host asked, but
-    /// the word is neither sent nor owed: no recorder will ever apply it.
+    /// no room. A disabled handle names nothing. Once the recorder has left
+    /// or stopped admitting, the handles' session is set all the same, as
+    /// the host asked, but the word is neither sent nor owed: no recorder
+    /// will ever apply it.
     pub fn adopt_session(&self, session: uuid::Uuid) {
         if let Some(inner) = &self.inner {
             let _sending = inner
@@ -1279,9 +1335,13 @@ impl TelemetryHandle {
     /// owed word where it would have read the item — once nothing counted
     /// stands in the queue, and before a normal close is written, a forced
     /// close first with the word after it in that tick — and admission stays
-    /// shut until then, so nothing queues behind it. A closed queue takes
-    /// nothing and owes nothing: no recorder will ever apply it.
+    /// shut until then, so nothing queues behind it. A recorder that has
+    /// stopped admitting takes nothing and owes nothing, whether its queue
+    /// is closed or still draining: no recorder will ever apply it.
     fn enqueue_session(inner: &Inner, item: SessionItem) {
+        if inner.shared.admission_closed() {
+            return;
+        }
         if inner.shared.owed().is_some() {
             inner.shared.owe(item);
             return;
@@ -1325,9 +1385,10 @@ impl TelemetryHandle {
     /// word once nothing counted stands in the queue and before a normal
     /// close is written, a forced close first with the word after it in that
     /// tick, with admission shut until then, so no record queues behind it.
-    /// A disabled handle names nothing. On a queue its recorder has left the
-    /// handles' session is set all the same, as the host asked, but the word
-    /// is neither sent nor owed: no recorder will ever apply it.
+    /// A disabled handle names nothing. Once the recorder has left or
+    /// stopped admitting, the handles' session is set all the same, as the
+    /// host asked, but the word is neither sent nor owed: no recorder will
+    /// ever apply it.
     pub fn unadopt_session(&self) {
         if let Some(inner) = &self.inner {
             let _sending = inner
@@ -1547,6 +1608,15 @@ impl TelemetryHandle {
             .map_or(0, |inner| inner.shared.stops_queued.load(Ordering::Relaxed))
     }
 
+    /// The session word the queue refused and the handle still owes, for a pin's reading.
+    ///
+    /// `None` when none stands or the handle is disabled; read without the
+    /// sending lock, since a pin reads it between the host's calls.
+    #[cfg(test)]
+    pub(crate) fn owed_word(&self) -> Option<SessionItem> {
+        self.inner.as_ref().and_then(|inner| inner.shared.owed())
+    }
+
     /// The longest string a field may carry, for the host that sizes its capture against the recorder's cap.
     ///
     /// The options' figure; the default one for a disabled handle, which
@@ -1612,18 +1682,22 @@ impl TelemetryHandle {
 /// `try_send` is not enough; and a session word the queue refused stands
 /// ahead of the stop's place in the order, so the stop is not sent while it
 /// stands: the recorder applies the word at the end of its tick, and the
-/// stop goes in behind it. Each attempt is made under the sending lock, so a
-/// word refused a moment before the attempt is seen by it; each failed
+/// stop goes in behind it. Each attempt is made under the sending lock,
+/// taken without waiting, so a word refused a moment before the attempt is
+/// seen by it and a lock held by another thread never holds the caller past
+/// the deadline: the first attempt takes it or goes by, and a retry takes it
+/// in the same one-millisecond loop, looking at the deadline again once it
+/// is held — a lock that frees after the bound queues nothing. Each failed
 /// attempt sleeps a millisecond and tries again while `expired` says there
 /// is time; a closed queue ends it at once when no word stands owed, since
 /// no recorder will ever read the request — while one does, a recorder is
 /// alive to apply it and keeps the queue open.
 ///
 /// One attempt at once whatever the deadline — a zero bound still reaches
-/// the queue once when no word stands owed — and the deadline checked
-/// before every retry after it, with no sleep crossing it, so a stop is
-/// never queued after the bound.
-/// `left` is the time left before the deadline.
+/// the queue once when no word stands owed and the lock is free — and the
+/// deadline checked before every retry after it, with no sleep crossing it,
+/// so a stop is never queued after the bound. `left` is the time left before
+/// the deadline.
 fn send_stop(
     shared: &Shared,
     tx: &SyncSender<Item>,
@@ -1637,27 +1711,57 @@ fn send_stop(
         if !first && expired() {
             return false;
         }
-        first = false;
-        {
-            let _sending = shared.hold_sending();
-            if shared.owed().is_none() {
-                match tx.try_send(pending) {
-                    Ok(()) => return true,
-                    Err(TrySendError::Full(item)) => pending = item,
-                    Err(TrySendError::Disconnected(_)) => return false,
+        let sending = shared.try_hold_sending().or_else(|| {
+            if first {
+                return None;
+            }
+            loop {
+                if let Some(sending) = shared.try_hold_sending() {
+                    return Some(sending);
                 }
+                let left = left();
+                if left.is_zero() {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(1).min(left));
+            }
+        });
+        let Some(sending) = sending else {
+            let left = left();
+            if left.is_zero() {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1).min(left));
+            first = false;
+            continue;
+        };
+        if !first && expired() {
+            return false;
+        }
+        if shared.owed().is_none() {
+            match tx.try_send(pending) {
+                Ok(()) => {
+                    shared.count_stop_queued();
+                    return true;
+                }
+                Err(TrySendError::Full(item)) => pending = item,
+                Err(TrySendError::Disconnected(_)) => return false,
             }
         }
+        drop(sending);
         let left = left();
         if left.is_zero() {
             return false;
         }
         std::thread::sleep(Duration::from_millis(1).min(left));
+        first = false;
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+
     use super::*;
 
     fn assert_send_sync<T: Send + Sync + 'static>() {}
@@ -1766,6 +1870,99 @@ mod tests {
             Some(crate::test_support::SESSION_X),
             "the handles' session is set all the same, as the host asked"
         );
+    }
+
+    /// A stop request answered nowhere, for `send_stop`'s pins.
+    fn a_stop() -> Item {
+        let (reply, _answers) = mpsc::channel();
+        Item::Stop(StopRequest {
+            reply,
+            closing: None,
+            deadline: Instant::now(),
+        })
+    }
+
+    #[test]
+    fn a_stop_is_not_queued_when_the_sending_lock_arrives_after_the_deadline() {
+        // The sending lock is held when the stop first asks for it, so the
+        // one attempt a zero bound allows goes by; the retry waits for the
+        // lock in its loop, and the deadline falls meanwhile — a flag the
+        // test raises once the loop has looked at the time left — and the
+        // lock frees after it. The stop is not sent: the deadline is looked
+        // at again once the lock is held. Before, the lock was waited for
+        // without a bound and the send never looked at the clock again, so a
+        // lock that freed late queued a stop after the bound. Should the
+        // lock be waited for unbounded, the loop never runs; the flag and
+        // the release follow just the same, and the send decides.
+        let (_handle, inner, rx) = over_queue(4);
+        let held = inner.shared.hold_sending();
+        let looks = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&looks);
+        let fell = Arc::new(AtomicBool::new(false));
+        let fallen = Arc::clone(&fell);
+        let shared = Arc::clone(&inner.shared);
+        let tx = inner.tx.clone();
+        let stopper = thread::spawn(move || {
+            send_stop(
+                &shared,
+                &tx,
+                a_stop(),
+                || fallen.load(Ordering::SeqCst),
+                || {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    Duration::from_secs(5)
+                },
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while looks.load(Ordering::SeqCst) < 3 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        fell.store(true, Ordering::SeqCst);
+        drop(held);
+        assert!(
+            !stopper.join().expect("the stopper ends"),
+            "not sent once the deadline fell, lock or no lock"
+        );
+        assert!(rx.try_recv().is_err(), "and the queue holds nothing");
+    }
+
+    #[test]
+    fn a_zero_bound_reaches_the_queue_once_when_the_lock_is_free_and_not_when_it_is_taken() {
+        // The one attempt a zero bound allows needs the lock free: taken,
+        // the attempt goes by and nothing is retried, the time left being
+        // nothing.
+        let (_handle, inner, rx) = over_queue(4);
+        assert!(
+            send_stop(
+                &inner.shared,
+                &inner.tx,
+                a_stop(),
+                || true,
+                || Duration::ZERO
+            ),
+            "one attempt, whatever the deadline"
+        );
+        assert!(rx.try_recv().is_ok(), "and it was queued");
+        let (_handle, inner, rx) = over_queue(4);
+        let held = inner.shared.hold_sending();
+        let looks = AtomicU64::new(0);
+        assert!(
+            !send_stop(
+                &inner.shared,
+                &inner.tx,
+                a_stop(),
+                || true,
+                || {
+                    looks.fetch_add(1, Ordering::SeqCst);
+                    Duration::ZERO
+                }
+            ),
+            "the lock taken: the one attempt goes by"
+        );
+        assert_eq!(looks.load(Ordering::SeqCst), 1, "and no retry");
+        assert!(rx.try_recv().is_err(), "nothing queued");
+        drop(held);
     }
 
     #[test]

@@ -439,7 +439,7 @@ async fn run_headless_inner(
         result.as_ref().err(),
     ));
     save_transcript(&saver, &runner, &transcript, compactions);
-    flush_and_drop_recorder(telemetry).await;
+    flush_and_drop_recorder(install, telemetry).await;
     if result.is_ok() {
         let undone = runner.todo_undone();
         if undone > 0 {
@@ -579,16 +579,22 @@ fn save_transcript(
     }
 }
 
-/// Flush the exporters within their bound, then drop the recorder off the runtime.
+/// Flush the exporters within their bound, drop the recorder off the runtime, then flush the log.
 ///
 /// The exporters' last batches go out before the recorder is dropped, and
 /// the drop — the sinks' finishes among it — runs on the blocking pool so
-/// the runtime polls the HTTP batcher through it.
-async fn flush_and_drop_recorder(telemetry: crate::telemetry::Recorder) {
+/// the runtime polls the HTTP batcher through it. The log is flushed last,
+/// within its own bound, so the lines the exit itself logged land too; a
+/// headless run has no threaded writer and the call returns at once.
+async fn flush_and_drop_recorder(
+    install: &crate::telemetry::TracingInstall,
+    telemetry: crate::telemetry::Recorder,
+) {
     crate::telemetry::flush_exporters(&telemetry.handle, std::time::Duration::from_secs(2)).await;
     tokio::task::spawn_blocking(move || drop(telemetry))
         .await
         .ok();
+    install.flush_log();
 }
 
 /// Claim the run's right to the outcome, under the outcome's lock.
@@ -891,6 +897,7 @@ async fn construct_run(
         Ok(workdir) => workdir,
         Err(err) => {
             return Err(abandon_construction(
+                install,
                 telemetry,
                 construction_failure(args, format!("cannot determine cwd: {err}"), inherited_mode),
             )
@@ -935,6 +942,7 @@ async fn construct_run(
                 outcome.session_id
             );
             return Err(abandon_construction(
+                install,
                 telemetry,
                 construction_failure(args, message, inherited_mode),
             )
@@ -950,6 +958,7 @@ async fn construct_run(
         Ok(runner) => runner,
         Err(err) => {
             return Err(abandon_construction(
+                install,
                 telemetry,
                 construction_failure(args, format!("agent construction: {err}"), inherited_mode),
             )
@@ -1012,15 +1021,17 @@ fn construction_failure(
 
 /// The exit of a run that failed to construct once its recorder stood.
 ///
-/// The exporters flushed and the guard dropped on the blocking pool, as the
-/// completed run's exit does them: a construction failure lands the same
-/// close in the file and gives its exporters the same flush, so no exit
-/// after [`construct_run`] drops the recorder on the runtime thread.
+/// The exporters flushed, the guard dropped on the blocking pool and the log
+/// flushed, as the completed run's exit does them: a construction failure
+/// lands the same close in the file and gives its exporters the same flush,
+/// so no exit after [`construct_run`] drops the recorder on the runtime
+/// thread.
 async fn abandon_construction(
+    install: &crate::telemetry::TracingInstall,
     telemetry: crate::telemetry::Recorder,
     outcome: HeadlessOutcome,
 ) -> HeadlessOutcome {
-    flush_and_drop_recorder(telemetry).await;
+    flush_and_drop_recorder(install, telemetry).await;
     outcome
 }
 
