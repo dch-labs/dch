@@ -735,10 +735,12 @@ impl Shared {
     /// left before it was delivered — the sink holds another session's file
     /// or stages for none, and a retry would file the record under the wrong
     /// one; a record the pending list's bound set aside for a sink that never
-    /// drains; and a record a sink still holds when the exit's last replay is
-    /// over, with no destination left to write it to. The total alone grows —
-    /// no queue refused it and the sink gave up nothing it could have
-    /// written.
+    /// drains; a record a sink's failed write left uncommitted — a batch
+    /// refused outright, the records past the head a partway write took —
+    /// which no later delivery retries; and a record a sink still holds when
+    /// the exit's last replay is over, with no destination left to write it
+    /// to. The total alone grows — no queue refused it and the sink gave up
+    /// nothing it could have written.
     pub(crate) fn count_undelivered(&self) {
         self.dropped.fetch_add(1, Ordering::Relaxed);
     }
@@ -1063,10 +1065,11 @@ pub struct Totals {
     /// Every record dropped, by any path, as the shutdown report and the close carry it.
     ///
     /// The paths are a full or closed queue's refusals, every record a sink
-    /// gave up, every record the recorder itself could not place — a snapshot
-    /// whose session the sink left before it was delivered, or a notice the
-    /// pending bound set aside — and every record
-    /// the exit found still in an open queue after the sinks finished; the
+    /// gave up — refused by a write nothing retries, or left uncommitted past
+    /// the head a partway write took — every record the recorder itself
+    /// could not place — a snapshot whose session the sink left before it
+    /// was delivered, or a notice the pending bound set aside — and every
+    /// record the exit found still in an open queue after the sinks finished; the
     /// drop reports hold the split by reason, and the exit's own loss is
     /// in no report, since the thread ends before the next.
     pub dropped: u64,

@@ -685,6 +685,106 @@ fn spawn_asking_again_while_busy(
     spawn_retrying_while_busy(|| command.spawn(), deadline, on_busy)
 }
 
+/// What the wait asks of the child and of the clock, as a pin can script both.
+///
+/// The production wait stands a [`std::process::Child`] here; a pin stands a
+/// script of looks, each with the clock's reading the look returns at, so a
+/// look can be made to begin before a deadline and answer after it.
+pub(crate) trait Watched {
+    /// Look the child over once: its exit, `None` while it runs.
+    ///
+    /// A look is not instant, and an exit observed past the deadline is not
+    /// an exit in time: the wait reads the clock once the look has
+    /// answered, never before it.
+    ///
+    /// # Errors
+    ///
+    /// The look's own error.
+    fn look(&mut self) -> std::io::Result<Option<std::process::ExitStatus>>;
+
+    /// The clock's reading now.
+    fn now(&self) -> std::time::Instant;
+
+    /// Sleep for `pause`, never past the deadline as the wait has bounded it.
+    fn sleep(&mut self, pause: std::time::Duration);
+
+    /// Kill the child.
+    fn kill(&mut self);
+
+    /// Reap the child, waiting for the kill to take.
+    fn reap(&mut self);
+}
+
+impl Watched for std::process::Child {
+    fn look(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.try_wait()
+    }
+
+    fn now(&self) -> std::time::Instant {
+        std::time::Instant::now()
+    }
+
+    fn sleep(&mut self, pause: std::time::Duration) {
+        std::thread::sleep(pause);
+    }
+
+    fn kill(&mut self) {
+        let _killed = self.kill();
+    }
+
+    fn reap(&mut self) {
+        let _reaped = self.wait();
+    }
+}
+
+/// Wait for the child to exit, no later than `deadline`, asking `watched` for the child and the clock.
+///
+/// The body of [`wait_within`] over anything that can be looked over: one
+/// look at a time, the clock read once each look has answered, and judged
+/// by that moment. An exit observed before the deadline is the answer; one
+/// first observed at or past it answers `TimedOut`, the child reaped by the
+/// look rather than killed, since an exit observed past the bound is not an
+/// exit in time — a deadline-sensitive scenario must not pass on a run that
+/// went past its bound between two polls. A child still running is slept
+/// on, the pause never crossing the deadline, and once the deadline has
+/// come it is killed and then reaped, and the wait answers `TimedOut`.
+///
+/// # Errors
+///
+/// [`std::io::ErrorKind::TimedOut`] when the child outlived the deadline,
+/// killed and reaped, or when its exit was first seen past it, reaped; the
+/// look's own error otherwise.
+pub(crate) fn wait_out(
+    watched: &mut impl Watched,
+    deadline: std::time::Instant,
+) -> std::io::Result<std::process::ExitStatus> {
+    loop {
+        let seen = watched.look()?;
+        let observed = watched.now();
+        match seen {
+            Some(status) if observed < deadline => return Ok(status),
+            Some(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the child's exit was first seen past the run's deadline",
+                ));
+            }
+            None => {
+                let left = deadline.saturating_duration_since(observed);
+                if left.is_zero() {
+                    watched.kill();
+                    watched.reap();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "the child outlived the run's deadline",
+                    ));
+                }
+                watched.sleep(std::time::Duration::from_millis(20).min(left));
+            }
+        }
+    }
+}
+
 /// Wait for the child to exit, no later than `deadline`.
 ///
 /// The run's own bound, spent from before its spawn: the wait polls every
@@ -699,7 +799,8 @@ fn spawn_asking_again_while_busy(
 /// deadline-sensitive scenario must not pass on a run that went past its
 /// bound between two polls. The deadline is one
 /// absolute moment for the whole run, so a spawn that spent part of the
-/// bound leaves the wait only the rest.
+/// bound leaves the wait only the rest. The rule itself is
+/// [`wait_out`]'s, over anything that can be looked over.
 ///
 /// # Errors
 ///
@@ -710,33 +811,54 @@ pub(crate) fn wait_within(
     mut child: std::process::Child,
     deadline: std::time::Instant,
 ) -> std::io::Result<std::process::ExitStatus> {
-    loop {
-        let seen = child.try_wait()?;
-        let observed = std::time::Instant::now();
-        match seen {
-            Some(status) if observed < deadline => return Ok(status),
-            Some(_) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "the child's exit was first seen past the run's deadline",
-                ));
-            }
-            None if observed < deadline => {
-                std::thread::sleep(
-                    std::time::Duration::from_millis(20)
-                        .min(deadline.saturating_duration_since(observed)),
-                );
-            }
-            None => {
-                let _killed = child.kill();
-                let _reaped = child.wait();
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "the child outlived the run's deadline",
-                ));
-            }
-        }
+    wait_out(&mut child, deadline)
+}
+
+/// How much of each capture a timeout's error carries.
+///
+/// A scenario that timed out reads its error to learn why; the capture
+/// behind it can be megabytes, and the first lines of a stream are where a
+/// stand-in or the binary says what it was doing. Eight kilobytes — a
+/// screenful or two of an ordinary log — is read into the error's words.
+const CAPTURE_IN_ERROR: usize = 8 * 1024;
+
+/// What a capture's file holds so far, read to the length it had.
+///
+/// The length is taken before the read, so a descendant still writing to
+/// the file appends behind what is read and nothing of it is waited for.
+///
+/// # Errors
+///
+/// The file's metadata, or its read.
+fn read_so_far(capture: &tempfile::NamedTempFile) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let len = capture.as_file().metadata()?.len();
+    let mut bytes = Vec::new();
+    std::fs::File::open(capture.path())?
+        .take(len)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// The first [`CAPTURE_IN_ERROR`] bytes of a capture, as text for an error's words.
+///
+/// Bounded so the error stays readable whatever the child wrote; the text is
+/// lossy, since a stand-in's bytes need not be Unicode, and an empty capture
+/// says so rather than showing nothing.
+fn snippet(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return "<nothing>".to_string();
     }
+    let kept = bytes
+        .iter()
+        .copied()
+        .take(CAPTURE_IN_ERROR)
+        .collect::<Vec<u8>>();
+    let mut text = String::from_utf8_lossy(&kept).into_owned();
+    if bytes.len() > CAPTURE_IN_ERROR {
+        text.push_str(" …");
+    }
+    text
 }
 
 /// The deadline a run's spawn asks again until: the run's own, or [`SPAWN_BUSY_BUDGET`] from now, whichever comes first.
@@ -745,8 +867,9 @@ pub(crate) fn wait_within(
 /// than a clock of their own. Taken after the command and its capture files
 /// are set up, so the setup's own share of the run's bound is not spent
 /// twice: a bound nearly spent leaves the spawn nearly nothing, and a child
-/// is never started past the run's deadline. A run deadline already past
-/// leaves one attempt, which the spawner makes whatever the deadline says.
+/// is never started past the run's deadline — the caller answers that
+/// itself before the spawner is reached ([`Sandbox::dch_env_within`]), since
+/// the spawner's first attempt is unconditional.
 pub(crate) fn spawn_deadline(run_deadline: std::time::Instant) -> std::time::Instant {
     let budget = std::time::Instant::now()
         .checked_add(SPAWN_BUSY_BUDGET)
@@ -1131,20 +1254,25 @@ impl Sandbox {
     /// spent from before the spawn: a binary that answers busy while a
     /// writer holds it is asked again for at most the bound's remainder
     /// (and never past the spawner's own budget), the spawn's error is
-    /// returned as it is, and the wait gets only what is left.
+    /// returned as it is, and the wait gets only what is left. A bound the
+    /// setup has already spent starts no child at all — the spawner's first
+    /// attempt is unconditional, and a stand-in's work is not undone by the
+    /// timeout that follows it — and answers `TimedOut` there.
     ///
     /// # Errors
     ///
     /// The spawn's own error; [`std::io::ErrorKind::TimedOut`] when the
-    /// child outlived the bound, killed and reaped; the wait's own error
-    /// otherwise.
+    /// child outlived the bound, killed and reaped, or when the bound was
+    /// spent before any child could start — the error's words carrying what
+    /// the child wrote to its stdout and stderr so far, a bounded snapshot
+    /// of each, since the capture's files go with the call; the wait's own
+    /// error otherwise.
     pub fn dch_env_within(
         &self,
         args: &[&str],
         extra: &[(&str, &str)],
         bound: std::time::Duration,
     ) -> std::io::Result<Output> {
-        use std::io::Read as _;
         let started = std::time::Instant::now();
         let deadline = started
             .checked_add(bound)
@@ -1159,26 +1287,42 @@ impl Sandbox {
             err_file.as_file().try_clone().expect("cloned"),
         ));
         command.stdin(std::process::Stdio::null());
+        if std::time::Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the run's bound was spent before the child could be started",
+            ));
+        }
         let on_busy = self.spawn_busy.as_deref();
         let spawn_by = spawn_deadline(deadline);
-        let status = wait_within(
-            spawn_asking_again_while_busy(&mut command, spawn_by, || {
-                if let Some(hook) = on_busy {
-                    hook();
-                }
-            })?,
-            deadline,
-        )?;
-        let read = |capture: &tempfile::NamedTempFile| -> std::io::Result<Vec<u8>> {
-            let len = capture.as_file().metadata()?.len();
-            let mut bytes = Vec::new();
-            std::fs::File::open(capture.path())?
-                .take(len)
-                .read_to_end(&mut bytes)?;
-            Ok(bytes)
+        let child = spawn_asking_again_while_busy(&mut command, spawn_by, || {
+            if let Some(hook) = on_busy {
+                hook();
+            }
+        })?;
+        let status = match wait_within(child, deadline) {
+            Ok(status) => status,
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                // The captures go with this call: what the child wrote so
+                // far rides on the error, or a scenario that timed out
+                // would learn nothing of why.
+                let so_far = |capture: &tempfile::NamedTempFile| {
+                    read_so_far(capture)
+                        .map_or_else(|err| format!("<not read: {err}>"), |bytes| snippet(&bytes))
+                };
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "{error}; the child's stdout so far: {}; its stderr so far: {}",
+                        so_far(&out_file),
+                        so_far(&err_file)
+                    ),
+                ));
+            }
+            Err(error) => return Err(error),
         };
-        let stdout = read(&out_file)?;
-        let stderr = read(&err_file)?;
+        let stdout = read_so_far(&out_file)?;
+        let stderr = read_so_far(&err_file)?;
         Ok(Output {
             status,
             stdout,

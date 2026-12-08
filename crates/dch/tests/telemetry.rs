@@ -573,11 +573,12 @@ fn an_exit_first_seen_after_the_deadline_is_not_in_time() {
     // to the wait with a deadline already spent: the look that finds the
     // exit observes it past the deadline, and the wait answers `TimedOut`,
     // the child reaped by the look rather than killed, since an exit
-    // observed past the bound is not an exit in time. The stdin-held child
-    // kept for the kill path: let go past its bound, it is still running at
-    // the deadline and is killed. Before, the clock was read before the
-    // look, and whatever the look then found was taken.
+    // observed past the bound is not an exit in time. That a look which
+    // *begins* before the deadline is judged by when it answers is the
+    // scripted pin's (`a_look_that_begins_before_the_deadline_and_answers_after_it_is_not_in_time`),
+    // as the kill and the reap are theirs (`a_child_still_running_at_the_deadline_is_killed_and_then_reaped`).
     let mut gone = std::process::Command::new("true")
+        .stdin(std::process::Stdio::null())
         .spawn()
         .expect("the stand-in starts");
     let _confirmed = gone.wait().expect("and is gone, its exit confirmed");
@@ -588,50 +589,308 @@ fn an_exit_first_seen_after_the_deadline_is_not_in_time() {
         std::io::ErrorKind::TimedOut,
         "an exit observed past the bound is not in time"
     );
-    let mut child = std::process::Command::new("cat")
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .expect("the stdin-held stand-in starts");
-    let stdin = child.stdin.take().expect("the pipe to close");
-    let releaser = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(150));
-        drop(stdin);
-    });
-    let killed = common::wait_within(
-        child,
-        std::time::Instant::now() + Duration::from_millis(100),
-    )
-    .expect_err("a child past its bound");
-    releaser.join().expect("the releaser ends");
+}
+
+/// A watch scripted by a pin, over a clock of its own.
+///
+/// Each look answers from the list and moves the clock to the moment it
+/// answers at — a look takes time — and a sleep moves it by its length; the
+/// clock never moves otherwise, so a look can be made to begin before a
+/// deadline and answer after it.
+struct Scripted {
+    /// The looks still to make: the child's exit, `None` while it runs, and the clock's reading each answers at.
+    looks: std::collections::VecDeque<(Option<std::process::ExitStatus>, std::time::Instant)>,
+
+    /// The clock's reading.
+    clock: std::time::Instant,
+
+    /// The calls made on the child, in order.
+    calls: Vec<&'static str>,
+
+    /// The pauses taken, in order.
+    pauses: Vec<Duration>,
+}
+
+impl common::Watched for Scripted {
+    fn look(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let (seen, answered_at) = self.looks.pop_front().expect("a look the script still has");
+        self.clock = answered_at;
+        Ok(seen)
+    }
+
+    fn now(&self) -> std::time::Instant {
+        self.clock
+    }
+
+    fn sleep(&mut self, pause: Duration) {
+        self.pauses.push(pause);
+        self.clock = self
+            .clock
+            .checked_add(pause)
+            .expect("a clock a second ahead");
+    }
+
+    fn kill(&mut self) {
+        self.calls.push("kill");
+    }
+
+    fn reap(&mut self) {
+        self.calls.push("reap");
+    }
+}
+
+/// A script with its looks, its clock starting at the first look's reading, and nothing else: no call made, no pause taken.
+fn scripted(looks: Vec<(Option<std::process::ExitStatus>, std::time::Instant)>) -> Scripted {
+    let clock = looks
+        .first()
+        .map_or_else(std::time::Instant::now, |(_, at)| *at);
+    let looks = looks.into_iter().collect::<std::collections::VecDeque<_>>();
+    Scripted {
+        looks,
+        clock,
+        calls: Vec::new(),
+        pauses: Vec::new(),
+    }
+}
+
+/// The deadline less `ms` milliseconds: a moment before it.
+fn before(deadline: std::time::Instant, ms: u64) -> std::time::Instant {
+    deadline
+        .checked_sub(Duration::from_millis(ms))
+        .expect("a deadline with more than that ahead of it")
+}
+
+/// The deadline plus `ms` milliseconds: a moment past it.
+fn after(deadline: std::time::Instant, ms: u64) -> std::time::Instant {
+    deadline
+        .checked_add(Duration::from_millis(ms))
+        .expect("a deadline the clock has room ahead of")
+}
+
+/// A child's exit with `status`, as the wait would be handed it.
+#[cfg(unix)]
+fn exited(status: i32) -> std::process::ExitStatus {
+    use std::os::unix::process::ExitStatusExt as _;
+    std::process::ExitStatus::from_raw(status)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_look_that_begins_before_the_deadline_and_answers_after_it_is_not_in_time() {
+    // The deadline is a second off, and the clock is the script's own: a
+    // look moves it to the moment the look answers, a sleep by its length.
+    // The first look finds the child running thirty milliseconds short of
+    // the deadline, and the wait sleeps its twenty, so the second look
+    // begins ten short — and that look takes eleven: it answers with the
+    // child's exit a millisecond past the deadline. The exit was observed
+    // past the deadline, and the wait answers `TimedOut`; nothing is
+    // killed, an exit seen being reaped by the look. The same look
+    // answering a millisecond short of the deadline is in time, and the
+    // exit is the answer. Before, the clock was read before the look, a
+    // look's own time was nobody's, and this exit was taken.
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    let mut late = scripted(vec![
+        (None, before(deadline, 30)),
+        (Some(exited(0)), after(deadline, 1)),
+    ]);
+    let error = common::wait_out(&mut late, deadline)
+        .expect_err("an exit observed past the deadline is not in time");
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
     assert_eq!(
-        killed.kind(),
+        late.pauses,
+        [Duration::from_millis(20)],
+        "the pause began the second look before the cutoff"
+    );
+    assert!(
+        late.calls.is_empty(),
+        "an exit observed is reaped by the look, never killed: {:?}",
+        late.calls
+    );
+    let mut in_time = scripted(vec![
+        (None, before(deadline, 30)),
+        (Some(exited(0)), before(deadline, 1)),
+    ]);
+    let status = common::wait_out(&mut in_time, deadline)
+        .expect("an exit observed before the deadline is in time");
+    assert!(status.success(), "the exit itself is the answer");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_child_still_running_at_the_deadline_is_killed_and_then_reaped() {
+    // The deadline is a second off. The first look finds the child running
+    // thirty milliseconds short of it, the next five short, the third at
+    // the deadline itself: the pauses are the wait's twenty and then what
+    // was left, never past the deadline, and the child still running at the
+    // deadline is killed, then reaped, both before the wait answers
+    // `TimedOut`. The calls are read off the script: a live child let out
+    // of the wait could not show a kill from an exit it made on its own.
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    let mut running = scripted(vec![
+        (None, before(deadline, 30)),
+        (None, before(deadline, 5)),
+        (None, deadline),
+    ]);
+    let error = common::wait_out(&mut running, deadline)
+        .expect_err("a child still running at its deadline");
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+    assert_eq!(
+        running.pauses,
+        [Duration::from_millis(20), Duration::from_millis(5)],
+        "the pauses end at the deadline and never past it"
+    );
+    assert_eq!(
+        running.calls,
+        ["kill", "reap"],
+        "killed first, reaped after, and both before the answer"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bound_spent_before_the_spawn_starts_no_child() {
+    // A run bound of nothing: the setup spent it before the spawn was
+    // reached. The spawner's first attempt is unconditional, so whether the
+    // spawner was reached is asked of a stand-in a writer holds open — the
+    // kernel answers any attempt "Text file busy", and the hook hears each
+    // one. The caller answers the spent bound itself: `TimedOut`, in its own
+    // words, no attempt made and none heard, and the busy answer — the one
+    // an attempt would have returned — never given. Before, the spawner was
+    // reached with the spent bound, and a stand-in it started had its run
+    // to itself until the wait's first look.
+    let sandbox = Sandbox::sse(Vec::new());
+    let script = sandbox.workdir().join("held.sh");
+    std::fs::write(&script, "#!/bin/sh\nexit 0\n").expect("the stand-in");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("executable");
+    }
+    let held = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&script)
+        .expect("a writer holds the stand-in");
+    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let heard = std::sync::Arc::clone(&attempts);
+    let error = sandbox
+        .with_binary(&script)
+        .observe_spawn_busy(move || {
+            heard.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })
+        .dch_env_within(&[], &[], Duration::ZERO)
+        .expect_err("a spent bound is no run");
+    drop(held);
+    assert_eq!(
+        error.kind(),
         std::io::ErrorKind::TimedOut,
-        "still running at the deadline, it is killed, its output so far kept"
+        "answered as a timeout, not as the busy answer an attempt would have brought back: {error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("spent before the child could be started"),
+        "in the caller's own words: {error}"
+    );
+    assert_eq!(
+        attempts.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "and the spawner was never reached: its first attempt would have been heard"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_timeout_s_error_carries_what_the_child_wrote_so_far() {
+    // A stand-in that says its last words on both streams and then sits:
+    // the run is bound to three hundred milliseconds, the wait kills it, and
+    // the error — the only thing the caller gets, the capture's files going
+    // with the call — carries both lines. Its kind stays `TimedOut`, so a
+    // caller still tells it from a spawn error. A stand-in that wrote a
+    // hundred kilobytes first is carried in bounded: the first eight of
+    // each stream, and a mark that more was left. Before, the `?` returned
+    // before the captures were read, and the caller learned nothing of why.
+    let sandbox = Sandbox::sse(Vec::new());
+    let workdir = sandbox.workdir().to_path_buf();
+    let script = sandbox.workdir().join("last-words.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\necho out-before-the-hang\necho err-before-the-hang >&2\nsleep 5\n",
+    )
+    .expect("the stand-in");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("executable");
+    }
+    let error = sandbox
+        .with_binary(&script)
+        .dch_env_within(&[], &[], Duration::from_millis(300))
+        .expect_err("the stand-in outlives the bound");
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+    let words = error.to_string();
+    assert!(
+        words.contains("out-before-the-hang") && words.contains("err-before-the-hang"),
+        "both streams' last words ride on the error: {words}"
+    );
+    drop(workdir);
+
+    let sandbox = Sandbox::sse(Vec::new());
+    let torrent = sandbox.workdir().join("torrent.sh");
+    std::fs::write(
+        &torrent,
+        "#!/bin/sh\nhead -c 102400 /dev/zero | tr '\\0' 'x'\nhead -c 102400 /dev/zero | tr '\\0' 'y' >&2\nsleep 5\n",
+    )
+    .expect("the stand-in");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&torrent, std::fs::Permissions::from_mode(0o755))
+            .expect("executable");
+    }
+    let error = sandbox
+        .with_binary(&torrent)
+        .dch_env_within(&[], &[], Duration::from_millis(300))
+        .expect_err("the stand-in outlives the bound");
+    let words = error.to_string();
+    assert!(
+        words.len() < 17_000,
+        "a hundred kilobytes a stream is carried in bounded: {} characters",
+        words.len()
+    );
+    assert!(
+        words.contains(" …"),
+        "and says that more was left: {words:?}"
     );
 }
 
 #[test]
 fn the_spawn_deadline_is_the_run_s_or_the_spawn_s_own_whichever_comes_first() {
-    // An hour left is the spawner's own five seconds from now; a run
-    // deadline already past is kept as it is, one attempt and no more; a
-    // short remainder is the run's own. One absolute moment, so no clock
-    // restarts when the retries begin — the call's placement after the
-    // run's setup, read rather than timed.
-    let now = std::time::Instant::now();
-    let generous = common::spawn_deadline(now + Duration::from_secs(3_600));
+    // An hour left is the spawner's own five seconds from the moment of the
+    // call: taken between a reading of the clock just before it and one
+    // just after, since the calling thread may itself be left unscheduled
+    // for a while on a loaded machine, and a correct cutoff is not to fail
+    // for that. A run deadline already past, and a short remainder, are the
+    // run's own — the very `Instant` handed in, not a moment sooner, since
+    // a cutoff moved back trims the busy retry window. One absolute moment,
+    // so no clock restarts when the retries begin.
+    let before = std::time::Instant::now();
+    let generous = common::spawn_deadline(before + Duration::from_secs(3_600));
+    let after = std::time::Instant::now();
+    let budget = Duration::from_secs(5);
     assert!(
-        generous > now + Duration::from_secs(4) && generous < now + Duration::from_secs(6),
-        "an hour left is the spawner's own budget: {generous:?}"
+        generous >= before + budget && generous <= after + budget,
+        "an hour left is the spawner's own budget, from the call itself: {generous:?}"
     );
-    let spent = common::spawn_deadline(now.checked_sub(Duration::from_secs(1)).unwrap_or(now));
-    assert!(
-        spent <= std::time::Instant::now(),
-        "a run deadline already past stays past: {spent:?}"
+    let spent = before.checked_sub(Duration::from_secs(1)).unwrap_or(before);
+    assert_eq!(
+        common::spawn_deadline(spent),
+        spent,
+        "a run deadline already past is kept to the instant"
     );
-    let short = now + Duration::from_millis(30);
-    assert!(
-        common::spawn_deadline(short) <= short,
-        "a short remainder is the run's own deadline"
+    let short = before + Duration::from_millis(30);
+    assert_eq!(
+        common::spawn_deadline(short),
+        short,
+        "and a short remainder is the run's own deadline, to the instant"
     );
 }
 
@@ -671,8 +930,10 @@ fn a_child_outliving_a_deadline_spent_before_its_spawn_is_not_waited_for() {
     // bound of its own would sit out the stand-in's five seconds.
     let child = std::process::Command::new("sleep")
         .arg("5")
+        .stdin(std::process::Stdio::null())
         .spawn()
         .expect("the stand-in starts");
+    let pid = child.id();
     let started = std::time::Instant::now();
     let error = common::wait_within(child, started)
         .expect_err("a deadline already spent is not waited out");
@@ -685,6 +946,19 @@ fn a_child_outliving_a_deadline_spent_before_its_spawn_is_not_waited_for() {
         started.elapsed() < Duration::from_secs(2),
         "and it comes well inside the stand-in's five seconds: {:?}",
         started.elapsed()
+    );
+    // Killed and reaped, seen on the process itself: a signal 0 to its id
+    // finds no such process — a child only killed would still stand as a
+    // zombie until its reap. The calls themselves are the scripted pin's.
+    let signalled = unsafe { libc::kill(i32::try_from(pid).unwrap_or(i32::MAX), 0) };
+    assert_eq!(
+        signalled, -1,
+        "the stand-in is gone, not asleep and not a zombie"
+    );
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH),
+        "and for the one reason: no such process"
     );
 }
 

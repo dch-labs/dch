@@ -271,6 +271,28 @@ async fn build_launch_runner(
     Ok(runner)
 }
 
+/// The telemetry a session stands on, as its two exits need it.
+///
+/// The recorder its records go through, and the install its log is loaded
+/// by: the normal exit flushes the log through the install once the
+/// recorder is dropped ([`run_tui_session`]), and the forced hook starts
+/// the same flush beside the recorder's forced close
+/// ([`forced_exit_hook`]) — handed together, since neither exit has the
+/// one to act on without the other.
+struct SessionTelemetry<'a> {
+    /// The recorder, closed on its drop.
+    ///
+    /// The session's records go through its handle; the forced hook takes a
+    /// clone of that handle for the close it writes itself.
+    recorder: &'a crate::telemetry::Recorder,
+
+    /// The install, whose log the exits flush.
+    ///
+    /// After the recorder is dropped on the normal exit, beside the
+    /// recorder's close on the forced one; the hook keeps its own `Arc`.
+    install: &'a Arc<crate::telemetry::TracingInstall>,
+}
+
 /// Install the cooperative interrupt bridge over the live cell.
 ///
 /// The first external SIGINT or SIGTERM cancels the run in flight;
@@ -280,7 +302,7 @@ async fn build_launch_runner(
 /// last named.
 fn arm_interrupt_bridge(
     state: &TuiObserverState,
-    telemetry: dch_telemetry::TelemetryHandle,
+    telemetry: &SessionTelemetry<'_>,
 ) -> crate::signals::CancelBridge {
     crate::signals::install_live_cancel_handler(
         Arc::clone(&state.cancel_signal),
@@ -288,28 +310,36 @@ fn arm_interrupt_bridge(
             || {
                 let _restored = dch_tui::restore_terminal();
             },
-            telemetry,
+            telemetry.recorder.handle.clone(),
+            Arc::clone(telemetry.install),
         ),
     )
 }
 
 /// The force hook the TUI arms against the live runner: the terminal back,
-/// then the session's close.
+/// then the session's close beside the log's flush.
 ///
 /// No guard drops on a forced exit — the process leaves through
 /// `process::exit` once the bridge has run the hook — so the close is the
 /// hook's to write, and it goes after the restore: the operator's screen is
 /// the durable state here, as the done-file is in headless, and the recorder
-/// is stopped first so the close is written before the exit. The restore is
-/// a parameter so the order is pinnable without a terminal; the bridge
-/// passes a closure over [`dch_tui::restore_terminal`].
+/// is stopped first so the close is written before the exit. The log's
+/// flush — the normal exit's, which this path never returns to — is started
+/// beside the close rather than after it
+/// ([`crate::telemetry::TracingInstall::flush_log_beside`]): the lines the
+/// run logged are still in the writer's queue, the flush's bound is the
+/// exporters' share of the forced bound, and both start together, so the
+/// exit costs no more than the close's worst case already allowed. The
+/// restore is a parameter so the order is pinnable without a terminal; the
+/// bridge passes a closure over [`dch_tui::restore_terminal`].
 fn forced_exit_hook(
     restore: impl Fn() + Send + 'static,
     telemetry: dch_telemetry::TelemetryHandle,
+    install: Arc<crate::telemetry::TracingInstall>,
 ) -> impl Fn() + Send + 'static {
     move || {
         restore();
-        crate::telemetry::forced(&telemetry);
+        install.flush_log_beside(|| crate::telemetry::forced(&telemetry));
     }
 }
 
@@ -524,13 +554,13 @@ async fn close_the_session_run(
 pub(crate) async fn run_tui_session(
     args: &Args,
     control: ResumeControl,
-    install: &crate::telemetry::TracingInstall,
+    install: Arc<crate::telemetry::TracingInstall>,
 ) -> Result<(), String> {
     report_startup_warn(&control);
     let (config, config_base, config_file) = resolve_session_config_pair(args, &control)?;
     let notices = crate::telemetry::OperatorNotices::default();
     let telemetry = crate::telemetry::Recorder::new(crate::telemetry::configure(
-        install,
+        &install,
         &config,
         args,
         &crate::telemetry::Instance::now(crate::telemetry::Mode::Tui),
@@ -544,7 +574,10 @@ pub(crate) async fn run_tui_session(
         config_base,
         config_file,
         &notices,
-        &telemetry,
+        &SessionTelemetry {
+            recorder: &telemetry,
+            install: &install,
+        },
     ))
     .await;
     crate::telemetry::flush_exporters(&telemetry.handle, std::time::Duration::from_secs(2)).await;
@@ -573,19 +606,19 @@ async fn session_under_recorder(
     config_base: dch_config::DchConfig,
     config_file: dch_config::DchConfig,
     notices: &crate::telemetry::OperatorNotices,
-    telemetry: &crate::telemetry::Recorder,
+    telemetry: &SessionTelemetry<'_>,
 ) -> Result<(), String> {
     let flag_mode = config.runner.permission_mode;
     let workdir = std::env::current_dir().map_err(|err| format!("cannot determine cwd: {err}"))?;
     let state = new_display_state(config.security.redact_secrets);
     seed_resumed_tokens(&state, &control);
     let (lanes, permission_rx, prompt_rx, permission_memory) =
-        InteractiveLanes::bridges(&config, &telemetry.handle);
+        InteractiveLanes::bridges(&config, &telemetry.recorder.handle);
     let shutting_down = Arc::new(AtomicBool::new(false));
     let runner = build_launch_runner(&config, &workdir, &state, &lanes, &shutting_down, &control)
         .await
         .map_err(|err| format!("agent construction: {err}"))?;
-    let signal_bridge = arm_interrupt_bridge(&state, telemetry.handle.clone());
+    let signal_bridge = arm_interrupt_bridge(&state, telemetry);
     let guidance = adopt_live_runner(&state, &runner);
     let questions = lanes.open(&runner);
     let model = config.api.model.clone();
@@ -619,7 +652,7 @@ async fn session_under_recorder(
     let (saver, _session_id, resumed_machine) = launch_identity(
         &mut app,
         control,
-        (&runner, &telemetry.handle),
+        (&runner, &telemetry.recorder.handle),
         args,
         flag_mode,
         model,
@@ -2022,6 +2055,52 @@ mod tests {
         }
     }
 
+    /// A file sink that lets the log's gated lines go as its finish runs: the close's own path, opening the gate the flush waits at.
+    struct OpensTheLog {
+        /// The sink the records go to.
+        inner: dch_telemetry::FileSink,
+
+        /// The log's gate, opened as the finish begins.
+        log: crate::telemetry::LogGate,
+    }
+
+    impl dch_telemetry::sink::Sink for OpensTheLog {
+        fn name(&self) -> &'static str {
+            self.inner.name()
+        }
+        fn accepts(&self, kind: dch_telemetry::Kind) -> bool {
+            self.inner.accepts(kind)
+        }
+        fn write_batch(
+            &mut self,
+            records: &[dch_telemetry::Record],
+        ) -> Result<(), dch_telemetry::sink::SinkError> {
+            self.inner.write_batch(records)
+        }
+        fn flush(&mut self) -> Result<(), dch_telemetry::sink::SinkError> {
+            self.inner.flush()
+        }
+        fn rekey(
+            &mut self,
+            session: Option<uuid::Uuid>,
+        ) -> Result<(), dch_telemetry::sink::SinkError> {
+            self.inner.rekey(session)
+        }
+        fn destination(&self, keyed: Option<uuid::Uuid>) -> Option<uuid::Uuid> {
+            self.inner.destination(keyed)
+        }
+        fn finish(&mut self) -> Result<(), dch_telemetry::sink::SinkError> {
+            self.inner.finish()
+        }
+        fn finish_within(
+            &mut self,
+            bound: std::time::Duration,
+        ) -> Result<(), dch_telemetry::sink::SinkError> {
+            self.log.open();
+            self.inner.finish_within(bound)
+        }
+    }
+
     #[test]
     fn the_tui_force_hook_restores_the_terminal_then_closes_the_session() {
         // The restore goes first and the close second, proven by what the
@@ -2032,6 +2111,15 @@ mod tests {
         // not yet dispatched, by its own rule, so the probe follows the
         // close in the file. A close run first would stop the recorder
         // before the probe arrived, and a stopped recorder takes nothing.
+        //
+        // The log is flushed beside the close, and the flush is proven at
+        // the hook itself, where the forced exit asks for it: four lines of
+        // the install's log wait at a gate the sink's finish opens — the
+        // close's own path — and each takes a moment on the way in, so by
+        // the time the hook returns they have landed only if something
+        // waited for them. The flush is counted too, so a hook without it
+        // fails on the count and the lines alike; the flush's own conduct,
+        // bounded and beside the close, is the install's pin.
         let dir = tempfile::tempdir().expect("a temp home");
         let mut file = dch_telemetry::config::FileSinkOptions::new("tui-force".to_string());
         file.dir = Some(dir.path().join("telemetry"));
@@ -2042,7 +2130,20 @@ mod tests {
             snapshot_secs: 0,
             ..dch_telemetry::TelemetryOptions::defaults()
         };
-        let (handle, _join) = dch_telemetry::Recorder::spawn(options, vec![Box::new(sink)], None);
+        let install = Arc::new(crate::telemetry::TracingInstall::detached(true, None));
+        let log = install.gate_log(4, std::time::Duration::from_millis(45));
+        let (handle, _join) = dch_telemetry::Recorder::spawn(
+            options,
+            vec![Box::new(OpensTheLog {
+                inner: sink,
+                log: log.clone(),
+            })],
+            None,
+        );
+        assert!(
+            log.held(),
+            "the writer's thread has its lines at the gate before the hook runs"
+        );
         let probe = handle.clone();
         let hook = forced_exit_hook(
             move || {
@@ -2055,8 +2156,19 @@ mod tests {
                 });
             },
             handle,
+            Arc::clone(&install),
         );
         hook();
+        assert_eq!(
+            install.log_flushes(),
+            1,
+            "the forced exit's hook flushes the log beside the close"
+        );
+        assert_eq!(
+            log.written(),
+            4,
+            "and the lines landed before the hook returned: the close opened their gate, and only a flush that waited for them has them there — without it the writer's thread is still at its stalls"
+        );
         let path = dir
             .path()
             .join("telemetry")

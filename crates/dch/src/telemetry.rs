@@ -26,6 +26,8 @@ pub(crate) use configure::{Instance, configure};
 #[cfg(test)]
 pub(crate) use export::fixtures;
 pub(crate) use export::flush_exporters;
+#[cfg(test)]
+pub(crate) use install::LogGate;
 pub(crate) use install::TracingInstall;
 pub(crate) use install::install as install_tracing;
 pub(crate) use session::Mode;
@@ -409,6 +411,14 @@ pub(crate) mod test_support {
         /// it, since the constructor panics on a failed duplicate before the
         /// guard exists.
         saved: i32,
+
+        /// The read end of the pipe a blocked stderr writes into, for as long as the guard stands.
+        ///
+        /// `None` for a redirect into a file. Held open so the pipe never
+        /// answers a writer with end-of-file, and closed by the guard's drop
+        /// — after the restore — so a write still blocked on the full pipe
+        /// fails then instead of waiting for a reader that will not come.
+        held_read: Option<std::fs::File>,
     }
 
     #[cfg(unix)]
@@ -423,6 +433,8 @@ pub(crate) mod test_support {
                 }
                 libc::close(self.saved);
             }
+            // The read end goes after the restore.
+            drop(self.held_read.take());
         }
     }
 
@@ -454,12 +466,91 @@ pub(crate) mod test_support {
         let guard = StderrTo {
             _serializes: serializes,
             saved,
+            held_read: None,
         };
         // SAFETY: dup2 on this process's own descriptors, both valid, under
         // the lock every other guard also takes; the save is behind the
         // guard, so a failed redirect restores the real stderr on unwind.
         let redirected = unsafe { libc::dup2(sink.as_raw_fd(), libc::STDERR_FILENO) };
         assert!(redirected != -1, "stderr redirects to the sink");
+        guard
+    }
+
+    /// Redirect the process's stderr into a pipe nobody reads and nothing more fits into, until the guard drops.
+    ///
+    /// A stderr under backpressure, as a pipe whose reader stays silent is:
+    /// the pipe is filled to its capacity before the redirect, so the next
+    /// write to the descriptor blocks for as long as the guard stands. A
+    /// pin that holds it asks how a word said to such a stream bounds the
+    /// caller that waits for it. The guard's drop restores the real stderr
+    /// and then closes the pipe's read end, so a write still blocked on the
+    /// full pipe fails rather than waits.
+    ///
+    /// # Panics
+    ///
+    /// When the pipe cannot be made, filled, duplicated or redirected; the
+    /// save is behind the guard, so a failed redirect restores the real
+    /// stderr on unwind.
+    #[cfg(unix)]
+    pub(crate) fn stderr_blocked() -> StderrTo {
+        use std::os::fd::FromRawFd as _;
+        static STDERR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let serializes = STDERR_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut fds = [0_i32; 2];
+        // SAFETY: a fresh two-slot array is what `pipe` fills, on this
+        // process's own descriptors.
+        let made = unsafe { libc::pipe(fds.as_mut_ptr()) };
+        assert!(made == 0, "a pipe for the blocked stderr");
+        let (read_end, write_end) = (fds[0], fds[1]);
+        // SAFETY: `fcntl` on the pipe's own write end, made above and not
+        // yet shared with anything; the flags read are the flags restored.
+        let flags = unsafe { libc::fcntl(write_end, libc::F_GETFL) };
+        assert!(flags != -1, "the write end's flags read");
+        let set = unsafe { libc::fcntl(write_end, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+        assert!(set == 0, "the write end made nonblocking to fill the pipe");
+        let chunk = [0_u8; 4096];
+        loop {
+            // SAFETY: a write of the chunk's bytes to the pipe's own write
+            // end, nonblocking: it answers `-1` once the pipe is full.
+            let written = unsafe {
+                libc::write(
+                    write_end,
+                    chunk.as_ptr().cast::<libc::c_void>(),
+                    chunk.len(),
+                )
+            };
+            if written < 0 {
+                break;
+            }
+        }
+        // SAFETY: the flags read above, restored on the same descriptor.
+        let restored = unsafe { libc::fcntl(write_end, libc::F_SETFL, flags) };
+        assert!(
+            restored == 0,
+            "the write end blocking again: the next write waits"
+        );
+        // SAFETY: dup on this process's own stderr descriptor; the saved
+        // descriptor is valid from here to the guard's drop.
+        let saved = unsafe { libc::dup(libc::STDERR_FILENO) };
+        assert!(saved != -1, "stderr duplicates for the restore");
+        // SAFETY: the read end `pipe` made above is owned by nothing else,
+        // open and never written to, and is closed by the file's drop.
+        let held_read = unsafe { std::fs::File::from_raw_fd(read_end) };
+        let guard = StderrTo {
+            _serializes: serializes,
+            saved,
+            held_read: Some(held_read),
+        };
+        // SAFETY: dup2 on this process's own descriptors, both valid, under
+        // the lock every other guard also takes; the save is behind the
+        // guard, so a failed redirect restores the real stderr on unwind.
+        let redirected = unsafe { libc::dup2(write_end, libc::STDERR_FILENO) };
+        assert!(redirected != -1, "stderr redirects to the full pipe");
+        // SAFETY: the write end is the process's stderr from here; its
+        // first number is not needed beside it.
+        unsafe { libc::close(write_end) };
         guard
     }
 

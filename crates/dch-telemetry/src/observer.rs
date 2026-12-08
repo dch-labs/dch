@@ -3607,7 +3607,11 @@ mod tests {
         // nowhere until it takes X. Written by one sink is not delivered to
         // X's reader: each sink's own key and rekey debt are read, and
         // nothing is confirmed until the sink on Y takes X and a later
-        // history is written by both under X.
+        // history is written by both under X. The trailing turn end that
+        // proves the history's batch was dispatched is queued only once
+        // the history itself is seen in the sink on X: queued beside it, it
+        // could ride in the history's own batch, and its arrival then said
+        // nothing of the confirmation that follows a batch's writes.
         let a_allowed = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let b_allowed = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let a = Arc::new(RecordingSink::rekeying_once_allowed(
@@ -3697,6 +3701,10 @@ mod tests {
                 .filter(|record| record.kind == Kind::TurnHistory)
                 .count()
         };
+        assert!(
+            wait_until(Duration::from_secs(5), || histories(&b) == 1),
+            "the sink on X wrote the history: its batch's writes are made"
+        );
         let trailing = handle
             .record_seq(trailing_turn_end())
             .expect("the trailing record is taken");
@@ -3704,7 +3712,7 @@ mod tests {
             wait_until(Duration::from_secs(5), || {
                 b.records().iter().any(|record| record.seq == trailing)
             }),
-            "the history's batch is dispatched: the trailing record reached the sink on X"
+            "a batch after the history's is dispatched: the trailing record reached the sink on X, so the history's batch was confirmed or withheld"
         );
         assert_eq!(histories(&b), 1, "the sink on X wrote the history");
         assert_eq!(
@@ -3763,8 +3771,12 @@ mod tests {
         // which a flush alone is not, the flush timer firing on its own —
         // since the recorder retries a failed rekey once a tick, and a retry
         // landing before the history is dispatched would key the sink in time
-        // and make the history's confirmation the right answer. Once let in
-        // and seen to take, the next history is confirmed.
+        // and make the history's confirmation the right answer. The witness
+        // is seen to hold the history before the trailing record is queued:
+        // queued beside it, the sentinel could ride in the history's own
+        // batch, and its arrival then proved nothing of the confirmation
+        // that follows a batch's writes. Once let in and seen to take, the
+        // next history is confirmed.
         let allowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let disk = Arc::new(RecordingSink::rekeying_once_allowed(
             "disk",
@@ -3790,6 +3802,15 @@ mod tests {
         let observer = TelemetryObserver::new(handle.clone());
         observer.on_run_start(&run_start());
         end_turn(&observer, 1, &history(2));
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                witness
+                    .records()
+                    .iter()
+                    .any(|record| record.kind == Kind::TurnHistory)
+            }),
+            "the witness wrote the history: its batch's writes are made"
+        );
         let trailing = handle
             .record_seq(trailing_turn_end())
             .expect("the trailing record is taken");
@@ -3800,7 +3821,7 @@ mod tests {
                     .iter()
                     .any(|record| record.seq == trailing)
             }),
-            "the history's batch was dispatched: the trailing record reached the witness"
+            "a batch after the history's was dispatched: the trailing record reached the witness, so the history's batch was confirmed or withheld"
         );
         assert!(
             disk.records()
@@ -3889,6 +3910,322 @@ mod tests {
             json!(true),
             "one sink's miss is the baseline's: the next history is whole: {histories:?}"
         );
+    }
+
+    /// A real file sink whose return to no session, and whose writes, a pin holds off.
+    ///
+    /// Everything else is the file sink's own: what it writes lands in a
+    /// file a reader can replay.
+    struct Stumbled {
+        inner: crate::sink::file::FileSink,
+        return_allowed: Arc<std::sync::atomic::AtomicBool>,
+        failing: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl crate::sink::Sink for Stumbled {
+        fn name(&self) -> &'static str {
+            "stumbled"
+        }
+        fn accepts(&self, kind: Kind) -> bool {
+            self.inner.accepts(kind)
+        }
+        fn write_batch(&mut self, records: &[Record]) -> Result<(), crate::sink::SinkError> {
+            if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(crate::sink::SinkError::Io("no room".to_string()));
+            }
+            self.inner.write_batch(records)
+        }
+        fn flush(&mut self) -> Result<(), crate::sink::SinkError> {
+            self.inner.flush()
+        }
+        fn rekey(&mut self, session: Option<uuid::Uuid>) -> Result<(), crate::sink::SinkError> {
+            if session.is_none()
+                && !self
+                    .return_allowed
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(crate::sink::SinkError::Io("the disk is gone".to_string()));
+            }
+            self.inner.rekey(session)
+        }
+        fn destination(&self, keyed: Option<uuid::Uuid>) -> Option<uuid::Uuid> {
+            self.inner.destination(keyed)
+        }
+        fn finish_within(&mut self, bound: Duration) -> Result<(), crate::sink::SinkError> {
+            self.inner.finish_within(bound)
+        }
+        fn finish(&mut self) -> Result<(), crate::sink::SinkError> {
+            self.inner.finish()
+        }
+        fn refused(&self) -> u64 {
+            self.inner.refused()
+        }
+        fn bytes_written(&self) -> u64 {
+            self.inner.bytes_written()
+        }
+    }
+
+    /// Every record in every events file under `root`, by sequence number.
+    fn records_under(root: &std::path::Path) -> Vec<Record> {
+        let mut records = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.file_name().is_some_and(|name| name == "events.jsonl")
+                    && let Ok(text) = std::fs::read_to_string(&path)
+                {
+                    records.extend(
+                        text.lines()
+                            .filter_map(|line| serde_json::from_str::<Record>(line).ok()),
+                    );
+                }
+            }
+        }
+        records.sort_by_key(|record| record.seq);
+        records
+    }
+
+    /// The histories under `root`, by sequence number: each with whether it is whole.
+    fn histories_under(root: &std::path::Path) -> Vec<(u64, bool)> {
+        records_under(root)
+            .into_iter()
+            .filter(|record| record.kind == Kind::TurnHistory)
+            .map(|record| {
+                (
+                    record.seq,
+                    record
+                        .data
+                        .get("reset")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true),
+                )
+            })
+            .collect()
+    }
+
+    /// Two real file sinks under one recorder: where their files live, the recorder, and the flags the second is held by.
+    struct FilePair {
+        /// The recorder's handle.
+        handle: TelemetryHandle,
+
+        /// The recorder thread's join.
+        join: Option<std::thread::JoinHandle<()>>,
+
+        /// The root the healthy sink's files live under.
+        whole_root: std::path::PathBuf,
+
+        /// The root the held sink's files live under.
+        stumbled_root: std::path::PathBuf,
+
+        /// Whether the held sink's return to no session is allowed.
+        return_allowed: Arc<std::sync::atomic::AtomicBool>,
+
+        /// Whether the held sink's writes fail.
+        failing: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    /// Two real file sinks under one recorder, the run started on X and both adopted by the time it answers.
+    fn recorder_over_two_file_sinks(dir: &std::path::Path) -> FilePair {
+        let whole_root = dir.join("whole");
+        let stumbled_root = dir.join("stumbled");
+        let whole = crate::sink::file::FileSink::new(
+            &crate::config::FileSinkOptions {
+                dir: Some(whole_root.clone()),
+                ..crate::config::FileSinkOptions::new("whole".to_string())
+            },
+            dir,
+        )
+        .expect("the file sink opens");
+        let return_allowed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stumbled = Stumbled {
+            inner: crate::sink::file::FileSink::new(
+                &crate::config::FileSinkOptions {
+                    dir: Some(stumbled_root.clone()),
+                    ..crate::config::FileSinkOptions::new("stumbled".to_string())
+                },
+                dir,
+            )
+            .expect("the file sink opens"),
+            return_allowed: Arc::clone(&return_allowed),
+            failing: Arc::clone(&failing),
+        };
+        let options = TelemetryOptions {
+            policy: ContentPolicy {
+                detail: Detail::Full,
+                capture: ALL.into_iter().collect(),
+            },
+            snapshot_secs: 0,
+            ..TelemetryOptions::defaults()
+        };
+        let (handle, join) =
+            Recorder::spawn(options, vec![Box::new(whole), Box::new(stumbled)], None);
+        TelemetryObserver::new(handle.clone()).on_run_start(&run_start());
+        let x_file = |root: &std::path::Path| root.join(SESSION_X.to_string()).join("events.jsonl");
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                x_file(&whole_root).is_file() && x_file(&stumbled_root).is_file()
+            }),
+            "both sinks adopted X"
+        );
+        FilePair {
+            handle,
+            join,
+            whole_root,
+            stumbled_root,
+            return_allowed,
+            failing,
+        }
+    }
+
+    #[test]
+    fn a_history_a_file_sink_held_and_lost_at_the_bound_leaves_its_next_whole() {
+        // Two file sinks under one recorder. The run names X and its first
+        // history, whole, lands in both files. The host takes the session
+        // back: the one sink returns to staging, the other cannot, and holds
+        // what follows; let back, its first write fails too, so the turn end
+        // it held is a tail and the next two histories — deltas, the
+        // baseline confirmed through the healthy sink — are held behind it.
+        // Seventy run ends later its list has overflowed the bound and set
+        // the first held history aside; the delta behind it goes with it.
+        // The sink writes again, and the fourth history is written: the
+        // recorder told the observer of the loss, so it is whole, and the
+        // holder's file takes it — never a delta over a history the file
+        // lacks. Before, the loss was counted like any record and
+        // forgotten, and the holder's file took the delta unreplayable.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let pair = recorder_over_two_file_sinks(dir.path());
+        let FilePair {
+            handle,
+            join,
+            whole_root,
+            stumbled_root,
+            return_allowed,
+            failing,
+        } = pair;
+        let observer = TelemetryObserver::new(handle.clone());
+        end_turn(&observer, 1, &history(2));
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                histories_under(&whole_root).len() == 1
+                    && histories_under(&stumbled_root).len() == 1
+            }),
+            "the first history, whole, is in both files"
+        );
+        assert!(
+            histories_under(&stumbled_root)[0].1,
+            "a reset: the observer's first history"
+        );
+        return_allowed.store(false, std::sync::atomic::Ordering::SeqCst);
+        handle.unadopt_session();
+        let held = handle
+            .record_seq(trailing_turn_end())
+            .expect("the turn end is taken");
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                records_under(&whole_root)
+                    .iter()
+                    .any(|record| record.seq == held)
+            }),
+            "the healthy sink returned to staging and wrote the turn end; the other owes its return and holds it"
+        );
+        failing.store(true, std::sync::atomic::Ordering::SeqCst);
+        return_allowed.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                records_under(&whole_root).iter().any(|record| {
+                    record.kind == Kind::TelemetrySink && record.data["error"] == json!("no room")
+                })
+            }),
+            "the holder returned, and the replay of what it held failed: its record is a tail now"
+        );
+        end_turn(&observer, 2, &history(4));
+        assert!(
+            wait_until(Duration::from_secs(5), || histories_under(&whole_root)
+                .len()
+                == 2),
+            "the second history, a delta, is dispatched: the healthy sink wrote it, the holder holds it behind its tail"
+        );
+        end_turn(&observer, 3, &history(6));
+        assert!(
+            wait_until(Duration::from_secs(5), || histories_under(&whole_root)
+                .len()
+                == 3),
+            "and the third, a delta over the second, is held behind it"
+        );
+        assert_eq!(
+            histories_under(&stumbled_root).len(),
+            1,
+            "the holder's files hold the first history alone: it holds the other two"
+        );
+        for _ in 0..70 {
+            let _taken = handle.record(trailing_turn_end());
+        }
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                records_under(&whole_root)
+                    .iter()
+                    .filter(|record| record.kind == Kind::TurnEnd && record.turn.is_none())
+                    .count()
+                    >= 71
+            }),
+            "every record dispatched: the holder's list overflowed the bound and set the held histories aside"
+        );
+        assert!(
+            handle.totals().dropped >= 2,
+            "the histories set aside are in the drop figure: {:?}",
+            handle.totals()
+        );
+        failing.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                records_under(&stumbled_root)
+                    .iter()
+                    .filter(|record| record.kind == Kind::TurnEnd && record.turn.is_none())
+                    .count()
+                    >= 1
+            }),
+            "the holder writes again: what its list still holds lands in its fresh staging file"
+        );
+        end_turn(&observer, 4, &history(8));
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                histories_under(&whole_root).len() == 4
+                    && histories_under(&stumbled_root).len() == 2
+            }),
+            "the fourth history reached both sinks"
+        );
+        let whole_histories = histories_under(&whole_root);
+        let stumbled_histories = histories_under(&stumbled_root);
+        let resets = |histories: &[(u64, bool)]| {
+            histories
+                .iter()
+                .map(|(_, whole)| *whole)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            resets(&whole_histories),
+            [true, false, false, true],
+            "the healthy sink's files hold all four, the fourth whole: the recorder told the observer the second was lost"
+        );
+        assert_eq!(
+            resets(&stumbled_histories),
+            [true, true],
+            "the holder's files hold the first and the fourth, both whole: the deltas over the history it lost were never written against it"
+        );
+        assert_eq!(
+            stumbled_histories[1].0, whole_histories[3].0,
+            "and the fourth history is the same record in both"
+        );
+        let report = handle.shutdown(Duration::from_secs(5));
+        assert!(report.flushed, "the recorder drains: {report:?}");
+        drop(join);
     }
 
     #[test]

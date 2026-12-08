@@ -10,7 +10,7 @@
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use uuid::Uuid;
 
@@ -584,7 +584,7 @@ impl FileSink {
     /// back, the session file cannot be opened, or the append fails — the
     /// file is then restored to its prior length, and the sink is left
     /// staging with no session.
-    fn adopt(&mut self, session: Uuid) -> Result<(), SinkError> {
+    fn adopt(&mut self, session: Uuid, by: Option<Instant>) -> Result<(), SinkError> {
         let target_dir = self.session_dir(session);
         let target = target_dir.join(EVENTS_FILE);
         let Some(staging_dir) = self.writer.as_ref().map(|current| current.dir.clone()) else {
@@ -597,7 +597,7 @@ impl FileSink {
                 Some(file) => Box::new(file),
                 None => Box::new(std::io::empty()),
             };
-            let (prior, writer) = resume_into(&target, staged, self.open)?;
+            let (prior, writer) = resume_into(&target, staged, self.open, by)?;
             (prior, Some(writer))
         } else {
             fs::rename(&staging_dir, &target_dir)?;
@@ -759,7 +759,7 @@ impl FileSink {
     /// [`SinkError::Io`] when the orphan's directory cannot be looked up,
     /// when the unnamed file cannot be read back or when its bytes cannot
     /// be carried into the orphan's; the sink is then as it was.
-    fn take_orphan(&mut self, session: Uuid) -> Result<bool, SinkError> {
+    fn take_orphan(&mut self, session: Uuid, by: Option<Instant>) -> Result<bool, SinkError> {
         let Some((_, dir)) = self.orphans.iter().find(|(owner, _)| *owner == session) else {
             return Ok(false);
         };
@@ -788,7 +788,7 @@ impl FileSink {
                 Some(file) => Box::new(file),
                 None => Box::new(std::io::empty()),
             };
-            let (_, writer) = resume_into(&path, staged, self.open)?;
+            let (_, writer) = resume_into(&path, staged, self.open, by)?;
             self.orphans.retain(|(owner, _)| *owner != session);
             self.writer = Some(SessionFile {
                 dir,
@@ -834,12 +834,30 @@ impl FileSink {
     ///
     /// [`SinkError::Io`] when the buffer cannot be written out or the file
     /// synced.
-    fn settle_current(&mut self) -> Result<(), SinkError> {
+    fn settle_current(&mut self, by: Option<Instant>) -> Result<(), SinkError> {
         let Some(current) = self.writer.as_mut() else {
             return Ok(());
         };
         current.writer.flush()?;
-        current.writer.get_ref().sync_all()?;
+        match by {
+            None => {
+                current.writer.get_ref().sync_all()?;
+            }
+            Some(deadline) if self.unsynced => {
+                #[cfg(test)]
+                let refusal = self.refuse_sync_thread;
+                #[cfg(not(test))]
+                let refusal: Option<&'static str> = None;
+                sync_by(
+                    current.writer.get_ref(),
+                    &current.path,
+                    Some(deadline),
+                    "rekey",
+                    refusal,
+                )?;
+            }
+            Some(_) => {}
+        }
         self.unsynced = false;
         Ok(())
     }
@@ -858,11 +876,11 @@ impl FileSink {
     ///
     /// As [`Self::settle_current`] and then [`Self::switch_to_fresh_staging`]
     /// give them, the sink left as it was.
-    fn stage_afresh(&mut self) -> Result<(), SinkError> {
+    fn stage_afresh(&mut self, by: Option<Instant>) -> Result<(), SinkError> {
         if self.session.is_none() && self.staging_owner.is_none() {
             return Ok(());
         }
-        self.settle_current()?;
+        self.settle_current(by)?;
         self.switch_to_fresh_staging(None)
     }
 
@@ -1130,6 +1148,46 @@ impl FileSink {
             }
         }
     }
+
+    /// [`Self::rekey`] under a deadline: every sync waits no later than `by`, `None` for none.
+    ///
+    /// The same steps in the same order, with the device's syncs — the file
+    /// set aside as the switch begins, a resumed session's appended bytes —
+    /// made on the device's own thread and waited for only until `by`
+    /// ([`sync_by`]). A sync the deadline outlives fails the rekey before
+    /// the sink has changed: the file set aside stays current, still marked
+    /// unsynced, and the caller reads the failure as any rekey's — the
+    /// recorder leaves the sink owing what it owed. A file already durable
+    /// is not synced again. The unbounded [`Self::rekey`] is the run's own
+    /// call; this one is the recorder's exit, whose bound the close must
+    /// not outlive.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::rekey`] gives them; and [`SinkError::Io`] when a sync
+    /// outlived `by`, with the sink as it was.
+    fn rekey_by(&mut self, session: Option<Uuid>, by: Option<Instant>) -> Result<(), SinkError> {
+        let Some(session) = session else {
+            return self.stage_afresh(by);
+        };
+        if self.session == Some(session) {
+            return Ok(());
+        }
+        self.settle_current(by)?;
+        if self.take_orphan(session, by)? {
+            let staged = self.writer.as_ref().map_or(0, |current| current.bytes);
+            self.cap = SessionCap::resumed(self.cap_limit, staged);
+            return self.adopt(session, by);
+        }
+        if self.staging_owner == Some(session)
+            || (self.staging_owner.is_none() && self.session.is_none())
+        {
+            self.staging_owner = Some(session);
+            return self.adopt(session, by);
+        }
+        self.switch_to_fresh_staging(Some(session))?;
+        self.adopt(session, by)
+    }
 }
 
 impl Sink for FileSink {
@@ -1291,26 +1349,21 @@ impl Sink for FileSink {
     /// their own session, and the next rekey for it retries. As
     /// `stage_afresh` gives it for no session.
     fn rekey(&mut self, session: Option<Uuid>) -> Result<(), SinkError> {
-        let Some(session) = session else {
-            return self.stage_afresh();
-        };
-        if self.session == Some(session) {
-            return Ok(());
-        }
-        self.settle_current()?;
-        if self.take_orphan(session)? {
-            let staged = self.writer.as_ref().map_or(0, |current| current.bytes);
-            self.cap = SessionCap::resumed(self.cap_limit, staged);
-            return self.adopt(session);
-        }
-        if self.staging_owner == Some(session)
-            || (self.staging_owner.is_none() && self.session.is_none())
-        {
-            self.staging_owner = Some(session);
-            return self.adopt(session);
-        }
-        self.switch_to_fresh_staging(Some(session))?;
-        self.adopt(session)
+        self.rekey_by(session, None)
+    }
+
+    /// [`Self::rekey`] within `bound`: the exit's last attempt, which the close must not wait out.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::rekey`] gives them; and [`SinkError::Io`] when the bound
+    /// ran out before a file could be made durable, with the sink as it was.
+    fn rekey_within(
+        &mut self,
+        session: Option<Uuid>,
+        bound: std::time::Duration,
+    ) -> Result<(), SinkError> {
+        self.rekey_by(session, Instant::now().checked_add(bound))
     }
 
     /// Where the next write lands: the current file's session, or the session its staging file is for.
@@ -1382,52 +1435,17 @@ impl Sink for FileSink {
                 }
                 return Ok(());
             }
-            let handle = current.writer.get_ref().try_clone()?;
-            #[cfg(test)]
-            let park = SYNC_PARK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .extract_if(.., |(parked, _)| *parked == current.path)
-                .next()
-                .map(|(_, park)| park);
-            let (done, answered) = std::sync::mpsc::channel::<std::io::Result<()>>();
             #[cfg(test)]
             let refusal = self.refuse_sync_thread;
             #[cfg(not(test))]
             let refusal: Option<&'static str> = None;
-            let started = match refusal {
-                Some(refusal) => Err(std::io::Error::other(refusal)),
-                None => start_finish_thread(move || {
-                    #[cfg(test)]
-                    if let Some(park) = park {
-                        std::thread::sleep(park);
-                    }
-                    let _sent = done.send(handle.sync_all());
-                }),
-            };
-            if let Err(error) = started {
-                return Err(SinkError::Io(format!(
-                    "the file's sync could not be started: {error}; its durability is unconfirmed"
-                )));
-            }
-            let remaining = deadline.map_or(Duration::ZERO, |deadline| {
-                deadline.saturating_duration_since(std::time::Instant::now())
-            });
-            match answered.recv_timeout(remaining) {
-                Ok(result) => result?,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    return Err(SinkError::Io(
-                        "the finish's budget ran out before the file was made durable; \
-                         its durability is unconfirmed"
-                            .to_string(),
-                    ));
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(SinkError::Io(
-                        "the sync ended without a word on the file's durability".to_string(),
-                    ));
-                }
-            }
+            sync_by(
+                current.writer.get_ref(),
+                &current.path,
+                Some(deadline.unwrap_or_else(Instant::now)),
+                "finish",
+                refusal,
+            )?;
             self.unsynced = false;
         }
         Ok(())
@@ -1448,6 +1466,83 @@ impl Sink for FileSink {
     /// the metrics snapshot reports it under the sink's name.
     fn bytes_written(&self) -> u64 {
         self.bytes_written
+    }
+}
+
+/// Make `file` durable on the device's own thread, waiting no later than `deadline`.
+///
+/// A sync is the device's to take as long as it takes, and the sink asks
+/// for one where a bound stands — the finish, the exit's last rekey — with
+/// `None` where none does: then the sync is the caller's own wait. Under a
+/// deadline the sync runs on a thread of its own and the caller waits for it
+/// only until then: a stalled device cannot hold the recorder's thread past
+/// the budget the run was promised, and a sync the deadline outlived is
+/// answered unconfirmed — the error says so, and names `what` asked — with
+/// nothing undone: the thread goes on and makes the file durable in its own
+/// time. A thread the OS refuses is that same unconfirmed answer, never a
+/// panic. Under `cfg(test)`, a park queued for `path` is slept before the
+/// sync — on the thread, or by the caller where no deadline stands — and
+/// `refusal` stands in for an OS that refuses the thread.
+///
+/// # Errors
+///
+/// The sync's own; the thread's refusal; or the deadline outlived, said so
+/// in the error's words.
+fn sync_by(
+    file: &File,
+    #[cfg(test)] path: &Path,
+    #[cfg(not(test))] _path: &Path,
+    deadline: Option<Instant>,
+    what: &'static str,
+    #[cfg(test)] refusal: Option<&'static str>,
+    #[cfg(not(test))] _refusal: Option<&'static str>,
+) -> std::io::Result<()> {
+    #[cfg(test)]
+    let park = SYNC_PARK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .extract_if(.., |(parked, _)| *parked == path)
+        .next()
+        .map(|(_, park)| park);
+    let Some(deadline) = deadline else {
+        #[cfg(test)]
+        if let Some(park) = park {
+            std::thread::sleep(park);
+        }
+        return file.sync_all();
+    };
+    let handle = file.try_clone()?;
+    let (done, answered) = std::sync::mpsc::channel::<std::io::Result<()>>();
+    #[cfg(not(test))]
+    let refusal: Option<&'static str> = None;
+    let started = match refusal {
+        Some(refusal) => Err(std::io::Error::other(refusal)),
+        None => start_finish_thread(move || {
+            #[cfg(test)]
+            if let Some(park) = park {
+                std::thread::sleep(park);
+            }
+            let _sent = done.send(handle.sync_all());
+        }),
+    };
+    if let Err(error) = started {
+        return Err(std::io::Error::other(format!(
+            "the file's sync could not be started: {error}; its durability is unconfirmed"
+        )));
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match answered.recv_timeout(remaining) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+                "the {what}'s budget ran out before the file was made durable; \
+                 its durability is unconfirmed"
+            ),
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(std::io::Error::other(
+            "the sync ended without a word on the file's durability",
+        )),
     }
 }
 
@@ -1507,9 +1602,12 @@ fn resume_into(
     target: &Path,
     staged: impl std::io::Read,
     open: fn(&Path) -> std::io::Result<File>,
+    by: Option<Instant>,
 ) -> Result<(u64, BufWriter<File>), SinkError> {
     let mut staged = staged;
-    resume_into_with(target, &mut staged, open, append_and_sync)
+    resume_into_with(target, &mut staged, open, |file, staged| {
+        append_and_sync(file, staged, target, by)
+    })
 }
 
 /// [`resume_into`] over the live file's `open` and an `append` the caller names, answering the bytes it copied.
@@ -1564,9 +1662,17 @@ fn resume_into_with(
 ///
 /// The copy's or the sync's own I/O error, with nothing rolled back here —
 /// `resume_into` does that.
-fn append_and_sync(file: &mut File, staged: &mut dyn std::io::Read) -> std::io::Result<u64> {
+fn append_and_sync(
+    file: &mut File,
+    staged: &mut dyn std::io::Read,
+    path: &Path,
+    by: Option<Instant>,
+) -> std::io::Result<u64> {
     let copied = std::io::copy(staged, file)?;
-    file.sync_all()?;
+    match by {
+        None => file.sync_all()?,
+        Some(deadline) => sync_by(file, path, Some(deadline), "rekey", None)?,
+    }
     Ok(copied)
 }
 
@@ -2047,12 +2153,13 @@ static SYNC_PARK: std::sync::Mutex<Vec<(std::path::PathBuf, std::time::Duration)
 
 /// Park the next sync of the file at `path` for `park` before it syncs.
 ///
-/// Queued by path for any sink's file, on whatever thread finishes it: the
-/// first finish of that file takes every park queued for it and sleeps the
-/// first, before the sync — taken before the thread is started, so a finish
-/// whose thread is refused spends it as well.
+/// Queued by path for any sink's file, on whatever thread syncs it: the
+/// first sync of that file — a finish's, a rekey's, bounded or not — takes
+/// every park queued for it and sleeps the first, before the sync; taken
+/// before the thread is started, so a finish whose thread is refused spends
+/// it as well.
 #[cfg(test)]
-fn park_sync_at(path: &Path, park: std::time::Duration) {
+pub(crate) fn park_sync_at(path: &Path, park: std::time::Duration) {
     SYNC_PARK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3172,6 +3279,62 @@ mod tests {
             .expect("listing again");
         sink.write_batch(&[record(600, Kind::TurnEnd)])
             .expect("metadata flows through it all");
+    }
+
+    #[test]
+    fn a_rekey_under_a_bound_the_sync_outlives_leaves_the_sink_as_it_was() {
+        // The file holds unsynced writes and the device holds its sync for
+        // ten seconds; the rekey to no session has fifty milliseconds. The
+        // sync runs on a thread of its own, the rekey stops waiting at its
+        // bound and answers the durability unconfirmed, and nothing has
+        // changed: the sink is still on the session's file, the file still
+        // marked unsynced, no fresh staging file opened — the caller reads
+        // the failure as any rekey's and leaves the sink owing. A file
+        // already durable needs no sync at all: under no bound, the return
+        // lands at once. Before, the rekey's sync was the caller's own wait.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let mut sink = FileSink::new(&options(&root), dir.path()).expect("the sink opens");
+        sink.rekey(Some(SESSION_X)).expect("adopted");
+        sink.write_batch(&[record(1, Kind::RunStart)])
+            .expect("written, not yet durable");
+        park_sync_at(
+            &sink.session_dir(SESSION_X).join(EVENTS_FILE),
+            std::time::Duration::from_secs(10),
+        );
+        let started = std::time::Instant::now();
+        let outcome = sink.rekey_within(None, std::time::Duration::from_millis(50));
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(&outcome, Err(SinkError::Io(text)) if text.contains(
+                "the rekey's budget ran out before the file was made durable"
+            ) && text.contains("unconfirmed")),
+            "the bound outlived by the sync: {outcome:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "the recorder's thread waits no longer than the bound: {elapsed:?}"
+        );
+        assert_eq!(sink.session(), Some(SESSION_X), "the sink is as it was");
+        assert!(sink.unsynced, "and the file still marked unsynced");
+        assert!(
+            !root
+                .join(PENDING_DIR)
+                .join(format!("{INSTANCE}.1"))
+                .exists(),
+            "no fresh staging file was opened"
+        );
+        sink.finish().expect("made durable by the unbounded finish");
+        sink.rekey_within(None, std::time::Duration::ZERO)
+            .expect("a file already durable needs no sync: the return lands under no bound");
+        assert_eq!(sink.session(), None, "staging again");
+        assert!(
+            root.join(PENDING_DIR)
+                .join(format!("{INSTANCE}.1"))
+                .join(EVENTS_FILE)
+                .is_file(),
+            "in a fresh staging file"
+        );
     }
 
     #[test]
@@ -4712,7 +4875,8 @@ mod tests {
             max_asked: 0,
             reads: 0,
         };
-        let copied = append_and_sync(&mut file, &mut probed).expect("the copy holds");
+        let copied =
+            append_and_sync(&mut file, &mut probed, &target, None).expect("the copy holds");
         assert_eq!(copied, 1 << 20, "every byte is counted");
         assert_eq!(
             std::fs::read(&target).expect("the file reads"),

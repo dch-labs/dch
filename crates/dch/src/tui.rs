@@ -45,7 +45,7 @@ pub async fn run_tui(
     control: ResumeControl,
     install: std::sync::Arc<crate::telemetry::TracingInstall>,
 ) -> u8 {
-    match Box::pin(run_tui_session(args, control, &install)).await {
+    match Box::pin(run_tui_session(args, control, install)).await {
         Ok(()) => 0,
         Err(message) => {
             crate::signals::report(&format!("dch: {message}"));

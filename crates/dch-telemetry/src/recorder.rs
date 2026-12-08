@@ -173,7 +173,9 @@ pub struct ShutdownReport {
     /// Every record dropped, by the queue, by a sink, or found still queued or held at the exit.
     ///
     /// The paths are a full or closed queue's refusals, every record a sink
-    /// gave up, every record the recorder itself could not place — a snapshot
+    /// gave up — a batch its write refused outright, the records past the
+    /// head a partway write took, which nothing retries — every record the
+    /// recorder itself could not place — a snapshot
     /// or a producer record whose session the sink left before it was
     /// delivered, a record the pending bound set aside, a record a sink still
     /// held when the exit's last replay was over — and every record found
@@ -284,9 +286,11 @@ pub(crate) struct StopRequest {
 
     /// When the caller's whole budget runs out: one absolute deadline, set as the stop starts.
     ///
-    /// The queue's wait, the drain, the final flushes and every sink's
-    /// finish all spend the same budget — each `finish_within` gets only
-    /// what is left before it — so no step restarts it. The first
+    /// The queue's wait, the drain, the exit's last attempt at a rekey
+    /// still owed, the final flushes and every sink's
+    /// finish all spend the same budget — each `rekey_within` and
+    /// `finish_within` gets only what is left before it — so no step
+    /// restarts it. The first
     /// request's deadline is the one honoured; a sink that holds records in
     /// flight gets at most what remains to send them.
     pub(crate) deadline: Instant,
@@ -614,6 +618,43 @@ struct SinkState {
     /// record it is offered is held for it, and [`Runner::retry_rekeys`]
     /// keeps asking.
     staging_owed: bool,
+
+    /// What the sink's file holds of the run's history, as the recorder can know it.
+    ///
+    /// Read as a batch or a held list is judged, in their order, and written
+    /// back as the judgement and the write leave it. A delta history builds
+    /// on the one before it, and a reader of a file applies it only over a
+    /// prefix the file holds; the observer advances its baseline on the
+    /// recorder's word that a history landed in every sink, a word a sink
+    /// holding the record does not withhold — so a history that leaves a
+    /// sink's list unwritten after that word leaves the next delta with
+    /// nothing to build on in that file. [`Baseline::Lost`] standing, no
+    /// delta is written to the sink: one offered is booked undelivered and
+    /// counted offered, so the word leaves the observer's next history
+    /// whole. A whole history the sink writes or holds stands the baseline
+    /// up again; one it cannot deliver, or whose write fails, loses it.
+    baseline: Baseline,
+}
+
+/// What a sink's file holds of the run's history.
+///
+/// The standing a delta history is judged against, kept per sink and read in
+/// the records' own order; see [`SinkState::baseline`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Baseline {
+    /// Every history the observer's baseline covers is in the file, or held in the list ahead of what builds on it.
+    ///
+    /// The standing a sink starts with and keeps while nothing of the
+    /// history leaves it unwritten: the first history of a run is whole, and
+    /// each delta after it is written in order behind the one it builds on.
+    Held,
+
+    /// A history the baseline covers left the sink unwritten, and no whole one has landed since.
+    ///
+    /// The standing after a loss: a delta offered meanwhile has nothing in
+    /// the file to build on and is booked, not written, until a whole
+    /// history lands — the one the observer writes next, having been told.
+    Lost,
 }
 
 /// How one drain of the queue ended.
@@ -811,6 +852,7 @@ impl Runner {
                     keyed: None,
                     needs_rekey: None,
                     staging_owed: false,
+                    baseline: Baseline::Held,
                 })
                 .collect(),
             redactor: settings.redactor,
@@ -844,11 +886,14 @@ impl Runner {
     /// applied once nothing counted stands in it, the drops are reported,
     /// whatever was queued behind that report is drained too, and the pending
     /// notices are delivered. A sink still owing a rekey or its return is
-    /// asked once more while the stop's budget stands and the stop is not
-    /// forced — a disk that came back at the end is not to lose its records
-    /// for want of one try, and a forced exit's bound is its close's own —
-    /// and a sink that still owes its return after that has its held list
-    /// booked, since
+    /// asked once more for each debt, its return and then the session
+    /// standing over it, each ask within what is left of the exit's one
+    /// budget — the stop's, or two seconds where no stop stands — while the
+    /// stop is not forced: a disk that came back at the end is not to lose
+    /// its records for want of one try, a disk that will not answer is not
+    /// to hold the close past the bound, and a forced exit's bound is its
+    /// close's own. A sink that still owes its return after that has its
+    /// held list booked, since
     /// no destination is left to write it to, every other sink keeping its
     /// held records for the replays still to come. A normal close then
     /// flushes, delivers once more, takes one last look at the queue — so no
@@ -902,13 +947,16 @@ impl Runner {
             .stop
             .as_ref()
             .is_some_and(|stop| matches!(stop.closing, Some(Closing::Forced)));
-        if !forced
-            && self
-                .stop
-                .as_ref()
-                .is_none_or(|stop| stop.deadline > Instant::now())
-        {
-            self.retry_rekeys(u64::MAX);
+        let deadline = self.stop.as_ref().map_or_else(
+            || {
+                Instant::now()
+                    .checked_add(Duration::from_secs(2))
+                    .unwrap_or_else(Instant::now)
+            },
+            |stop| stop.deadline,
+        );
+        if !forced {
+            self.last_attempt(deadline);
         }
         self.book_the_held(Booking::StagingOwed);
         if matches!(
@@ -924,14 +972,6 @@ impl Runner {
         self.flush_all();
         self.deliver_pending();
         self.book_the_held(Booking::Everything);
-        let deadline = self.stop.as_ref().map_or_else(
-            || {
-                Instant::now()
-                    .checked_add(Duration::from_secs(2))
-                    .unwrap_or_else(Instant::now)
-            },
-            |stop| stop.deadline,
-        );
         self.finish_all(deadline);
         self.book_the_late();
         let mut answerable = std::mem::take(&mut self.surplus_stops);
@@ -1359,7 +1399,8 @@ impl Runner {
     /// only part of a batch gets that part, cloned — the only case that
     /// needs a copy — and a sink that takes none of it is skipped. A
     /// sink's error is counted and reported through [`sink_failed`]; the
-    /// batch is not retried, and no other sink is affected.
+    /// batch is not retried, the records the sink did not commit are booked
+    /// undelivered, and no other sink is affected.
     ///
     /// A sink that owes a rekey to a session writes a record only when its
     /// destination already answers the record's own session — the file it
@@ -1372,7 +1413,13 @@ impl Runner {
     /// session before's live file — since a later rekey would carry it into
     /// another session's file or leave it in a stranger's. A sink owing
     /// nothing is not judged: the recorder keyed it to the records' session
-    /// before this, and every record belongs where it writes.
+    /// before this, and every record belongs where it writes. A history is
+    /// judged once more against the sink's own standing ([`Baseline`]):
+    /// while its file holds no history a delta could build on, a delta is
+    /// booked undelivered and counted offered, so the word
+    /// [`confirm_histories`](Self::confirm_histories) gives leaves the next
+    /// history whole; a whole history the sink writes or holds stands the
+    /// baseline up, and one whose write fails loses it again.
     ///
     /// The by-kind totals count each record some active sink wrote: a
     /// whole batch on `Ok`, the batch less the positions a
@@ -1394,10 +1441,15 @@ impl Runner {
                 continue;
             }
             if state.staging_owed || holds_an_unwritten_tail(state) {
-                withhold(&self.shared, state, records.iter());
+                withhold(
+                    &self.shared,
+                    state,
+                    records.iter().enumerate(),
+                    &mut offered,
+                );
                 continue;
             }
-            let accepts = hold_for_the_rekey(&self.shared, state, records);
+            let accepts = hold_for_the_rekey(&self.shared, state, records, &mut offered);
             let accepted = accepts.iter().filter(|takes| **takes).count();
             if accepted == 0 {
                 continue;
@@ -1426,86 +1478,20 @@ impl Runner {
                     *count = count.saturating_add(1);
                 }
             }
-            let wrote = match result {
-                Ok(()) => accepts,
-                Err(error) => {
-                    if let SinkError::Dropped { reason } = &error {
-                        self.shared
-                            .note_drop(reason, u64::try_from(accepted).unwrap_or(u64::MAX));
-                        vec![false; records.len()]
-                    } else if let SinkError::Full(refused) = &error {
-                        sink_capped(
-                            &self.shared,
-                            &mut said,
-                            state,
-                            &error.to_string(),
-                            self.closed,
-                        );
-                        let mut kept = (0..accepted).map(|taken_at| !refused.contains(&taken_at));
-                        accepts
-                            .iter()
-                            .map(|takes| *takes && kept.next().unwrap_or(false))
-                            .collect()
-                    } else if let SinkError::Partial {
-                        written, refused, ..
-                    } = &error
-                    {
-                        sink_failed(
-                            &mut FailureContext {
-                                shared: &self.shared,
-                                reporter: self.reporter.as_ref(),
-                                redactor: &self.redactor,
-                                closed: self.closed,
-                                metrics: &mut self.metrics,
-                            },
-                            &mut said,
-                            state,
-                            &error,
-                        );
-                        if !refused.is_empty() {
-                            sink_capped(
-                                &self.shared,
-                                &mut said,
-                                state,
-                                &SinkError::Full(refused.clone()).to_string(),
-                                self.closed,
-                            );
-                        }
-                        let mut left = *written;
-                        let mut at = 0_usize;
-                        accepts
-                            .iter()
-                            .map(|takes| {
-                                if !*takes {
-                                    return false;
-                                }
-                                let position = at;
-                                at = at.saturating_add(1);
-                                if refused.contains(&position) {
-                                    return false;
-                                }
-                                let took = left > 0;
-                                left = left.saturating_sub(1);
-                                took
-                            })
-                            .collect()
-                    } else {
-                        sink_failed(
-                            &mut FailureContext {
-                                shared: &self.shared,
-                                reporter: self.reporter.as_ref(),
-                                redactor: &self.redactor,
-                                closed: self.closed,
-                                metrics: &mut self.metrics,
-                            },
-                            &mut said,
-                            state,
-                            &error,
-                        );
-                        vec![false; records.len()]
-                    }
-                }
-            };
+            let wrote = wrote_by(
+                &mut FailureContext {
+                    shared: &self.shared,
+                    reporter: self.reporter.as_ref(),
+                    redactor: &self.redactor,
+                    closed: self.closed,
+                    metrics: &mut self.metrics,
+                },
+                &mut said,
+                state,
+                records,
+                accepts,
+                result,
+            );
             for (at, (slot, took)) in written.iter_mut().zip(&wrote).enumerate() {
                 if *took {
                     *slot = true;
@@ -1564,12 +1550,7 @@ impl Runner {
                 continue;
             }
             match state.sink.rekey(Some(session)) {
-                Ok(()) => {
-                    state.needs_rekey = None;
-                    state.staging_owed = false;
-                    state.keyed = Some(session);
-                    state.reported_refused = state.sink.refused();
-                }
+                Ok(()) => rekey_landed(state, Some(session)),
                 Err(error) => {
                     sink_failed(
                         &mut FailureContext {
@@ -1646,6 +1627,74 @@ impl Runner {
         }
     }
 
+    /// The exit's last try at the rekeys still owed, each ask within what is left of the budget.
+    ///
+    /// Every active sink owing something is asked for what
+    /// [`retry_rekeys`](Self::retry_rekeys) would ask first — its return to
+    /// staging, else the session it owes — and, when that was the return and
+    /// a session's rekey stands over it, for that session too: the two asks
+    /// the tick makes one a tick, and no tick runs after the exit. Each ask
+    /// is made only while the budget stands and under what is left of it
+    /// ([`Sink::rekey_within`]), the attempt being the exit's courtesy: a
+    /// disk that will not answer is not to hold the close and the healthy
+    /// sinks' finishes past the bound, so a sink that cannot make its switch
+    /// in time is left owing what it owed, and its held records are booked
+    /// after as they would have been without the attempt. A failed ask ends
+    /// the sink's tries, since its second debt stands over its first.
+    /// Whatever the sinks still hold is delivered once the asks are over,
+    /// as the tick's retry delivers it. The exit without a stop is the same
+    /// exit: the budget is then the finish's own. Nothing happens when no
+    /// sink owes anything — no report, no delivery — as the tick's retry
+    /// stands down.
+    fn last_attempt(&mut self, deadline: Instant) {
+        let owed = |state: &SinkState| state.needs_rekey.is_some() || state.staging_owed;
+        if self.sinks.iter().all(|state| !owed(state)) {
+            return;
+        }
+        self.report_drops();
+        self.deliver_pending();
+        let mut said: Vec<Record> = Vec::new();
+        for state in &mut self.sinks {
+            if !state.active {
+                state.needs_rekey = None;
+                state.staging_owed = false;
+                continue;
+            }
+            for _ in 0..2 {
+                let request = match (state.staging_owed, state.needs_rekey) {
+                    (true, _) => None,
+                    (false, Some(session)) => Some(session),
+                    (false, None) => break,
+                };
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                match state.sink.rekey_within(request, left) {
+                    Ok(()) => rekey_landed(state, request),
+                    Err(error) => {
+                        sink_failed(
+                            &mut FailureContext {
+                                shared: &self.shared,
+                                reporter: self.reporter.as_ref(),
+                                redactor: &self.redactor,
+                                closed: self.closed,
+                                metrics: &mut self.metrics,
+                            },
+                            &mut said,
+                            state,
+                            &error,
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+        self.settle_keyed(self.session);
+        self.distribute(&said);
+        self.deliver_pending();
+    }
+
     /// Ask again for the rekey, or the return to staging, a sink could not make, at most once a tick.
     ///
     /// A sink that failed to key to its session keeps the records naming it
@@ -1661,7 +1710,11 @@ impl Runner {
     /// Whatever the sinks refused while they could not rekey is reported
     /// and written first, under the session they are still keyed to: a
     /// retry that succeeds resets a sink's cap, and a reading taken after
-    /// it would never see those refusals.
+    /// it would never see those refusals. A stop standing — the pass on
+    /// which the stop was taken runs the tick before the exit does — the
+    /// ask is made within what is left of the stop's budget and not at all
+    /// once nothing is ([`Sink::rekey_within`]): the close must not wait out
+    /// a disk, and the exit's own last attempt follows with what is left.
     fn retry_rekeys(&mut self, now: u64) {
         let owed = |state: &SinkState| state.needs_rekey.is_some() || state.staging_owed;
         if now < self.next_rekey_try || self.sinks.iter().all(|state| !owed(state)) {
@@ -1684,15 +1737,20 @@ impl Runner {
             } else {
                 continue;
             };
-            match state.sink.rekey(request) {
-                Ok(()) => {
-                    if request.is_some() {
-                        state.needs_rekey = None;
-                    }
-                    state.staging_owed = false;
-                    state.keyed = request;
-                    state.reported_refused = state.sink.refused();
-                }
+            let left = self
+                .stop
+                .as_ref()
+                .map(|stop| stop.deadline.saturating_duration_since(Instant::now()));
+            let answered = match left {
+                Some(left) if left.is_zero() => None,
+                Some(left) => Some(state.sink.rekey_within(request, left)),
+                None => Some(state.sink.rekey(request)),
+            };
+            let Some(result) = answered else {
+                continue;
+            };
+            match result {
+                Ok(()) => rekey_landed(state, request),
                 Err(error) => sink_failed(
                     &mut FailureContext {
                         shared: &self.shared,
@@ -1759,11 +1817,7 @@ impl Runner {
             }
             state.needs_rekey = None;
             match state.sink.rekey(None) {
-                Ok(()) => {
-                    state.staging_owed = false;
-                    state.keyed = None;
-                    state.reported_refused = state.sink.refused();
-                }
+                Ok(()) => rekey_landed(state, None),
                 Err(error) => {
                     state.staging_owed = true;
                     sink_failed(
@@ -1913,9 +1967,10 @@ impl Runner {
     /// stamped with the session the sinks are keyed to rather than the one
     /// the handles publish — a snapshot excepted, which keeps the session it
     /// was made for, since each sink judges it against its own key or the
-    /// rekey it owes; the lists are bounded, so a sink that never
-    /// drains loses its oldest notices rather than growing without end,
-    /// each lost one booked as undelivered in the drop total.
+    /// rekey it owes; the lists are bounded by [`bound_the_list`], so a sink
+    /// that never drains loses its oldest records rather than growing
+    /// without end, each lost one booked as undelivered in the drop total
+    /// and a lost history remembered.
     /// The metrics store saw each notice before this call, in `distribute`,
     /// so what a sink drops here is still counted.
     fn queue_notices(&mut self, notices: &[Record]) {
@@ -1934,10 +1989,7 @@ impl Runner {
                 }
                 state.pending.push(notice);
             }
-            while state.pending.len() > MAX_PENDING_NOTICES {
-                self.shared.count_undelivered();
-                drop(state.pending.remove(0));
-            }
+            bound_the_list(&self.shared, state);
         }
     }
 
@@ -2204,8 +2256,9 @@ impl Runner {
     ///
     /// A sink's `finish_within` makes what it wrote durable, waiting at
     /// most the time left before the deadline — the whole stop's, spent
-    /// down by the queue's wait, the drain and the flushes before it, and
-    /// by every sink finished before it — for a destination that still
+    /// down by the queue's wait, the drain, the last attempt at an owed
+    /// rekey, the flushes before it, and by every sink finished before it —
+    /// for a destination that still
     /// holds records; it runs once, at the end of the thread, after the
     /// final flush. An error here
     /// is counted and never written as a notice — no batch is left for it
@@ -2260,6 +2313,24 @@ fn scrub_record(redactor: &Redactor, record: &mut Record) {
     if let Some(span) = &mut record.span {
         *span = redactor.scrub_text(span);
     }
+}
+
+/// Apply a rekey's success to the sink's state, as every ask does.
+///
+/// The switch the recorder asked for is the sink's from here: its key moves
+/// to the session named, or to none for a return to staging; the return it
+/// may have owed is cleared either way, since a sink that took a session no
+/// longer stages for the one the rollback left; and a debt to a session is
+/// cleared by that session's rekey alone — a return to staging lands with
+/// the debt standing, asked next. The sink's cap starts its count over with
+/// the file, so the refusals are read as taken.
+fn rekey_landed(state: &mut SinkState, request: Option<Uuid>) {
+    if request.is_some() {
+        state.needs_rekey = None;
+    }
+    state.staging_owed = false;
+    state.keyed = request;
+    state.reported_refused = state.sink.refused();
 }
 
 /// Keep a failed rekey owed by the sink, and say it to the operator once.
@@ -2413,6 +2484,141 @@ fn sink_failed(
     }));
 }
 
+/// What the sink wrote of the batch it accepted, by the answer it gave.
+///
+/// The sink's answer is read record by record against the positions it
+/// accepted: a whole batch on `Ok`; the batch less the positions a
+/// [`SinkError::Full`] names, the cap's refusal said once; the head a
+/// [`SinkError::Partial`] says it took, its refusals the cap's and its tail
+/// booked undelivered; nothing on any other answer, the records booked
+/// undelivered ([`book_uncommitted`]) and the failure counted and said
+/// through [`sink_failed`]. The sink's history standing follows the write:
+/// a whole history it accepted and did not land loses the baseline
+/// ([`Baseline::Lost`]), since the prefix that one covered is in no file of
+/// the sink's. The answer is per position, for the dispatch to count by.
+fn wrote_by(
+    cx: &mut FailureContext<'_>,
+    said: &mut Vec<Record>,
+    state: &mut SinkState,
+    records: &[Record],
+    accepts: Vec<bool>,
+    result: Result<(), SinkError>,
+) -> Vec<bool> {
+    let accepted = accepts.iter().filter(|takes| **takes).count();
+    let wholes: Vec<usize> = records
+        .iter()
+        .zip(&accepts)
+        .enumerate()
+        .filter(|(_, (record, takes))| {
+            **takes && record.kind == Kind::TurnHistory && history_is_whole(record)
+        })
+        .map(|(at, _)| at)
+        .collect();
+    let wrote = match result {
+        Ok(()) => accepts,
+        Err(error) => {
+            if let SinkError::Dropped { reason } = &error {
+                cx.shared
+                    .note_drop(reason, u64::try_from(accepted).unwrap_or(u64::MAX));
+                vec![false; records.len()]
+            } else if let SinkError::Full(refused) = &error {
+                sink_capped(cx.shared, said, state, &error.to_string(), cx.closed);
+                let mut kept = (0..accepted).map(|taken_at| !refused.contains(&taken_at));
+                accepts
+                    .iter()
+                    .map(|takes| *takes && kept.next().unwrap_or(false))
+                    .collect()
+            } else if let SinkError::Partial {
+                written, refused, ..
+            } = &error
+            {
+                sink_failed(
+                    &mut FailureContext {
+                        shared: cx.shared,
+                        reporter: cx.reporter,
+                        redactor: cx.redactor,
+                        closed: cx.closed,
+                        metrics: &mut *cx.metrics,
+                    },
+                    said,
+                    state,
+                    &error,
+                );
+                if !refused.is_empty() {
+                    sink_capped(
+                        cx.shared,
+                        said,
+                        state,
+                        &SinkError::Full(refused.clone()).to_string(),
+                        cx.closed,
+                    );
+                }
+                let mut left = *written;
+                let mut at = 0_usize;
+                let mut uncommitted = 0_usize;
+                let kept = accepts
+                    .iter()
+                    .map(|takes| {
+                        if !*takes {
+                            return false;
+                        }
+                        let position = at;
+                        at = at.saturating_add(1);
+                        if refused.contains(&position) {
+                            return false;
+                        }
+                        let took = left > 0;
+                        left = left.saturating_sub(1);
+                        if !took {
+                            uncommitted = uncommitted.saturating_add(1);
+                        }
+                        took
+                    })
+                    .collect::<Vec<bool>>();
+                book_uncommitted(cx.shared, uncommitted);
+                kept
+            } else {
+                sink_failed(
+                    &mut FailureContext {
+                        shared: cx.shared,
+                        reporter: cx.reporter,
+                        redactor: cx.redactor,
+                        closed: cx.closed,
+                        metrics: &mut *cx.metrics,
+                    },
+                    said,
+                    state,
+                    &error,
+                );
+                book_uncommitted(cx.shared, accepted);
+                vec![false; records.len()]
+            }
+        }
+    };
+    if wholes
+        .iter()
+        .any(|at| wrote.get(*at).is_some_and(|took| !*took))
+    {
+        state.baseline = Baseline::Lost;
+    }
+    wrote
+}
+
+/// Book the records a sink's failed write left uncommitted, undelivered.
+///
+/// An ordinary batch is neither queued nor retried when its write fails
+/// — a dispatch hands each batch over once — so whatever the sink did
+/// not commit is lost as it stands: a batch refused outright, or the
+/// records past the head a `Partial` wrote. Each is counted undelivered
+/// here, so the drop total holds what the file lacks; the head a
+/// `Partial` wrote and the positions a cap refused keep their own
+/// accounting — counted written, and booked under the session cap.
+fn book_uncommitted(shared: &Shared, count: usize) {
+    for _ in 0..count {
+        shared.count_undelivered();
+    }
+}
+
 /// Hold a batch for a sink that cannot write it in order yet.
 ///
 /// Called for a sink that still owes its return to staging — its file is
@@ -2423,25 +2629,90 @@ fn sink_failed(
 /// Each record is kept as the sink's own policy would have it written: an
 /// export sink's copy stripped as a dispatch would strip it, so a prompt
 /// its policy does not capture never waits in the list, and a local sink's
-/// whole, with the session its producer stamped. The list is bounded like
-/// any pending list, and a record past the bound is booked undelivered.
+/// whole, with the session its producer stamped. A history is judged against
+/// the sink's standing as it is held ([`history_verdict`]): a delta over a
+/// history the file lacks is booked undelivered there and then and counted
+/// offered, at its position, and a whole one stands the baseline up, held
+/// in the list ahead of whatever builds on it. The list is bounded like
+/// any pending list by [`bound_the_list`].
 fn withhold<'a>(
     shared: &Shared,
     state: &mut SinkState,
-    records: impl IntoIterator<Item = &'a Record>,
+    records: impl IntoIterator<Item = (usize, &'a Record)>,
+    offered: &mut [usize],
 ) {
-    for record in records {
-        if state.sink.takes(record) {
-            let kept = match state.sink.export() {
-                Some(policy) => strip_for(policy, record),
-                None => record.clone(),
-            };
-            state.pending.push(kept);
+    let mut lost_a_history = false;
+    for (at, record) in records {
+        if !state.sink.takes(record) {
+            continue;
         }
+        if let (Verdict::Outlived, Standing::Unbased) =
+            history_verdict(record, Verdict::Kept, &mut state.baseline)
+        {
+            shared.count_undelivered();
+            if let Some(count) = offered.get_mut(at) {
+                *count = count.saturating_add(1);
+            }
+            lost_a_history = true;
+            continue;
+        }
+        let kept = match state.sink.export() {
+            Some(policy) => strip_for(policy, record),
+            None => record.clone(),
+        };
+        state.pending.push(kept);
     }
+    if lost_a_history {
+        shared.note_history_lost();
+    }
+    bound_the_list(shared, state);
+}
+
+/// Keep a sink's pending list within [`MAX_PENDING_NOTICES`], the oldest past it booked.
+///
+/// Each record set aside is counted undelivered in the drop total. A
+/// history set aside is remembered beyond the count
+/// ([`history_set_aside`]): the deltas behind it in the list are booked
+/// with it, and the observer is told the history is lost, so its next one
+/// is written whole — unless a whole history stands behind it in the list,
+/// which the sink writes in its turn.
+fn bound_the_list(shared: &Shared, state: &mut SinkState) {
     while state.pending.len() > MAX_PENDING_NOTICES {
         shared.count_undelivered();
-        drop(state.pending.remove(0));
+        let set_aside = state.pending.remove(0);
+        if set_aside.kind == Kind::TurnHistory {
+            history_set_aside(shared, state);
+        }
+    }
+}
+
+/// A history set aside from the sink's list: what stood behind it no longer builds on anything.
+///
+/// Every later delta history in the list is booked undelivered with the
+/// one set aside — a delta applies only over a prefix the file holds, and
+/// the prefix this one covered is in no file of the sink's — and a whole
+/// history behind them is kept, as any other record is. The standing is
+/// read off the list as it is left: lost when no whole history remains in
+/// it, and the observer told so; held while one does, ahead of whatever
+/// builds on it.
+fn history_set_aside(shared: &Shared, state: &mut SinkState) {
+    let before = state.pending.len();
+    state
+        .pending
+        .retain(|record| record.kind != Kind::TurnHistory || history_is_whole(record));
+    let set_aside = before.saturating_sub(state.pending.len());
+    for _ in 0..set_aside {
+        shared.count_undelivered();
+    }
+    if state
+        .pending
+        .iter()
+        .any(|record| record.kind == Kind::TurnHistory)
+    {
+        state.baseline = Baseline::Held;
+    } else {
+        shared.note_history_lost();
+        state.baseline = Baseline::Lost;
     }
 }
 
@@ -2472,46 +2743,7 @@ enum Booking {
     Everything,
 }
 
-/// What a batch is to a sink that owes a rekey: written now, held for the retry, or booked.
-///
-/// The answer [`judged_for_the_rekey`] hands the dispatch, in the batch's own order for the
-/// writes and the holds alike, so a sink's list keeps the sequence the records were sent in.
-struct Judged {
-    /// Whether the sink takes each record of the batch, the held and the booked ones out.
-    ///
-    /// One entry per record, at its position: what the sink writes is the batch filtered by it.
-    accepts: Vec<bool>,
-
-    /// Where the records naming the session the sink owes stand in the batch, held for the retry.
-    ///
-    /// Positions into the batch, in its order; the one owned copy is the one
-    /// the sink's list takes, made under the sink's own policy.
-    waiting: Vec<usize>,
-
-    /// How many name a session the sink neither holds nor owes, booked undelivered.
-    ///
-    /// Counted here and booked by the dispatch before anything is written.
-    outlived: usize,
-}
-
-/// Hold a batch's records for the sink's rekey as its verdict says, and answer what is written.
-///
-/// The judged batch's held records join the sink's list through [`withhold`]
-/// and its outlived ones are booked undelivered, before anything is written;
-/// the answer is the `accepts` the dispatch writes by.
-fn hold_for_the_rekey(shared: &Shared, state: &mut SinkState, records: &[Record]) -> Vec<bool> {
-    let judged = judged_for_the_rekey(state, records);
-    if !judged.waiting.is_empty() {
-        let waiting = judged.waiting.iter().filter_map(|at| records.get(*at));
-        withhold(shared, state, waiting);
-    }
-    for _ in 0..judged.outlived {
-        shared.count_undelivered();
-    }
-    judged.accepts
-}
-
-/// Judge a batch for a sink as a delivery would judge its held list, while the sink owes a rekey.
+/// Judge a batch for a sink as a delivery would judge its held list, and hold or book by each verdict as it goes.
 ///
 /// Every record is asked of the sink's policy and, when the sink owes a
 /// session its rekey, of [`held_verdict`] against the destination the sink
@@ -2519,42 +2751,142 @@ fn hold_for_the_rekey(shared: &Shared, state: &mut SinkState, records: &[Record]
 /// the owed session waits in the list, and one naming any other is booked.
 /// A sink owing nothing takes as it did before the judge existed, since the
 /// recorder keyed it to the batch's session and every record belongs where
-/// it writes.
-fn judged_for_the_rekey(state: &SinkState, records: &[Record]) -> Judged {
-    let Some(owed) = state.needs_rekey else {
-        return Judged {
-            accepts: records
-                .iter()
-                .map(|record| state.sink.takes(record))
-                .collect(),
-            waiting: Vec::new(),
-            outlived: 0,
-        };
-    };
+/// it writes. A history is judged once more against the sink's standing
+/// ([`history_verdict`]), in the batch's own order: a delta over a history
+/// the file lacks is booked undelivered and counted offered in `offered`,
+/// at its position, owing a rekey or not; a whole one the sink is to write
+/// stands the baseline up, and one the destination cannot take loses it.
+/// The held records join the sink's list through [`withhold`] before
+/// anything is written, in the batch's order; the answer is the `accepts`
+/// the dispatch writes by, and the dispatch loses the baseline again if a
+/// whole history's write fails ([`Runner::write_to_sinks`]).
+fn hold_for_the_rekey(
+    shared: &Shared,
+    state: &mut SinkState,
+    records: &[Record],
+    offered: &mut [usize],
+) -> Vec<bool> {
     let destination = state.sink.destination(state.keyed);
-    let mut judged = Judged {
-        accepts: Vec::with_capacity(records.len()),
-        waiting: Vec::new(),
-        outlived: 0,
-    };
-    for record in records {
+    let owed = state.needs_rekey;
+    let mut accepts = Vec::with_capacity(records.len());
+    let mut lost_a_history = false;
+    for (at, record) in records.iter().enumerate() {
         if !state.sink.takes(record) {
-            judged.accepts.push(false);
+            accepts.push(false);
             continue;
         }
-        match held_verdict(record, destination, Some(owed)) {
-            Verdict::Kept => judged.accepts.push(true),
+        let judged = match owed {
+            Some(owed) => held_verdict(record, destination, Some(owed)),
+            None => Verdict::Kept,
+        };
+        let (verdict, standing) = history_verdict(record, judged, &mut state.baseline);
+        match standing {
+            Standing::Unbased => {
+                shared.count_undelivered();
+                if let Some(count) = offered.get_mut(at) {
+                    *count = count.saturating_add(1);
+                }
+                lost_a_history = true;
+            }
+            Standing::Lost => lost_a_history = true,
+            Standing::AsJudged => {}
+        }
+        match verdict {
+            Verdict::Kept => accepts.push(true),
             Verdict::Waiting => {
-                judged.waiting.push(judged.accepts.len());
-                judged.accepts.push(false);
+                withhold(shared, state, [(at, record)], offered);
+                accepts.push(false);
             }
             Verdict::Outlived => {
-                judged.outlived = judged.outlived.saturating_add(1);
-                judged.accepts.push(false);
+                if matches!(standing, Standing::AsJudged) {
+                    shared.count_undelivered();
+                }
+                accepts.push(false);
             }
         }
     }
-    judged
+    if lost_a_history {
+        shared.note_history_lost();
+    }
+    accepts
+}
+
+/// What a history's verdict came to once the sink's standing had its say.
+///
+/// The answer [`history_verdict`] gives beside the verdict itself: whether
+/// the record was a history the standing changed its mind about, and which
+/// way — the caller books by the verdict and counts by this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// Not a history, or one the destination's verdict already places: written, held, or outlived by where the sink writes.
+    ///
+    /// The standing may have moved — a whole history held or written stood
+    /// it up — but the record itself is dealt with exactly as the
+    /// destination judged it.
+    AsJudged,
+
+    /// A delta over a history the file lacks: booked undelivered, and offered, so the dispatch's word leaves the next history whole.
+    ///
+    /// Outlived by the standing alone, wherever the sink was going to write
+    /// it; counted as offered as well as booked, so the dispatch's
+    /// confirmation withholds the baseline for a record not every sink
+    /// wrote, where a record out of the sink's reach would not have
+    /// counted as offered at all.
+    Unbased,
+
+    /// A whole history the destination cannot take: the baseline is lost with it.
+    ///
+    /// Booked as any outlived record is; the loss of the prefix it covers
+    /// is what the caller is told beside the count.
+    Lost,
+}
+
+/// Judge a history against the sink's standing, once its destination has had its say.
+///
+/// The one rule every judge of a history applies, in the records' own
+/// order, each judge walking the list or batch it has in hand. A whole
+/// history the sink writes or holds stands the baseline up, whichever
+/// session's file it lands in; one the destination cannot take is outlived
+/// as the destination said, and the baseline is lost with it, since the
+/// prefix it covers is in no file of the sink's from here on. A delta is
+/// allowed only while the baseline stands: over a history the file lacks it
+/// is outlived wherever the sink was going to write it, and booked as a
+/// delta the sink was offered, not as a record out of its reach. Any other
+/// record passes as judged.
+fn history_verdict(
+    record: &Record,
+    verdict: Verdict,
+    baseline: &mut Baseline,
+) -> (Verdict, Standing) {
+    if record.kind != Kind::TurnHistory {
+        return (verdict, Standing::AsJudged);
+    }
+    if history_is_whole(record) {
+        return if matches!(verdict, Verdict::Outlived) {
+            *baseline = Baseline::Lost;
+            (verdict, Standing::Lost)
+        } else {
+            *baseline = Baseline::Held;
+            (verdict, Standing::AsJudged)
+        };
+    }
+    if *baseline == Baseline::Lost {
+        return (Verdict::Outlived, Standing::Unbased);
+    }
+    (verdict, Standing::AsJudged)
+}
+
+/// Whether a history record carries the whole history, as its writer marked it.
+///
+/// Read off the record's own `reset` field, as the observer writes it: a
+/// delta says `false`, and a record that says nothing is taken for whole,
+/// the reading a reader of the file makes too.
+fn history_is_whole(record: &Record) -> bool {
+    record
+        .data
+        .get("reset")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
 }
 
 /// Whether the sink still holds producer records an earlier delivery could not write.
@@ -2654,15 +2986,27 @@ impl DeliveryContext<'_> {
     /// the run, and its list dies with it. What returns goes back ahead of
     /// what waited, the list rebuilt in its own order. Nothing is offered
     /// when the kept part is empty.
+    ///
+    /// A history is judged against the sink's standing as the list is split,
+    /// in the list's own order, and the standing follows the write: a whole
+    /// history the sink writes or still holds stands the baseline up, and one
+    /// a refusal took out of the list loses it
+    /// ([`histories_refused`](Self::histories_refused)) — the delivery is no
+    /// dispatch, no confirmation speaks for what it loses, so the observer is
+    /// told here.
     fn deliver(&mut self, state: &mut SinkState, said: &mut Vec<Record>) {
         let destination = state.sink.destination(state.keyed);
         let held = partition_held(
             std::mem::take(&mut state.pending),
             destination,
             state.needs_rekey,
+            &mut state.baseline,
         );
         for _ in 0..held.outlived {
             self.shared.count_undelivered();
+        }
+        if held.lost_a_history {
+            self.shared.note_history_lost();
         }
         let Held { waiting, kept, .. } = held;
         let places: Vec<usize> = kept.iter().map(|(at, _)| *at).collect();
@@ -2695,6 +3039,7 @@ impl DeliveryContext<'_> {
             Err(SinkError::Dropped { reason }) => {
                 self.shared
                     .note_drop(reason, u64::try_from(offered.len()).unwrap_or(u64::MAX));
+                self.histories_refused(state, &offered, 0..offered.len());
                 Vec::new()
             }
             Err(ref error @ SinkError::Full(ref refused)) => {
@@ -2705,6 +3050,9 @@ impl DeliveryContext<'_> {
                 let text = error.to_string();
                 if state.last_error.as_deref() != Some(text.as_str()) {
                     self.failed(said, state, &error);
+                }
+                if let SinkError::Partial { refused, .. } = &error {
+                    self.histories_refused(state, &offered, refused.iter().copied());
                 }
                 self.unwritten_after(error, &places, offered)
             }
@@ -2757,6 +3105,40 @@ impl DeliveryContext<'_> {
         }
     }
 
+    /// Remember the histories a delivery's refusal took out of the sink's list.
+    ///
+    /// `refused` names positions in `offered` — a cap's answer does, and a
+    /// batch given up whole is every position — and each is already booked
+    /// under its reason by the caller; what the caller cannot see is that a
+    /// history among them was confirmed through another sink and now leaves
+    /// this one without a word. A whole one loses the baseline, as a write
+    /// that failed does; the observer is told the history is lost, so its
+    /// next one is written whole. A delivery is no dispatch: no confirmation
+    /// follows it that would say so.
+    fn histories_refused(
+        &mut self,
+        state: &mut SinkState,
+        offered: &[Record],
+        refused: impl Iterator<Item = usize>,
+    ) {
+        let mut lost = false;
+        for at in refused {
+            let Some(record) = offered.get(at) else {
+                continue;
+            };
+            if record.kind != Kind::TurnHistory {
+                continue;
+            }
+            lost = true;
+            if history_is_whole(record) {
+                state.baseline = Baseline::Lost;
+            }
+        }
+        if lost {
+            self.shared.note_history_lost();
+        }
+    }
+
     /// Take a deferred delivery's cap refusal as a dispatch takes one.
     ///
     /// The records the sink wrote before its cap refused are counted, the
@@ -2772,6 +3154,7 @@ impl DeliveryContext<'_> {
         error: &SinkError,
         notices: &mut Vec<Record>,
     ) {
+        self.histories_refused(state, pending, refused.iter().copied());
         let committed: Vec<&Record> = pending
             .iter()
             .enumerate()
@@ -2828,6 +3211,13 @@ struct Held {
     /// that made the split.
     outlived: usize,
 
+    /// Whether a history is among the records the sink can no longer deliver.
+    ///
+    /// The delivery books each outlived record undelivered; a history among
+    /// them is lost to the sink's file besides, and the observer is told so,
+    /// since a delivery is no dispatch and no confirmation speaks for it.
+    lost_a_history: bool,
+
     /// The records waiting for a rekey, each with the place it held in the list.
     ///
     /// Returned to the list as they are when the delivery is over; the place
@@ -2877,21 +3267,33 @@ fn held_verdict(record: &Record, destination: Option<Uuid>, owed: Option<Uuid>) 
 /// record that waits on, every later producer record waits with it: the tail
 /// hold's rule inside the held list, so no newer record is written into a
 /// file ahead of an older one. A notice passes a waiting record, as a batch
-/// lets it pass a tail. Each part keeps its records' places, so the list is
-/// rebuilt in its own order.
-fn partition_held(pending: Vec<Record>, destination: Option<Uuid>, owed: Option<Uuid>) -> Held {
+/// lets it pass a tail. A history is judged once more against the sink's
+/// standing ([`history_verdict`]), in the list's own order, and `baseline`
+/// is left as the walk leaves it. Each part keeps its records' places, so
+/// the list is rebuilt in its own order.
+fn partition_held(
+    pending: Vec<Record>,
+    destination: Option<Uuid>,
+    owed: Option<Uuid>,
+    baseline: &mut Baseline,
+) -> Held {
     let mut held = Held {
         outlived: 0,
+        lost_a_history: false,
         waiting: Vec::new(),
         kept: Vec::new(),
     };
     let mut tail = false;
     for (at, record) in pending.into_iter().enumerate() {
         let producer = is_producer_record(&record);
-        let verdict = match held_verdict(&record, destination, owed) {
+        let judged = match held_verdict(&record, destination, owed) {
             Verdict::Kept if tail && producer => Verdict::Waiting,
             verdict => verdict,
         };
+        let (verdict, standing) = history_verdict(&record, judged, baseline);
+        if matches!(standing, Standing::Lost | Standing::Unbased) {
+            held.lost_a_history = true;
+        }
         if producer && matches!(verdict, Verdict::Waiting) {
             tail = true;
         }
@@ -3145,7 +3547,10 @@ mod tests {
         // is booked undelivered, in the drop total the shutdown report
         // carries: two hundred ends make two hundred snapshots and the one
         // failure notice — 201 notices, 137 set aside by the bound, and the
-        // 64 the bound kept booked by the exit's final booking.
+        // 64 the bound kept booked by the exit's final booking. The two
+        // hundred run ends the sink refused are booked with them, each the
+        // uncommitted record of a write nothing retries: 401. Before, a
+        // batch an ordinary write error refused was counted nowhere.
         let (handle, _join) = spawn(on_options(), vec![Box::new(RefusingSink)]);
         for _ in 0..200 {
             let _taken = handle.record(one(Kind::RunEnd));
@@ -3153,8 +3558,425 @@ mod tests {
         let report = handle.shutdown(Duration::from_secs(10));
         assert!(report.flushed, "the recorder answered: {report:?}");
         assert_eq!(
-            report.dropped, 201,
-            "every notice the sink could not write is in the drop total: {report:?}"
+            report.dropped, 401,
+            "every notice and every record the sink could not write is in the drop total: {report:?}"
+        );
+    }
+
+    /// A `turn.history` record: whole when `reset`, a delta over the one before it otherwise.
+    fn history(seq: u64, reset: bool) -> Record {
+        let mut record = crate::test_support::record(seq, Kind::TurnHistory);
+        record.data = json!({ "reset": reset, "messages": [] });
+        record
+    }
+
+    /// A turn end with no session, to fill a sink's list.
+    fn filler(seq: u64) -> Record {
+        crate::test_support::record(seq, Kind::TurnEnd)
+    }
+
+    #[test]
+    fn a_history_the_bound_sets_aside_takes_the_deltas_behind_it_and_tells_the_observer() {
+        // The sink's list is at the bound with a whole history at its head
+        // and a delta behind it; one more notice sets the head aside. The
+        // history is booked undelivered, and the delta with it — it applies
+        // only over a prefix the file will never hold — the sink's standing
+        // is lost, and the observer is told, so its next history is whole.
+        // Before, the two were counted like any record and forgotten: the
+        // observer's next history was a delta over a history the file
+        // lacked.
+        let sink = Arc::new(RecordingSink::new("bound"));
+        let mut runner = runner_over(Arc::clone(&sink));
+        let mut list = vec![history(1, true), history(2, false)];
+        list.extend((3_u64..65).map(filler));
+        assert_eq!(
+            list.len(),
+            MAX_PENDING_NOTICES,
+            "the list stands at the bound"
+        );
+        runner.sinks[0].pending = list;
+        runner.queue_notices(std::slice::from_ref(&crate::test_support::record(
+            100,
+            Kind::MetricsSnapshot,
+        )));
+        assert_eq!(
+            runner.shared.dropped(),
+            2,
+            "the history and the delta behind it are booked undelivered"
+        );
+        assert_eq!(
+            runner.sinks[0].baseline,
+            Baseline::Lost,
+            "and the sink's file holds no history a delta could build on"
+        );
+        assert!(
+            runner.shared.take_history_lost(),
+            "the observer is told: its next history is written whole"
+        );
+        assert_eq!(
+            runner.sinks[0].pending.len(),
+            MAX_PENDING_NOTICES - 1,
+            "the list is one under the bound: the history the loop set aside and the delta beside it: {:?}",
+            runner.sinks[0]
+                .pending
+                .iter()
+                .map(|record| record.seq)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            runner.sinks[0]
+                .pending
+                .iter()
+                .all(|record| record.kind != Kind::TurnHistory),
+            "and no history is left in it"
+        );
+        assert!(
+            sink.records().is_empty(),
+            "nothing of the list was written: {:?}",
+            sink.records()
+        );
+    }
+
+    #[test]
+    fn a_whole_history_behind_the_one_the_bound_sets_aside_keeps_the_deltas_building_on_it() {
+        // The same list with a whole history behind the delta: set aside,
+        // the head takes the delta that built on it and no other — the
+        // second whole stands in the list ahead of what builds on it, the
+        // sink's standing holds, and the observer is told nothing, since
+        // the file will hold a whole history before its next delta.
+        let sink = Arc::new(RecordingSink::new("bound"));
+        let mut runner = runner_over(Arc::clone(&sink));
+        let mut list = vec![history(1, true), history(2, false), history(3, true)];
+        list.extend((4_u64..65).map(filler));
+        assert_eq!(
+            list.len(),
+            MAX_PENDING_NOTICES,
+            "the list stands at the bound"
+        );
+        runner.sinks[0].pending = list;
+        runner.queue_notices(std::slice::from_ref(&crate::test_support::record(
+            100,
+            Kind::MetricsSnapshot,
+        )));
+        assert_eq!(runner.shared.dropped(), 2, "the head and the delta over it");
+        assert_eq!(
+            runner.sinks[0].baseline,
+            Baseline::Held,
+            "a whole history still stands"
+        );
+        assert!(
+            !runner.shared.take_history_lost(),
+            "and the observer is not told of a loss the list repairs in its turn"
+        );
+        let seqs: Vec<u64> = runner.sinks[0]
+            .pending
+            .iter()
+            .map(|record| record.seq)
+            .collect();
+        assert_eq!(seqs.first(), Some(&3), "the second whole history is kept");
+        assert_eq!(
+            seqs.len(),
+            MAX_PENDING_NOTICES - 1,
+            "and the list is one under the bound"
+        );
+    }
+
+    #[test]
+    fn a_delta_over_a_history_the_sink_lost_is_booked_offered_and_never_written() {
+        // The sink's standing is lost, and a delta history is dispatched:
+        // the other sink writes it, this one books it undelivered and counts
+        // it offered, so the word that would confirm the baseline is
+        // withheld and the observer is told — its next history is whole.
+        // A whole history and a delta behind it in one batch are both
+        // written, the whole one standing the baseline up for the delta
+        // that follows it; the delta after that is confirmed as ever.
+        // Before, the delta was written over a prefix the file lacked.
+        let whole = Arc::new(RecordingSink::new("whole"));
+        let lost = Arc::new(RecordingSink::new("lost"));
+        let mut runner = runner_over_sinks(vec![
+            Box::new(SharedSink(Arc::clone(&whole))),
+            Box::new(SharedSink(Arc::clone(&lost))),
+        ]);
+        runner.sinks[1].baseline = Baseline::Lost;
+        let mut batch = vec![history(1, false)];
+        runner.dispatch(&mut batch);
+        assert_eq!(
+            whole
+                .records()
+                .iter()
+                .map(|record| record.seq)
+                .collect::<Vec<_>>(),
+            [1],
+            "the sink whose file holds the prefix writes the delta"
+        );
+        assert!(
+            lost.records().is_empty(),
+            "and the one whose file lacks it writes nothing: {:?}",
+            lost.records()
+        );
+        assert_eq!(
+            runner.shared.dropped(),
+            1,
+            "the delta is booked undelivered there"
+        );
+        assert!(
+            runner.shared.take_history_lost(),
+            "and the observer is told, so its next history is whole"
+        );
+        assert_eq!(
+            runner.shared.history_delivered_seq(),
+            None,
+            "offered to both and written by one, the delta confirms nothing"
+        );
+        let mut batch = vec![history(2, true), history(3, false)];
+        runner.dispatch(&mut batch);
+        assert_eq!(
+            lost.records()
+                .iter()
+                .map(|record| record.seq)
+                .collect::<Vec<_>>(),
+            [2, 3],
+            "a whole history and the delta behind it in one batch are both written"
+        );
+        assert_eq!(
+            runner.sinks[1].baseline,
+            Baseline::Held,
+            "the whole one stood it up"
+        );
+        let mut batch = vec![history(4, false)];
+        runner.dispatch(&mut batch);
+        assert_eq!(
+            lost.records()
+                .iter()
+                .map(|record| record.seq)
+                .collect::<Vec<_>>(),
+            [2, 3, 4],
+            "and the delta after it is written as ever"
+        );
+        assert_eq!(
+            runner.shared.history_delivered_seq(),
+            Some(4),
+            "written by both, it confirms the baseline"
+        );
+    }
+
+    #[test]
+    fn a_delta_over_a_history_the_sink_lost_is_not_held_behind_its_tail_either() {
+        // The same standing on a sink that holds a tail: the batch is
+        // withheld whole, records and notices alike — except a delta over
+        // the lost history, booked undelivered and counted offered there.
+        // A whole history is held with the tail, and stands the baseline up
+        // from the list, so the delta after it is held behind it in order.
+        let sink = Arc::new(RecordingSink::new("tailed"));
+        let mut runner = runner_over(Arc::clone(&sink));
+        runner.sinks[0].baseline = Baseline::Lost;
+        runner.sinks[0].pending = vec![filler(1)];
+        let mut batch = vec![history(2, false)];
+        runner.dispatch(&mut batch);
+        let seqs: Vec<u64> = runner.sinks[0]
+            .pending
+            .iter()
+            .map(|record| record.seq)
+            .collect::<Vec<_>>();
+        assert_eq!(seqs, [1], "the delta is not held");
+        assert_eq!(runner.shared.dropped(), 1, "but booked undelivered");
+        assert_eq!(
+            runner.shared.history_delivered_seq(),
+            None,
+            "and counted offered, it confirms nothing"
+        );
+        let mut batch = vec![history(3, true), history(4, false)];
+        runner.dispatch(&mut batch);
+        let seqs: Vec<u64> = runner.sinks[0]
+            .pending
+            .iter()
+            .map(|record| record.seq)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            seqs,
+            [1, 3, 4],
+            "the whole history and the delta behind it are held in order"
+        );
+        assert_eq!(runner.sinks[0].baseline, Baseline::Held);
+        assert_eq!(runner.shared.dropped(), 1, "and nothing more is booked");
+    }
+
+    #[test]
+    fn a_whole_history_whose_write_fails_leaves_the_sink_s_standing_lost() {
+        // The sink's file holds every history so far, and a whole history
+        // dispatched to it fails its write: the prefix this one covers is in
+        // no file of the sink's, so the standing is lost with it, and a
+        // delta offered next is booked rather than written over nothing.
+        // The confirmation says the same to the observer: offered and not
+        // written, nothing is confirmed.
+        let sink = Arc::new(RecordingSink::with_behaviour(
+            "failing",
+            Behaviour::Fail("disk"),
+        ));
+        let mut runner = runner_over(Arc::clone(&sink));
+        let mut batch = vec![history(1, true)];
+        runner.dispatch(&mut batch);
+        assert_eq!(
+            runner.sinks[0].baseline,
+            Baseline::Lost,
+            "the write's failure loses it"
+        );
+        assert_eq!(
+            runner.shared.history_delivered_seq(),
+            None,
+            "and nothing is confirmed for the observer"
+        );
+        sink.set_behaviour(Behaviour::Keep);
+        let mut batch = vec![history(2, false)];
+        runner.dispatch(&mut batch);
+        assert!(
+            sink.records().is_empty(),
+            "the delta over the lost history is not written: {:?}",
+            sink.records()
+        );
+        let mut batch = vec![history(3, true)];
+        runner.dispatch(&mut batch);
+        assert_eq!(
+            sink.records()
+                .iter()
+                .map(|record| record.seq)
+                .collect::<Vec<_>>(),
+            [3],
+            "a whole one is, and stands the baseline up"
+        );
+        assert_eq!(runner.sinks[0].baseline, Baseline::Held);
+    }
+
+    #[test]
+    fn a_held_delta_whose_predecessor_outlived_is_booked_with_it_not_replayed() {
+        // The sink moved to Y owing nothing, its list still holding a whole
+        // history of X and the delta that built on it. Both are outlived at
+        // the delivery — X's file is neither held nor owed — and the delta
+        // is booked with the whole one even where its own session would
+        // have been answered, since it applies only over the prefix that
+        // just left: nothing is offered to the sink, both are counted
+        // undelivered, the standing is lost, and the observer is told.
+        let sink = Arc::new(RecordingSink::new("moved"));
+        let mut runner = runner_over(Arc::clone(&sink));
+        let mut whole = history(1, true);
+        whole.session = Some(SESSION_X);
+        let mut delta = history(2, false);
+        delta.session = Some(SESSION_Y);
+        runner.sinks[0].pending = vec![whole, delta];
+        runner.sinks[0].keyed = Some(SESSION_Y);
+        runner.deliver_pending();
+        assert_eq!(sink.batches(), 0, "nothing is offered to the sink");
+        assert_eq!(
+            runner.shared.dropped(),
+            2,
+            "the whole history and the delta over it are booked"
+        );
+        assert_eq!(runner.sinks[0].baseline, Baseline::Lost);
+        assert!(
+            runner.shared.take_history_lost(),
+            "a delivery is no dispatch: the observer is told here"
+        );
+        assert!(runner.sinks[0].pending.is_empty(), "and the list is empty");
+    }
+
+    #[test]
+    fn a_batch_a_sink_s_write_refuses_is_booked_undelivered_and_counted_written_nowhere() {
+        // One sink fails every write and one takes everything: a batch of
+        // three reaches the dispatch. The taking sink writes the three, once
+        // in the by-kind totals; the failing one refuses them with an
+        // ordinary error, and the recorder books each undelivered — the
+        // batch is not held, and nothing retries it — so the drop total
+        // holds what its file lacks. Before, a refused batch was counted
+        // nowhere: neither written, nor held, nor dropped.
+        let failing = Arc::new(RecordingSink::with_behaviour(
+            "failing",
+            Behaviour::Fail("disk"),
+        ));
+        let taking = Arc::new(RecordingSink::new("taking"));
+        let mut runner = runner_over_sinks(vec![
+            Box::new(SharedSink(Arc::clone(&failing))),
+            Box::new(SharedSink(Arc::clone(&taking))),
+        ]);
+        let mut batch: Vec<Record> = (1_u64..=3).map(filler).collect();
+        runner.dispatch(&mut batch);
+        assert_eq!(
+            taking
+                .records()
+                .iter()
+                .map(|record| record.seq)
+                .collect::<Vec<_>>(),
+            [1, 2, 3],
+            "the taking sink wrote the batch"
+        );
+        assert!(
+            failing.records().is_empty(),
+            "and the failing one nothing of it: {:?}",
+            failing.records()
+        );
+        assert_eq!(
+            runner.shared.dropped(),
+            3,
+            "each refused record is booked undelivered"
+        );
+        assert_eq!(
+            runner.shared.written(),
+            3,
+            "the records were handed over, and that count is unchanged"
+        );
+        assert_eq!(
+            runner.shared.totals().by_kind.get("turn.end"),
+            Some(&3),
+            "and the by-kind totals count them once, as written by the taking sink"
+        );
+        assert!(
+            runner.sinks[0]
+                .pending
+                .iter()
+                .all(|record| record.kind == Kind::TelemetrySink),
+            "a refused batch is not held for a retry: only the failure's notice is on the list: {:?}",
+            runner.sinks[0].pending
+        );
+    }
+
+    #[test]
+    fn the_unwritten_tail_of_a_batch_a_sink_failed_partway_is_booked_undelivered() {
+        // A sink takes the first of three records and fails partway. The
+        // head is written and counted once; the two behind it are neither
+        // held nor retried — a dispatch hands a batch over once — and are
+        // booked undelivered, so the drop total says what the file lacks.
+        // Before, the tail was counted nowhere.
+        let sink = Arc::new(RecordingSink::with_behaviour(
+            "partway",
+            Behaviour::Partial(1),
+        ));
+        let mut runner = runner_over(Arc::clone(&sink));
+        let mut batch: Vec<Record> = (1_u64..=3).map(filler).collect();
+        runner.dispatch(&mut batch);
+        assert_eq!(
+            sink.records()
+                .iter()
+                .map(|record| record.seq)
+                .collect::<Vec<_>>(),
+            [1],
+            "the head the sink wrote"
+        );
+        assert_eq!(
+            runner.shared.dropped(),
+            2,
+            "the records past the head are booked undelivered"
+        );
+        assert_eq!(
+            runner.shared.totals().by_kind.get("turn.end"),
+            Some(&1),
+            "and the by-kind totals count the head alone"
+        );
+        assert!(
+            runner.sinks[0]
+                .pending
+                .iter()
+                .all(|record| record.kind == Kind::TelemetrySink),
+            "the tail is not held for a retry: only the failure's notice is on the list: {:?}",
+            runner.sinks[0].pending
         );
     }
 
@@ -3833,6 +4655,233 @@ mod tests {
             "the return landed at the exit, and the held records were written before any booking"
         );
         assert_eq!(sink.rekeys(), 1, "through the one rekey the exit asked for");
+    }
+
+    #[test]
+    fn a_sink_owing_its_return_and_a_rekey_at_the_exit_is_asked_for_both_and_its_records_land() {
+        // The sink owes both at the exit: its return to staging, refused at
+        // a rollback, and the rekey to X that was refused over it. It holds
+        // three records of X. The exit asks for the return and then, it
+        // landed, for X — the two asks the tick makes one a tick, and no
+        // tick runs after the exit — and the held records are written into
+        // X's file before any booking. Before, the exit's one ask was the
+        // return alone: it landed, X stayed owed, and the records were
+        // booked undelivered with their destination recovered.
+        let sink = Arc::new(RecordingSink::new("owing"));
+        let (mut runner, tx) = runner_with_queue(Arc::clone(&sink));
+        let shared = Arc::clone(&runner.shared);
+        runner.sinks[0].staging_owed = true;
+        runner.sinks[0].needs_rekey = Some(SESSION_X);
+        runner.sinks[0].keyed = Some(SESSION_Y);
+        runner.sinks[0].pending = (10_u64..13)
+            .map(|seq| {
+                let mut record = crate::test_support::record(seq, Kind::TurnEnd);
+                record.session = Some(SESSION_X);
+                record
+            })
+            .collect();
+        drop(tx);
+        runner.run();
+        assert_eq!(
+            sink.rekey_sessions(),
+            [String::new(), SESSION_X.to_string()],
+            "the return first, then the session that stood over it"
+        );
+        assert_eq!(
+            sink.records()
+                .iter()
+                .map(|record| (record.seq, record.session))
+                .collect::<Vec<_>>(),
+            [
+                (10, Some(SESSION_X)),
+                (11, Some(SESSION_X)),
+                (12, Some(SESSION_X))
+            ],
+            "and the held records land in X's file"
+        );
+        assert_eq!(shared.dropped(), 0, "nothing is booked");
+    }
+
+    #[test]
+    fn a_sink_whose_return_fails_at_the_exit_is_asked_for_nothing_more() {
+        // The same sink, its return refused at the exit too: one ask. The
+        // session's rekey stands over the return and is not asked for
+        // behind a return that did not land — the tick's rule — and the
+        // held records are booked with the failure's own notice, written
+        // nowhere.
+        let sink = Arc::new(RecordingSink::new("owing"));
+        sink.fail_next_rekey("held");
+        let (mut runner, tx) = runner_with_queue(Arc::clone(&sink));
+        let shared = Arc::clone(&runner.shared);
+        runner.sinks[0].staging_owed = true;
+        runner.sinks[0].needs_rekey = Some(SESSION_X);
+        runner.sinks[0].pending = (10_u64..13)
+            .map(|seq| {
+                let mut record = crate::test_support::record(seq, Kind::TurnEnd);
+                record.session = Some(SESSION_X);
+                record
+            })
+            .collect();
+        drop(tx);
+        runner.run();
+        assert_eq!(
+            sink.rekey_sessions(),
+            [String::new()],
+            "the return was asked for and refused; nothing follows it"
+        );
+        assert!(sink.records().is_empty(), "and nothing was written");
+        assert_eq!(
+            shared.dropped(),
+            4,
+            "the three held records and the failure's notice are booked"
+        );
+    }
+
+    /// A file sink over a session's file that holds writes the device has
+    /// not made durable, its sync parked for ten seconds.
+    fn file_sink_on_an_unsynced_session(dir: &std::path::Path, root: &std::path::Path) -> FileSink {
+        let file = FileSinkOptions {
+            dir: Some(root.to_path_buf()),
+            ..FileSinkOptions::new("owed".to_string())
+        };
+        let mut sink = FileSink::new(&file, dir).expect("the file sink opens");
+        sink.rekey(Some(SESSION_X)).expect("adopted");
+        sink.write_batch(&[crate::test_support::record(1, Kind::RunStart)])
+            .expect("written, not yet durable");
+        crate::sink::file::park_sync_at(
+            &sink.session_dir(SESSION_X).join(EVENTS_FILE),
+            Duration::from_secs(10),
+        );
+        sink
+    }
+
+    /// A stop asking a normal close, with `bound` for the whole exit.
+    fn stop_within(bound: Duration) -> (Item, mpsc::Receiver<ShutdownReport>) {
+        let (reply, answers) = mpsc::channel();
+        let request = StopRequest {
+            reply,
+            closing: Some(Closing::Normal),
+            deadline: Instant::now()
+                .checked_add(bound)
+                .unwrap_or_else(Instant::now),
+        };
+        (Item::Stop(request), answers)
+    }
+
+    /// The exit over a runner handed a stop of 300 ms: the report, and how long the exit took.
+    fn exit_within(
+        runner: Runner,
+        tx: &mpsc::SyncSender<Item>,
+        shared: &Arc<Shared>,
+    ) -> (ShutdownReport, Duration) {
+        let (stop, answers) = stop_within(Duration::from_millis(300));
+        queue_by_hand(tx, shared, stop);
+        let started = Instant::now();
+        let exit = thread::spawn(move || runner.run());
+        let report = answers
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the exit answers the stop");
+        let elapsed = started.elapsed();
+        exit.join().expect("the recorder exits");
+        (report, elapsed)
+    }
+
+    /// What the exit over the owing file sink answers when its ask was bounded.
+    fn assert_the_bounded_exit(
+        report: ShutdownReport,
+        elapsed: Duration,
+        root: &std::path::Path,
+        healthy: &RecordingSink,
+        shared: &Shared,
+    ) {
+        assert!(report.flushed, "the recorder's own answer: {report:?}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the exit spends the stop's budget on the attempt and no more, never the device's ten seconds: {elapsed:?}"
+        );
+        assert_eq!(
+            report.dropped, 5,
+            "the three held records, the failure's notice and the close, none of them written: {report:?}"
+        );
+        assert_eq!(
+            shared.sink_errors(),
+            2,
+            "the attempt's refusal and the finish's spent budget"
+        );
+        assert!(
+            !root.join(PENDING_DIR).join("owed.1").exists(),
+            "the return never landed: no fresh staging file was opened"
+        );
+        assert_eq!(
+            healthy.records().last().map(|record| record.kind),
+            Some(Kind::SessionClose),
+            "the close reached the healthy sink before the bound: {:?}",
+            healthy.records()
+        );
+    }
+
+    #[test]
+    fn the_exit_s_last_attempt_is_bounded_by_what_is_left_of_the_stop_s_budget() {
+        // A file sink owes its return at the exit, and its file holds
+        // writes the device has not made durable: the sync the return
+        // begins with is the device's to hold. The stop gives the exit
+        // 300 ms, and the periodic retry stands off, so the ask is the
+        // exit's own. It is made within the budget and no more: the sync is
+        // left to its thread, the sink still owes its return, its held
+        // records are booked, and the close and the healthy sink's finish
+        // land — the recorder answers the stop itself, within the bound.
+        // Before, the ask was the plain rekey: the recorder's thread waited
+        // out the device, and the caller's bound passed before any close
+        // was written.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let file = file_sink_on_an_unsynced_session(dir.path(), &root);
+        let healthy = Arc::new(RecordingSink::new("healthy"));
+        let (mut runner, tx) = runner_with_queue_over(vec![
+            Box::new(file),
+            Box::new(SharedSink(Arc::clone(&healthy))),
+        ]);
+        runner.sinks[0].staging_owed = true;
+        runner.sinks[0].pending = (10_u64..13)
+            .map(|seq| {
+                let mut record = crate::test_support::record(seq, Kind::TurnEnd);
+                record.session = None;
+                record
+            })
+            .collect();
+        runner.next_rekey_try = u64::MAX;
+        let shared = Arc::clone(&runner.shared);
+        let (report, elapsed) = exit_within(runner, &tx, &shared);
+        assert_the_bounded_exit(report, elapsed, &root, &healthy, &shared);
+    }
+
+    #[test]
+    fn a_periodic_retry_on_the_stop_s_pass_is_bounded_by_the_budget_too() {
+        // The same sink, the periodic retry not held off: the pass on which
+        // the stop is taken runs the tick before the exit does, and its
+        // retry is the one to meet the held sync — within what is left of
+        // the stop's budget, the same way. The exit's own attempt follows
+        // with nothing left and is not made. Before, the tick's retry was
+        // the plain rekey, and the stop's pass waited out the device.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let file = file_sink_on_an_unsynced_session(dir.path(), &root);
+        let healthy = Arc::new(RecordingSink::new("healthy"));
+        let (mut runner, tx) = runner_with_queue_over(vec![
+            Box::new(file),
+            Box::new(SharedSink(Arc::clone(&healthy))),
+        ]);
+        runner.sinks[0].staging_owed = true;
+        runner.sinks[0].pending = (10_u64..13)
+            .map(|seq| {
+                let mut record = crate::test_support::record(seq, Kind::TurnEnd);
+                record.session = None;
+                record
+            })
+            .collect();
+        let shared = Arc::clone(&runner.shared);
+        let (report, elapsed) = exit_within(runner, &tx, &shared);
+        assert_the_bounded_exit(report, elapsed, &root, &healthy, &shared);
     }
 
     #[test]
@@ -5217,7 +6266,9 @@ mod tests {
         // — dropped in its turn, and booked, which ends the chain — make
         // four. The two failing sinks' held lists at the end — the two
         // notices and the report about them, each — are booked by the exit's
-        // final booking, six more: ten.
+        // final booking, six more; and the record itself, which each of the
+        // two refused with a write error nothing retries, is booked for each
+        // of them: twelve.
         let dropping = Arc::new(RecordingSink::with_behaviour(
             "dropping",
             Behaviour::Dropped("http_outbox"),
@@ -5253,9 +6304,9 @@ mod tests {
             join.join().expect("the recorder exits");
         }
         assert_eq!(
-            report.dropped, 10,
+            report.dropped, 12,
             "the record, the two notices it dropped in one delivery, the report about them, \
-             and the two failing sinks' six held notices: {report:?}"
+             the two failing sinks' six held notices, and the record each of them refused: {report:?}"
         );
     }
 
@@ -9675,9 +10726,11 @@ mod tests {
             "the three written records reach the held sink: {:?}",
             held.records()
         );
-        // The flaky sink lost the first batch — the run's first record —
-        // and took everything after it: the notice about that failure on
-        // its retry, then the two records of the second batch.
+        // The flaky sink lost the first batch — the run's first record,
+        // booked undelivered since no delivery retries a dispatch — and
+        // took everything after it: the notice about that failure on its
+        // retry, then the two records of the second batch. Two drops in
+        // all: the queue's one, and the flaky sink's.
         assert!(
             wait_until(Duration::from_secs(5), || flaky.records().len() >= 3),
             "the notice and the second batch reach the flaky sink: {:?}",
@@ -9708,7 +10761,11 @@ mod tests {
             json!(3),
             "the records the sinks were handed"
         );
-        assert_eq!(snapshot.data["telemetry"]["dropped"], json!(1));
+        assert_eq!(
+            snapshot.data["telemetry"]["dropped"],
+            json!(2),
+            "the queue's one, and the record the flaky sink's write left uncommitted"
+        );
         assert_eq!(
             snapshot.data["telemetry"]["sink_errors"],
             json!(1),
@@ -9754,7 +10811,11 @@ mod tests {
             .find(|record| record.kind == Kind::SessionClose)
             .expect("the close");
         assert_eq!(close.data["queued"], json!(3), "the close's totals");
-        assert_eq!(close.data["dropped"], json!(1));
+        assert_eq!(
+            close.data["dropped"],
+            json!(2),
+            "the queue's one and the flaky sink's, as the snapshot said"
+        );
         assert_eq!(close.data["sink_errors"], json!(1));
     }
 

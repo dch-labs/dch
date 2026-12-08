@@ -98,6 +98,33 @@ pub trait Sink: Send {
     /// The destination's error — a file that cannot be moved or opened.
     fn rekey(&mut self, session: Option<Uuid>) -> Result<(), SinkError>;
 
+    /// Make the rekey within `bound`: the recorder's exit asking once more.
+    ///
+    /// What [`Self::rekey`] asks, with the time the recorder may spend on
+    /// it — the exit's last attempt at a rekey a sink still owes, made
+    /// before the held records are booked, under what is left of the stop's
+    /// budget. The attempt is the exit's courtesy: the close and the healthy
+    /// sinks' finishes must not wait out a disk that will not answer, so a
+    /// sink whose rekey can block — on a device's sync, a destination's
+    /// answer — overrides this, reads the bound itself and answers an error
+    /// when it runs out first, the sink left as it was; the recorder then
+    /// books what the sink held as it would have without the attempt. The
+    /// default is [`Self::rekey`] itself and enforces nothing: a sink whose
+    /// rekey is its own quick answer needs no bound.
+    ///
+    /// # Errors
+    ///
+    /// The destination's error, as [`Self::rekey`] gives it; or the bound
+    /// running out with the switch not made.
+    fn rekey_within(
+        &mut self,
+        session: Option<Uuid>,
+        bound: std::time::Duration,
+    ) -> Result<(), SinkError> {
+        let _ = bound;
+        self.rekey(session)
+    }
+
     /// The session whose file the sink's next write lands in, as the sink itself knows it.
     ///
     /// `keyed` is the recorder's reading — the session of the last rekey that
@@ -231,10 +258,11 @@ pub enum SinkError {
     /// write, as [`Self::Full`] would name them alone: the recorder books
     /// them as that error's and never retries them, counts the written
     /// ones, and writes nothing more of the rest — the unwritten tail of
-    /// an ordinary batch is neither queued nor retried, and what says it
-    /// was lost is the failure's own notice. Only a batch of the recorder's
-    /// notices keeps its unwritten records pending for the next delivery,
-    /// and none lands twice. The words are the destination's own.
+    /// an ordinary batch is neither queued nor retried: it is booked
+    /// undelivered, its loss in the drop total beside the failure's own
+    /// notice. Only a batch of the recorder's notices keeps its unwritten
+    /// records pending for the next delivery, and none lands twice. The
+    /// words are the destination's own.
     #[error("{error} (the first {written} records were written, {refused:?} refused)")]
     Partial {
         /// How many of the records the sink accepts are on the destination.
