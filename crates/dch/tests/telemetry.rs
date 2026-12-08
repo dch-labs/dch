@@ -363,9 +363,11 @@ fn a_stand_in_a_writer_still_holds_spawns_once_the_writer_lets_go() {
     // The stand-in is held open for writing when the spawner asks for it —
     // as a linker still finishing a binary holds it, or whatever else
     // touches a file just written on a shared runner — and the kernel
-    // answers "Text file busy". The spawn is asked again until the writer
-    // lets go, here a moment later from a thread of the test's own; before,
-    // the busy answer was the panic's.
+    // answers "Text file busy". The writer is released only once the
+    // spawner has met that answer itself: the hook hears its first busy
+    // attempt and lets the writer go, so the run starts by the retry alone.
+    // Before, the release was a timer's, and a test thread descheduled past
+    // it let a single-attempt spawner pass every assertion.
     let sandbox = Sandbox::sse(Vec::new());
     let script = sandbox.workdir().join("held.sh");
     std::fs::write(&script, "#!/bin/sh\necho held-out\nexit 0\n").expect("the stand-in");
@@ -394,12 +396,18 @@ fn a_stand_in_a_writer_still_holds_spawns_once_the_writer_lets_go() {
             panic!("the premise failed: the exec went through while a writer held the file");
         }
     }
+    let (busy, heard) = std::sync::mpsc::channel();
     let releaser = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(300));
+        heard
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the spawner meets its own busy answer before the writer goes");
         drop(held);
     });
     let out = sandbox
         .with_binary(&script)
+        .observe_spawn_busy(move || {
+            let _told = busy.send(());
+        })
         .dch_env_within(&[], &[], Duration::from_secs(15))
         .expect("the spawn is asked again until the writer lets go");
     releaser.join().expect("the releaser ends");
@@ -408,6 +416,182 @@ fn a_stand_in_a_writer_still_holds_spawns_once_the_writer_lets_go() {
         String::from_utf8_lossy(&out.stdout),
         "held-out\n",
         "the child's output is captured"
+    );
+}
+
+/// The kernel's busy answer, as a scripted spawn hands it back.
+fn busy_answer() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::ExecutableFileBusy, "Text file busy")
+}
+
+#[cfg(unix)]
+#[test]
+fn a_spawn_busy_past_the_run_s_bound_is_returned_within_the_bound() {
+    // A stand-in a writer holds for four hundred milliseconds, and a run
+    // bound to a hundred: the spawn is asked again only while the bound
+    // lasts, and the busy answer is returned as an error within it — never
+    // a panic, and never a run that outlives its bound by waiting out the
+    // writer. Before, the spawner's own five-second budget ran whole, and
+    // the bound began only once the spawn returned.
+    let sandbox = Sandbox::sse(Vec::new());
+    let script = sandbox.workdir().join("held.sh");
+    std::fs::write(&script, "#!/bin/sh\nexit 0\n").expect("the stand-in");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("executable");
+    }
+    let held = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&script)
+        .expect("a writer holds the stand-in");
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        drop(held);
+    });
+    let started = std::time::Instant::now();
+    let out = sandbox
+        .with_binary(&script)
+        .dch_env_within(&[], &[], Duration::from_millis(100));
+    let elapsed = started.elapsed();
+    releaser.join().expect("the releaser ends");
+    let error =
+        out.expect_err("the spawn is busy past the bound: the error is returned, not a panic");
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::ExecutableFileBusy,
+        "the busy answer, as it came"
+    );
+    assert!(
+        elapsed < Duration::from_millis(300),
+        "and within the run's bound, well before the writer lets go: {elapsed:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_spawner_asks_again_while_busy_and_spawns_once_the_answer_changes() {
+    // The scripted spawn answers busy twice, then starts a child: three
+    // attempts, each busy answer heard as it came, and the child is the
+    // spawner's answer. The child is `true`, which exits at once, reaped
+    // here so nothing is left behind.
+    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let heard = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (asked, told) = (
+        std::sync::Arc::clone(&attempts),
+        std::sync::Arc::clone(&heard),
+    );
+    let mut child = common::spawn_retrying_while_busy(
+        move || {
+            if asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+                return Err(busy_answer());
+            }
+            std::process::Command::new("true").spawn()
+        },
+        Duration::from_secs(5),
+        move || {
+            told.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        },
+    )
+    .expect("the third attempt starts the child");
+    let _reaped = child.wait().expect("the child is reaped");
+    assert_eq!(
+        attempts.load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "asked three times"
+    );
+    assert_eq!(
+        heard.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "and each busy answer was heard as it came"
+    );
+}
+
+#[test]
+fn the_spawner_gives_up_with_the_busy_answer_when_its_budget_passes() {
+    // Always busy, and a budget of thirty milliseconds — far under the five
+    // seconds the spawner spends on an ordinary run: it asks again while the
+    // budget lasts, then answers the busy error itself, well inside the time
+    // it would otherwise spend.
+    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let asked = std::sync::Arc::clone(&attempts);
+    let started = std::time::Instant::now();
+    let error = common::spawn_retrying_while_busy(
+        move || {
+            asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(busy_answer())
+        },
+        Duration::from_millis(30),
+        || {},
+    )
+    .expect_err("a spawn that stays busy is an error once the budget passes");
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::ExecutableFileBusy,
+        "the busy answer, as it came"
+    );
+    assert!(
+        attempts.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "asked again at least once: {}",
+        attempts.load(std::sync::atomic::Ordering::SeqCst)
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "and it gives up well inside the spawner's own budget: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn the_spawner_returns_another_error_at_once() {
+    // A binary that is not there: `NotFound` is the spawn's own answer,
+    // returned as it is after one attempt — nothing to ask again about.
+    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let asked = std::sync::Arc::clone(&attempts);
+    let error = common::spawn_retrying_while_busy(
+        move || {
+            asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no such file",
+            ))
+        },
+        Duration::from_secs(5),
+        || {},
+    )
+    .expect_err("the spawn's own error is returned");
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "as it came");
+    assert_eq!(
+        attempts.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "after one attempt"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_child_outliving_a_deadline_spent_before_its_spawn_is_not_waited_for() {
+    // A stand-in that sleeps five seconds, handed to the wait with a
+    // deadline already spent: the wait answers `TimedOut` at once, killing
+    // and reaping the child, well inside the stand-in's own runtime. The
+    // deadline is the run's, taken before the spawn — a wait that started a
+    // bound of its own would sit out the stand-in's five seconds.
+    let child = std::process::Command::new("sleep")
+        .arg("5")
+        .spawn()
+        .expect("the stand-in starts");
+    let started = std::time::Instant::now();
+    let error = common::wait_within(child, started)
+        .expect_err("a deadline already spent is not waited out");
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::TimedOut,
+        "the wait's answer for a child past its deadline"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "and it comes well inside the stand-in's five seconds: {:?}",
+        started.elapsed()
     );
 }
 

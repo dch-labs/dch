@@ -615,33 +615,103 @@ pub fn dch_binary() -> PathBuf {
 /// stuck one more wait than it had.
 const SPAWN_BUSY_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Spawn `command`, asked again while the binary answers "Text file busy".
+/// The pause between two attempts of a spawn the binary answered busy.
+///
+/// Short by the same reasoning as the budget: a writer's hold is a
+/// moment, and ten milliseconds asks again well within it without burning
+/// the runner while the hold lasts.
+const SPAWN_BUSY_RETRY: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Ask for the child while the kernel answers "Text file busy", within `budget`.
 ///
 /// [`std::io::ErrorKind::ExecutableFileBusy`] is the kernel's refusal of an
 /// `exec` on a file a writer holds open. A stand-in a test writes and execs
 /// at once meets it on a shared runner, where the writer is not the test's
 /// own; the answer is transient by construction, so the spawn is asked again
-/// every 10 ms until the writer lets go or [`SPAWN_BUSY_BUDGET`] passes. Any
-/// other error is the spawn's own, returned as it is.
+/// every 10 ms until the answer changes or `budget` passes. `on_busy` hears
+/// of each busy answer as it comes — the ear a pin holds its writer on until
+/// the spawner's own first refusal — and the budget is spent from before the
+/// first attempt, so one attempt is made whatever it says. Any other error is
+/// the spawn's own, returned as it is.
 ///
 /// # Errors
 ///
-/// The spawn's own error — `ExecutableFileBusy` once the budget has passed.
-fn spawn_asking_again_while_busy(
-    command: &mut std::process::Command,
+/// The spawn's own error: `ExecutableFileBusy` once the budget has passed,
+/// as the last attempt met it.
+pub(crate) fn spawn_retrying_while_busy(
+    mut spawn: impl FnMut() -> std::io::Result<std::process::Child>,
+    budget: std::time::Duration,
+    mut on_busy: impl FnMut(),
 ) -> std::io::Result<std::process::Child> {
     let deadline = std::time::Instant::now()
-        .checked_add(SPAWN_BUSY_BUDGET)
+        .checked_add(budget)
         .unwrap_or_else(std::time::Instant::now);
     loop {
-        match command.spawn() {
-            Err(error)
-                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
-                    && std::time::Instant::now() < deadline =>
-            {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+        match spawn() {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                on_busy();
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Err(error);
+                }
+                std::thread::sleep(SPAWN_BUSY_RETRY.min(left));
             }
             outcome => return outcome,
+        }
+    }
+}
+
+/// Spawn `command`, asked again while the binary answers busy, within `budget`.
+///
+/// The spawner's own use of the retry: the attempt is the command's spawn,
+/// and each busy answer reaches `on_busy` before the next attempt.
+/// `dch_env_within` is the caller — the run's bound capped at
+/// [`SPAWN_BUSY_BUDGET`], and the pin's hook when one stands.
+///
+/// # Errors
+///
+/// The spawn's own error: `ExecutableFileBusy` once the budget has passed.
+fn spawn_asking_again_while_busy(
+    command: &mut std::process::Command,
+    budget: std::time::Duration,
+    on_busy: impl FnMut(),
+) -> std::io::Result<std::process::Child> {
+    spawn_retrying_while_busy(|| command.spawn(), budget, on_busy)
+}
+
+/// Wait for the child to exit, no later than `deadline`.
+///
+/// The run's own bound, spent from before its spawn: the wait polls every
+/// 20 ms while time is left, and a child still running at the deadline is
+/// killed and reaped, its output so far kept — a scenario whose exit hangs
+/// on a destination it cannot see would otherwise wait for the fixture's
+/// own patience, and its bound never be judged. The deadline is one absolute
+/// moment for the whole run, so a spawn that spent part of the bound leaves
+/// the wait only the rest.
+///
+/// # Errors
+///
+/// [`std::io::ErrorKind::TimedOut`] when the child outlived the deadline,
+/// killed and reaped; the wait's own error otherwise.
+pub(crate) fn wait_within(
+    mut child: std::process::Child,
+    deadline: std::time::Instant,
+) -> std::io::Result<std::process::ExitStatus> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Ok(None) => {
+                let _killed = child.kill();
+                let _reaped = child.wait();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the child outlived the run's deadline",
+                ));
+            }
+            Err(error) => return Err(error),
         }
     }
 }
@@ -687,6 +757,14 @@ pub struct Sandbox {
     /// Written at construction and passed as `--config` by every
     /// spawner, so no scenario ever reads a user config.
     config_path: PathBuf,
+
+    /// A pin's ear on the spawner's own busy answers, when it needs one.
+    ///
+    /// `None` for every ordinary scenario. Set by `observe_spawn_busy` and
+    /// heard by `dch_env_within` as each `ExecutableFileBusy` comes: a pin
+    /// holds the writer it put on the stand-in until the spawner itself has
+    /// been refused once, so the retry is the only way its run starts.
+    spawn_busy: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl Sandbox {
@@ -727,6 +805,7 @@ impl Sandbox {
             home,
             workdir,
             config_path,
+            spawn_busy: None,
         }
     }
 
@@ -736,6 +815,18 @@ impl Sandbox {
     /// arguments and the environment dch would.
     pub fn with_binary(mut self, binary: impl Into<PathBuf>) -> Self {
         self.binary = Some(binary.into());
+        self
+    }
+
+    /// Hear each busy answer the spawner meets while it asks for the binary again.
+    ///
+    /// For a pin on the spawner's own retry: `hook` is called as each
+    /// `ExecutableFileBusy` comes, before the next attempt, so a pin can
+    /// release the writer it holds only then — a release on a timer could
+    /// land before the spawner's first attempt, and a spawner that never
+    /// asked again would pass every assertion.
+    pub fn observe_spawn_busy(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.spawn_busy = Some(Box::new(hook));
         self
     }
 
@@ -827,6 +918,7 @@ impl Sandbox {
             home,
             workdir,
             config_path,
+            spawn_busy: None,
         }
     }
 
@@ -951,6 +1043,7 @@ impl Sandbox {
             home,
             workdir,
             config_path,
+            spawn_busy: None,
         }
     }
 
@@ -996,12 +1089,17 @@ impl Sandbox {
     /// A child that outlives the bound is killed and reaped, its output so
     /// far kept, and the wait answers `TimedOut`: a scenario whose exit
     /// hangs on a destination it cannot see would otherwise wait for the
-    /// fixture's own patience, and its bound never be judged.
+    /// fixture's own patience, and its bound never be judged. The bound is
+    /// spent from before the spawn: a binary that answers busy while a
+    /// writer holds it is asked again for at most the bound's remainder
+    /// (and never past the spawner's own budget), the spawn's error is
+    /// returned as it is, and the wait gets only what is left.
     ///
     /// # Errors
     ///
-    /// [`std::io::ErrorKind::TimedOut`] when the child outlived the bound,
-    /// killed and reaped; the spawn's or the wait's own error otherwise.
+    /// The spawn's own error; [`std::io::ErrorKind::TimedOut`] when the
+    /// child outlived the bound, killed and reaped; the wait's own error
+    /// otherwise.
     pub fn dch_env_within(
         &self,
         args: &[&str],
@@ -1009,6 +1107,10 @@ impl Sandbox {
         bound: std::time::Duration,
     ) -> std::io::Result<Output> {
         use std::io::Read as _;
+        let started = std::time::Instant::now();
+        let deadline = started
+            .checked_add(bound)
+            .unwrap_or_else(std::time::Instant::now);
         let mut command = self.command(args, false, extra);
         let out_file = tempfile::NamedTempFile::new().expect("a capture file");
         let err_file = tempfile::NamedTempFile::new().expect("a capture file");
@@ -1019,27 +1121,16 @@ impl Sandbox {
             err_file.as_file().try_clone().expect("cloned"),
         ));
         command.stdin(std::process::Stdio::null());
-        let mut child = spawn_asking_again_while_busy(&mut command).expect("dch spawns");
-        let deadline = std::time::Instant::now()
-            .checked_add(bound)
-            .unwrap_or_else(std::time::Instant::now);
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
+        let on_busy = self.spawn_busy.as_deref();
+        let budget = SPAWN_BUSY_BUDGET.min(deadline.saturating_duration_since(started));
+        let status = wait_within(
+            spawn_asking_again_while_busy(&mut command, budget, || {
+                if let Some(hook) = on_busy {
+                    hook();
                 }
-                Ok(None) => {
-                    let _killed = child.kill();
-                    let _reaped = child.wait();
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        format!("dch did not exit within {bound:?}"),
-                    ));
-                }
-                Err(error) => return Err(error),
-            }
-        };
+            })?,
+            deadline,
+        )?;
         let read = |capture: &tempfile::NamedTempFile| -> std::io::Result<Vec<u8>> {
             let len = capture.as_file().metadata()?.len();
             let mut bytes = Vec::new();

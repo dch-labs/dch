@@ -744,7 +744,11 @@ impl FileSink {
     /// leaves the orphan set aside and the unnamed file current, each as it
     /// was, for the retry. An orphan whose directory the retention has
     /// reclaimed is no input: its entry is dropped as the stale one it is,
-    /// and `false` sends the caller to the unnamed file. With nothing to
+    /// and `false` sends the caller to the unnamed file — a file where the
+    /// directory should be is the same stale entry. The directory is looked
+    /// up for what it is, and a lookup that fails for any other reason is
+    /// no stale entry: the rekey fails with the sink as it was, the orphan
+    /// still set aside and both inputs kept for the retry. With nothing to
     /// carry the orphan opens before anything changes, an empty unnamed
     /// file's directory included — that goes only once the orphan is in
     /// hand, so a failed open leaves the unnamed file for the caller's
@@ -752,15 +756,20 @@ impl FileSink {
     ///
     /// # Errors
     ///
-    /// [`SinkError::Io`] when the unnamed file cannot be read back or its
-    /// bytes cannot be carried into the orphan's; the sink is then as it
-    /// was.
+    /// [`SinkError::Io`] when the orphan's directory cannot be looked up,
+    /// when the unnamed file cannot be read back or when its bytes cannot
+    /// be carried into the orphan's; the sink is then as it was.
     fn take_orphan(&mut self, session: Uuid) -> Result<bool, SinkError> {
         let Some((_, dir)) = self.orphans.iter().find(|(owner, _)| *owner == session) else {
             return Ok(false);
         };
         let dir = dir.clone();
-        if !dir.is_dir() {
+        let stale = match fs::metadata(&dir) {
+            Ok(meta) => !meta.is_dir(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) => return Err(SinkError::Io(error.to_string())),
+        };
+        if stale {
             self.orphans.retain(|(owner, _)| *owner != session);
             return Ok(false);
         }
@@ -2962,6 +2971,52 @@ mod tests {
             seqs(&sink.session_dir(SESSION_Y).join(EVENTS_FILE)),
             [2],
             "Y's file holds the unnamed record, carried in"
+        );
+    }
+
+    #[test]
+    fn an_orphan_whose_directory_cannot_be_looked_up_stays_for_the_retry() {
+        // The unnamed file holds a record, and the orphan's entry stands; a
+        // regular file sits where the staging directory goes, so the orphan's
+        // directory cannot be looked up — not found, not missing, refused.
+        // That is no stale entry: the rekey fails with the sink as it was, the
+        // orphan still set aside and the unnamed file still current — and
+        // once the directory stands again, the carry takes place as ever.
+        // Before, the failed lookup read as a missing directory, the entry
+        // went as stale, and the retry would have adopted the unnamed file
+        // alone, Y's earlier record stranded.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let (mut sink, orphan) = orphaned_for_y(&root, dir.path());
+        sink.write_batch(&[record(2, Kind::TurnEnd)])
+            .expect("an unnamed record, into the fresh staging");
+        std::fs::remove_file(sink.session_dir(SESSION_Y)).expect("the way cleared");
+        let pending = root.join(PENDING_DIR);
+        let aside = root.join("pending-aside");
+        std::fs::rename(&pending, &aside).expect("the staging directory stands aside");
+        std::fs::write(&pending, b"not a directory").expect("and a file takes its place");
+        let orphan_dir = orphan.parent().expect("the orphan's directory");
+        assert!(
+            matches!(std::fs::metadata(orphan_dir), Err(error) if error.kind() != std::io::ErrorKind::NotFound),
+            "the premise: the orphan's directory cannot be looked up, and is not missing"
+        );
+        assert!(
+            sink.rekey(Some(SESSION_Y)).is_err(),
+            "the lookup fails, and that is no stale entry"
+        );
+        assert_eq!(sink.session(), None, "and the sink stays as it was");
+        assert!(
+            sink.orphans.iter().any(|(owner, _)| *owner == SESSION_Y),
+            "the orphan is still set aside for Y"
+        );
+        std::fs::remove_file(&pending).expect("the file goes");
+        std::fs::rename(&aside, &pending).expect("and the staging directory stands again");
+        sink.rekey(Some(SESSION_Y))
+            .expect("the lookup succeeds, and the carry takes the unnamed record in");
+        assert_eq!(
+            seqs(&sink.session_dir(SESSION_Y).join(EVENTS_FILE)),
+            [1, 2],
+            "Y's file holds Y's record, then the unnamed one carried in"
         );
     }
 

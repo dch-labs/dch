@@ -58,6 +58,13 @@ pub const SESSION_X: Uuid = Uuid::from_u128(0x9827_6523_dbf9_4f9a_be98_4a8e_9b8b
 /// cannot pass by coincidence.
 pub const SESSION_Y: Uuid = Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888);
 
+/// The third fixed session id, the one the tests name Z.
+///
+/// Unlike X and Y in every group, so a pin that must tell apart the session
+/// a sink left, the one it was keyed to and the one it took cannot pass by
+/// coincidence.
+pub const SESSION_Z: Uuid = Uuid::from_u128(0x7a3c_5e1f_9b2d_4c6e_8f0a_1b3c_5d7e_9f1b);
+
 /// A gate a test opens from another thread.
 ///
 /// A blocking sink waits on it, so a test can hold the recorder busy
@@ -168,6 +175,14 @@ pub enum Behaviour {
     /// and the sink stays in the run — the exit's final flush is the case
     /// the pins read it for.
     FailFlush(&'static str),
+
+    /// Wait for the gate in every `flush`, then answer `Ok`.
+    ///
+    /// Batches, rekeys and finishes are not held. A sink that holds the exit
+    /// in its first flush — a runner whose flush timer never fires makes the
+    /// exit's flush the first — is how a pin sends into the queue between the
+    /// exit's last drain and its close.
+    BlockFlush(Arc<Gate>),
 
     /// Fail the first `flush` with the first text and every flush after it
     /// with the second.
@@ -672,6 +687,7 @@ impl RecordingSink {
                 | Behaviour::SlowFinish(_)
                 | Behaviour::FailFlush(_)
                 | Behaviour::FailFlushTwice(..)
+                | Behaviour::BlockFlush(_)
                 | Behaviour::FailFinish(_)
                 | Behaviour::DisableFinish(_)
                 | Behaviour::FailFrom(..)
@@ -736,7 +752,7 @@ impl RecordingSink {
     ///
     /// Shared by the two `Sink` implementations. Nothing is buffered here,
     /// so there is nothing to push; `FailFlush` and `FailFlushTwice` are
-    /// the behaviours that refuse.
+    /// the behaviours that refuse, and `BlockFlush` the one that waits first.
     ///
     /// # Errors
     ///
@@ -748,14 +764,19 @@ impl RecordingSink {
             .flushes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = seen;
-        match &*self
+        let behaviour = self
             .behaviour
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-        {
-            Behaviour::FailFlush(text) => Err(SinkError::Io((*text).to_string())),
+            .clone();
+        match behaviour {
+            Behaviour::BlockFlush(gate) => {
+                gate.wait(Duration::from_secs(10));
+                Ok(())
+            }
+            Behaviour::FailFlush(text) => Err(SinkError::Io(text.to_string())),
             Behaviour::FailFlushTwice(first, then) => Err(SinkError::Io(
-                (if seen == 1 { *first } else { *then }).to_string(),
+                (if seen == 1 { first } else { then }).to_string(),
             )),
             _ => Ok(()),
         }
