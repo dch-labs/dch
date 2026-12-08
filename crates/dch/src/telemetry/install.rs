@@ -238,11 +238,20 @@ pub(crate) struct TracingInstall {
 
     /// The writer behind the log layer standing in the slot, when one threads.
     ///
-    /// Kept so the exit can flush the lines sent and say what was dropped;
-    /// a rebuilt layer replaces it, and the old writer's thread drains what
-    /// was sent to it and goes — nothing joins it. `None` when no layer
-    /// stands or the headless run writes stderr directly.
-    log_writer: Mutex<Option<LogWriter>>,
+    /// Kept so the exit can flush the lines sent and say what was dropped. A
+    /// rebuilt layer retires it into `retired`, keeping its counts alone: its
+    /// queue closes with its old layer, and its thread drains what was sent
+    /// to it and leaves on its own — nothing joins it. Empty when no layer
+    /// threads: nothing asked, or a headless run writing stderr directly.
+    log_writers: Mutex<Vec<LogWriter>>,
+
+    /// The counts of the writers the rebuilds retired.
+    ///
+    /// All the exit needs of a retired writer: whether its lines landed, what
+    /// it dropped, and the failure it kept — read under the exit's one
+    /// deadline beside the current writer's, so a line queued to a layer the
+    /// rebuild replaced lands too when the disk lets it.
+    retired: Mutex<Vec<Arc<Progress>>>,
 
     /// How many swaps the slots have taken.
     ///
@@ -350,8 +359,10 @@ impl TracingInstall {
     /// Nothing when nothing asks for a log, and when the rebuilt layer
     /// could not be opened — the old layer goes either way, so the slot
     /// never keeps writing a layer the run has been told is off. The old
-    /// writer's thread is never joined here: the last of its emitters gone,
-    /// it drains what was sent to it and leaves on its own.
+    /// writer is retired here into the counts the exit's flush reads, and
+    /// never joined: the old layer dropped below, the last of its emitters is
+    /// gone, its queue closes, and its thread drains what was sent to it and
+    /// leaves on its own, so the rebuild returns without waiting for it.
     fn set_log_layer(
         &self,
         layer: Option<BoxedLayer>,
@@ -361,9 +372,23 @@ impl TracingInstall {
         if let Ok(mut current) = self.directive.write() {
             *current = directive;
         }
-        if let Ok(mut held) = self.log_writer.lock() {
-            *held = writer;
+        let mut held = self
+            .log_writers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let retired = std::mem::take(&mut *held);
+        self.retired
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(
+                retired
+                    .into_iter()
+                    .map(|writer| Arc::clone(&writer.queue.progress)),
+            );
+        if let Some(writer) = writer {
+            held.push(writer);
         }
+        drop(held);
         match self.log.modify(move |slot| *slot = layer) {
             Ok(()) => {
                 self.swaps.fetch_add(1, Ordering::Relaxed);
@@ -372,18 +397,35 @@ impl TracingInstall {
         }
     }
 
-    /// Wait for the log's sent lines to land, no longer than the bound, and say what was dropped.
+    /// Wait for the log's sent lines to land, no longer than the bound, and say what was dropped or failed.
     ///
-    /// The normal exits' call, once the terminal is restored: the writer
-    /// behind the slot is asked, and a run with no threaded writer — nothing
+    /// The normal exits' call, once the terminal is restored: every writer
+    /// this run built is asked under the one deadline, the retired ones with
+    /// the current, so a line queued to a layer the rebuild replaced lands
+    /// too when the disk lets it. A run with no threaded writer — nothing
     /// asked, or a headless run — returns at once. A stalled file keeps its
-    /// tail and the process leaves on time. The dropped count is said here
-    /// and nowhere earlier: mid-run the line would land in the drawing.
+    /// tail and the process leaves on time. The dropped count and a writer's
+    /// failure are said here and nowhere earlier: mid-run the line would land
+    /// in the drawing.
     pub(crate) fn flush_log(&self) {
-        if let Ok(held) = self.log_writer.lock()
-            && let Some(writer) = held.as_ref()
+        let deadline = Instant::now()
+            .checked_add(LOG_FLUSH_BOUND)
+            .unwrap_or_else(Instant::now);
+        let held = self
+            .log_writers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for writer in held.iter() {
+            writer.queue.progress.flush_before(deadline);
+        }
+        drop(held);
+        for progress in self
+            .retired
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
         {
-            writer.flush(LOG_FLUSH_BOUND);
+            progress.flush_before(deadline);
         }
     }
 
@@ -401,9 +443,18 @@ impl TracingInstall {
 
     /// The quiet contract's reading: a run that asked for no log threads
     /// nothing, and a headless run writes stderr directly.
+    /// The counts of the retired writers, for a pin's reading.
+    #[cfg(test)]
+    fn retired_progress(&self) -> Vec<Arc<Progress>> {
+        self.retired
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     #[cfg(test)]
     fn log_threaded(&self) -> bool {
-        self.log_writer.lock().is_ok_and(|held| held.is_some())
+        self.log_writers.lock().is_ok_and(|held| !held.is_empty())
     }
 
     /// Replace the telemetry slot's content wholesale.
@@ -522,7 +573,8 @@ impl TracingInstall {
             mode,
             rust_log,
             config_dir,
-            log_writer: Mutex::new(writer),
+            log_writers: Mutex::new(writer.into_iter().collect()),
+            retired: Mutex::new(Vec::new()),
             swaps: AtomicUsize::new(0),
             #[cfg(test)]
             slots: None,
@@ -767,9 +819,18 @@ struct Progress {
     /// the thread leaves at the first failure.
     written: AtomicUsize,
 
+    /// Whether the thread has left, having drained or having failed.
+    ///
     /// What ends the exit's wait when nothing more will be written, and what
     /// a swap never waits on.
     finished: AtomicBool,
+
+    /// The first write failure's words, kept for the exit to say.
+    ///
+    /// Said by the flush, once the terminal is restored, rather than from
+    /// the thread as it happens: mid-run the line would land in the
+    /// drawing. Read once and cleared by the reading.
+    failed: Mutex<Option<String>>,
 }
 
 impl LogWriter {
@@ -791,6 +852,7 @@ impl LogWriter {
             sent: AtomicUsize::new(0),
             written: AtomicUsize::new(0),
             finished: AtomicBool::new(false),
+            failed: Mutex::new(None),
         });
         let threaded = Arc::clone(&progress);
         let started = thread::Builder::new()
@@ -802,10 +864,11 @@ impl LogWriter {
                         .write_all(&line)
                         .and_then(|()| destination.flush());
                     if let Err(err) = landed {
-                        crate::signals::report(&format!(
-                            "cannot write the log: {err} — the run's log stops here, since the \
-                             terminal is the screen"
-                        ));
+                        let mut failed = threaded
+                            .failed
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        failed.get_or_insert_with(|| format!("cannot write the log: {err}"));
                         break;
                     }
                     threaded.bytes.fetch_sub(len, Ordering::Relaxed);
@@ -848,28 +911,38 @@ impl LogWriter {
             progress.written.load(Ordering::SeqCst),
         )
     }
+}
 
-    /// Wait for the lines sent to be written, no longer than `bound`, then say what was dropped.
+impl Progress {
+    /// Wait for the lines sent to be written, no later than `deadline`, then say what was dropped or failed.
     ///
     /// The thread's leaving ends the wait too, since nothing more will be
-    /// written. The dropped count is read once and cleared, so a later flush
-    /// says only what was dropped since.
-    fn flush(&self, bound: Duration) {
-        let progress = &self.queue.progress;
-        let deadline = Instant::now()
-            .checked_add(bound)
-            .unwrap_or_else(Instant::now);
-        while progress.sent.load(Ordering::SeqCst) != progress.written.load(Ordering::SeqCst)
-            && !progress.finished.load(Ordering::SeqCst)
+    /// written. The dropped count and the stored failure are each read once
+    /// and cleared by the reading, so a later flush says only what happened
+    /// since; both are said here, at the exit, where the terminal stands
+    /// restored.
+    fn flush_before(&self, deadline: Instant) {
+        while self.sent.load(Ordering::SeqCst) != self.written.load(Ordering::SeqCst)
+            && !self.finished.load(Ordering::SeqCst)
             && Instant::now() < deadline
         {
             thread::sleep(Duration::from_millis(1));
         }
-        let dropped = progress.dropped.swap(0, Ordering::SeqCst);
+        let dropped = self.dropped.swap(0, Ordering::SeqCst);
         if dropped > 0 {
             let plural = if dropped == 1 { "" } else { "s" };
             crate::signals::report(&format!(
                 "dch: {dropped} log line{plural} dropped — the log could not keep up"
+            ));
+        }
+        let failed = self
+            .failed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(failed) = failed {
+            crate::signals::report(&format!(
+                "{failed} — the run's log stops here, since the terminal is the screen"
             ));
         }
     }
@@ -917,6 +990,31 @@ impl Drop for LineWriter<'_> {
 }
 
 impl Queue {
+    /// Reserve `len` bytes of the queue's cap for a line about to be sent, if they are there.
+    ///
+    /// Taken before the send under no lock, by a compare-and-exchange loop,
+    /// so two emitters cannot both pass the cap on one reading, and the
+    /// thread's release after a write never meets a count the sender has not
+    /// added to. Returned by the sender when the queue refuses the line, and
+    /// by the thread once the line is written. A reservation past the cap is
+    /// refused, and the line is dropped.
+    fn reserve(&self, len: usize) -> bool {
+        let bytes = &self.progress.bytes;
+        let mut seen = bytes.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = seen.checked_add(len) else {
+                return false;
+            };
+            if next > self.bytes_cap {
+                return false;
+            }
+            match bytes.compare_exchange_weak(seen, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return true,
+                Err(now) => seen = now,
+            }
+        }
+    }
+
     /// Hand one line to the thread, or drop and count it at a full queue.
     ///
     /// Nothing is waited on but the channel's own lock. A discarding writer
@@ -931,19 +1029,21 @@ impl Queue {
         }
         let len = line.len();
         let progress = &self.progress;
-        if progress.bytes.load(Ordering::Relaxed).saturating_add(len) > self.bytes_cap {
+        if !self.reserve(len) {
             progress.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
         match tx.try_send(line) {
             Ok(()) => {
-                progress.bytes.fetch_add(len, Ordering::Relaxed);
                 progress.sent.fetch_add(1, Ordering::Relaxed);
             }
             Err(TrySendError::Full(_)) => {
+                progress.bytes.fetch_sub(len, Ordering::Relaxed);
                 progress.dropped.fetch_add(1, Ordering::Relaxed);
             }
-            Err(TrySendError::Disconnected(_)) => {}
+            Err(TrySendError::Disconnected(_)) => {
+                progress.bytes.fetch_sub(len, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -1797,26 +1897,39 @@ mod tests {
             (92, 9, 0),
             "one in the thread's hand, eight queued behind it, the other ninety-two dropped"
         );
-        let dir = tempfile::tempdir().expect("a tempdir");
-        let said = dir.path().join("stderr");
-        // The clock starts once the capture is held: the redirect takes a
-        // lock every capture in the process shares, and a sibling test
-        // holding it is not the flush's time.
-        let stderr = crate::telemetry::test_support::stderr_to(&said);
+        // The capture of the terminal line is a Unix seam; the count is
+        // cleared by the saying on every platform, and read there. The clock
+        // starts once the capture is held: the redirect takes a lock every
+        // capture in the process shares, and a sibling test holding it is
+        // not the flush's time.
+        #[cfg(unix)]
+        let captured = {
+            let dir = tempfile::tempdir().expect("a tempdir");
+            let said = dir.path().join("stderr");
+            let stderr = crate::telemetry::test_support::stderr_to(&said);
+            (stderr, said, dir)
+        };
         let started = Instant::now();
-        writer.flush(Duration::from_millis(250));
+        writer
+            .queue
+            .progress
+            .flush_before(Instant::now() + Duration::from_millis(250));
         let flush_took = started.elapsed();
-        drop(stderr);
         assert!(
             flush_took < Duration::from_secs(1),
             "the flush returns within its bound while the file is held: {flush_took:?}"
         );
-        let text = std::fs::read_to_string(&said).expect("the terminal line's file");
-        assert_eq!(
-            text.matches("92 log lines dropped").count(),
-            1,
-            "the dropped count is said once, at the flush: {text}"
-        );
+        #[cfg(unix)]
+        {
+            let (stderr, said, _dir) = captured;
+            drop(stderr);
+            let text = std::fs::read_to_string(&said).expect("the terminal line's file");
+            assert_eq!(
+                text.matches("92 log lines dropped").count(),
+                1,
+                "the dropped count is said once, at the flush: {text}"
+            );
+        }
         assert_eq!(
             writer.counts().0,
             0,
@@ -1875,7 +1988,10 @@ mod tests {
         let writer = over(&open);
         let _took = emit(&writer, 50);
         let started = Instant::now();
-        writer.flush(Duration::from_millis(250));
+        writer
+            .queue
+            .progress
+            .flush_before(Instant::now() + Duration::from_millis(250));
         assert!(
             wait_until(Duration::from_secs(5), || writer.counts().2 == 50),
             "an open destination lands every line: {:?}",
@@ -1905,7 +2021,10 @@ mod tests {
             })
         };
         let started = Instant::now();
-        writer.flush(Duration::from_millis(250));
+        writer
+            .queue
+            .progress
+            .flush_before(Instant::now() + Duration::from_millis(250));
         let flush_took = started.elapsed();
         assert!(
             flush_took < Duration::from_secs(1) && flush_took >= Duration::from_millis(200),
@@ -1921,6 +2040,99 @@ mod tests {
             wait_until(Duration::from_secs(10), || writer.counts().2 == 50),
             "and it does, once the file lets it: {:?}",
             writer.counts()
+        );
+    }
+
+    #[test]
+    fn the_exit_s_flush_waits_for_a_retired_writer_too() {
+        // The startup writer is retired by a rebuild, five lines still
+        // queued to it behind a gate; the replacement has nothing pending.
+        // The exit's flush waits under its one deadline for the retired
+        // writer as for the current one: the gate closed, it spends the
+        // bound on it; opened, the five land before the flush returns.
+        // Before, the retired writer was dropped from the flush, and the
+        // exit returned at once whatever it still held.
+        let _capture = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure_benign_global();
+        let install = TracingInstall::detached(true, None);
+        let release = Arc::new(Release(Mutex::new(false), std::sync::Condvar::new()));
+        let retired_script = Arc::new(Script {
+            lines: Mutex::new(Vec::new()),
+            entered: AtomicBool::new(false),
+            stall: Mutex::new(None),
+            gate: Some(Arc::clone(&release)),
+            fail: false,
+        });
+        let retired = over(&retired_script);
+        install.set_log_layer_over(retired.clone(), EnvFilter::new("info"));
+        let _took = emit(&retired, 5);
+        install.set_log_layer_over(over(&plain()), EnvFilter::new("info"));
+        let started = Instant::now();
+        install.flush_log();
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(200),
+            "the exit waits for the retired writer's lines under its bound: {waited:?}"
+        );
+        assert_eq!(
+            retired.counts().2,
+            0,
+            "the gate held them: {:?}",
+            retired.counts()
+        );
+        release.open();
+        assert!(
+            wait_until(Duration::from_secs(5), || retired.counts().2 == 5),
+            "and the retired writer's thread lands them once it opens: {:?}",
+            retired.counts()
+        );
+    }
+
+    #[test]
+    fn a_retired_writer_s_thread_leaves_once_its_layer_is_gone() {
+        // The startup writer takes three lines, and a rebuild retires it:
+        // the install keeps its counts alone, the old layer goes, and with
+        // the last emitter gone the queue closes — the thread drains the
+        // three and leaves, nothing parked for the rest of the run. Before,
+        // the install kept the writer itself, its sender held the queue
+        // open, and the thread sat waiting for the run to end.
+        let _capture = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure_benign_global();
+        let install = TracingInstall::detached(true, None);
+        let script = plain();
+        let writer = over(&script);
+        install.set_log_layer_over(writer.clone(), EnvFilter::new("info"));
+        let _took = emit(&writer, 3);
+        drop(writer);
+        install.set_log_layer_over(over(&plain()), EnvFilter::new("info"));
+        let retired = install.retired_progress();
+        assert_eq!(retired.len(), 1, "one writer retired by one rebuild");
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                retired[0].finished.load(Ordering::SeqCst)
+            }),
+            "its queue closed with its layer, and its thread left: {:?}",
+            (
+                retired[0].sent.load(Ordering::SeqCst),
+                retired[0].written.load(Ordering::SeqCst)
+            )
+        );
+        assert_eq!(
+            retired[0].written.load(Ordering::SeqCst),
+            3,
+            "after draining what was sent to it"
+        );
+        assert_eq!(
+            script
+                .lines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            3
         );
     }
 
@@ -1972,9 +2184,12 @@ mod tests {
     #[test]
     fn a_failing_log_destination_is_said_once_and_the_log_stops() {
         // The destination fails every write. The emitter is never held by
-        // it; the thread says the failure once and leaves; the lines sent
-        // after that are discarded uncounted, since the log is already said
-        // to be off. Before, the error was the thread's panic.
+        // it; the thread keeps the failure's words, leaves, and the lines
+        // sent after that are discarded uncounted, since the log is off. The
+        // words are said once at the exit's flush, where the terminal stands
+        // restored — never from the thread while the run goes on, where they
+        // would land in the drawing. Before, the error was the thread's
+        // panic.
         let _capture = CAPTURE_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2004,11 +2219,23 @@ mod tests {
             "the thread leaves at the first failure"
         );
         drop(stderr);
+        let mid_run = std::fs::read_to_string(&said).expect("the terminal line's file");
+        assert!(
+            !mid_run.contains("the run's log stops here"),
+            "nothing is said while the run goes on — the line would land in the drawing: {mid_run}"
+        );
+        let said = dir.path().join("at-the-exit");
+        let stderr = crate::telemetry::test_support::stderr_to(&said);
+        writer
+            .queue
+            .progress
+            .flush_before(Instant::now() + Duration::from_millis(250));
+        drop(stderr);
         let text = std::fs::read_to_string(&said).expect("the terminal line's file");
         assert_eq!(
             text.matches("the run's log stops here").count(),
             1,
-            "the failure is said once: {text}"
+            "the failure is said once, at the exit's flush: {text}"
         );
         assert_eq!(
             writer.counts().2,

@@ -622,32 +622,30 @@ const SPAWN_BUSY_BUDGET: std::time::Duration = std::time::Duration::from_secs(5)
 /// the runner while the hold lasts.
 const SPAWN_BUSY_RETRY: std::time::Duration = std::time::Duration::from_millis(10);
 
-/// Ask for the child while the kernel answers "Text file busy", within `budget`.
+/// Ask for the child while the kernel answers "Text file busy", until `deadline`.
 ///
 /// [`std::io::ErrorKind::ExecutableFileBusy`] is the kernel's refusal of an
 /// `exec` on a file a writer holds open. A stand-in a test writes and execs
 /// at once meets it on a shared runner, where the writer is not the test's
 /// own; the answer is transient by construction, so the spawn is asked again
-/// every 10 ms until the answer changes or `budget` passes. `on_busy` hears
-/// of each busy answer as it comes — the ear a pin holds its writer on until
-/// the spawner's own first refusal — and the budget is spent from before the
-/// first attempt, so one attempt is made whatever it says, and looked at again
-/// after every pause: a pause that ends at the budget answers the busy error
-/// it slept on, rather than asking once more past the budget. Any other error
-/// is the spawn's own, returned as it is.
+/// every 10 ms until the answer changes or the deadline passes. `on_busy`
+/// hears of each busy answer as it comes — the ear a pin holds its writer on
+/// until the spawner's own first refusal — and the deadline is one absolute
+/// moment, [`spawn_deadline`]'s, so no clock restarts when the retries begin:
+/// one attempt is made whatever it says, and the deadline is looked at again
+/// after every pause, a pause that ends at it answering the busy error it
+/// slept on rather than asking once more past it. Any other error is the
+/// spawn's own, returned as it is.
 ///
 /// # Errors
 ///
-/// The spawn's own error: `ExecutableFileBusy` once the budget has passed,
+/// The spawn's own error: `ExecutableFileBusy` once the deadline has passed,
 /// as the last attempt met it.
 pub(crate) fn spawn_retrying_while_busy(
     mut spawn: impl FnMut() -> std::io::Result<std::process::Child>,
-    budget: std::time::Duration,
+    deadline: std::time::Instant,
     mut on_busy: impl FnMut(),
 ) -> std::io::Result<std::process::Child> {
-    let deadline = std::time::Instant::now()
-        .checked_add(budget)
-        .unwrap_or_else(std::time::Instant::now);
     loop {
         match spawn() {
             Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
@@ -669,22 +667,22 @@ pub(crate) fn spawn_retrying_while_busy(
     }
 }
 
-/// Spawn `command`, asked again while the binary answers busy, within `budget`.
+/// Spawn `command`, asked again while the binary answers busy, until `deadline`.
 ///
 /// The spawner's own use of the retry: the attempt is the command's spawn,
 /// and each busy answer reaches `on_busy` before the next attempt.
-/// `dch_env_within` is the caller — the run's bound capped at
-/// [`SPAWN_BUSY_BUDGET`], and the pin's hook when one stands.
+/// `dch_env_within` is the caller — [`spawn_deadline`] over the run's own,
+/// and the pin's hook when one stands.
 ///
 /// # Errors
 ///
-/// The spawn's own error: `ExecutableFileBusy` once the budget has passed.
+/// The spawn's own error: `ExecutableFileBusy` once the deadline has passed.
 fn spawn_asking_again_while_busy(
     command: &mut std::process::Command,
-    budget: std::time::Duration,
+    deadline: std::time::Instant,
     on_busy: impl FnMut(),
 ) -> std::io::Result<std::process::Child> {
-    spawn_retrying_while_busy(|| command.spawn(), budget, on_busy)
+    spawn_retrying_while_busy(|| command.spawn(), deadline, on_busy)
 }
 
 /// Wait for the child to exit, no later than `deadline`.
@@ -695,9 +693,11 @@ fn spawn_asking_again_while_busy(
 /// far kept — a scenario whose exit hangs on a destination it cannot see
 /// would otherwise wait for the fixture's own patience, and its bound never
 /// be judged. An exit the wait first sees at or past the deadline is not in
-/// time either: it answers the same `TimedOut`, the child reaped by the look
-/// rather than killed, since a deadline-sensitive scenario must not pass on
-/// a run that went past its bound between two polls. The deadline is one
+/// time either — the clock read once the look has answered, so the moment
+/// the exit is observed is the moment judged — and it answers the same
+/// `TimedOut`, the child reaped by the look rather than killed, since a
+/// deadline-sensitive scenario must not pass on a run that went past its
+/// bound between two polls. The deadline is one
 /// absolute moment for the whole run, so a spawn that spent part of the
 /// bound leaves the wait only the rest.
 ///
@@ -711,22 +711,23 @@ pub(crate) fn wait_within(
     deadline: std::time::Instant,
 ) -> std::io::Result<std::process::ExitStatus> {
     loop {
-        let now = std::time::Instant::now();
-        match child.try_wait() {
-            Ok(Some(status)) if now < deadline => return Ok(status),
-            Ok(Some(_)) => {
+        let seen = child.try_wait()?;
+        let observed = std::time::Instant::now();
+        match seen {
+            Some(status) if observed < deadline => return Ok(status),
+            Some(_) => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "the child's exit was first seen past the run's deadline",
                 ));
             }
-            Ok(None) if now < deadline => {
+            None if observed < deadline => {
                 std::thread::sleep(
                     std::time::Duration::from_millis(20)
-                        .min(deadline.saturating_duration_since(now)),
+                        .min(deadline.saturating_duration_since(observed)),
                 );
             }
-            Ok(None) => {
+            None => {
                 let _killed = child.kill();
                 let _reaped = child.wait();
                 return Err(std::io::Error::new(
@@ -734,20 +735,23 @@ pub(crate) fn wait_within(
                     "the child outlived the run's deadline",
                 ));
             }
-            Err(error) => return Err(error),
         }
     }
 }
 
-/// The budget a run's spawn may spend asking again while busy: the time left
-/// before `deadline`, capped at [`SPAWN_BUSY_BUDGET`].
+/// The deadline a run's spawn asks again until: the run's own, or [`SPAWN_BUSY_BUDGET`] from now, whichever comes first.
 ///
-/// Taken after the command and its capture files are set up, so the setup's
-/// own share of the run's bound is not spent twice: a bound nearly spent
-/// leaves the spawn nearly nothing, and a child is never started past the
-/// deadline. Nothing left is zero, which the spawner turns into one attempt.
-pub(crate) fn spawn_budget(deadline: std::time::Instant) -> std::time::Duration {
-    SPAWN_BUSY_BUDGET.min(deadline.saturating_duration_since(std::time::Instant::now()))
+/// One absolute moment, so the retries spend what the run has left rather
+/// than a clock of their own. Taken after the command and its capture files
+/// are set up, so the setup's own share of the run's bound is not spent
+/// twice: a bound nearly spent leaves the spawn nearly nothing, and a child
+/// is never started past the run's deadline. A run deadline already past
+/// leaves one attempt, which the spawner makes whatever the deadline says.
+pub(crate) fn spawn_deadline(run_deadline: std::time::Instant) -> std::time::Instant {
+    let budget = std::time::Instant::now()
+        .checked_add(SPAWN_BUSY_BUDGET)
+        .unwrap_or(run_deadline);
+    run_deadline.min(budget)
 }
 
 /// An isolated environment for one acceptance scenario.
@@ -1156,9 +1160,9 @@ impl Sandbox {
         ));
         command.stdin(std::process::Stdio::null());
         let on_busy = self.spawn_busy.as_deref();
-        let budget = spawn_budget(deadline);
+        let spawn_by = spawn_deadline(deadline);
         let status = wait_within(
-            spawn_asking_again_while_busy(&mut command, budget, || {
+            spawn_asking_again_while_busy(&mut command, spawn_by, || {
                 if let Some(hook) = on_busy {
                     hook();
                 }

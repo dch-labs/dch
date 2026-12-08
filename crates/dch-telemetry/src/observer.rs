@@ -1486,6 +1486,34 @@ mod tests {
     }
 
     /// A history of `count` user messages, each distinct.
+    /// End one turn through the observer with `history`, as a run's turn ends.
+    fn end_turn(observer: &TelemetryObserver, turn: usize, history: &[Message]) {
+        observer.on_turn_start(&turn_start());
+        let (text, thinking, snapshot) = observer.gather_for_end();
+        observer.finish_turn(
+            &TurnEnd {
+                turn,
+                success: true,
+                history,
+            },
+            Some(turn_end_shaped(turn, true, &snapshot)),
+            text,
+            thinking,
+            &snapshot,
+        );
+    }
+
+    /// A turn end of no turn, queued after a history to prove the history's batch was dispatched.
+    fn trailing_turn_end() -> crate::record::Parts<'static> {
+        crate::record::Parts {
+            kind: Kind::TurnEnd,
+            turn: None,
+            call_id: None,
+            span: None,
+            data: serde_json::json!({}),
+        }
+    }
+
     fn history(count: usize) -> Vec<Message> {
         (0..count)
             .map(|index| Message::user(format!("message {index}")))
@@ -3662,29 +3690,23 @@ mod tests {
             "and that success is X's, not Y's: {:?}",
             b.rekey_sessions()
         );
-        observer.on_turn_start(&turn_start());
-        let (text, thinking, snapshot) = observer.gather_for_end();
-        observer.finish_turn(
-            &TurnEnd {
-                turn: 1,
-                success: true,
-                history: &history(2),
-            },
-            Some(turn_end_shaped(1, true, &snapshot)),
-            text,
-            thinking,
-            &snapshot,
-        );
+        end_turn(&observer, 1, &history(2));
         let histories = |sink: &RecordingSink| {
             sink.records()
                 .iter()
                 .filter(|record| record.kind == Kind::TurnHistory)
                 .count()
         };
+        let trailing = handle
+            .record_seq(trailing_turn_end())
+            .expect("the trailing record is taken");
         assert!(
-            wait_until(Duration::from_secs(5), || histories(&b) == 1),
-            "the sink on X wrote the history"
+            wait_until(Duration::from_secs(5), || {
+                b.records().iter().any(|record| record.seq == trailing)
+            }),
+            "the history's batch is dispatched: the trailing record reached the sink on X"
         );
+        assert_eq!(histories(&b), 1, "the sink on X wrote the history");
         assert_eq!(
             histories(&a),
             0,
@@ -3705,24 +3727,23 @@ mod tests {
             wait_until(Duration::from_secs(5), || histories(&a) == 1),
             "and the held history lands in X's file once it does"
         );
-        observer.on_turn_start(&turn_start());
-        let (text, thinking, snapshot) = observer.gather_for_end();
-        observer.finish_turn(
-            &TurnEnd {
-                turn: 2,
-                success: true,
-                history: &history(3),
-            },
-            Some(turn_end_shaped(2, true, &snapshot)),
-            text,
-            thinking,
-            &snapshot,
-        );
+        end_turn(&observer, 2, &history(3));
         assert!(
             wait_until(Duration::from_secs(5), || handle
                 .history_delivered_seq()
                 .is_some()),
             "the next history, written everywhere under X, is confirmed"
+        );
+        let second = b
+            .records()
+            .into_iter()
+            .rfind(|record| record.kind == Kind::TurnHistory)
+            .expect("both histories reached the sink on X")
+            .seq;
+        assert_eq!(
+            handle.history_delivered_seq(),
+            Some(second),
+            "and it is the second history's own sequence, never the first's"
         );
         let _report = handle.shutdown(Duration::from_secs(5));
         drop(join);
@@ -3737,11 +3758,13 @@ mod tests {
         // being confirmed, a confirmation being the dispatch's own. Held is
         // not delivered: the recorder confirms a history only when its
         // session is the one the sinks are keyed to as it is written. The
-        // rekey is held off until the turn's end is seen to flush — the
-        // recorder retries a failed rekey once a tick, and a retry landing
-        // before the history is dispatched would key the sink in time and
-        // make the history's confirmation the right answer. Once let in and
-        // seen to take, the next history is confirmed.
+        // rekey is held off until a trailing record is seen to reach a
+        // healthy witness sink — proof the history's batch was dispatched,
+        // which a flush alone is not, the flush timer firing on its own —
+        // since the recorder retries a failed rekey once a tick, and a retry
+        // landing before the history is dispatched would key the sink in time
+        // and make the history's confirmation the right answer. Once let in
+        // and seen to take, the next history is confirmed.
         let allowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let disk = Arc::new(RecordingSink::rekeying_once_allowed(
             "disk",
@@ -3755,26 +3778,29 @@ mod tests {
             snapshot_secs: 0,
             ..TelemetryOptions::defaults()
         };
-        let (handle, join) =
-            Recorder::spawn(options, vec![Box::new(SharedSink(Arc::clone(&disk)))], None);
+        let witness = Arc::new(RecordingSink::new("witness"));
+        let (handle, join) = Recorder::spawn(
+            options,
+            vec![
+                Box::new(SharedSink(Arc::clone(&disk))),
+                Box::new(SharedSink(Arc::clone(&witness))),
+            ],
+            None,
+        );
         let observer = TelemetryObserver::new(handle.clone());
         observer.on_run_start(&run_start());
-        observer.on_turn_start(&turn_start());
-        let (text, thinking, snapshot) = observer.gather_for_end();
-        observer.finish_turn(
-            &TurnEnd {
-                turn: 1,
-                success: true,
-                history: &history(2),
-            },
-            Some(turn_end_shaped(1, true, &snapshot)),
-            text,
-            thinking,
-            &snapshot,
-        );
+        end_turn(&observer, 1, &history(2));
+        let trailing = handle
+            .record_seq(trailing_turn_end())
+            .expect("the trailing record is taken");
         assert!(
-            wait_until(Duration::from_secs(5), || disk.flushes() >= 1),
-            "the turn's end was dispatched: its flush reached the sink"
+            wait_until(Duration::from_secs(5), || {
+                witness
+                    .records()
+                    .iter()
+                    .any(|record| record.seq == trailing)
+            }),
+            "the history's batch was dispatched: the trailing record reached the witness"
         );
         assert!(
             disk.records()
@@ -3806,19 +3832,7 @@ mod tests {
             None,
             "a delivery is not a confirmation: the next history decides"
         );
-        observer.on_turn_start(&turn_start());
-        let (text, thinking, snapshot) = observer.gather_for_end();
-        observer.finish_turn(
-            &TurnEnd {
-                turn: 2,
-                success: true,
-                history: &history(3),
-            },
-            Some(turn_end_shaped(2, true, &snapshot)),
-            text,
-            thinking,
-            &snapshot,
-        );
+        end_turn(&observer, 2, &history(3));
         assert!(
             wait_until(Duration::from_secs(5), || handle
                 .history_delivered_seq()
