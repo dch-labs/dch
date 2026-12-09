@@ -349,6 +349,23 @@ static LAST_WORD_BUSY: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 #[cfg(test)]
 static LAST_WORD_DROPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// The signal events a full queue refused, for a pin.
+///
+/// Counted only under test: admission is the bridge's to read, and a pin
+/// reads it here rather than inferring it from a clock.
+#[cfg(test)]
+static SIGNAL_EVENTS_REFUSED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// The signal events a full queue refused, for a pin.
+///
+/// The count since the process began; a pin reads the difference across its
+/// burst, since another test's bridge may have refused its own.
+#[cfg(test)]
+pub(crate) fn signal_events_refused() -> usize {
+    SIGNAL_EVENTS_REFUSED.load(Ordering::SeqCst)
+}
+
 /// The pin's seam: the next last word's worker is refused with this set, as an OS that would not make it.
 ///
 /// Taken by the next word alone, as the refusal would be: the spawn answers
@@ -659,6 +676,8 @@ fn say_signal_from_the_thread(signal: &'static str, phase: &'static str, forced:
         said,
     };
     if sender.try_send(event).is_err() {
+        #[cfg(test)]
+        SIGNAL_EVENTS_REFUSED.fetch_add(1, Ordering::SeqCst);
         return;
     }
     let _heard = said_on.recv_timeout(LAST_WORD_BOUND);
@@ -1899,6 +1918,17 @@ mod tests {
             self.entered.load(Ordering::SeqCst)
         }
 
+        fn wait_entered(&self) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !self.entered() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(
+                self.entered(),
+                "the line reached the stream, which holds the thread"
+            );
+        }
+
         fn lines(&self) -> Vec<String> {
             self.lines
                 .lock()
@@ -1985,6 +2015,10 @@ mod tests {
     /// come back.
     #[cfg(unix)]
     fn the_signal_event_queue_body() {
+        const PRESS: [&str; 10] = [
+            "press-0", "press-1", "press-2", "press-3", "press-4", "press-5", "press-6", "press-7",
+            "press-8", "press-9",
+        ];
         use tracing_subscriber::Layer as _;
         use tracing_subscriber::layer::SubscriberExt as _;
         note_log_written_inline();
@@ -1996,32 +2030,37 @@ mod tests {
                 .with_filter(tracing_subscriber::filter::LevelFilter::INFO),
         );
         let inline_on_this_thread = tracing::subscriber::set_default(inline);
-        let burst = SIGNAL_EVENTS_BOUND.saturating_add(2);
-        for _ in 1..burst {
-            signal_arrived("SIGINT", "run", false);
-            assert!(
-                holding.entered(),
-                "the first event reached the stream, which holds the thread"
-            );
+        let admitted = SIGNAL_EVENTS_BOUND.saturating_add(1);
+        let refused_before = signal_events_refused();
+        signal_arrived("SIGINT", PRESS[0], false);
+        holding.wait_entered();
+        for phase in PRESS.iter().take(PRESS.len().saturating_add(1)).skip(1) {
+            signal_arrived("SIGINT", phase, false);
         }
-        let started = Instant::now();
-        signal_arrived("SIGINT", "run", false);
-        let dropped_after = started.elapsed();
+        assert_eq!(
+            signal_events_refused().saturating_sub(refused_before),
+            1,
+            "admission refused one submission: the queue's bound and one past it"
+        );
         drop(inline_on_this_thread);
         holding.release();
-        let lines = holding.lines_once(SIGNAL_EVENTS_BOUND.saturating_add(1));
+        let lines = holding.lines_once(admitted);
         assert_eq!(
             lines.len(),
-            SIGNAL_EVENTS_BOUND.saturating_add(1),
-            "the thread's one and the bound's worth were said, and the one past them nowhere: {lines:?}"
+            admitted,
+            "the thread's one and the bound's worth: {lines:?}"
         );
+        for (at, phase) in PRESS.iter().enumerate().take(admitted) {
+            assert!(
+                lines
+                    .get(at)
+                    .is_some_and(|line| line.contains(&format!("phase=\"{phase}\""))),
+                "the submissions in their order, {phase} at {at}: {lines:?}"
+            );
+        }
         assert!(
-            lines.iter().all(|line| line.contains("forced=false")),
-            "each whole, in the order it arrived: {lines:?}"
-        );
-        assert!(
-            dropped_after < Duration::from_millis(40),
-            "and the dropped one cost the bridge no wait: {dropped_after:?}"
+            lines.iter().all(|line| !line.contains("press-9")),
+            "and the refused one nowhere: {lines:?}"
         );
     }
 
@@ -2060,10 +2099,7 @@ mod tests {
         );
         let held_on_this_thread = tracing::subscriber::set_default(inline);
         signal_arrived("SIGINT", "run", false);
-        assert!(
-            holding.entered(),
-            "the first event reached the stream, which holds it"
-        );
+        holding.wait_entered();
         let started = Instant::now();
         signal_arrived("SIGINT", "run", true);
         let waited = started.elapsed();

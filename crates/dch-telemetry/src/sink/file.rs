@@ -305,6 +305,15 @@ pub struct FileSink {
     /// a stale one in time.
     orphans: Vec<(Uuid, PathBuf)>,
 
+    /// An empty unnamed staging directory an orphan's adoption left, to go once any adoption commits.
+    ///
+    /// Kept, not removed, as the orphan is taken: a bound that defers or
+    /// fails the adoption puts the sink back on that file, and the directory
+    /// must be there to reopen. It goes when any adoption commits — the
+    /// orphan's own, or a retry's through the staging file — and a failure
+    /// keeps it, for the retry or the rollback.
+    spent_staging: Option<PathBuf>,
+
     /// Everything this sink has written, across sessions and parts.
     ///
     /// The figure the metrics snapshot reports.
@@ -424,6 +433,7 @@ impl FileSink {
             session: None,
             staging_owner: None,
             orphans: Vec::new(),
+            spent_staging: None,
             bytes_written: 0,
             unsynced: false,
             #[cfg(test)]
@@ -622,6 +632,7 @@ impl FileSink {
         if was_resumed {
             drop(fs::remove_dir_all(&staging_dir));
         }
+        self.clear_spent_staging();
         self.run_retention();
         Ok(())
     }
@@ -740,6 +751,29 @@ impl FileSink {
         }
     }
 
+    /// Remove the empty unnamed staging directory an orphan's adoption left, once an adoption has committed.
+    ///
+    /// Not the current file's own directory — a take-back may have made it
+    /// current again, and then it is cleared without a removal when that
+    /// happened. A removal that fails is said at `debug` and left to the
+    /// retention.
+    fn clear_spent_staging(&mut self) {
+        if let Some(dir) = self.spent_staging.take()
+            && self
+                .writer
+                .as_ref()
+                .is_none_or(|current| current.dir != dir)
+            && let Err(error) = fs::remove_dir_all(&dir)
+        {
+            tracing::debug!(
+                target: "dch::telemetry",
+                %error,
+                path = %dir.display(),
+                "an empty unnamed staging directory an orphan's adoption left could not be removed"
+            );
+        }
+    }
+
     /// Make the staging file set aside for `session` current again, when one was.
     ///
     /// The file is opened again before anything changes, so `false` — no
@@ -808,6 +842,7 @@ impl FileSink {
                 bytes: fs::metadata(&path).map_or(0, |meta| meta.len()),
             });
             drop(fs::remove_dir_all(unnamed_dir));
+            self.spent_staging = None;
             self.session = None;
             self.staging_owner = Some(session);
             return Ok(Orphan::Taken(None));
@@ -1198,6 +1233,9 @@ impl FileSink {
                 "the replacement staging file a failed switch made could not be removed"
             );
         }
+        if self.spent_staging.as_ref() == Some(&held.dir) {
+            self.spent_staging = None;
+        }
         self.orphans = held.orphans;
         self.writer = Some(SessionFile {
             dir: held.dir,
@@ -1239,34 +1277,27 @@ impl FileSink {
         self.settle_current(by)?;
         let held = by.map(|_| HeldBack::of(self));
         if let Orphan::Taken(aside) = self.take_orphan(session, by)? {
+            if aside.is_some() {
+                self.spent_staging = aside;
+            }
             let staged = self.writer.as_ref().map_or(0, |current| current.bytes);
             self.cap = SessionCap::resumed(self.cap_limit, staged);
-            let adopted = self.adopt(session, by);
-            match adopted {
-                Ok(()) => {
-                    if let Some(aside) = aside {
-                        drop(fs::remove_dir_all(aside));
-                    }
-                }
-                Err(error) => {
-                    if let Some(held) = held {
-                        self.take_back(held, None);
-                    }
-                    return Err(error);
-                }
-            }
-            return Ok(());
-        }
-        if self.staging_owner == Some(session)
-            || (self.staging_owner.is_none() && self.session.is_none())
-        {
-            let held = by.map(|_| HeldBack::of(self));
-            self.staging_owner = Some(session);
             let adopted = self.adopt(session, by);
             if adopted.is_err()
                 && let Some(held) = held
             {
                 self.take_back(held, None);
+            }
+            return adopted;
+        }
+        if self.staging_owner == Some(session)
+            || (self.staging_owner.is_none() && self.session.is_none())
+        {
+            let owner = self.staging_owner;
+            self.staging_owner = Some(session);
+            let adopted = self.adopt(session, by);
+            if adopted.is_err() && by.is_some() {
+                self.staging_owner = owner;
             }
             return adopted;
         }
@@ -1303,8 +1334,9 @@ enum Orphan {
 
     /// The orphan is current; the empty unnamed staging directory it left goes once the adoption commits, when there was one.
     ///
-    /// Removed after the commit by [`FileSink::rekey_by`], never before: a
-    /// deferred or failed adoption puts the sink back on that unnamed file.
+    /// Kept on the sink ([`FileSink::spent_staging`]) until any adoption commits,
+    /// and never removed before: a deferred or failed adoption puts the sink
+    /// back on that unnamed file.
     Taken(Option<PathBuf>),
 }
 
@@ -1834,8 +1866,10 @@ fn spent(before: &'static str) -> SinkError {
 /// removes them. A repair of the target's torn last line is a write under the
 /// same rule, deferred with the copy. A lock and a sync are asked within the
 /// bound, and nothing is written to the target on the recorder's stopping
-/// thread: a bounded failure that made no write is not truncated either,
-/// and an empty bounded append does not mark the target's time.
+/// thread: a bounded failure that made no write is not truncated either.
+/// The target's time is marked as the ordinary adoption marks it — a
+/// metadata call, not a write — so the retention spares a session even an
+/// empty bounded adoption confirmed.
 ///
 /// # Errors
 ///
@@ -1889,7 +1923,6 @@ fn resume_into_with(
     };
     if copied == 0
         && !newline_first
-        && by.is_none()
         && let Err(error) = resumed.set_modified(SystemTime::now())
     {
         tracing::debug!(
@@ -3980,6 +4013,102 @@ mod tests {
             seqs(&sink.session_dir(SESSION_Z).join(EVENTS_FILE)),
             [1, 2],
             "and Z's file holds them"
+        );
+    }
+
+    #[test]
+    fn an_aside_an_ordinary_failure_kept_goes_once_a_retry_commits() {
+        // The empty unnamed staging file, Y's orphan holding records, Y's
+        // session on the disk — and Y's file unopenable. The ordinary rekey
+        // takes the orphan and fails on Y's file: the sink stays on the
+        // orphan, as an ordinary failure leaves it, and the unnamed
+        // directory is kept with the sink's state rather than dropped. The
+        // retry, Y's file openable, finds no orphan on the list and adopts
+        // the staging file it holds — and that commit removes the unnamed
+        // directory. Before, the failure dropped it from mind, and the
+        // retry's commit left it under `pending/` for the listing to show.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let mut sink = FileSink::new(&options(&root), dir.path()).expect("the sink opens");
+        sink.finish().expect("durable, and empty");
+        let unnamed = root.join(PENDING_DIR).join(INSTANCE);
+        let y_dir = sink.session_dir(SESSION_Y);
+        fs::create_dir_all(&y_dir).expect("Y's directory, from an earlier run");
+        let y_file = y_dir.join(EVENTS_FILE);
+        fs::create_dir_all(&y_file).expect("Y's file is a directory: it cannot be opened");
+        let orphan = root.join(PENDING_DIR).join("orphaned-for-y");
+        fs::create_dir_all(&orphan).expect("the orphan's directory");
+        let mut line = serde_json::to_string(&record(7, Kind::TurnEnd)).expect("serializes");
+        line.push('\n');
+        fs::write(orphan.join(EVENTS_FILE), &line).expect("the orphan's file, with a record");
+        sink.orphans.push((SESSION_Y, orphan));
+        let failed = sink
+            .rekey(Some(SESSION_Y))
+            .expect_err("Y's file cannot be opened");
+        assert!(
+            matches!(&failed, SinkError::Io(_)),
+            "the ordinary failure, as the disk gave it: {failed:?}"
+        );
+        assert_eq!(
+            sink.session(),
+            None,
+            "the sink on the orphan, as an ordinary failure leaves it"
+        );
+        assert!(
+            unnamed.join(EVENTS_FILE).is_file(),
+            "and the unnamed directory kept for the retry, not dropped from mind"
+        );
+        fs::remove_dir_all(&y_file).expect("Y's place cleared");
+        fs::write(&y_file, "").expect("Y's file, openable now");
+        sink.rekey(Some(SESSION_Y))
+            .expect("the retry adopts the staging file it holds");
+        assert_eq!(sink.session(), Some(SESSION_Y), "Y adopted on the retry");
+        assert_eq!(seqs(&y_file), [7], "with the orphan's record in Y's file");
+        assert!(
+            !unnamed.exists(),
+            "and the unnamed directory gone: the retry's commit removed the aside the failure kept"
+        );
+    }
+
+    #[test]
+    fn a_bounded_adoption_marks_the_session_file_recent_for_the_retention() {
+        // An empty staging file and Y's file from an earlier run, its time
+        // a day old. The bounded adoption lands within its bound, and marks
+        // Y's file with now — a metadata call, not a write — so the
+        // retention spares the session the recorder just confirmed. Before,
+        // the empty bounded adoption left the time as it found it, and a
+        // day-old session read as one no live sink was writing.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let mut sink = FileSink::new(&options(&root), dir.path()).expect("the sink opens");
+        sink.finish().expect("durable, and empty");
+        let y_dir = sink.session_dir(SESSION_Y);
+        fs::create_dir_all(&y_dir).expect("Y's directory, from an earlier run");
+        let y_file = y_dir.join(EVENTS_FILE);
+        fs::write(&y_file, "").expect("Y's file, empty");
+        let a_day_old = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&y_file)
+            .expect("Y's file opens")
+            .set_modified(a_day_old)
+            .expect("its time set a day back");
+        let before = std::time::Instant::now();
+        sink.rekey_within(Some(SESSION_Y), std::time::Duration::from_secs(2))
+            .expect("the empty adoption lands within its bound");
+        assert_eq!(sink.session(), Some(SESSION_Y));
+        let marked = fs::metadata(&y_file)
+            .expect("Y's file reads")
+            .modified()
+            .expect("its time");
+        assert!(
+            marked > a_day_old + std::time::Duration::from_hours(23),
+            "Y's file is no longer a day old: {marked:?}"
+        );
+        assert!(
+            before.elapsed() < std::time::Duration::from_secs(2),
+            "and the marking cost the bound nothing it did not have: {:?}",
+            before.elapsed()
         );
     }
 
