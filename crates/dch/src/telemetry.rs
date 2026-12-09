@@ -575,6 +575,109 @@ pub(crate) mod test_support {
         guard
     }
 
+    /// How long a parent waits for a child running a check a stream may hold.
+    ///
+    /// A healthy child is back in a second or two — its own bounds are
+    /// milliseconds — and the load a shared runner puts on a start is the
+    /// rest; a child still running at thirty seconds is one a regression has
+    /// left on the stream, and the parent ends it rather than the suite.
+    #[cfg(unix)]
+    const CHILD_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// The environment by which a child recognises the check it is to run.
+    ///
+    /// Set by the parent alone, on the child it starts, to that one check's
+    /// name; any other process has it unset.
+    #[cfg(unix)]
+    const CHILD_MARK: &str = "DCH_TEST_CHILD";
+
+    /// Run a check that a stream may hold in a child process, under the parent's deadline.
+    ///
+    /// A check that redirects stderr into a pipe nobody reads has one way
+    /// to fail when a regression puts a synchronous write back on the path
+    /// it guards: the write never returns, the test never reaches its
+    /// assertions, and the suite hangs with it — a hang, not a failure. So
+    /// the check has two shapes. In the parent it starts this test binary
+    /// again on `named` alone, with [`CHILD_MARK`] set to `named`, waits
+    /// for the child no longer than [`CHILD_BOUND`], fails on a child that
+    /// did not succeed, and ends one still running — a regression fails the
+    /// suite in bounded time. In the child, recognised by the mark, `body`
+    /// runs as the test itself. The child's streams are its own, too: a
+    /// worker it leaves blocked on its pipe cannot write into the next
+    /// test's capture, whose exact output would read an extra line.
+    ///
+    /// `named` is the check's name as `module_path!` spells it, crate and
+    /// all; the child is asked for the test by the name the harness lists
+    /// it under, which leaves the crate out. And the parent takes the
+    /// child's own word that one test ran: a filter that matches nothing
+    /// exits cleanly, and a check nobody ran must not read as a pass.
+    ///
+    /// # Panics
+    ///
+    /// In the parent, when the child cannot be started or looked over, when
+    /// it fails, when it ran anything but the one test, or when it outlives
+    /// the bound.
+    #[cfg(unix)]
+    pub(crate) fn in_a_child_process(named: &'static str, body: fn()) {
+        if std::env::var_os(CHILD_MARK).as_deref() == Some(std::ffi::OsStr::new(named)) {
+            body();
+            return;
+        }
+        let exe = std::env::current_exe().expect("the test binary's own path");
+        let listed = named.split_once("::").map_or(named, |(_crate, rest)| rest);
+        let out_file = tempfile::NamedTempFile::new().expect("a capture file");
+        let err_file = tempfile::NamedTempFile::new().expect("a capture file");
+        let mut child = std::process::Command::new(exe)
+            .args(["--exact", listed, "--nocapture", "--test-threads=1"])
+            .env(CHILD_MARK, named)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::from(
+                out_file.as_file().try_clone().expect("cloned"),
+            ))
+            .stderr(std::process::Stdio::from(
+                err_file.as_file().try_clone().expect("cloned"),
+            ))
+            .spawn()
+            .expect("the child starts its check");
+        let deadline = std::time::Instant::now() + CHILD_BOUND;
+        let outcome = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Ok(None) => {
+                    let _killed = child.kill();
+                    let _reaped = child.wait();
+                    panic!(
+                        "the child did not finish within {CHILD_BOUND:?}: a write its stream \
+                         held never returned — the synchronous path is back"
+                    );
+                }
+                Err(error) => panic!("the child could not be looked over: {error}"),
+            }
+        };
+        let mut said = std::fs::read_to_string(out_file.path()).unwrap_or_default();
+        said.push_str(&std::fs::read_to_string(err_file.path()).unwrap_or_default());
+        assert!(
+            outcome.success() && said.contains("1 passed"),
+            "the child's check did not pass, or did not run the one test: {outcome}; it said: {said}"
+        );
+    }
+
+    /// A current-thread runtime, as `#[tokio::test]` builds one, for a check's body that awaits.
+    ///
+    /// The bridge's pins await a task they spawn; under a current-thread
+    /// runtime it runs on the awaiting thread, where a thread-local capture
+    /// or a redirected stderr is in force.
+    #[cfg(unix)]
+    pub(crate) fn current_thread_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("the current-thread runtime builds")
+    }
+
     /// Whether this process is held to permission bits: `false` under root.
     ///
     /// A directory made read-only for its owner still takes root's writes, so

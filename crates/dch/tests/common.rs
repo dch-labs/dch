@@ -814,6 +814,42 @@ pub(crate) fn wait_within(
     wait_out(&mut child, deadline)
 }
 
+/// The wait for the child and the reading of its captures, over anything that can be looked over.
+///
+/// The body of [`Sandbox::dch_env_within`] past the spawn, so a pin can
+/// hand it a watch it scripts over capture files it filled: a timeout then
+/// carries output whose bytes are known with no clock and no child — the
+/// wait's rule is [`wait_out`]'s, the error's shape [`timeout_error`]'s,
+/// and the two are read together here as the harness makes them. On the
+/// run's own deadline the child is killed and reaped by the look; a
+/// successful wait reads its captures whole.
+///
+/// # Errors
+///
+/// [`std::io::ErrorKind::TimedOut`] with the captures' excerpts, as
+/// [`timeout_error`] makes it; the captures' metadata or read.
+pub(crate) fn run_within(
+    watched: &mut impl Watched,
+    deadline: std::time::Instant,
+    out_file: &tempfile::NamedTempFile,
+    err_file: &tempfile::NamedTempFile,
+) -> std::io::Result<Output> {
+    let status = match wait_out(watched, deadline) {
+        Ok(status) => status,
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+            return Err(timeout_error(&error, out_file, err_file));
+        }
+        Err(error) => return Err(error),
+    };
+    let stdout = read_so_far(out_file, None)?;
+    let stderr = read_so_far(err_file, None)?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 /// How much of each capture a timeout's error carries.
 ///
 /// A scenario that timed out reads its error to learn why; the capture
@@ -1333,28 +1369,12 @@ impl Sandbox {
         }
         let on_busy = self.spawn_busy.as_deref();
         let spawn_by = spawn_deadline(deadline);
-        let child = spawn_asking_again_while_busy(&mut command, spawn_by, || {
+        let mut child = spawn_asking_again_while_busy(&mut command, spawn_by, || {
             if let Some(hook) = on_busy {
                 hook();
             }
         })?;
-        let status = match wait_within(child, deadline) {
-            Ok(status) => status,
-            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
-                // The captures go with this call: what the child wrote so
-                // far rides on the error, or a scenario that timed out
-                // would learn nothing of why.
-                return Err(timeout_error(&error, &out_file, &err_file));
-            }
-            Err(error) => return Err(error),
-        };
-        let stdout = read_so_far(&out_file, None)?;
-        let stderr = read_so_far(&err_file, None)?;
-        Ok(Output {
-            status,
-            stdout,
-            stderr,
-        })
+        run_within(&mut child, deadline, &out_file, &err_file)
     }
 
     fn dch_args_env(&self, args: &[&str], stdin: Option<&str>, extra: &[(&str, &str)]) -> Output {

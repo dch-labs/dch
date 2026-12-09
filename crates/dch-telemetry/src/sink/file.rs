@@ -597,9 +597,20 @@ impl FileSink {
                 Some(file) => Box::new(file),
                 None => Box::new(std::io::empty()),
             };
-            let (prior, writer) = resume_into(&target, staged, self.open, by)?;
+            let (prior, writer) = resume_into(
+                &target,
+                u64::try_from(staged_len).unwrap_or(u64::MAX),
+                staged,
+                self.open,
+                by,
+            )?;
             (prior, Some(writer))
         } else {
+            if let Some(deadline) = by
+                && Instant::now() >= deadline
+            {
+                return Err(spent("before the session could be named"));
+            }
             fs::rename(&staging_dir, &target_dir)?;
             (0, None)
         };
@@ -788,7 +799,7 @@ impl FileSink {
                 Some(file) => Box::new(file),
                 None => Box::new(std::io::empty()),
             };
-            let (_, writer) = resume_into(&path, staged, self.open, by)?;
+            let (_, writer) = resume_into(&path, *unnamed_bytes, staged, self.open, by)?;
             self.orphans.retain(|(owner, _)| *owner != session);
             self.writer = Some(SessionFile {
                 dir,
@@ -1156,11 +1167,14 @@ impl FileSink {
     /// reopened leaves the sink as the failed switch had it — staging for
     /// the session, as a failed adoption without a bound leaves it — with
     /// the staging file the switch set aside still among the orphans. On
-    /// the reopening, a staging file the switch set aside is taken back off
-    /// the orphans, since it is current again, and the key, the ownership
-    /// and the cap return with it. The fresh staging file the switch made
-    /// is left where it is, empty, for the retention to reclaim.
-    fn take_back(&mut self, held: Option<HeldBack>) {
+    /// the reopening, the orphans return as they stood — a staging file the
+    /// switch set aside current again, an orphan's entry back for its retry
+    /// — and the key, the ownership and the cap with them; and a replacement
+    /// staging file the switch made (`replacement`), empty and no one's now,
+    /// is closed and removed, so a listing of pending sessions does not
+    /// show it. An orphan's adoption names none: the orphan's file it made
+    /// current is the orphan's still, and stays.
+    fn take_back(&mut self, held: Option<HeldBack>, replacement: Option<&Path>) {
         let Some(held) = held else {
             return;
         };
@@ -1176,9 +1190,18 @@ impl FileSink {
                 return;
             }
         };
-        if held.staging_owner.is_some() {
-            self.orphans.pop();
+        if let Some(replacement) = replacement
+            && replacement != held.dir
+            && let Err(error) = fs::remove_dir_all(replacement)
+        {
+            tracing::debug!(
+                target: "dch::telemetry",
+                %error,
+                path = %replacement.display(),
+                "the replacement staging file a failed switch made could not be removed"
+            );
         }
+        self.orphans = held.orphans;
         self.writer = Some(SessionFile {
             dir: held.dir,
             path: held.path,
@@ -1205,8 +1228,10 @@ impl FileSink {
     ///
     /// # Errors
     ///
-    /// As [`Self::rekey`] gives them; and [`SinkError::Io`] when a lock or a
-    /// sync outlived `by`, with the sink as it was.
+    /// As [`Self::rekey`] gives them; and [`SinkError::Io`] when the bound
+    /// was spent, or a lock or a sync outlived it, or records were left to
+    /// copy that no bound can hold — the sink as it was, the orphan still
+    /// set aside, the staged records still staged.
     fn rekey_by(&mut self, session: Option<Uuid>, by: Option<Instant>) -> Result<(), SinkError> {
         let Some(session) = session else {
             return self.stage_afresh(by);
@@ -1215,10 +1240,17 @@ impl FileSink {
             return Ok(());
         }
         self.settle_current(by)?;
+        let held = by.map(|_| HeldBack::of(self));
         if self.take_orphan(session, by)? {
             let staged = self.writer.as_ref().map_or(0, |current| current.bytes);
             self.cap = SessionCap::resumed(self.cap_limit, staged);
-            return self.adopt(session, by);
+            let adopted = self.adopt(session, by);
+            if adopted.is_err()
+                && let Some(held) = held
+            {
+                self.take_back(held, None);
+            }
+            return adopted;
         }
         if self.staging_owner == Some(session)
             || (self.staging_owner.is_none() && self.session.is_none())
@@ -1230,10 +1262,14 @@ impl FileSink {
             self.switch_to_fresh_staging(Some(session))?;
             return self.adopt(session, by);
         };
+        if Instant::now() >= deadline {
+            return Err(spent("before the session could be named"));
+        }
         let held = HeldBack::of(self);
         self.switch_to_fresh_staging(Some(session))?;
+        let replacement = self.writer.as_ref().map(|current| current.dir.clone());
         if let Err(error) = self.adopt(session, Some(deadline)) {
-            self.take_back(held);
+            self.take_back(held, replacement.as_deref());
             return Err(error);
         }
         Ok(())
@@ -1242,11 +1278,12 @@ impl FileSink {
 
 /// The file a sink held before a switch it may have to undo.
 ///
-/// Taken by [`FileSink::rekey_by`] under a bound before the switch to a
-/// fresh staging file: the adoption that follows can run out on a sync,
-/// and the sink is then put back on this file ([`FileSink::take_back`]) —
-/// the writer reopened where it was, the key and the staging ownership as
-/// they stood, the cap with its refusals. Nothing of it is written or
+/// Taken by [`FileSink::rekey_by`] under a bound before a switch — an
+/// orphan's adoption, or one to a fresh staging file: the adoption that
+/// follows can run out on its lock or its sync, and the sink is then put
+/// back on this file ([`FileSink::take_back`]) — the writer reopened where
+/// it was, the key and the staging ownership as they stood, the cap with
+/// its refusals, the orphans as they stood. Nothing of it is written or
 /// closed in the meantime: the switch itself settles the file first.
 #[derive(Debug, Clone)]
 struct HeldBack {
@@ -1284,6 +1321,14 @@ struct HeldBack {
     /// Kept before the switch, which starts the cap over with the new file:
     /// the session's refusals are neither counted twice nor lost.
     cap: SessionCap,
+
+    /// The staging files set aside for their sessions, as they stood.
+    ///
+    /// An orphan's adoption takes its entry off the list as it takes the
+    /// file; a switch sets a staging file aside and adds one. Both come
+    /// back with the file, so a session's records stay findable for the
+    /// retry whether the switch made them an orphan or unmade one.
+    orphans: Vec<(Uuid, PathBuf)>,
 }
 
 impl HeldBack {
@@ -1300,6 +1345,7 @@ impl HeldBack {
             session: sink.session,
             staging_owner: sink.staging_owner,
             cap: sink.cap.clone(),
+            orphans: sink.orphans.clone(),
         })
     }
 }
@@ -1714,6 +1760,7 @@ impl From<std::io::Error> for SinkError {
 /// gluing to a staged record.
 fn resume_into(
     target: &Path,
+    staged_bytes: u64,
     staged: impl std::io::Read,
     open: fn(&Path) -> std::io::Result<File>,
     by: Option<Instant>,
@@ -1721,6 +1768,7 @@ fn resume_into(
     let mut staged = staged;
     resume_into_with(
         target,
+        staged_bytes,
         &mut staged,
         open,
         |file, staged| append_and_sync(file, staged, target, by),
@@ -1728,34 +1776,57 @@ fn resume_into(
     )
 }
 
+/// The rekey's answer when its bound is spent: the step it refused, named.
+///
+/// One spelling for every step a bound can run out before — naming the
+/// session, copying the staged records, making the file durable, taking its
+/// lock — so a pin and a reader of the error can tell which one, and the
+/// sink's state can be read against it.
+fn spent(before: &'static str) -> SinkError {
+    SinkError::Io(format!("the rekey's budget was spent {before}"))
+}
+
 /// [`resume_into`] over the live file's `open` and an `append` the caller names, answering the bytes it copied.
 ///
 /// The production `append` copies and syncs; a test's fails partway, so
 /// the rollback after a partial write is reached by a pin.
 ///
+/// Under a bound (`by`), the one step that cannot be bounded is not begun:
+/// the copy of the staged records is a write the device may keep as long as
+/// it likes, and its rollback would be one too — so with records to copy
+/// the adoption is deferred, and the staged records stay where they are,
+/// for the run's own unbounded rekey or the next run's. A lock and a sync
+/// are asked within the bound, and nothing is written to the target before
+/// its budget is known to stand.
+///
 /// # Errors
 ///
-/// [`SinkError::Io`] as for [`resume_into`]: the target's stat, the open,
+/// [`SinkError::Io`] when `staged_bytes` is not zero under a bound; as for
+/// [`resume_into`] otherwise — the target's stat, the open,
 /// the lock, the leading newline or the `append`; after a failed `append`
 /// the file is set back to its prior length unless another writer appended
 /// after the bytes this one left.
 fn resume_into_with(
     target: &Path,
+    staged_bytes: u64,
     staged: &mut dyn std::io::Read,
     open: fn(&Path) -> std::io::Result<File>,
     append: impl FnOnce(&mut File, &mut dyn std::io::Read) -> std::io::Result<u64>,
     by: Option<Instant>,
 ) -> Result<(u64, BufWriter<File>), SinkError> {
+    if by.is_some() && staged_bytes > 0 {
+        return Err(SinkError::Io(
+            "the adoption's copy of the staged records is deferred: no bound holds a copy \
+             on the recorder's stopping thread"
+                .to_string(),
+        ));
+    }
     let mut resumed = open(target)?;
     let lock = hold_by(&resumed, by)?;
     if let Some(deadline) = by
         && Instant::now() >= deadline
     {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "the rekey's budget was spent before the staged records could be copied",
-        )
-        .into());
+        return Err(spent("before the staged records could be copied"));
     }
     let prior = resumed.metadata()?.len();
     let newline_first = prior > 0 && !ends_on_newline(&mut resumed)?;
@@ -3525,15 +3596,14 @@ mod tests {
         fs::create_dir_all(&y_dir).expect("Y's directory, from an earlier run");
         let earlier = "{\"seq\":40,\"kind\":\"earlier\"}\n";
         fs::write(&y_file, earlier).expect("Y's file, from an earlier run");
-        // With no budget at all the switch is not begun: the lock is free,
-        // and the copy is the step a spent budget refuses — before a byte
-        // of it is made.
+        // With no budget at all the switch is not begun: refused before
+        // the replacement is even prepared, the sink where it is.
         let spent = sink.rekey_within(Some(SESSION_Y), std::time::Duration::ZERO);
         assert!(
             matches!(&spent, Err(SinkError::Io(text)) if text.contains(
-                "before the staged records could be copied"
+                "before the session could be named"
             )),
-            "a spent budget refuses the copy itself: {spent:?}"
+            "a spent budget refuses the switch itself: {spent:?}"
         );
         assert_eq!(sink.session(), Some(SESSION_X), "with the sink as it was");
         park_sync_at(&y_file, std::time::Duration::from_secs(10));
@@ -3564,6 +3634,13 @@ mod tests {
             [1, 2],
             "X's file takes the line that follows"
         );
+        assert!(
+            !root
+                .join(PENDING_DIR)
+                .join(format!("{INSTANCE}.1"))
+                .exists(),
+            "and the replacement staging file the switch made is gone: a listing of pending sessions shows nothing the sink is not on"
+        );
         assert_eq!(
             std::fs::read_to_string(&y_file).expect("Y's file reads"),
             earlier,
@@ -3576,13 +3653,165 @@ mod tests {
     }
 
     #[test]
+    fn a_bounded_adoption_with_records_to_copy_is_deferred_and_the_staging_keeps_them() {
+        // Records accumulate in the process's staging file while Y's
+        // adoption could not be made, and Y's session exists from an
+        // earlier run, so adopting them means copying them into Y's file.
+        // The bounded rekey to Y is asked at the exit: the lock would be
+        // free and the sync bounded, but the copy is a write the device
+        // may keep as long as it likes, with a rollback of its own — so
+        // the adoption is deferred, at once, and the staged records stay
+        // staged, the sink where it was. The run's own unbounded rekey
+        // adopts them: Y's file holds every one. Before, the copy ran on
+        // the stopping recorder with nothing bounding it.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let mut sink = FileSink::new(&options(&root), dir.path()).expect("the sink opens");
+        let records: Vec<Record> = (1_u64..=3).map(|seq| record(seq, Kind::TurnEnd)).collect();
+        sink.write_batch(&records).expect("staged");
+        let y_dir = sink.session_dir(SESSION_Y);
+        fs::create_dir_all(&y_dir).expect("Y's directory, from an earlier run");
+        let y_file = y_dir.join(EVENTS_FILE);
+        let mut earlier = serde_json::to_string(&record(40, Kind::RunEnd)).expect("serializes");
+        earlier.push('\n');
+        fs::write(&y_file, &earlier).expect("Y's file");
+        let staging = root.join(PENDING_DIR).join(INSTANCE).join(EVENTS_FILE);
+        let started = std::time::Instant::now();
+        let outcome = sink.rekey_within(Some(SESSION_Y), std::time::Duration::from_millis(50));
+        assert!(
+            matches!(&outcome, Err(SinkError::Io(text)) if text.contains("the adoption's copy of the staged records is deferred")),
+            "a copy no bound can hold is not begun: {outcome:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(50),
+            "and it is refused at once, before the bound is spent on a lock or a sync: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(sink.session(), None, "the sink stages on, as it was");
+        assert_eq!(
+            seqs(&staging),
+            [1, 2, 3],
+            "and the staged records are still staged"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&y_file).expect("Y's file reads"),
+            earlier,
+            "with Y's file as the earlier run left it"
+        );
+        sink.rekey(Some(SESSION_Y))
+            .expect("the run's own rekey copies and adopts");
+        assert_eq!(sink.session(), Some(SESSION_Y));
+        assert_eq!(
+            seqs(&y_file),
+            [40, 1, 2, 3],
+            "Y's file holds the earlier records and every staged one, in order"
+        );
+    }
+
+    #[test]
+    fn a_bounded_orphan_adoption_that_runs_out_leaves_the_current_file_and_the_orphan() {
+        // X is adopted, its file holding a line. Y's staging file was set
+        // aside for Y by an earlier switch, empty, and Y's session exists
+        // from an earlier run — with its file's lock held by another
+        // writer, this thread, until the bounded call has answered. The
+        // bounded rekey to Y takes the orphan back and tries Y's file: the
+        // lock is never had within the bound. The sink is back on X's file,
+        // its destination X, and the orphan is still set aside for Y: the
+        // ordinary rekey finds it and adopts, once the lock is free.
+        // Before, the early return left the sink on the orphan's file,
+        // its destination Y — the close filed into a pending file — and
+        // the orphan gone from the list.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let mut sink = FileSink::new(&options(&root), dir.path()).expect("the sink opens");
+        sink.rekey(Some(SESSION_X)).expect("adopted");
+        sink.write_batch(&[record(1, Kind::RunStart)])
+            .expect("written");
+        sink.finish().expect("durable");
+        let y_dir = sink.session_dir(SESSION_Y);
+        fs::create_dir_all(&y_dir).expect("Y's directory, from an earlier run");
+        let y_file = y_dir.join(EVENTS_FILE);
+        fs::write(&y_file, "{\"seq\":40,\"kind\":\"earlier\"}\n").expect("Y's file");
+        let orphan = root.join(PENDING_DIR).join("orphaned-for-y");
+        fs::create_dir_all(&orphan).expect("the orphan's directory");
+        fs::write(orphan.join(EVENTS_FILE), "").expect("the orphan's file, empty");
+        sink.orphans.push((SESSION_Y, orphan.clone()));
+        let other = fs::OpenOptions::new()
+            .write(true)
+            .open(&y_file)
+            .expect("another writer");
+        let lock = FileLock::hold(&other).expect("the other writer takes the lock");
+        let outcome = sink.rekey_within(Some(SESSION_Y), std::time::Duration::from_millis(50));
+        drop(lock);
+        drop(other);
+        assert!(
+            matches!(&outcome, Err(SinkError::Io(text)) if text.contains(
+                "before the session's file could be locked"
+            )),
+            "the lock was never had within the bound: {outcome:?}"
+        );
+        assert_eq!(sink.session(), Some(SESSION_X), "back on X's file");
+        assert_eq!(
+            sink.destination(Some(SESSION_X)),
+            Some(SESSION_X),
+            "and its destination is X again, for the close to be filed into"
+        );
+        assert!(
+            orphan.join(EVENTS_FILE).is_file(),
+            "and Y's staging file is still set aside for Y"
+        );
+        sink.rekey(Some(SESSION_Y))
+            .expect("the lock free, the ordinary rekey takes the orphan back and adopts");
+        assert_eq!(sink.session(), Some(SESSION_Y));
+    }
+
+    #[test]
+    fn a_spent_budget_names_no_fresh_session() {
+        // X is adopted; Y has no directory yet, so adopting it is a rename
+        // of the staging directory — the commit. With no budget at all the
+        // switch is refused before the replacement is even prepared: X
+        // stays current, no directory is named for Y, and no staging file
+        // is made for it. Before, the rename landed on a spent budget.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let mut sink = FileSink::new(&options(&root), dir.path()).expect("the sink opens");
+        sink.rekey(Some(SESSION_X)).expect("adopted");
+        sink.finish().expect("durable");
+        let outcome = sink.rekey_within(Some(SESSION_Y), std::time::Duration::ZERO);
+        assert!(
+            matches!(&outcome, Err(SinkError::Io(text)) if text.contains(
+                "before the session could be named"
+            )),
+            "a spent budget names no session: {outcome:?}"
+        );
+        assert_eq!(sink.session(), Some(SESSION_X), "X stays current");
+        assert!(
+            !sink.session_dir(SESSION_Y).exists(),
+            "and no directory is named for Y"
+        );
+        assert!(
+            !root
+                .join(PENDING_DIR)
+                .join(format!("{INSTANCE}.1"))
+                .exists(),
+            "and no replacement staging file was made"
+        );
+        assert_eq!(
+            sink.staging_dir(),
+            root.join(PENDING_DIR).join(INSTANCE),
+            "and none was even prepared: the sink's next staging file is still its first"
+        );
+    }
+
+    #[test]
     fn a_bounded_rekey_whose_target_is_locked_outlives_its_bound_without_waiting_for_the_lock() {
-        // X is adopted. Y's file exists, and another writer holds its lock
-        // for four hundred milliseconds. The bounded rekey to Y has fifty:
-        // the lock is asked for again every few milliseconds and never had,
-        // and the rekey answers that its budget ran out before the file
-        // could be locked, the sink as it was. The ordinary rekey keeps its
-        // blocking wait, and lands once the lock is free.
+        // X is adopted. Y's file exists, and its lock is this test's own
+        // — held across the bounded call, so no schedule can let it go
+        // before the call has answered. The bounded rekey to Y has fifty
+        // milliseconds: the lock is asked for again every few milliseconds
+        // and never had, and the rekey answers that its budget ran out
+        // before the file could be locked, the sink as it was. The lock
+        // released, the ordinary rekey keeps its blocking wait, and lands.
         let dir = tempfile::tempdir().expect("a tempdir");
         let root = dir.path().join("telemetry");
         let mut sink = FileSink::new(&options(&root), dir.path()).expect("the sink opens");
@@ -3597,13 +3826,10 @@ mod tests {
             .open(&y_file)
             .expect("another writer");
         let lock = FileLock::hold(&other).expect("the other writer takes the lock");
-        let holder = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(400));
-            drop(lock);
-        });
         let started = std::time::Instant::now();
         let outcome = sink.rekey_within(Some(SESSION_Y), std::time::Duration::from_millis(50));
         let elapsed = started.elapsed();
+        drop(lock);
         assert!(
             matches!(&outcome, Err(SinkError::Io(text)) if text.contains(
                 "before the session's file could be locked"
@@ -3615,7 +3841,6 @@ mod tests {
             "and the wait was the bound's, not the lock holder's: {elapsed:?}"
         );
         assert_eq!(sink.session(), Some(SESSION_X), "the sink is as it was");
-        holder.join().expect("the holder lets go");
         drop(other);
         sink.rekey(Some(SESSION_Y))
             .expect("the lock free, the ordinary rekey lands");
@@ -4111,6 +4336,7 @@ mod tests {
         let staged = b"{\"seq\":9}\n{\"seq\":10}\n";
         let result = resume_into_with(
             &target,
+            0,
             &mut staged.as_slice(),
             live_opener(),
             |file, staged| {
@@ -4152,6 +4378,7 @@ mod tests {
         let staged = b"{\"seq\":9}\n{\"seq\":10}\n";
         let result = resume_into_with(
             &target,
+            0,
             &mut staged.as_slice(),
             live_opener(),
             |file, staged| {
@@ -4675,7 +4902,15 @@ mod tests {
             Err(std::io::Error::other("the disk filled mid-write"))
         };
         assert!(
-            resume_into_with(&target, &mut staged.as_slice(), live_opener(), half, None).is_err(),
+            resume_into_with(
+                &target,
+                0,
+                &mut staged.as_slice(),
+                live_opener(),
+                half,
+                None
+            )
+            .is_err(),
             "the append fails partway"
         );
         assert_eq!(

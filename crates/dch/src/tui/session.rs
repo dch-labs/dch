@@ -2060,7 +2060,7 @@ mod tests {
         /// The sink the records go to.
         inner: dch_telemetry::FileSink,
 
-        /// The log's gate, opened as the finish begins.
+        /// The log's gate, opened as the finish begins — once a flush is found standing at it.
         log: crate::telemetry::LogGate,
     }
 
@@ -2096,7 +2096,7 @@ mod tests {
             &mut self,
             bound: std::time::Duration,
         ) -> Result<(), dch_telemetry::sink::SinkError> {
-            self.log.open();
+            self.log.open_once_a_flush_waits();
             self.inner.finish_within(bound)
         }
     }
@@ -2168,10 +2168,14 @@ mod tests {
             1,
             "the forced exit's hook flushes the log beside the close"
         );
+        assert!(
+            log.flush_seen(),
+            "the close found the flush standing at the gate before it opened it: a hook that flushes whole and then closes finds none, and one that closes first finds none either"
+        );
         assert_eq!(
             log.written(),
             4,
-            "and the lines landed before the hook returned: the close opened their gate, and only a flush that waited for them has them there — without it the writer's thread is still at the gate"
+            "and the lines landed before the hook returned: the close opened their gate under the flush waiting at it, and only a flush that waited for them has them there — without it the writer's thread is still at the gate"
         );
         let path = dir
             .path()

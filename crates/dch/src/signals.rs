@@ -327,6 +327,45 @@ pub(crate) const LAST_WORD_BOUND: Duration = Duration::from_millis(50);
 /// went: `/proc/<pid>/task/*/comm`.
 const LAST_WORD_THREAD_NAME: &str = "dch-last-word";
 
+/// How many last-word workers may stand at once.
+///
+/// A worker blocked on a full stream stays blocked until the stream drains
+/// or the process leaves, and every word said meanwhile would be another
+/// thread the live process keeps: four is a word for each of an exit's
+/// own and the bridge's three, and a fifth is dropped rather than kept.
+const LAST_WORD_WORKERS: usize = 4;
+
+/// The last-word workers standing now, blocked or saying.
+///
+/// Taken by a word on its way to a worker and returned when the worker has
+/// said it or failed to; a worker blocked on the stream keeps its place, which
+/// is what makes the pool a bound.
+static LAST_WORD_BUSY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The words dropped because every last-word worker stood, for a pin.
+///
+/// Counted only under test, and read by the pool's pin beside the standing
+/// count: a word past the pool leaves no other trace, by design.
+#[cfg(test)]
+static LAST_WORD_DROPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The pin's seam: the next last word's worker is refused with this set, as an OS that would not make it.
+///
+/// Taken by the next word alone, as the refusal would be: the spawn answers
+/// the error an OS gives, and nothing is asked of the OS, which no pin could
+/// make refuse a thread on demand.
+#[cfg(test)]
+static REFUSE_LAST_WORD_WORKER: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Refuse the next last word's worker, as a pin asks.
+///
+/// Read once, by the next word said; the word after it is carried as ever.
+#[cfg(test)]
+pub(crate) fn refuse_next_last_word_worker() {
+    REFUSE_LAST_WORD_WORKER.store(true, Ordering::SeqCst);
+}
+
 /// Say a message on the terminal line, best-effort, waiting for it no longer than `bound`.
 ///
 /// For the paths that must not be held by the stream: once a forced exit
@@ -339,30 +378,78 @@ const LAST_WORD_THREAD_NAME: &str = "dch-last-word";
 /// room the stream has rather than behind the lock; the caller waits for
 /// it only until `bound` ([`LAST_WORD_BOUND`] is the exit's share). An
 /// open stderr has the line well inside the bound; a blocked one loses
-/// it, as a last word may be lost. A worker the OS refuses loses it too:
-/// nothing here may fall back to the caller's own thread.
+/// it, as a last word may be lost. The workers are a fixed pool
+/// ([`LAST_WORD_WORKERS`]): a word that finds them all standing is
+/// dropped at once, not given a thread of its own to stand on the same
+/// stream. A worker the OS refuses drops the word too, and nothing here
+/// falls back to the caller's own thread — not for the word, and not for
+/// a diagnostic about it, which would be a word on the stream that
+/// refused, said where no bound holds.
 pub(crate) fn report_within(message: &str, bound: Duration) {
     let line = format!("{message}\n");
+    if !take_a_last_word_worker() {
+        return;
+    }
     let (done, answered) = std::sync::mpsc::channel::<()>();
     let carrying = line;
-    let started = std::thread::Builder::new()
-        .name(LAST_WORD_THREAD_NAME.to_string())
-        .spawn(move || {
-            write_stderr_directly(&carrying);
-            let _sent = done.send(());
-        });
+    let saying = move || {
+        write_stderr_directly(&carrying);
+        let _sent = done.send(());
+        LAST_WORD_BUSY.fetch_sub(1, Ordering::SeqCst);
+    };
+    #[cfg(test)]
+    let refused = REFUSE_LAST_WORD_WORKER.swap(false, Ordering::SeqCst);
+    #[cfg(not(test))]
+    let refused = false;
+    let started = if refused {
+        Err(std::io::Error::other("the pin's refused thread"))
+    } else {
+        std::thread::Builder::new()
+            .name(LAST_WORD_THREAD_NAME.to_string())
+            .spawn(saying)
+    };
     match started {
         Ok(_detached) => {
             let _heard = answered.recv_timeout(bound);
         }
-        Err(error) => {
-            tracing::debug!(
-                target: "dch::signal",
-                %error,
-                "a last word was dropped: no worker would start to say it"
-            );
+        Err(_refused) => {
+            LAST_WORD_BUSY.fetch_sub(1, Ordering::SeqCst);
         }
     }
+}
+
+/// The last-word workers standing now, for a pin.
+///
+/// Read by the pool's pin as the words are handed over and again once the
+/// stream lets them go.
+#[cfg(test)]
+pub(crate) fn last_word_workers_busy() -> usize {
+    LAST_WORD_BUSY.load(Ordering::SeqCst)
+}
+
+/// The words dropped because every last-word worker stood, for a pin.
+///
+/// The count since the process began; the pool's pin runs alone in its child,
+/// so it reads its own words and nothing else's.
+#[cfg(test)]
+pub(crate) fn last_word_words_dropped() -> usize {
+    LAST_WORD_DROPPED.load(Ordering::SeqCst)
+}
+
+/// Take a place among the last-word workers, or answer that they all stand.
+///
+/// One compare-and-exchange, so two words arriving together cannot take the
+/// last place both; a word refused here is dropped before anything else is
+/// done for it, and the pool's pin counts it under test.
+fn take_a_last_word_worker() -> bool {
+    let taken = LAST_WORD_BUSY.try_update(Ordering::SeqCst, Ordering::SeqCst, |busy| {
+        (busy < LAST_WORD_WORKERS).then_some(busy.saturating_add(1))
+    });
+    if let Err(_standing) = taken {
+        #[cfg(test)]
+        LAST_WORD_DROPPED.fetch_add(1, Ordering::SeqCst);
+    }
+    taken.is_ok()
 }
 
 /// Write `line` to the process's stderr as a last word is written: to the descriptor itself, behind no lock.
@@ -419,11 +506,104 @@ pub(crate) fn write_stderr_directly(line: &str) {
 /// Record an interrupt: which signal, in which phase, and whether it is
 /// the one forcing the process out.
 ///
+/// Whether the process's log is written to stderr inline, as a headless run's is.
+///
+/// Set by the install as it builds such a layer, read by the bridge: an
+/// event the inline layer would write is a write the stream may hold, and
+/// the bridge must reach the cancel or the force hook before any stream
+/// holds it. Never unset — a layer built once may be rebuilt, never
+/// unbuilt.
+static LOG_WRITTEN_INLINE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Note that the process's log is written to stderr inline.
+///
+/// The install's call, as it builds the headless run's inline layer; the
+/// bridge reads it through [`signal_arrived`].
+pub(crate) fn note_log_written_inline() {
+    LOG_WRITTEN_INLINE.store(true, Ordering::SeqCst);
+}
+
+/// The one thread the signal events are said from where the bridge must not say them.
+///
+/// A sender into a thread started once: the events keep their order, each
+/// said whole through the dispatcher of the thread that saw the signal.
+/// `None` when the OS refused the thread, and the events are dropped.
+static SIGNAL_EVENTS: std::sync::OnceLock<Option<std::sync::mpsc::Sender<SignalEvent>>> =
+    std::sync::OnceLock::new();
+
+/// One signal as the bridge saw it, on its way to the thread that says it.
+///
+/// What travels down the channel to the saying thread: the event's own three
+/// facts, the dispatcher that must say them, and the way back to the bridge
+/// that waits for word it was said.
+struct SignalEvent {
+    /// The signal's name.
+    ///
+    /// The kernel's own word for it, as the bridge classified it.
+    signal: &'static str,
+
+    /// The phase it arrived in.
+    ///
+    /// The run, a finalization, or the construction — where the bridge stood.
+    phase: &'static str,
+
+    /// Whether it is the forcing one.
+    ///
+    /// The repeat inside the window, which the hook's exit answers.
+    forced: bool,
+
+    /// The dispatcher of the thread that saw it, so the event is recorded and logged as that thread's would be.
+    ///
+    /// A clone of the bridge thread's default, entered by the saying thread
+    /// for the length of the one event: the relay lifts it into the recorder's
+    /// queue as the bridge's own emission would have.
+    dispatch: tracing::Dispatch,
+
+    /// Told once the event has been said, for the bridge that waits for it before it acts.
+    ///
+    /// Sent after the emission returns, whether the stream took the line or
+    /// held it for the bound; never sent when the saying thread never runs.
+    said: std::sync::mpsc::Sender<()>,
+}
+
 /// A `tracing` event the telemetry relay lifts into `process.signal`. It
 /// goes out before the bridge acts — the cancel, or the hook and the exit —
 /// so the record is queued ahead of whatever the action writes; on a forced
 /// exit the close still leads it in the file, by the close's own rule.
-fn signal_arrived(signal: &'static str, phase: &str, forced: bool) {
+///
+/// Said on the bridge's own thread unless that write could be held by the
+/// stream: where the process's log is written to stderr inline and the
+/// directive lets this event through, the formatter would write it there
+/// and then, and a full pipe would hold the bridge before the cancel or
+/// the hook. There the event is handed to the one thread ([`SIGNAL_EVENTS`])
+/// that says it through the bridge thread's dispatcher, and the bridge
+/// waits for word that it was said before it acts — no longer than
+/// [`LAST_WORD_BOUND`], since the stream that holds the event must not
+/// hold the bridge with it. Where the stream takes the line the record is
+/// queued ahead of the action as ever; where it does not, the event may be
+/// lost, as the exit's own words may be, and the bridge reaches the action.
+fn signal_arrived(signal: &'static str, phase: &'static str, forced: bool) {
+    if log_written_inline() && tracing::enabled!(target: "dch::signal", tracing::Level::INFO) {
+        say_signal_from_the_thread(signal, phase, forced);
+        return;
+    }
+    say_signal(signal, phase, forced);
+}
+
+/// Whether the process's log is written to stderr inline.
+///
+/// Read before each signal event: with the flag unset the event is the
+/// bridge's own write, queued ahead of the action as it always was.
+fn log_written_inline() -> bool {
+    LOG_WRITTEN_INLINE.load(Ordering::SeqCst)
+}
+
+/// The signal event itself: the structured record the relay lifts, and the log line where the directive names it.
+///
+/// The one spelling, on whichever thread says it; its order among the
+/// action's records is the saying thread's business.
+fn say_signal(signal: &'static str, phase: &'static str, forced: bool) {
     tracing::info!(
         target: "dch::signal",
         kind = "process.signal",
@@ -432,6 +612,48 @@ fn signal_arrived(signal: &'static str, phase: &str, forced: bool) {
         forced,
     );
 }
+
+/// Hand the signal event to the thread that says it, where the bridge's own thread must not, and wait for word that it was said.
+///
+/// The wait is the event's own bound: a stream that takes the line has the
+/// word back in microseconds, and the bridge acts with the record queued
+/// ahead of it; a stream that holds the line keeps the saying thread, and the
+/// bridge acts once the bound is spent — the record may then be lost, as the
+/// exit's words may be, rather than the action.
+fn say_signal_from_the_thread(signal: &'static str, phase: &'static str, forced: bool) {
+    let sender = SIGNAL_EVENTS.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<SignalEvent>();
+        let started = std::thread::Builder::new()
+            .name(SIGNAL_EVENT_THREAD_NAME.to_string())
+            .spawn(move || {
+                for event in rx {
+                    tracing::dispatcher::with_default(&event.dispatch, || {
+                        say_signal(event.signal, event.phase, event.forced);
+                    });
+                    let _said = event.said.send(());
+                }
+            });
+        started.ok().map(|_detached| tx)
+    });
+    let (said, said_on) = std::sync::mpsc::channel::<()>();
+    let Some(sender) = sender else {
+        return;
+    };
+    let _sent = sender.send(SignalEvent {
+        signal,
+        phase,
+        forced,
+        dispatch: tracing::dispatcher::get_default(tracing::Dispatch::clone),
+        said,
+    });
+    let _heard = said_on.recv_timeout(LAST_WORD_BOUND);
+}
+
+/// The name of the thread that says the signal events the bridge must not say itself.
+///
+/// Named like the log's and the last words', so a stream that holds an event
+/// shows where the write went.
+const SIGNAL_EVENT_THREAD_NAME: &str = "dch-signal-event";
 
 /// Run a host hook so its panic cannot void the terminal action.
 ///
@@ -838,6 +1060,9 @@ pub(crate) fn assert_listeners_install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    use crate::telemetry::test_support::in_a_child_process;
 
     #[test]
     fn a_first_interrupt_classifies_as_cancel() {
@@ -1363,81 +1588,438 @@ mod tests {
         harness
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn the_bridge_s_last_word_is_said_past_a_writer_holding_the_stderr_lock() {
-        // The first interrupt is behind us when another thread takes the
-        // process's stderr lock and holds it for three hundred
-        // milliseconds — the exit's words worker, blocked on a full pipe —
-        // while stderr is a file with all the room in the world. The
-        // repeat is sent: the hook runs, the last word goes to a worker
-        // that writes to the descriptor itself and is waited for only its
-        // bound, and the outcome is Forced in well under the lock's hold.
-        // The word is in the file: delivered past the lock, a best effort
-        // the stream allows. Before, the last word took the lock itself,
-        // and the forced exit waited out every writer blocked ahead of it.
-        let dir = tempfile::tempdir().expect("a tempdir");
-        let said = dir.path().join("stderr");
-        let stderr = crate::telemetry::test_support::stderr_to(&said);
-        let harness = interrupted_bridge(&said).await;
-        let (told, is_locked) = std::sync::mpsc::channel::<()>();
-        let holder = std::thread::spawn(move || {
-            let held = std::io::stderr().lock();
-            let _sent = told.send(());
-            std::thread::sleep(Duration::from_millis(300));
-            drop(held);
-        });
-        is_locked
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the stderr lock is held by another thread");
+    /// Drive the bridge to its forced outcome, and answer the outcome with how long the repeat took.
+    async fn forced_outcome(harness: BridgeHarness) -> (BridgeOutcome, Duration) {
         let started = Instant::now();
         let _sent = harness.interrupts.send("SIGINT");
         let outcome = tokio::time::timeout(Duration::from_secs(5), harness.bridge)
             .await
             .expect("the bridge must decide within the test timeout")
             .unwrap();
-        let took = started.elapsed();
-        assert_eq!(outcome, BridgeOutcome::Forced, "{outcome:?}");
-        assert!(
-            took < Duration::from_millis(200),
-            "the last word cost the exit its bound and no more, never the lock's hold: {took:?}"
-        );
-        drop(stderr);
-        let text = std::fs::read_to_string(&said).expect("the terminal line's file");
-        assert!(
-            text.contains("forcing exit (130)"),
-            "and the word was delivered, past the lock: {text:?}"
-        );
-        holder.join().expect("the holder ends");
+        (outcome, started.elapsed())
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn the_bridge_reaches_its_forced_outcome_on_a_stderr_nobody_drains() {
-        // Stderr is a pipe nobody reads and nothing more fits into, from
-        // before the first interrupt: both of the bridge's words are lost
-        // to it, each worker left on its blocked write, and neither holds
-        // the bridge — the cancel, the repeat, the hook and the outcome all
-        // come within their bounds, and the exit the operator forced is
-        // reached. Before, the first word blocked the loop itself, and the
-        // repeat that forces the exit could never be read.
-        let blocked = crate::telemetry::test_support::stderr_blocked();
-        let harness = spawn_bridge_loop();
-        let started = Instant::now();
-        let _sent = harness.interrupts.send("SIGINT");
-        until_cancelled(&harness.cancel).await;
-        let _sent = harness.interrupts.send("SIGINT");
-        let outcome = tokio::time::timeout(Duration::from_secs(5), harness.bridge)
+    #[test]
+    fn the_bridge_s_last_word_is_said_past_a_writer_holding_the_stderr_lock() {
+        in_a_child_process(
+            concat!(
+                module_path!(),
+                "::the_bridge_s_last_word_is_said_past_a_writer_holding_the_stderr_lock"
+            ),
+            the_bridge_s_last_word_body,
+        );
+    }
+
+    /// Another thread holds the stderr lock until the bridge has answered.
+    ///
+    /// The first interrupt is behind us when the holder takes the lock —
+    /// the exit's words worker, blocked on a full pipe — and it lets go
+    /// only when told, after the outcome and the word are read; a check
+    /// that never gets there releases it at its own bound, so a regression
+    /// fails the pin rather than parking the holder for good. Stderr is a
+    /// file with all the room in the world. The repeat is sent: the hook
+    /// runs, the last word goes to a worker that writes to the descriptor
+    /// itself and is waited for only its bound, and the outcome is Forced
+    /// in well under the lock's hold. The word is in the file: delivered
+    /// past the lock, a best effort the stream allows. Before, the last
+    /// word took the lock itself, and the forced exit waited out every
+    /// writer blocked ahead of it.
+    fn the_bridge_s_last_word_body() {
+        crate::telemetry::test_support::current_thread_runtime().block_on(async {
+            let dir = tempfile::tempdir().expect("a tempdir");
+            let said = dir.path().join("stderr");
+            let stderr = crate::telemetry::test_support::stderr_to(&said);
+            let harness = interrupted_bridge(&said).await;
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let (told, is_locked) = std::sync::mpsc::channel::<()>();
+            let holder = std::thread::spawn(move || {
+                let held = std::io::stderr().lock();
+                let _sent = told.send(());
+                let _released = released.recv_timeout(Duration::from_secs(10));
+                drop(held);
+            });
+            is_locked
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the stderr lock is held by another thread");
+            let (outcome, took) = forced_outcome(harness).await;
+            drop(stderr);
+            let text = std::fs::read_to_string(&said).expect("the terminal line's file");
+            let _sent = release.send(());
+            holder.join().expect("the holder ends");
+            assert_eq!(outcome, BridgeOutcome::Forced, "{outcome:?}");
+            assert!(
+                took < Duration::from_millis(200),
+                "the last word cost the exit its bound and no more, never the lock's hold: {took:?}"
+            );
+            assert!(
+                text.contains("forcing exit (130)"),
+                "and the word was delivered, past the lock: {text:?}"
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_bridge_reaches_its_forced_outcome_on_a_stderr_nobody_drains() {
+        in_a_child_process(
+            concat!(
+                module_path!(),
+                "::the_bridge_reaches_its_forced_outcome_on_a_stderr_nobody_drains"
+            ),
+            the_bridge_on_a_blocked_stream_body,
+        );
+    }
+
+    /// Stderr is a pipe nobody reads and nothing more fits into, from
+    /// before the first interrupt: both of the bridge's words are lost to
+    /// it, each worker left on its blocked write, and neither holds the
+    /// bridge — the cancel, the repeat, the hook and the outcome all come
+    /// within their bounds, and the exit the operator forced is reached.
+    /// Before, the first word blocked the loop itself, and the repeat that
+    /// forces the exit could never be read.
+    fn the_bridge_on_a_blocked_stream_body() {
+        crate::telemetry::test_support::current_thread_runtime().block_on(async {
+            let blocked = crate::telemetry::test_support::stderr_blocked();
+            let harness = spawn_bridge_loop();
+            let started = Instant::now();
+            let _sent = harness.interrupts.send("SIGINT");
+            until_cancelled(&harness.cancel).await;
+            let _sent = harness.interrupts.send("SIGINT");
+            let outcome = tokio::time::timeout(Duration::from_secs(5), harness.bridge)
+                .await
+                .expect("the bridge must decide within the test timeout")
+                .unwrap();
+            let took = started.elapsed();
+            drop(blocked);
+            assert_eq!(outcome, BridgeOutcome::Forced, "{outcome:?}");
+            assert!(
+                took < Duration::from_secs(1),
+                "two lost words cost the bridge two bounds and no more: {took:?}"
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_bridge_s_own_event_never_waits_on_the_inline_stream() {
+        in_a_child_process(
+            concat!(
+                module_path!(),
+                "::the_bridge_s_own_event_never_waits_on_the_inline_stream"
+            ),
+            the_bridge_s_own_event_body,
+        );
+    }
+
+    /// The process's log is written to stderr inline, as a headless run's
+    /// is, and the directive lets the signal events through. Twice over.
+    /// With a capture as the inline layer's destination, the bridge's
+    /// event is handed to the one thread that says it through the bridge
+    /// thread's own dispatcher: both `process.signal` records are made, the
+    /// structured event kept whole. With a pipe nobody reads as that
+    /// destination, the bridge gives each event its bound to be said, the
+    /// worker left on the blocked write, and reaches its forced outcome
+    /// within its bounds — the stream holds the event, not the bridge.
+    /// Before, the event was the bridge's own synchronous write, and a
+    /// full pipe held the loop before the cancel or the hook.
+    fn the_bridge_s_own_event_body() {
+        use tracing_subscriber::Layer as _;
+        use tracing_subscriber::layer::SubscriberExt as _;
+        note_log_written_inline();
+        let runtime = crate::telemetry::test_support::current_thread_runtime();
+        runtime.block_on(async {
+            let (recorder, guard) = crate::telemetry::event_capture::capture();
+            let harness = spawn_bridge_loop();
+            let _sent = harness.interrupts.send("SIGINT");
+            until_cancelled(&harness.cancel).await;
+            let _sent = harness.interrupts.send("SIGINT");
+            let outcome = tokio::time::timeout(Duration::from_secs(5), harness.bridge)
+                .await
+                .expect("the bridge must decide within the test timeout")
+                .unwrap();
+            assert_eq!(outcome, BridgeOutcome::Forced, "{outcome:?}");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while recorder.of_kind("process.signal").len() < 2 {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
             .await
-            .expect("the bridge must decide within the test timeout")
-            .unwrap();
-        let took = started.elapsed();
-        assert_eq!(outcome, BridgeOutcome::Forced, "{outcome:?}");
+            .expect("both signal events are made, from the thread that says them");
+            drop(guard);
+        });
+        let inline = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_filter(tracing_subscriber::filter::LevelFilter::INFO),
+        );
+        let _inline_on_this_thread = tracing::subscriber::set_default(inline);
+        runtime.block_on(async {
+            let blocked = crate::telemetry::test_support::stderr_blocked();
+            let harness = spawn_bridge_loop();
+            let started = Instant::now();
+            let _sent = harness.interrupts.send("SIGINT");
+            until_cancelled(&harness.cancel).await;
+            let _sent = harness.interrupts.send("SIGINT");
+            let outcome = tokio::time::timeout(Duration::from_secs(5), harness.bridge)
+                .await
+                .expect("the bridge must decide within the test timeout")
+                .unwrap();
+            let took = started.elapsed();
+            drop(blocked);
+            assert_eq!(outcome, BridgeOutcome::Forced, "{outcome:?}");
+            assert!(
+                took < Duration::from_secs(1),
+                "the event cost the bridge nothing it waited for: {took:?}"
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_last_word_is_dropped_without_a_word_about_it() {
+        in_a_child_process(
+            concat!(
+                module_path!(),
+                "::a_refused_last_word_is_dropped_without_a_word_about_it"
+            ),
+            the_refused_last_word_body,
+        );
+    }
+
+    /// The log is written inline, as a headless run's is, and its destination
+    /// is a stream that would hold any line for as long as it likes. The
+    /// worker that would say the last word is refused. The word is dropped
+    /// and nothing is written about it — not a diagnostic, which would be
+    /// a line on the same stream from the caller's own thread, where no
+    /// bound holds it: the destination is never entered, and the call
+    /// returns at once. Before, the refusal was logged inline.
+    fn the_refused_last_word_body() {
+        use tracing_subscriber::Layer as _;
+        use tracing_subscriber::layer::SubscriberExt as _;
+        struct Blocking {
+            entered: Arc<std::sync::atomic::AtomicBool>,
+            release: std::sync::Condvar,
+            open: std::sync::Mutex<bool>,
+        }
+        impl std::io::Write for Blocking {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.entered.store(true, Ordering::SeqCst);
+                let open = self
+                    .open
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !*open {
+                    drop(
+                        self.release
+                            .wait_timeout_while(open, Duration::from_secs(10), |open| !*open)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    );
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let making = {
+            let entered = Arc::clone(&entered);
+            move || Blocking {
+                entered: Arc::clone(&entered),
+                release: std::sync::Condvar::new(),
+                open: std::sync::Mutex::new(false),
+            }
+        };
+        let inline = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(making)
+                .with_filter(tracing_subscriber::filter::LevelFilter::DEBUG),
+        );
+        let _inline_on_this_thread = tracing::subscriber::set_default(inline);
+        refuse_next_last_word_worker();
+        let started = Instant::now();
+        report_within("a word no worker will carry", Duration::from_millis(10));
         assert!(
-            took < Duration::from_secs(1),
-            "two lost words cost the bridge two bounds and no more: {took:?}"
+            started.elapsed() < Duration::from_secs(1),
+            "the refusal is answered at once: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            !entered.load(Ordering::SeqCst),
+            "and nothing was written to the stream about it"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_signal_event_is_given_its_bound_to_be_said_before_the_bridge_acts() {
+        in_a_child_process(
+            concat!(
+                module_path!(),
+                "::a_signal_event_is_given_its_bound_to_be_said_before_the_bridge_acts"
+            ),
+            the_signal_event_s_bound_body,
+        );
+    }
+
+    /// The log is written inline, and its destination holds the first line
+    /// it is given for as long as the pin likes: the thread that says the
+    /// signal events is kept on it. A second event arrives while the first
+    /// is still held. The bridge gives it its bound to be said — fifty
+    /// milliseconds, no more — and goes on, though neither has been said
+    /// yet; the stream holds the events, not the bridge. Released, the
+    /// thread says both, in order, and the one said second is the forcing
+    /// one. Before this bound, the bridge's own write was what the stream
+    /// held.
+    fn the_signal_event_s_bound_body() {
+        use tracing_subscriber::Layer as _;
+        use tracing_subscriber::layer::SubscriberExt as _;
+        type Released = Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
+        struct Held {
+            lines: Arc<std::sync::Mutex<Vec<String>>>,
+            entered: Arc<std::sync::atomic::AtomicBool>,
+            release: Released,
+        }
+        impl std::io::Write for Held {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.entered.store(true, Ordering::SeqCst);
+                let (lock, woken) = &*self.release;
+                let mut open = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while !*open {
+                    open = woken
+                        .wait_timeout_while(open, Duration::from_secs(10), |open| !*open)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .0;
+                }
+                self.lines
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(String::from_utf8_lossy(buf).into_owned());
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        note_log_written_inline();
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release: Released = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let making = {
+            let lines = Arc::clone(&lines);
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            move || Held {
+                lines: Arc::clone(&lines),
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            }
+        };
+        let held_layer = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(making)
+                .with_ansi(false)
+                .with_filter(tracing_subscriber::filter::LevelFilter::INFO),
+        );
+        let held_on_this_thread = tracing::subscriber::set_default(held_layer);
+        signal_arrived("SIGINT", "run", false);
+        assert!(
+            entered.load(Ordering::SeqCst),
+            "the first event reached the stream, which holds it"
+        );
+        let started = Instant::now();
+        signal_arrived("SIGINT", "run", true);
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(40) && waited < Duration::from_secs(2),
+            "the second event was given its bound to be said, and no more: {waited:?}"
+        );
+        assert!(
+            lines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "and neither had been said while the stream held them"
+        );
+        drop(held_on_this_thread);
+        let (lock, woken) = &*release;
+        *lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        woken.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+            < 2
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let lines = lines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(lines.len(), 2, "released, both are said: {lines:?}");
+        assert!(
+            lines[0].contains("forced=false") && lines[1].contains("forced=true"),
+            "in the order they arrived: {lines:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_last_words_are_said_by_a_fixed_pool_and_dropped_when_it_stands_full() {
+        in_a_child_process(
+            concat!(
+                module_path!(),
+                "::the_last_words_are_said_by_a_fixed_pool_and_dropped_when_it_stands_full"
+            ),
+            the_last_word_pool_body,
+        );
+    }
+
+    /// Stderr is a pipe nobody reads, so every last word's worker stays on
+    /// its write. Ten words are handed over: the first four each take a
+    /// worker and are waited for their bound; the other six find the pool
+    /// standing and are dropped at once, each call returning without a
+    /// thread of its own. Before, every word was another thread the live
+    /// process kept, one for each interrupt on a full stream.
+    fn the_last_word_pool_body() {
+        let blocked = crate::telemetry::test_support::stderr_blocked();
+        let started = Instant::now();
+        for _ in 0..10 {
+            report_within("a word the stream will not take", Duration::from_millis(10));
+        }
+        let took = started.elapsed();
+        assert_eq!(
+            last_word_workers_busy(),
+            4,
+            "the pool is standing full at its four, and no more"
+        );
+        assert_eq!(
+            last_word_words_dropped(),
+            6,
+            "the six words past the pool were dropped"
+        );
+        assert!(
+            took >= Duration::from_millis(40) && took < Duration::from_secs(1),
+            "four waits of the bound, and the six drops cost nothing: {took:?}"
         );
         drop(blocked);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while last_word_workers_busy() > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            last_word_workers_busy(),
+            0,
+            "the pipe gone, the workers' writes fail and they leave"
+        );
     }
 
     #[tokio::test]
@@ -1458,6 +2040,16 @@ mod tests {
             .expect("the bridge must decide within the test timeout")
             .unwrap();
         assert_eq!(outcome, BridgeOutcome::Forced, "{outcome:?}");
+        // Read once both are made: where another test has noted an inline
+        // log for the process, the bridge says them from its own thread,
+        // through this thread's dispatcher, a moment later.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while recorder.of_kind("process.signal").len() < 2 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("both signal events are made");
         let events = recorder.of_kind("process.signal");
         assert_eq!(events.len(), 2, "one per press: {events:?}");
         assert_eq!(events[0].target(), "dch::signal", "{events:?}");

@@ -798,46 +798,69 @@ fn a_bound_spent_before_the_spawn_starts_no_child() {
     );
 }
 
-#[cfg(unix)]
 #[test]
-fn a_timeout_s_error_carries_what_the_child_wrote_so_far() {
-    // A stand-in that says its last words on both streams, leaves a mark
-    // that it has said them, and then sits. The run is bound to five
-    // seconds — long enough that the shell has spoken before the bound
-    // passes, on a machine as loaded as any — the wait kills it, and the
-    // error, the only thing the caller gets, carries both lines; its kind
-    // stays `TimedOut`, so a caller still tells it from a spawn error. The
-    // mark is read after: a stand-in that had not reached it within the
-    // bound did not write in time, and the pin says so of the machine
-    // rather than of the code. The excerpt's shape over large output is
-    // the formatter's own pin, read off prefilled files and no clock.
-    let sandbox = Sandbox::sse(Vec::new());
-    let workdir = sandbox.workdir().to_path_buf();
-    let script = sandbox.workdir().join("last-words.sh");
-    std::fs::write(
-        &script,
-        "#!/bin/sh\necho out-before-the-hang\necho err-before-the-hang >&2\ntouch spoke\nsleep 30\n",
-    )
-    .expect("the stand-in");
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-            .expect("executable");
-    }
-    // The sandbox owns the workdir: it outlives the reading of the mark.
-    let run = sandbox.with_binary(&script);
-    let error = run
-        .dch_env_within(&[], &[], Duration::from_secs(5))
-        .expect_err("the stand-in outlives the bound");
-    assert!(
-        workdir.join("spoke").exists(),
-        "the stand-in spoke within the bound; a machine that kept its shell from the mark in five seconds is the pin's to say, not the code's"
-    );
+fn a_timeout_carries_what_the_child_wrote_so_far() {
+    // Two capture files as a child that spoke and then sat would leave
+    // them, and a watch scripted to find the child running at the
+    // deadline. The wait kills and reaps it by the script and answers the
+    // timeout; the error, the only thing the caller gets, carries both
+    // streams' last words, and its kind stays `TimedOut`, so a caller
+    // still tells it from a spawn error. No clock and no child: the
+    // readiness a real fixture can only race is the prefilled file's here.
+    let dir = tempfile::tempdir().expect("a tempdir");
+    let out_file = tempfile::NamedTempFile::new_in(dir.path()).expect("a capture file");
+    let err_file = tempfile::NamedTempFile::new_in(dir.path()).expect("a capture file");
+    std::fs::write(out_file.path(), "out-before-the-hang\n").expect("the stdout capture");
+    std::fs::write(err_file.path(), "err-before-the-hang\n").expect("the stderr capture");
+    let deadline = std::time::Instant::now();
+    let mut running = scripted(vec![(None, deadline)]);
+    let error = common::run_within(&mut running, deadline, &out_file, &err_file)
+        .expect_err("a child running at its deadline is not in time");
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
     let words = error.to_string();
     assert!(
         words.contains("out-before-the-hang") && words.contains("err-before-the-hang"),
         "both streams' last words ride on the error: {words}"
+    );
+    assert_eq!(
+        running.calls,
+        ["kill", "reap"],
+        "and the child was killed and reaped before the answer"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_child_that_outlives_its_bound_is_timed_out() {
+    // The real path, with nothing of the fixture's speed at stake: a
+    // stand-in that sits, and a run bound of one second. The wait kills it
+    // at the bound and the caller's error says so in its kind and in its
+    // words, naming the two excerpts whether or not the stand-in had
+    // written anything. The excerpt's shape is the formatter's pin; what
+    // the child wrote is carried by the scripted watch's.
+    let sandbox = Sandbox::sse(Vec::new());
+    let script = sandbox.workdir().join("sits.sh");
+    std::fs::write(&script, "#!/bin/sh\nsleep 30\n").expect("the stand-in");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("executable");
+    }
+    let started = std::time::Instant::now();
+    let error = sandbox
+        .with_binary(&script)
+        .dch_env_within(&[], &[], Duration::from_secs(1))
+        .expect_err("the stand-in outlives the bound");
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+    let words = error.to_string();
+    assert!(
+        words.contains("the child's stdout so far:") && words.contains("its stderr so far:"),
+        "the error names both excerpts, empty or not: {words}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "and the run is bounded by the bound, not the stand-in's thirty seconds: {:?}",
+        started.elapsed()
     );
 }
 

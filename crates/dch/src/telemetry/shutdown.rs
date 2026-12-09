@@ -45,6 +45,8 @@ pub(crate) fn forced(handle: &TelemetryHandle) {
 #[cfg(test)]
 mod forced_close_tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::telemetry::test_support::in_a_child_process;
 
     #[cfg(unix)]
     #[test]
@@ -76,6 +78,17 @@ mod forced_close_tests {
     #[cfg(unix)]
     #[test]
     fn the_forced_close_s_own_notice_is_a_last_word_on_a_stderr_nobody_drains() {
+        in_a_child_process(
+            concat!(
+                module_path!(),
+                "::the_forced_close_s_own_notice_is_a_last_word_on_a_stderr_nobody_drains"
+            ),
+            the_forced_close_s_notice_body,
+        );
+    }
+
+    /// The check itself, run in the child [`in_a_child_process`] starts.
+    fn the_forced_close_s_notice_body() {
         // The close does not finish within its bound, and the hook has its
         // word to say — on a stderr nobody reads and nothing more fits
         // into. The word is a last word: handed to a worker and waited for

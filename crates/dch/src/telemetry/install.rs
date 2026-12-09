@@ -286,6 +286,16 @@ pub(crate) struct TracingInstall {
     #[cfg(test)]
     log_flushes: AtomicUsize,
 
+    /// The flushes of the log standing now, for a pin that proves a close began beside one.
+    ///
+    /// Raised as a flush enters and lowered as it leaves, shared with the
+    /// gates a pin stands: a gate the close opens only while a flush is
+    /// standing is a handshake a flush run before or after the close
+    /// cannot complete — the count alone cannot tell those apart, since it
+    /// reads the same after a flush has been.
+    #[cfg(test)]
+    flushes_active: Arc<AtomicUsize>,
+
     /// The pin's seam: the forced exit's flush thread is refused with this set.
     ///
     /// Set, [`Self::flush_log_beside`] answers the refusal as an OS that
@@ -457,6 +467,8 @@ impl TracingInstall {
     pub(crate) fn flush_log(&self) {
         #[cfg(test)]
         self.log_flushes.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        self.flushes_active.fetch_add(1, Ordering::SeqCst);
         let deadline = Instant::now()
             .checked_add(LOG_FLUSH_BOUND)
             .unwrap_or_else(Instant::now);
@@ -486,6 +498,8 @@ impl TracingInstall {
         #[cfg(not(test))]
         let refused = false;
         say_by(&words, deadline, refused);
+        #[cfg(test)]
+        self.flushes_active.fetch_sub(1, Ordering::SeqCst);
     }
 
     /// The forced exit's call: the log's flush started beside `close`, and joined within the flush's own bound.
@@ -520,13 +534,7 @@ impl TracingInstall {
                 Ok(flush) => {
                     let _flushed = flush.join();
                 }
-                Err(error) => {
-                    tracing::debug!(
-                        target: "dch::telemetry",
-                        %error,
-                        "the forced exit's log flush never ran: no thread would start it, and the lines are left in their queue"
-                    );
-                }
+                Err(_refused) => {}
             }
         });
     }
@@ -626,6 +634,15 @@ impl TracingInstall {
         self.log_flushes.load(Ordering::Relaxed)
     }
 
+    /// Whether a flush of the log is standing now, for a pin's handshake.
+    ///
+    /// True from the moment a flush enters to the moment it has said its last
+    /// word; the gates a pin stands read it as the close opens them.
+    #[cfg(test)]
+    pub(crate) fn flush_active(&self) -> bool {
+        self.flushes_active.load(Ordering::SeqCst) > 0
+    }
+
     /// How many layers the slots hold.
     ///
     /// The exporter's slot and the log slot count as one when a layer is in
@@ -695,6 +712,8 @@ impl TracingInstall {
             swaps: AtomicUsize::new(0),
             #[cfg(test)]
             log_flushes: AtomicUsize::new(0),
+            #[cfg(test)]
+            flushes_active: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
             refuse_flush_thread: AtomicBool::new(false),
             #[cfg(test)]
@@ -858,6 +877,7 @@ fn log_layer_into(
 ) -> (Option<BoxedLayer>, Option<LogWriter>) {
     match sink {
         LogSink::Stderr if mode == Mode::Headless => {
+            crate::signals::note_log_written_inline();
             (Some(shaped(std::io::stderr, ansi, json)), None)
         }
         LogSink::Stderr => {
@@ -1137,13 +1157,10 @@ fn say_by(words: &[String], deadline: Instant, refused: bool) {
         Ok(_detached) => {
             let _heard = answered.recv_timeout(deadline.saturating_duration_since(Instant::now()));
         }
-        Err(error) => {
-            tracing::debug!(
-                target: "dch::telemetry",
-                %error,
-                "the exit's words were dropped: no worker would start to say them"
-            );
-        }
+        // Nothing is said of the refusal, for the same reason the words
+        // are not: a diagnostic is a word too, and the stream is the one
+        // that refused.
+        Err(_refused) => {}
     }
 }
 
@@ -1437,6 +1454,19 @@ pub(crate) struct LogGate {
 
     /// The script, for whether the writer's thread has a line in hand.
     script: Arc<tests::Script>,
+
+    /// The install's count of flushes standing, for the close's handshake.
+    ///
+    /// Shared with the install, so a gate sees a flush enter and leave as the
+    /// flush itself does.
+    active: Arc<AtomicUsize>,
+
+    /// Whether the gate's opening found a flush standing, for the pin's assertion.
+    ///
+    /// Written once, by the opening, and read by the pin after the hook has
+    /// returned: a close that opened the gate without a flush standing cannot
+    /// say so afterwards.
+    flush_seen: Arc<AtomicBool>,
 }
 
 #[cfg(test)]
@@ -1462,6 +1492,8 @@ impl TracingInstall {
             release,
             writer,
             script,
+            active: Arc::clone(&self.flushes_active),
+            flush_seen: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -1471,6 +1503,29 @@ impl LogGate {
     /// Open the gate: the lines may land.
     pub(crate) fn open(&self) {
         self.release.open();
+    }
+
+    /// Open the gate once a flush of the log is standing, waiting for one no longer than the flush's own bound.
+    ///
+    /// The close's handshake with a flush beside it: the flush is standing
+    /// while it waits at this gate, so the close finds it and opens the
+    /// gate under it, and the lines land before either returns. A flush
+    /// run whole before the close has already gone, and one run after it
+    /// has not begun: neither is standing when the close looks, and the
+    /// gate opens at the bound's end with nothing found. Whether one stood
+    /// is kept for [`Self::flush_seen`].
+    pub(crate) fn open_once_a_flush_waits(&self) {
+        let seen = tests::wait_until(LOG_FLUSH_BOUND, || self.active.load(Ordering::SeqCst) > 0);
+        self.flush_seen.store(seen, Ordering::SeqCst);
+        self.release.open();
+    }
+
+    /// Whether the gate's opening found a flush standing.
+    ///
+    /// `false` until the gate has been opened by the handshake, and after an
+    /// opening that found none.
+    pub(crate) fn flush_seen(&self) -> bool {
+        self.flush_seen.load(Ordering::SeqCst)
     }
 
     /// How many lines have landed.
@@ -1495,6 +1550,8 @@ mod tests {
         tracing_subscriber::registry().with(slot)
     }
 
+    #[cfg(unix)]
+    use crate::telemetry::test_support::in_a_child_process;
     use crate::telemetry::test_support::{Buffer, CAPTURE_LOCK, ensure_benign_global};
 
     #[test]
@@ -2436,6 +2493,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_exit_s_words_are_dropped_rather_than_said_on_the_shutdown_thread() {
+        in_a_child_process(
+            concat!(
+                module_path!(),
+                "::the_exit_s_words_are_dropped_rather_than_said_on_the_shutdown_thread"
+            ),
+            the_dropped_words_body,
+        );
+    }
+
+    /// The check itself, run in the child [`in_a_child_process`] starts.
+    fn the_dropped_words_body() {
         // The log's destination failed and the exit has its words to say;
         // the OS refuses the worker that would say them, and stderr is a
         // pipe nobody reads. The words are dropped, not said on the
@@ -2492,17 +2560,18 @@ mod tests {
     fn the_forced_exit_s_log_flush_runs_beside_the_close_and_within_its_bound() {
         // Five lines are queued behind a gate the close alone opens, and
         // the forced exit's call is made. The close first waits, bounded,
-        // for word that the flush has started — the count the flush raises
-        // before it waits for anything — and only then opens the gate: a
-        // flush beside the close completes that handshake, and one run
-        // after the close cannot, since the count is still nothing while
-        // the close waits. Beside, the lines land before the call returns,
-        // in a few milliseconds; a flush run whole before the close would
-        // have spent its share of the bound on the closed gate first. The
-        // second call finds a gate nobody opens: it returns within the
-        // flush's bound, the lines left to the writer's thread. Before, the
-        // forced exit took no flush at all, and the lines were still in the
-        // queue when the process left.
+        // for a flush of the log to be standing — raised as it enters,
+        // lowered as it leaves — and only then opens the gate: a flush
+        // beside the close is standing while it waits at the gate, and
+        // completes the handshake; one run after the close is not standing
+        // while the close waits, and one run whole before it has already
+        // gone — neither completes it, where the count alone could not
+        // tell the first from the last. Beside, the lines land before the
+        // call returns, in a few milliseconds. The second call finds a
+        // gate nobody opens: it returns within the flush's bound, the
+        // lines left to the writer's thread. Before, the forced exit took
+        // no flush at all, and the lines were still in the queue when the
+        // process left.
         let _capture = CAPTURE_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2531,7 +2600,7 @@ mod tests {
                     LOG_FLUSH_BOUND
                         .checked_sub(LOG_WORDS_SHARE)
                         .unwrap_or(LOG_FLUSH_BOUND),
-                    || install.log_flushes() == 1,
+                    || install.flush_active(),
                 ),
                 Ordering::SeqCst,
             );
@@ -2752,6 +2821,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_exit_s_words_on_a_stderr_nobody_drains_hold_the_shutdown_no_longer_than_its_bound() {
+        in_a_child_process(
+            concat!(
+                module_path!(),
+                "::the_exit_s_words_on_a_stderr_nobody_drains_hold_the_shutdown_no_longer_than_its_bound"
+            ),
+            the_bounded_words_body,
+        );
+    }
+
+    /// The check itself, run in the child [`in_a_child_process`] starts.
+    fn the_bounded_words_body() {
         // The log's destination failed, and the exit has its words to say;
         // stderr is a pipe nobody reads and nothing more fits into. The
         // words go to a worker, and the shutdown caller waits for it only

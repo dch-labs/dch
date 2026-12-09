@@ -3578,8 +3578,12 @@ mod tests {
         // uncommitted record of a write nothing retries, under a reason the
         // next drop report names; that report is refused with the rest and
         // booked in its turn: 402. Before, a batch an ordinary write error
-        // refused was counted nowhere.
-        let (handle, _join) = spawn(on_options(), vec![Box::new(RefusingSink)]);
+        // refused was counted nowhere. The clock stands still: on a running
+        // one the flush timer may report the loss mid-run, and the report
+        // of that report makes a third — the exit's own, here.
+        let (clock, _control) = ManualClock::shared();
+        let (handle, _join) =
+            Recorder::spawn_for_test(&on_options(), vec![Box::new(RefusingSink)], clock, None);
         for _ in 0..200 {
             let _taken = handle.record(one(Kind::RunEnd));
         }
@@ -4890,17 +4894,28 @@ mod tests {
         sink
     }
 
-    /// A stop asking a normal close, with `bound` for the whole exit.
-    fn stop_within(bound: Duration) -> (Item, mpsc::Receiver<ShutdownReport>) {
+    /// A stop asking a normal close, with `bound` for the whole exit: the item, its reply channel, and the deadline it carries.
+    ///
+    /// The deadline is answered with the request, since it is the one the
+    /// caller must wait against: a wait that starts a bound of its own
+    /// after the request is queued accepts an answer the production caller
+    /// would refuse, as past its deadline.
+    fn stop_within(bound: Duration) -> (Item, mpsc::Receiver<ShutdownReport>, Instant) {
         let (reply, answers) = mpsc::channel();
+        let deadline = Instant::now()
+            .checked_add(bound)
+            .unwrap_or_else(Instant::now);
         let request = StopRequest {
             reply,
             closing: Some(Closing::Normal),
-            deadline: Instant::now()
-                .checked_add(bound)
-                .unwrap_or_else(Instant::now),
+            deadline,
         };
-        (Item::Stop(request), answers)
+        (Item::Stop(request), answers, deadline)
+    }
+
+    /// How long is left of `deadline`, as the caller waiting on it reads it now.
+    fn left_of(deadline: Instant) -> Duration {
+        deadline.saturating_duration_since(Instant::now())
     }
 
     /// The exit over a runner handed a stop of 300 ms: the report, and how long the exit took.
@@ -4909,13 +4924,13 @@ mod tests {
         tx: &mpsc::SyncSender<Item>,
         shared: &Arc<Shared>,
     ) -> (ShutdownReport, Duration) {
-        let (stop, answers) = stop_within(Duration::from_millis(300));
+        let (stop, answers, deadline) = stop_within(Duration::from_millis(300));
         queue_by_hand(tx, shared, stop);
         let started = Instant::now();
         let exit = thread::spawn(move || runner.run());
         let report = answers
-            .recv_timeout(Duration::from_secs(20))
-            .expect("the exit answers the stop");
+            .recv_timeout(left_of(deadline))
+            .expect("the exit answers the stop within its own bound");
         let elapsed = started.elapsed();
         exit.join().expect("the recorder exits");
         (report, elapsed)
@@ -5050,12 +5065,14 @@ mod tests {
         runner.next_rekey_try = u64::MAX;
         let shared = Arc::clone(&runner.shared);
         let bound = Duration::from_millis(300);
-        let (stop, answers) = stop_within(bound);
+        let (stop, answers, deadline) = stop_within(bound);
         queue_by_hand(&tx, &shared, stop);
         let exit = thread::spawn(move || runner.run());
-        // The wait the production caller makes: the stop's own bound.
+        // The wait the production caller makes: what is left of the stop's
+        // own deadline once the request is queued, never a bound begun
+        // afresh — an answer past the deadline is one it would refuse.
         let report = answers
-            .recv_timeout(bound)
+            .recv_timeout(left_of(deadline))
             .expect("the recorder's answer reaches the caller within the stop's bound");
         exit.join().expect("the recorder exits");
         assert!(report.flushed, "the recorder's own answer: {report:?}");
