@@ -822,22 +822,60 @@ pub(crate) fn wait_within(
 /// screenful or two of an ordinary log — is read into the error's words.
 const CAPTURE_IN_ERROR: usize = 8 * 1024;
 
-/// What a capture's file holds so far, read to the length it had.
+/// What a capture's file holds so far, read to the length it had and no further than `cap`.
 ///
 /// The length is taken before the read, so a descendant still writing to
-/// the file appends behind what is read and nothing of it is waited for.
+/// the file appends behind what is read and nothing of it is waited for. A
+/// `cap` bounds the read itself — the first bytes of the file, one more
+/// than an error's excerpt will keep, so the excerpt can say it was cut —
+/// since a child that wrote megabytes before its deadline is not to be
+/// read whole on the way to a timeout; `None` reads all of it, the
+/// successful run's snapshot.
 ///
 /// # Errors
 ///
 /// The file's metadata, or its read.
-fn read_so_far(capture: &tempfile::NamedTempFile) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_so_far(
+    capture: &tempfile::NamedTempFile,
+    cap: Option<u64>,
+) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
     let len = capture.as_file().metadata()?.len();
     let mut bytes = Vec::new();
     std::fs::File::open(capture.path())?
-        .take(len)
+        .take(cap.unwrap_or(u64::MAX).min(len))
         .read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+/// The timeout's error: the wait's own, carrying what the child wrote to each stream before it ran out.
+///
+/// The one place a timeout's error is made, over the two capture files, so
+/// a pin can read its shape without a clock: each stream's first
+/// [`CAPTURE_IN_ERROR`] bytes as [`snippet`] spells them, or why they could
+/// not be read. The kind stays [`std::io::ErrorKind::TimedOut`], so a
+/// caller still tells it from a spawn error. No more than an excerpt's
+/// worth and one byte is read of either file, whatever the child wrote.
+pub(crate) fn timeout_error(
+    cause: &std::io::Error,
+    out_file: &tempfile::NamedTempFile,
+    err_file: &tempfile::NamedTempFile,
+) -> std::io::Error {
+    let so_far = |capture: &tempfile::NamedTempFile| {
+        read_so_far(
+            capture,
+            Some(u64::try_from(CAPTURE_IN_ERROR.saturating_add(1)).unwrap_or(u64::MAX)),
+        )
+        .map_or_else(|err| format!("<not read: {err}>"), |bytes| snippet(&bytes))
+    };
+    std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!(
+            "{cause}; the child's stdout so far: {}; its stderr so far: {}",
+            so_far(out_file),
+            so_far(err_file)
+        ),
+    )
 }
 
 /// The first [`CAPTURE_IN_ERROR`] bytes of a capture, as text for an error's words.
@@ -1306,23 +1344,12 @@ impl Sandbox {
                 // The captures go with this call: what the child wrote so
                 // far rides on the error, or a scenario that timed out
                 // would learn nothing of why.
-                let so_far = |capture: &tempfile::NamedTempFile| {
-                    read_so_far(capture)
-                        .map_or_else(|err| format!("<not read: {err}>"), |bytes| snippet(&bytes))
-                };
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!(
-                        "{error}; the child's stdout so far: {}; its stderr so far: {}",
-                        so_far(&out_file),
-                        so_far(&err_file)
-                    ),
-                ));
+                return Err(timeout_error(&error, &out_file, &err_file));
             }
             Err(error) => return Err(error),
         };
-        let stdout = read_so_far(&out_file)?;
-        let stderr = read_so_far(&err_file)?;
+        let stdout = read_so_far(&out_file, None)?;
+        let stderr = read_so_far(&err_file, None)?;
         Ok(Output {
             status,
             stdout,

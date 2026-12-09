@@ -2115,11 +2115,15 @@ mod tests {
         // The log is flushed beside the close, and the flush is proven at
         // the hook itself, where the forced exit asks for it: four lines of
         // the install's log wait at a gate the sink's finish opens — the
-        // close's own path — and each takes a moment on the way in, so by
-        // the time the hook returns they have landed only if something
-        // waited for them. The flush is counted too, so a hook without it
-        // fails on the count and the lines alike; the flush's own conduct,
-        // bounded and beside the close, is the install's pin.
+        // close's own path — and by the time the hook returns they have
+        // landed only if something waited for them. No line is delayed on
+        // its way in: the gate is the whole of the proof, and a delay would
+        // be a budget a hook that keeps its own may honestly miss. The
+        // writer's thread is known to hold the first line before the hook
+        // runs, and the flush is counted too, so a hook without it fails
+        // on the count and the lines alike; the flush's own conduct —
+        // bounded, and beside the close rather than before or after it — is
+        // the install's pin.
         let dir = tempfile::tempdir().expect("a temp home");
         let mut file = dch_telemetry::config::FileSinkOptions::new("tui-force".to_string());
         file.dir = Some(dir.path().join("telemetry"));
@@ -2131,7 +2135,7 @@ mod tests {
             ..dch_telemetry::TelemetryOptions::defaults()
         };
         let install = Arc::new(crate::telemetry::TracingInstall::detached(true, None));
-        let log = install.gate_log(4, std::time::Duration::from_millis(45));
+        let log = install.gate_log(4);
         let (handle, _join) = dch_telemetry::Recorder::spawn(
             options,
             vec![Box::new(OpensTheLog {
@@ -2142,7 +2146,7 @@ mod tests {
         );
         assert!(
             log.held(),
-            "the writer's thread has its lines at the gate before the hook runs"
+            "the writer's thread holds its first line at the gate before the hook runs"
         );
         let probe = handle.clone();
         let hook = forced_exit_hook(
@@ -2167,7 +2171,7 @@ mod tests {
         assert_eq!(
             log.written(),
             4,
-            "and the lines landed before the hook returned: the close opened their gate, and only a flush that waited for them has them there — without it the writer's thread is still at its stalls"
+            "and the lines landed before the hook returned: the close opened their gate, and only a flush that waited for them has them there — without it the writer's thread is still at the gate"
         );
         let path = dir
             .path()

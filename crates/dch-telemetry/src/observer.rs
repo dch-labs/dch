@@ -3991,6 +3991,14 @@ mod tests {
         records
     }
 
+    /// The message count the history `seq` under `root` builds on, for a delta.
+    fn history_builds_on(root: &std::path::Path, seq: u64) -> Option<u64> {
+        records_under(root)
+            .into_iter()
+            .find(|record| record.kind == Kind::TurnHistory && record.seq == seq)
+            .and_then(|record| record.data.get("from").and_then(serde_json::Value::as_u64))
+    }
+
     /// The histories under `root`, by sequence number: each with whether it is whole.
     fn histories_under(root: &std::path::Path) -> Vec<(u64, bool)> {
         records_under(root)
@@ -4152,6 +4160,13 @@ mod tests {
                 == 2),
             "the second history, a delta, is dispatched: the healthy sink wrote it, the holder holds it behind its tail"
         );
+        let second = histories_under(&whole_root)[1].0;
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                handle.history_delivered_seq() == Some(second)
+            }),
+            "and its delivery is confirmed to the observer: the baseline the third history builds on is the second's end, not the first's"
+        );
         end_turn(&observer, 3, &history(6));
         assert!(
             wait_until(Duration::from_secs(5), || histories_under(&whole_root)
@@ -4222,6 +4237,11 @@ mod tests {
         assert_eq!(
             stumbled_histories[1].0, whole_histories[3].0,
             "and the fourth history is the same record in both"
+        );
+        assert_eq!(
+            history_builds_on(&whole_root, whole_histories[2].0),
+            Some(4),
+            "the third history is a delta from the second's end: the one the holder lost is the one it builds on"
         );
         let report = handle.shutdown(Duration::from_secs(5));
         assert!(report.flushed, "the recorder drains: {report:?}");

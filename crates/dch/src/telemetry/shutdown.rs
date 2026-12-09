@@ -34,11 +34,10 @@ pub(crate) fn forced(handle: &TelemetryHandle) {
     super::export::flush_exporters_sync(handle, EXPORTER_BOUND);
     let report = handle.shutdown_closing(FORCED_BOUND, Closing::Forced);
     if handle.is_on() && !report.flushed {
-        // The one exit no guard lives to see: nobody else will say that the
-        // close record or the queued records behind it may be missing.
-        crate::signals::report(
+        crate::signals::report_within(
             "dch: the forced close did not finish within its bound; the close record or queued \
              records may be missing",
+            crate::signals::LAST_WORD_BOUND,
         );
     }
 }
@@ -71,6 +70,37 @@ mod forced_close_tests {
         assert!(
             text.contains("did not finish within its bound"),
             "said before the exit: {text}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_forced_close_s_own_notice_is_a_last_word_on_a_stderr_nobody_drains() {
+        // The close does not finish within its bound, and the hook has its
+        // word to say — on a stderr nobody reads and nothing more fits
+        // into. The word is a last word: handed to a worker and waited for
+        // only its bound, so the hook returns and the bridge's exit is
+        // reached, while the worker stays on the blocked write. Before,
+        // the word was the hook's own synchronous write, and the forced
+        // exit it announced was the one that never came.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let mut file = dch_telemetry::config::FileSinkOptions::new("slow".to_string());
+        file.dir = Some(dir.path().join("telemetry"));
+        let sink = dch_telemetry::FileSink::new(&file, dir.path()).expect("the file sink opens");
+        let options = dch_telemetry::TelemetryOptions {
+            policy: dch_telemetry::ContentPolicy::with_default_capture(dch_telemetry::Detail::Full),
+            ..dch_telemetry::TelemetryOptions::defaults()
+        };
+        let (handle, _join) =
+            dch_telemetry::Recorder::spawn(options, vec![Box::new(Stalled(sink))], None);
+        let blocked = crate::telemetry::test_support::stderr_blocked();
+        let started = std::time::Instant::now();
+        forced(&handle);
+        let took = started.elapsed();
+        drop(blocked);
+        assert!(
+            took < FORCED_BOUND + EXPORTER_BOUND + Duration::from_secs(1),
+            "the notice cost the hook its bound and no more, never the reader's silence: {took:?}"
         );
     }
 

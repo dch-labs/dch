@@ -257,11 +257,15 @@ pub enum SinkError {
     /// `refused` names the positions a session cap turned away before the
     /// write, as [`Self::Full`] would name them alone: the recorder books
     /// them as that error's and never retries them, counts the written
-    /// ones, and writes nothing more of the rest — the unwritten tail of
-    /// an ordinary batch is neither queued nor retried: it is booked
-    /// undelivered, its loss in the drop total beside the failure's own
-    /// notice. Only a batch of the recorder's notices keeps its unwritten
-    /// records pending for the next delivery, and none lands twice. The
+    /// ones, and writes nothing more of the rest. What becomes of the
+    /// unwritten tail depends on the path: a dispatch hands an ordinary
+    /// batch over once, so its tail is neither queued nor retried — booked
+    /// undelivered under the recorder's own reason, the loss in the drop
+    /// total and in the next drop report beside the failure's notice; and
+    /// a delivery of a held list is the one path that retries, so the
+    /// unwritten, non-refused tail returns to the pending list ahead of
+    /// what waited, producer records held for a rekey among them, to be
+    /// offered again with the next delivery, and none lands twice. The
     /// words are the destination's own.
     #[error("{error} (the first {written} records were written, {refused:?} refused)")]
     Partial {
@@ -319,7 +323,7 @@ pub enum SinkError {
 /// the session's shape survives in the file even when its bulk does not.
 /// The session's own files hold the full text of a tool result in any
 /// case, so a refused record loses the telemetry copy and nothing else.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SessionCap {
     /// The limit in bytes.
     ///

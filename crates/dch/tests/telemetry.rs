@@ -801,20 +801,22 @@ fn a_bound_spent_before_the_spawn_starts_no_child() {
 #[cfg(unix)]
 #[test]
 fn a_timeout_s_error_carries_what_the_child_wrote_so_far() {
-    // A stand-in that says its last words on both streams and then sits:
-    // the run is bound to three hundred milliseconds, the wait kills it, and
-    // the error — the only thing the caller gets, the capture's files going
-    // with the call — carries both lines. Its kind stays `TimedOut`, so a
-    // caller still tells it from a spawn error. A stand-in that wrote a
-    // hundred kilobytes first is carried in bounded: the first eight of
-    // each stream, and a mark that more was left. Before, the `?` returned
-    // before the captures were read, and the caller learned nothing of why.
+    // A stand-in that says its last words on both streams, leaves a mark
+    // that it has said them, and then sits. The run is bound to five
+    // seconds — long enough that the shell has spoken before the bound
+    // passes, on a machine as loaded as any — the wait kills it, and the
+    // error, the only thing the caller gets, carries both lines; its kind
+    // stays `TimedOut`, so a caller still tells it from a spawn error. The
+    // mark is read after: a stand-in that had not reached it within the
+    // bound did not write in time, and the pin says so of the machine
+    // rather than of the code. The excerpt's shape over large output is
+    // the formatter's own pin, read off prefilled files and no clock.
     let sandbox = Sandbox::sse(Vec::new());
     let workdir = sandbox.workdir().to_path_buf();
     let script = sandbox.workdir().join("last-words.sh");
     std::fs::write(
         &script,
-        "#!/bin/sh\necho out-before-the-hang\necho err-before-the-hang >&2\nsleep 5\n",
+        "#!/bin/sh\necho out-before-the-hang\necho err-before-the-hang >&2\ntouch spoke\nsleep 30\n",
     )
     .expect("the stand-in");
     {
@@ -822,43 +824,86 @@ fn a_timeout_s_error_carries_what_the_child_wrote_so_far() {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
             .expect("executable");
     }
-    let error = sandbox
-        .with_binary(&script)
-        .dch_env_within(&[], &[], Duration::from_millis(300))
+    // The sandbox owns the workdir: it outlives the reading of the mark.
+    let run = sandbox.with_binary(&script);
+    let error = run
+        .dch_env_within(&[], &[], Duration::from_secs(5))
         .expect_err("the stand-in outlives the bound");
+    assert!(
+        workdir.join("spoke").exists(),
+        "the stand-in spoke within the bound; a machine that kept its shell from the mark in five seconds is the pin's to say, not the code's"
+    );
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
     let words = error.to_string();
     assert!(
         words.contains("out-before-the-hang") && words.contains("err-before-the-hang"),
         "both streams' last words ride on the error: {words}"
     );
-    drop(workdir);
+}
 
-    let sandbox = Sandbox::sse(Vec::new());
-    let torrent = sandbox.workdir().join("torrent.sh");
-    std::fs::write(
-        &torrent,
-        "#!/bin/sh\nhead -c 102400 /dev/zero | tr '\\0' 'x'\nhead -c 102400 /dev/zero | tr '\\0' 'y' >&2\nsleep 5\n",
-    )
-    .expect("the stand-in");
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&torrent, std::fs::Permissions::from_mode(0o755))
-            .expect("executable");
-    }
-    let error = sandbox
-        .with_binary(&torrent)
-        .dch_env_within(&[], &[], Duration::from_millis(300))
-        .expect_err("the stand-in outlives the bound");
-    let words = error.to_string();
-    assert!(
-        words.len() < 17_000,
-        "a hundred kilobytes a stream is carried in bounded: {} characters",
-        words.len()
+#[test]
+fn a_timeout_s_excerpt_is_bounded_per_stream_and_says_so() {
+    // The formatter over two capture files as a torrent would leave them:
+    // a hundred kilobytes of `x` on stdout, and a line then a hundred
+    // kilobytes of `y` on stderr. Each excerpt is spelled to exactly what
+    // it keeps — the first eight kilobytes of its own stream, and one mark
+    // that more was left — and the two do not bleed into one another. An
+    // empty capture says so rather than showing nothing. The kind is the
+    // wait's own, and the reading stops one byte past an excerpt's worth,
+    // whatever the file holds; a successful run's snapshot is still whole.
+    let dir = tempfile::tempdir().expect("a tempdir");
+    let out_file = tempfile::NamedTempFile::new_in(dir.path()).expect("a capture file");
+    let err_file = tempfile::NamedTempFile::new_in(dir.path()).expect("a capture file");
+    let torrent = 100 * 1024;
+    let out: Vec<u8> = std::iter::repeat_n(b'x', torrent).collect();
+    let mut err = b"err-before-the-hang\n".to_vec();
+    err.extend(std::iter::repeat_n(b'y', torrent));
+    std::fs::write(out_file.path(), &out).expect("the stdout capture");
+    std::fs::write(err_file.path(), &err).expect("the stderr capture");
+    assert_eq!(
+        common::read_so_far(&out_file, Some(8_193))
+            .expect("the capped read")
+            .len(),
+        8_193,
+        "no more than an excerpt and one byte is read of a file that holds a hundred kilobytes"
     );
-    assert!(
-        words.contains(" …"),
-        "and says that more was left: {words:?}"
+    assert_eq!(
+        common::read_so_far(&out_file, None)
+            .expect("the whole read")
+            .len(),
+        torrent,
+        "and the successful run's snapshot is whole"
+    );
+    let error = common::timeout_error(
+        &std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "the child outlived the run's deadline",
+        ),
+        &out_file,
+        &err_file,
+    );
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+    let words = error.to_string();
+    let expected = format!(
+        "the child outlived the run's deadline; the child's stdout so far: {} …; its stderr so far: err-before-the-hang\n{} …",
+        "x".repeat(8_192),
+        "y".repeat(8_192 - "err-before-the-hang\n".len()),
+    );
+    assert_eq!(
+        words, expected,
+        "each stream's own first eight kilobytes, each with its own mark, and nothing of one in the other"
+    );
+
+    let empty = tempfile::NamedTempFile::new_in(dir.path()).expect("a capture file");
+    let bare = common::timeout_error(
+        &std::io::Error::new(std::io::ErrorKind::TimedOut, "out of time"),
+        &empty,
+        &empty,
+    );
+    assert_eq!(
+        bare.to_string(),
+        "out of time; the child's stdout so far: <nothing>; its stderr so far: <nothing>",
+        "an empty capture says so rather than showing nothing"
     );
 }
 

@@ -37,18 +37,29 @@ enum Sent {
     Dropped,
 }
 
-/// The reasons a sink gives a batch up, as the drop report spells them.
+/// The reasons a batch is given up, as the drop report spells them.
 ///
-/// Each a sink's own word: the http sink's outbox, its exhausted retries,
-/// the batch a rejection disabled it mid-flight, and the batch it set aside
-/// at shutdown. The queue-full drop and the session cap have their named
-/// fields in the report and are not in the table; a sink naming a reason
-/// the table does not hold is counted in the dropped total alone.
-pub(crate) const DROP_REASONS: [&str; 4] = [
+/// The http sink's own words: its outbox, its exhausted retries, the batch
+/// a rejection disabled it mid-flight, and the batch it set aside at
+/// shutdown; and the recorder's word for a batch a sink's write left
+/// uncommitted, [`WRITE_FAILED`]. The queue-full drop and the session cap
+/// have their named fields in the report and are not in the table; a sink
+/// naming a reason the table does not hold is counted in the dropped total
+/// alone.
+/// The recorder's own reason for a record a sink's write left uncommitted.
+///
+/// One of [`DROP_REASONS`], so a drop report carries the loss beside the
+/// sink's own words: the failure's notice says a write failed, and the
+/// report says how many records went with it. Committed records and the
+/// cap's refusals are not under it — written, and the cap's own figure.
+pub(crate) const WRITE_FAILED: &str = "write_failed";
+
+pub(crate) const DROP_REASONS: [&str; 5] = [
     "http_outbox",
     "http_retry_exhausted",
     "http_rejected",
     "http_shutdown",
+    WRITE_FAILED,
 ];
 
 /// What the handles and the recorder share, with no sender in it.
@@ -735,12 +746,12 @@ impl Shared {
     /// left before it was delivered — the sink holds another session's file
     /// or stages for none, and a retry would file the record under the wrong
     /// one; a record the pending list's bound set aside for a sink that never
-    /// drains; a record a sink's failed write left uncommitted — a batch
-    /// refused outright, the records past the head a partway write took —
-    /// which no later delivery retries; and a record a sink still holds when
+    /// drains; and a record a sink still holds when
     /// the exit's last replay is over, with no destination left to write it
     /// to. The total alone grows — no queue refused it and the sink gave up
-    /// nothing it could have written.
+    /// nothing it could have written. A record a sink's failed write left
+    /// uncommitted is not among these: it is booked under its own reason,
+    /// so a drop report says it.
     pub(crate) fn count_undelivered(&self) {
         self.dropped.fetch_add(1, Ordering::Relaxed);
     }

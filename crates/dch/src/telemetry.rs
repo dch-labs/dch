@@ -268,6 +268,16 @@ pub(crate) mod test_support {
     /// off. One at a time, each rebuild sees its own subscriber alone.
     pub(crate) static CAPTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// The lock every redirect of the process's stderr takes, held for the redirect's whole life.
+    ///
+    /// Two seams redirect the one descriptor — into a file, into a blocked
+    /// pipe — and the guard of each must stand against the other's: the
+    /// lock is the module's, not the helper's, so two guards can never
+    /// capture each other's redirect, nor restore one over the other out
+    /// of order and leave stderr pointed at a test's file.
+    #[cfg(unix)]
+    static STDERR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Serializes the tests that write or read loopctl's process-wide
     /// prompt switch.
     ///
@@ -449,7 +459,6 @@ pub(crate) mod test_support {
     #[cfg(unix)]
     pub(crate) fn stderr_to(path: &std::path::Path) -> StderrTo {
         use std::os::fd::AsRawFd as _;
-        static STDERR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let serializes = STDERR_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -493,8 +502,8 @@ pub(crate) mod test_support {
     /// stderr on unwind.
     #[cfg(unix)]
     pub(crate) fn stderr_blocked() -> StderrTo {
+        use std::os::fd::AsRawFd as _;
         use std::os::fd::FromRawFd as _;
-        static STDERR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let serializes = STDERR_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -503,12 +512,27 @@ pub(crate) mod test_support {
         // process's own descriptors.
         let made = unsafe { libc::pipe(fds.as_mut_ptr()) };
         assert!(made == 0, "a pipe for the blocked stderr");
-        let (read_end, write_end) = (fds[0], fds[1]);
+        // Owned from here, before anything fallible: a failure below
+        // unwinds through the files' drops, and neither end is leaked.
+        // SAFETY: both ends `pipe` made above are owned by nothing else,
+        // are open, and are closed by the files' own drops.
+        let (read_end, write_end) = unsafe {
+            (
+                std::fs::File::from_raw_fd(fds[0]),
+                std::fs::File::from_raw_fd(fds[1]),
+            )
+        };
         // SAFETY: `fcntl` on the pipe's own write end, made above and not
         // yet shared with anything; the flags read are the flags restored.
-        let flags = unsafe { libc::fcntl(write_end, libc::F_GETFL) };
+        let flags = unsafe { libc::fcntl(write_end.as_raw_fd(), libc::F_GETFL) };
         assert!(flags != -1, "the write end's flags read");
-        let set = unsafe { libc::fcntl(write_end, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+        let set = unsafe {
+            libc::fcntl(
+                write_end.as_raw_fd(),
+                libc::F_SETFL,
+                flags | libc::O_NONBLOCK,
+            )
+        };
         assert!(set == 0, "the write end made nonblocking to fill the pipe");
         let chunk = [0_u8; 4096];
         loop {
@@ -516,7 +540,7 @@ pub(crate) mod test_support {
             // end, nonblocking: it answers `-1` once the pipe is full.
             let written = unsafe {
                 libc::write(
-                    write_end,
+                    write_end.as_raw_fd(),
                     chunk.as_ptr().cast::<libc::c_void>(),
                     chunk.len(),
                 )
@@ -526,7 +550,7 @@ pub(crate) mod test_support {
             }
         }
         // SAFETY: the flags read above, restored on the same descriptor.
-        let restored = unsafe { libc::fcntl(write_end, libc::F_SETFL, flags) };
+        let restored = unsafe { libc::fcntl(write_end.as_raw_fd(), libc::F_SETFL, flags) };
         assert!(
             restored == 0,
             "the write end blocking again: the next write waits"
@@ -535,22 +559,19 @@ pub(crate) mod test_support {
         // descriptor is valid from here to the guard's drop.
         let saved = unsafe { libc::dup(libc::STDERR_FILENO) };
         assert!(saved != -1, "stderr duplicates for the restore");
-        // SAFETY: the read end `pipe` made above is owned by nothing else,
-        // open and never written to, and is closed by the file's drop.
-        let held_read = unsafe { std::fs::File::from_raw_fd(read_end) };
         let guard = StderrTo {
             _serializes: serializes,
             saved,
-            held_read: Some(held_read),
+            held_read: Some(read_end),
         };
         // SAFETY: dup2 on this process's own descriptors, both valid, under
         // the lock every other guard also takes; the save is behind the
         // guard, so a failed redirect restores the real stderr on unwind.
-        let redirected = unsafe { libc::dup2(write_end, libc::STDERR_FILENO) };
+        let redirected = unsafe { libc::dup2(write_end.as_raw_fd(), libc::STDERR_FILENO) };
         assert!(redirected != -1, "stderr redirects to the full pipe");
-        // SAFETY: the write end is the process's stderr from here; its
-        // first number is not needed beside it.
-        unsafe { libc::close(write_end) };
+        // The write end's first number is not needed beside fd 2, which
+        // holds the same open file from here; its drop closes that alone.
+        drop(write_end);
         guard
     }
 

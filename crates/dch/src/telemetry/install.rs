@@ -160,6 +160,11 @@ const LOG_THREAD_NAME: &str = "dch-log";
 /// where the write went.
 const EXIT_WORDS_THREAD_NAME: &str = "dch-exit-words";
 
+/// The name of the thread that flushes the log beside the forced exit's close.
+///
+/// Named for the writer's own reason: a stalled flush shows where it went.
+const LOG_FLUSH_THREAD_NAME: &str = "dch-log-flush";
+
 /// How many lines the log writer's queue holds.
 ///
 /// The longest line seen is eight kilobytes and a field may carry sixty-four;
@@ -280,6 +285,22 @@ pub(crate) struct TracingInstall {
     /// waits for anything; a pin reads it as it reads `swaps`.
     #[cfg(test)]
     log_flushes: AtomicUsize,
+
+    /// The pin's seam: the forced exit's flush thread is refused with this set.
+    ///
+    /// Set, [`Self::flush_log_beside`] answers the refusal as an OS that
+    /// would not make the thread — the flush never runs — without a thread
+    /// being asked for at all, which no pin could make the OS do on demand.
+    #[cfg(test)]
+    refuse_flush_thread: AtomicBool,
+
+    /// The pin's seam: the exit's words worker is refused with this set, as the flush thread's is.
+    ///
+    /// Set, [`say_by`] answers the refusal as an OS that would not make the
+    /// thread, and the words are dropped rather than said — the one answer a
+    /// pin needs to read, which no pin could make the OS give on demand.
+    #[cfg(test)]
+    refuse_words_thread: AtomicBool,
 
     /// The slot layers themselves, kept alive only where no registry
     /// holds them.
@@ -460,7 +481,11 @@ impl TracingInstall {
         {
             progress.flush_before(lines_by, &mut words);
         }
-        say_by(&words, deadline);
+        #[cfg(test)]
+        let refused = self.refuse_words_thread.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        let refused = false;
+        say_by(&words, deadline, refused);
     }
 
     /// The forced exit's call: the log's flush started beside `close`, and joined within the flush's own bound.
@@ -475,15 +500,44 @@ impl TracingInstall {
     /// share of that bound — and both start together, so a stalled log
     /// file costs the forced exit nothing the close's worst case does not
     /// already allow, and a healthy one lands its lines while the close is
-    /// made. The scope joins the flush thread at its end, as the hook joins
-    /// the close: neither outlives the caller. The terminal is restored
-    /// before this runs, so the words land where the operator reads.
+    /// made. A thread the OS refuses is the flush not run: the close is
+    /// made all the same — the forced close is the one record the exit
+    /// exists to write — and the lines are left in their queue, said at
+    /// `debug` and nowhere else ([`start_flush_thread`], never a panicking
+    /// spawn). The scope joins the flush thread at its end, as the hook
+    /// joins the close: neither outlives the caller. The terminal is
+    /// restored before this runs, so the words land where the operator
+    /// reads.
     pub(crate) fn flush_log_beside(&self, close: impl FnOnce()) {
+        #[cfg(test)]
+        let refused = self.refuse_flush_thread.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        let refused = false;
         std::thread::scope(|scope| {
-            let flush = scope.spawn(|| self.flush_log());
+            let flush = start_flush_thread(scope, || self.flush_log(), refused);
             close();
-            let _flushed = flush.join();
+            match flush {
+                Ok(flush) => {
+                    let _flushed = flush.join();
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        target: "dch::telemetry",
+                        %error,
+                        "the forced exit's log flush never ran: no thread would start it, and the lines are left in their queue"
+                    );
+                }
+            }
         });
+    }
+
+    /// Refuse the forced exit's flush thread, as a pin asks.
+    ///
+    /// Read the next time the exit asks: the flush is not run, and the close
+    /// is made without it.
+    #[cfg(test)]
+    pub(crate) fn refuse_flush_thread(&self) {
+        self.refuse_flush_thread.store(true, Ordering::Relaxed);
     }
 
     /// The slot takes a text layer over the writer as a rebuild would build one,
@@ -641,6 +695,10 @@ impl TracingInstall {
             swaps: AtomicUsize::new(0),
             #[cfg(test)]
             log_flushes: AtomicUsize::new(0),
+            #[cfg(test)]
+            refuse_flush_thread: AtomicBool::new(false),
+            #[cfg(test)]
+            refuse_words_thread: AtomicBool::new(false),
             #[cfg(test)]
             slots: None,
         };
@@ -1014,49 +1072,90 @@ impl Progress {
     }
 }
 
+/// Start the forced exit's flush thread, as the OS allows — or as a pin refuses it.
+///
+/// `Builder::spawn_scoped`, never `Scope::spawn`: a refused thread is an
+/// answer the caller turns into a close made without the flush, where a
+/// panicking spawn would skip the close the exit exists to write. The
+/// pin's `refused` is that same answer without asking the OS.
+///
+/// # Errors
+///
+/// The OS's reason when it refuses the thread, with nothing started.
+fn start_flush_thread<'scope, 'env>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    body: impl FnOnce() + Send + 'scope,
+    refused: bool,
+) -> std::io::Result<std::thread::ScopedJoinHandle<'scope, ()>> {
+    if refused {
+        return Err(std::io::Error::other("the pin's refused thread"));
+    }
+    thread::Builder::new()
+        .name(LOG_FLUSH_THREAD_NAME.to_string())
+        .spawn_scoped(scope, body)
+}
+
 /// Say the exit's words on a thread of their own, waiting for them no later than `deadline`.
 ///
-/// A terminal line is a synchronous write to stderr, and a stderr under
-/// backpressure — a pipe nobody drains, a terminal that will not take the
-/// line — holds a write for as long as its reader stays silent. The exit
-/// has spent its bound on the log's lines already; the words are the last
-/// thing it does, so they are handed to a worker and the shutdown caller
-/// waits for that worker only until the deadline: an open stderr takes
-/// them in well under it, and a blocked one costs the exit nothing beyond
-/// the bound — the worker stays on the blocked write and leaves with the
-/// process. Nothing is lost by the waiting: the caller that returns has
-/// heard the words, as the exit's other lines are heard in their turn. A
-/// thread the OS refuses is the one case the words are said on the
-/// caller's own thread: no worker stands to carry them, and a lost word
-/// is the dearer loss.
-fn say_by(words: &[String], deadline: Instant) {
+/// A terminal line is a write to stderr, and a stderr under backpressure
+/// — a pipe nobody drains, a terminal that will not take the line — holds
+/// a write for as long as its reader stays silent. The exit has spent its
+/// bound on the log's lines already; the words are the last thing it does,
+/// so they are handed to a worker and the shutdown caller waits for that
+/// worker only until the deadline: an open stderr takes them in well under
+/// it, and a blocked one costs the exit nothing beyond the bound — the
+/// worker stays on the blocked write and leaves with the process. Nothing
+/// is lost by the waiting: the caller that returns has heard the words, as
+/// the exit's other lines are heard in their turn. The worker writes to
+/// the descriptor itself ([`crate::signals::write_stderr_directly`]), so a
+/// word it is blocked on holds no lock another writer — the bridge's last
+/// word, on a forced exit — would have to wait for. A thread the OS
+/// refuses drops the words, said at `debug` and nowhere else: the
+/// shutdown thread has a bound, and a synchronous write to a blocked
+/// stream has none. A pin refuses the worker through `refused`, the same
+/// answer without asking the OS.
+fn say_by(words: &[String], deadline: Instant, refused: bool) {
     if words.is_empty() {
         return;
     }
     let (done, answered) = mpsc::channel::<()>();
     let carrying = words.to_vec();
-    let started = thread::Builder::new()
-        .name(EXIT_WORDS_THREAD_NAME.to_string())
-        .spawn(move || {
-            for word in &carrying {
-                crate::signals::report(word);
-            }
-            let _sent = done.send(());
-        });
+    let saying = move || {
+        for word in &carrying {
+            crate::signals::write_stderr_directly(&format!("{word}\n"));
+        }
+        let _sent = done.send(());
+    };
+    let started = if refused {
+        Err(std::io::Error::other("the pin's refused thread"))
+    } else {
+        thread::Builder::new()
+            .name(EXIT_WORDS_THREAD_NAME.to_string())
+            .spawn(saying)
+    };
     match started {
         Ok(_detached) => {
             let _heard = answered.recv_timeout(deadline.saturating_duration_since(Instant::now()));
         }
-        Err(err) => {
-            for word in words {
-                crate::signals::report(word);
-            }
+        Err(error) => {
             tracing::debug!(
                 target: "dch::telemetry",
-                %err,
-                "the exit's words were said on the shutdown thread: no worker would start"
+                %error,
+                "the exit's words were dropped: no worker would start to say them"
             );
         }
+    }
+}
+
+#[cfg(test)]
+impl TracingInstall {
+    /// Refuse the exit's words worker, as a pin asks.
+    ///
+    /// Holds for every flush after it: the words are dropped, each time, and
+    /// never said on the shutdown thread.
+    #[cfg(test)]
+    pub(crate) fn refuse_words_thread(&self) {
+        self.refuse_words_thread.store(true, Ordering::Relaxed);
     }
 }
 
@@ -1145,16 +1244,21 @@ impl Queue {
             progress.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        // Counted before the send, and the count undone when the queue
+        // refuses: a line the queue takes is waited for from that moment,
+        // and a flush that starts between the send and a later count would
+        // read the two figures equal and leave a queued line unwaited.
+        progress.sent.fetch_add(1, Ordering::Relaxed);
         match tx.try_send(line) {
-            Ok(()) => {
-                progress.sent.fetch_add(1, Ordering::Relaxed);
-            }
+            Ok(()) => {}
             Err(TrySendError::Full(_)) => {
                 progress.bytes.fetch_sub(len, Ordering::Relaxed);
+                progress.sent.fetch_sub(1, Ordering::Relaxed);
                 progress.dropped.fetch_add(1, Ordering::Relaxed);
             }
             Err(TrySendError::Disconnected(_)) => {
                 progress.bytes.fetch_sub(len, Ordering::Relaxed);
+                progress.sent.fetch_sub(1, Ordering::Relaxed);
             }
         }
     }
@@ -1314,13 +1418,14 @@ fn log_open_failure_notice(path: &std::path::Path, err: &std::io::Error) -> Stri
     )
 }
 
-/// A pin's gate on the log: lines queued behind a destination that holds them until the gate opens, then takes a moment over each.
+/// A pin's gate on the log: lines queued behind a destination that holds them until the gate opens.
 ///
 /// For a pin that proves an exit's call flushes the log — the forced exit's,
 /// whose hook a pin runs whole: the lines are queued behind the gate, the
 /// close's own path opens it, and only a flush that waited for them has them
 /// landed by the time the hook returns; a hook that does not flush is back
-/// with the lines still in the writer's hand, the stalls not yet slept.
+/// with the lines still at the gate. No per-line delay: the gate alone is
+/// the proof, and a delay would be a budget the hook may honestly miss.
 #[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct LogGate {
@@ -1336,17 +1441,23 @@ pub(crate) struct LogGate {
 
 #[cfg(test)]
 impl TracingInstall {
-    /// Stand a log in the slot whose `lines` wait at a gate until [`LogGate::open`], then land at `stall` a line.
+    /// Stand a log in the slot whose `lines` wait at a gate until [`LogGate::open`], the writer's thread holding the first when it answers.
     ///
     /// The layer over it is the slot's, as a rebuild would build it, and
-    /// the lines are emitted before the call returns, so the pin holds a
-    /// log already waiting.
-    pub(crate) fn gate_log(&self, lines: usize, stall: Duration) -> LogGate {
+    /// the lines are emitted before the call returns; the call then waits,
+    /// bounded, until the writer's thread has taken its first line to the
+    /// gate, so the pin holds a log already waiting and knows it — a
+    /// readiness read once could race the thread on its way in.
+    pub(crate) fn gate_log(&self, lines: usize) -> LogGate {
         let release = Arc::new(tests::Release::new());
-        let script = tests::Script::gated(Arc::clone(&release), lines, stall);
+        let script = tests::Script::gated(Arc::clone(&release));
         let writer = tests::over(&script);
         self.set_log_layer_over(writer.clone(), EnvFilter::new("info"));
         let _took = tests::emit(&writer, lines);
+        assert!(
+            tests::wait_until(Duration::from_secs(5), || script.entered()),
+            "the writer's thread has its first line at the gate"
+        );
         LogGate {
             release,
             writer,
@@ -1852,7 +1963,7 @@ mod tests {
     }
 
     /// Block until `condition` holds, no longer than `limit`; `false` at the limit.
-    fn wait_until(limit: Duration, mut condition: impl FnMut() -> bool) -> bool {
+    pub(super) fn wait_until(limit: Duration, mut condition: impl FnMut() -> bool) -> bool {
         let deadline = Instant::now() + limit;
         while !condition() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(2));
@@ -1913,12 +2024,12 @@ mod tests {
     }
 
     impl Script {
-        /// A script whose every line waits at `release`, `lines` of them taking `stall` on the way.
-        pub(super) fn gated(release: Arc<Release>, lines: usize, stall: Duration) -> Arc<Script> {
+        /// A script whose every line waits at `release` before it lands.
+        pub(super) fn gated(release: Arc<Release>) -> Arc<Script> {
             Arc::new(Script {
                 lines: Mutex::new(Vec::new()),
                 entered: AtomicBool::new(false),
-                stall: Mutex::new(Some((lines, stall))),
+                stall: Mutex::new(None),
                 gate: Some(release),
                 fail: false,
             })
@@ -2282,14 +2393,113 @@ mod tests {
     }
 
     #[test]
+    fn the_forced_exit_s_close_is_made_though_no_thread_would_flush_the_log() {
+        // The OS refuses the thread the forced exit would flush its log
+        // on. The close is made all the same — it is the one record the
+        // exit exists to write — the flush is not run, and the call
+        // returns at once: no panic on the way, which would have skipped
+        // the close, and no wait for a flush that never began.
+        let _capture = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure_benign_global();
+        let install = TracingInstall::detached(true, None);
+        let log = install.gate_log(4);
+        install.refuse_flush_thread();
+        let closed = Arc::new(AtomicBool::new(false));
+        let made = Arc::clone(&closed);
+        let started = Instant::now();
+        install.flush_log_beside(move || made.store(true, Ordering::SeqCst));
+        assert!(
+            closed.load(Ordering::SeqCst),
+            "the close was made without the flush"
+        );
+        assert_eq!(install.log_flushes(), 0, "and no flush was run");
+        assert_eq!(
+            log.written(),
+            0,
+            "the lines are still at their gate: nobody waited for them"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "and the call returns at once: {:?}",
+            started.elapsed()
+        );
+        log.open();
+        assert!(
+            wait_until(Duration::from_secs(5), || log.written() == 4),
+            "the writer's thread lands them once the gate opens: {:?}",
+            log.written()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_exit_s_words_are_dropped_rather_than_said_on_the_shutdown_thread() {
+        // The log's destination failed and the exit has its words to say;
+        // the OS refuses the worker that would say them, and stderr is a
+        // pipe nobody reads. The words are dropped, not said on the
+        // shutdown thread: the flush returns within its bound, where a
+        // synchronous write to that pipe would have held the exit for as
+        // long as its reader stayed silent.
+        let _capture = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure_benign_global();
+        let install = TracingInstall::detached(true, None);
+        let script = Arc::new(Script {
+            lines: Mutex::new(Vec::new()),
+            entered: AtomicBool::new(false),
+            stall: Mutex::new(None),
+            gate: None,
+            fail: true,
+        });
+        let writer = over(&script);
+        install.set_log_layer_over(writer.clone(), EnvFilter::new("info"));
+        let _took = emit(&writer, 10);
+        assert!(
+            wait_until(Duration::from_secs(5), || writer
+                .queue
+                .progress
+                .finished
+                .load(Ordering::SeqCst)),
+            "the thread leaves at the first failure, its words kept for the exit"
+        );
+        install.refuse_words_thread();
+        let blocked = crate::telemetry::test_support::stderr_blocked();
+        let started = Instant::now();
+        install.flush_log();
+        let waited = started.elapsed();
+        drop(blocked);
+        assert!(
+            waited < Duration::from_millis(200),
+            "no worker, no wait on the stream: the flush is back as soon as the lines' share is spent: {waited:?}"
+        );
+        assert_eq!(
+            writer
+                .queue
+                .progress
+                .failed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_deref(),
+            None,
+            "and the words left the flush either way, dropped with a word at debug"
+        );
+    }
+
+    #[test]
     fn the_forced_exit_s_log_flush_runs_beside_the_close_and_within_its_bound() {
         // Five lines are queued behind a gate the close alone opens, and
-        // the forced exit's call is made: the flush starts first and waits
-        // for the lines, the close opens the gate while it waits, and the
-        // lines land before the call returns — in a few milliseconds, where
-        // a flush run whole before the close would have spent its share of
-        // the bound on the closed gate and returned with them unlanded.
-        // The second call finds a gate nobody opens: it returns within the
+        // the forced exit's call is made. The close first waits, bounded,
+        // for word that the flush has started — the count the flush raises
+        // before it waits for anything — and only then opens the gate: a
+        // flush beside the close completes that handshake, and one run
+        // after the close cannot, since the count is still nothing while
+        // the close waits. Beside, the lines land before the call returns,
+        // in a few milliseconds; a flush run whole before the close would
+        // have spent its share of the bound on the closed gate first. The
+        // second call finds a gate nobody opens: it returns within the
         // flush's bound, the lines left to the writer's thread. Before, the
         // forced exit took no flush at all, and the lines were still in the
         // queue when the process left.
@@ -2310,9 +2520,28 @@ mod tests {
         install.set_log_layer_over(writer.clone(), EnvFilter::new("info"));
         let _took = emit(&writer, 5);
         let gate = Arc::clone(&release);
+        let shook = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&shook);
         let started = Instant::now();
-        install.flush_log_beside(move || gate.open());
+        install.flush_log_beside(|| {
+            // The lines' share of the bound is the longest a flush beside
+            // the close could take to begin.
+            seen.store(
+                wait_until(
+                    LOG_FLUSH_BOUND
+                        .checked_sub(LOG_WORDS_SHARE)
+                        .unwrap_or(LOG_FLUSH_BOUND),
+                    || install.log_flushes() == 1,
+                ),
+                Ordering::SeqCst,
+            );
+            gate.open();
+        });
         let beside = started.elapsed();
+        assert!(
+            shook.load(Ordering::SeqCst),
+            "the flush had started before the close opened the gate: a flush run after the close cannot say so"
+        );
         assert_eq!(
             opened
                 .lines

@@ -303,10 +303,117 @@ enum BridgeOutcome {
 ///
 /// `eprintln!` panics when the write itself fails — a closed or piped
 /// fd 2 being ordinary in CI — and such a panic on a terminal path
-/// strands the run without its marker or exit code.
+/// strands the run without its marker or exit code. The write is the
+/// caller's own: it waits for the stream, and for the process's stderr
+/// lock should another writer hold it. An exit path that must not wait
+/// takes [`report_within`] instead.
 pub(crate) fn report(message: &str) {
     use std::io::Write as _;
     drop(writeln!(std::io::stderr(), "{message}"));
+}
+
+/// How long an exit path waits for its last word to be said.
+///
+/// A last word is best-effort by nature: the exit that says it is leaving,
+/// and an open stderr takes a line in microseconds. Fifty milliseconds is
+/// a thousand times that, and a tenth of the forced exit's own bound — a
+/// stream that has not taken the line by then is not going to in time,
+/// and the exit goes on without it.
+pub(crate) const LAST_WORD_BOUND: Duration = Duration::from_millis(50);
+
+/// The name of the thread that says an exit path's last word.
+///
+/// Named, so a stderr that will not take the line shows where the write
+/// went: `/proc/<pid>/task/*/comm`.
+const LAST_WORD_THREAD_NAME: &str = "dch-last-word";
+
+/// Say a message on the terminal line, best-effort, waiting for it no longer than `bound`.
+///
+/// For the paths that must not be held by the stream: once a forced exit
+/// has begun, no write to stderr may stand between the signal and
+/// `process::exit` — neither a pipe under backpressure, nor the process's
+/// stderr lock held by a writer that is blocked on one, as the exit's log
+/// words may be when the stream is full. The message is written by a
+/// worker of its own, to the descriptor directly where the platform lets
+/// it ([`write_stderr_directly`]), so it takes its place behind whatever
+/// room the stream has rather than behind the lock; the caller waits for
+/// it only until `bound` ([`LAST_WORD_BOUND`] is the exit's share). An
+/// open stderr has the line well inside the bound; a blocked one loses
+/// it, as a last word may be lost. A worker the OS refuses loses it too:
+/// nothing here may fall back to the caller's own thread.
+pub(crate) fn report_within(message: &str, bound: Duration) {
+    let line = format!("{message}\n");
+    let (done, answered) = std::sync::mpsc::channel::<()>();
+    let carrying = line;
+    let started = std::thread::Builder::new()
+        .name(LAST_WORD_THREAD_NAME.to_string())
+        .spawn(move || {
+            write_stderr_directly(&carrying);
+            let _sent = done.send(());
+        });
+    match started {
+        Ok(_detached) => {
+            let _heard = answered.recv_timeout(bound);
+        }
+        Err(error) => {
+            tracing::debug!(
+                target: "dch::signal",
+                %error,
+                "a last word was dropped: no worker would start to say it"
+            );
+        }
+    }
+}
+
+/// Write `line` to the process's stderr as a last word is written: to the descriptor itself, behind no lock.
+///
+/// The exit's words are said while another writer may be blocked on the
+/// stream holding the stderr lock; a line written through that lock would
+/// wait for it, and a line the stream has room for would be lost for a
+/// longer one it has not. So the bytes go to descriptor 2 as the OS takes
+/// them, in order, as far as the stream will have them; a write that fails
+/// or is cut short ends the word, best-effort as it is. Where the platform
+/// has no such direct way, the line takes the ordinary one.
+pub(crate) fn write_stderr_directly(line: &str) {
+    #[cfg(unix)]
+    {
+        let mut rest = line.as_bytes();
+        while !rest.is_empty() {
+            // SAFETY: a write of the remaining bytes to this process's own
+            // stderr descriptor, which stays open for the process's life;
+            // the slice outlives the call.
+            let written = unsafe {
+                libc::write(
+                    libc::STDERR_FILENO,
+                    rest.as_ptr().cast::<libc::c_void>(),
+                    rest.len(),
+                )
+            };
+            if written < 0 {
+                // A signal in the middle of the write is the one failure
+                // worth another try; anything else ends the word.
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return;
+            }
+            let taken = usize::try_from(written).unwrap_or(0);
+            if taken == 0 {
+                return;
+            }
+            let Some(unwritten) = rest.get(taken..) else {
+                return;
+            };
+            if unwritten.is_empty() {
+                return;
+            }
+            rest = unwritten;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        report(line.trim_end_matches('\n'));
+    }
 }
 
 /// Record an interrupt: which signal, in which phase, and whether it is
@@ -400,9 +507,13 @@ async fn bridge_loop(
             InterruptDecision::Cancel => {
                 signal_arrived(name, phase, false);
                 fire();
-                report(
+                // Every word the bridge says is a last word: a blocked
+                // stream here would hold the loop before the repeat that
+                // forces the exit could ever be read.
+                report_within(
                     "dch: interrupt received — cancelling the current turn \
                      (repeat the interrupt to quit immediately)",
+                    LAST_WORD_BOUND,
                 );
                 previous = Some(now);
             }
@@ -414,18 +525,29 @@ async fn bridge_loop(
                 // hook held the only thread that polls it — a healthy
                 // collector lost its tail to that. The runtime polls on.
                 let hooked = tokio::task::spawn_blocking(move || run_hook_guarded(on_force)).await;
+                // The words on the way out wait for nothing: the hook may
+                // have left a writer blocked on a full stderr, holding the
+                // stream's lock, and nothing said from here to the exit may
+                // wait for it — or for the stream — past its bound.
                 if hooked.is_err() {
-                    report("dch: the forced-exit hook never ran: the blocking pool was gone");
+                    report_within(
+                        "dch: the forced-exit hook never ran: the blocking pool was gone",
+                        LAST_WORD_BOUND,
+                    );
                 }
                 if finalizing.load(Ordering::SeqCst) {
-                    report(
+                    report_within(
                         "dch: second interrupt received — exit deferred \
                          until the run's transcript is saved",
+                        LAST_WORD_BOUND,
                     );
                     pending_force.store(true, Ordering::SeqCst);
                     return BridgeOutcome::Deferred;
                 }
-                report("dch: second interrupt received — forcing exit (130)");
+                report_within(
+                    "dch: second interrupt received — forcing exit (130)",
+                    LAST_WORD_BOUND,
+                );
                 return BridgeOutcome::Forced;
             }
         }
@@ -1215,6 +1337,107 @@ mod tests {
             second.is_ok(),
             "a signal arriving right after a wait returns must not be lost"
         );
+    }
+
+    /// Drive the bridge through its first interrupt, and wait for its notice to be said.
+    ///
+    /// The first leg of the forced path, run before a pin holds the stream:
+    /// the bridge is driven to its cancel and its word is waited for where
+    /// the pin redirected stderr, so what follows measures the repeat and
+    /// the hook alone.
+    async fn interrupted_bridge(said: &std::path::Path) -> BridgeHarness {
+        let harness = spawn_bridge_loop();
+        let _sent = harness.interrupts.send("SIGINT");
+        until_cancelled(&harness.cancel).await;
+        let word = std::path::Path::new(said);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !std::fs::read_to_string(word)
+                .unwrap_or_default()
+                .contains("repeat the interrupt")
+            {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("the first interrupt's notice is said");
+        harness
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_bridge_s_last_word_is_said_past_a_writer_holding_the_stderr_lock() {
+        // The first interrupt is behind us when another thread takes the
+        // process's stderr lock and holds it for three hundred
+        // milliseconds — the exit's words worker, blocked on a full pipe —
+        // while stderr is a file with all the room in the world. The
+        // repeat is sent: the hook runs, the last word goes to a worker
+        // that writes to the descriptor itself and is waited for only its
+        // bound, and the outcome is Forced in well under the lock's hold.
+        // The word is in the file: delivered past the lock, a best effort
+        // the stream allows. Before, the last word took the lock itself,
+        // and the forced exit waited out every writer blocked ahead of it.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let said = dir.path().join("stderr");
+        let stderr = crate::telemetry::test_support::stderr_to(&said);
+        let harness = interrupted_bridge(&said).await;
+        let (told, is_locked) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let held = std::io::stderr().lock();
+            let _sent = told.send(());
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        is_locked
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the stderr lock is held by another thread");
+        let started = Instant::now();
+        let _sent = harness.interrupts.send("SIGINT");
+        let outcome = tokio::time::timeout(Duration::from_secs(5), harness.bridge)
+            .await
+            .expect("the bridge must decide within the test timeout")
+            .unwrap();
+        let took = started.elapsed();
+        assert_eq!(outcome, BridgeOutcome::Forced, "{outcome:?}");
+        assert!(
+            took < Duration::from_millis(200),
+            "the last word cost the exit its bound and no more, never the lock's hold: {took:?}"
+        );
+        drop(stderr);
+        let text = std::fs::read_to_string(&said).expect("the terminal line's file");
+        assert!(
+            text.contains("forcing exit (130)"),
+            "and the word was delivered, past the lock: {text:?}"
+        );
+        holder.join().expect("the holder ends");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_bridge_reaches_its_forced_outcome_on_a_stderr_nobody_drains() {
+        // Stderr is a pipe nobody reads and nothing more fits into, from
+        // before the first interrupt: both of the bridge's words are lost
+        // to it, each worker left on its blocked write, and neither holds
+        // the bridge — the cancel, the repeat, the hook and the outcome all
+        // come within their bounds, and the exit the operator forced is
+        // reached. Before, the first word blocked the loop itself, and the
+        // repeat that forces the exit could never be read.
+        let blocked = crate::telemetry::test_support::stderr_blocked();
+        let harness = spawn_bridge_loop();
+        let started = Instant::now();
+        let _sent = harness.interrupts.send("SIGINT");
+        until_cancelled(&harness.cancel).await;
+        let _sent = harness.interrupts.send("SIGINT");
+        let outcome = tokio::time::timeout(Duration::from_secs(5), harness.bridge)
+            .await
+            .expect("the bridge must decide within the test timeout")
+            .unwrap();
+        let took = started.elapsed();
+        assert_eq!(outcome, BridgeOutcome::Forced, "{outcome:?}");
+        assert!(
+            took < Duration::from_secs(1),
+            "two lost words cost the bridge two bounds and no more: {took:?}"
+        );
+        drop(blocked);
     }
 
     #[tokio::test]
