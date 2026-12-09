@@ -34,8 +34,19 @@ impl dch_tui::Guidance for LoopGuidance {
         // A user-role message, so the guidance enters the conversation as
         // something the user said — which is what it is. `false` when no
         // run is in flight, or ended that instant; the app then submits
-        // the text as an ordinary prompt instead.
-        self.steering.push(loopctl::message::Message::user(text))
+        // the text as an ordinary prompt instead. A taken steer is one
+        // queued input of its own kind, with its length and never its text.
+        let chars = text.chars().count();
+        let taken = self.steering.push(loopctl::message::Message::user(text));
+        if taken {
+            tracing::debug!(
+                target: "dch::queue",
+                kind = "queue.enqueue",
+                input = "steer",
+                chars,
+            );
+        }
+        taken
     }
 
     fn take_returned(&self) -> Vec<String> {
@@ -284,6 +295,7 @@ impl loopctl::middleware::PermissionAskResolver for PanelBridge {
         let never = dch_permissions::deny_rules(&ask.tool_name, &ask.input, Path::new(&ask.cwd));
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         let sent = self.requests_tx.send(PermissionRequest {
+            asked_at: std::time::Instant::now(),
             tool_name: ask.tool_name.clone(),
             prompt: ask.prompt.clone(),
             input: ask.input.clone(),
@@ -352,6 +364,14 @@ fn tui_rules(rules: &dch_loop::permission::RememberRules) -> Vec<PermissionRule>
 /// rebuild hands to the new runner.
 #[derive(Clone)]
 pub(crate) struct InteractiveLanes {
+    /// The flight recorder's handle, carried to every runner the session
+    /// builds.
+    ///
+    /// The one `configure` returned, or the disabled one; each builder
+    /// attaches the observer over it, so a rebuilt runner records into the
+    /// same run's file.
+    pub(crate) telemetry: dch_telemetry::TelemetryHandle,
+
     /// The typed resolver the permission middleware asks through.
     ///
     /// The same clone the first runner was built with; every rebuild
@@ -423,13 +443,14 @@ pub(crate) struct InteractiveLanes {
 impl InteractiveLanes {
     /// The session's bridges, before any runner exists to supervise.
     ///
-    /// Both channels, the resolver, and the session's permission
-    /// memory in one call: the panel's receivers and the memory come
-    /// back beside the lanes that will carry the sender halves
-    /// through every rebuild — the wiring a session does exactly once,
-    /// at startup.
+    /// Both channels, the resolver, the session's permission memory, and
+    /// the flight recorder's handle in one call: the panel's receivers and
+    /// the memory come back beside the lanes that will carry the sender
+    /// halves and the handle through every rebuild — the wiring a session
+    /// does exactly once, at startup.
     pub(crate) fn bridges(
         config: &dch_config::DchConfig,
+        telemetry: &dch_telemetry::TelemetryHandle,
     ) -> (
         Self,
         mpsc::UnboundedReceiver<PermissionRequest>,
@@ -445,6 +466,7 @@ impl InteractiveLanes {
         let (prompt_tx, prompt_rx) = mpsc::unbounded_channel();
         (
             Self {
+                telemetry: telemetry.clone(),
                 permission,
                 prompt_tx,
                 overlay: overlay_prompt,
@@ -534,6 +556,7 @@ impl InteractiveLanes {
         let (permission, _rx) = permission_bridge();
         let (prompt_tx, _prompt_rx) = mpsc::unbounded_channel();
         Self {
+            telemetry: dch_telemetry::TelemetryHandle::disabled(),
             permission,
             prompt_tx,
             overlay: overlay_prompt,
@@ -547,6 +570,16 @@ impl InteractiveLanes {
             preset_cell: std::sync::Arc::new(std::sync::Mutex::new(None)),
             adoption_guard: std::sync::Arc::new(std::sync::Mutex::new(())),
         }
+    }
+
+    /// The detached lanes over another recorder handle.
+    ///
+    /// A test seam for a driver pin that needs a live recorder behind the
+    /// lanes — the wire tap's gate reads the handle the lanes carry — while
+    /// every interactive path stays off as [`detached`](Self::detached) leaves it.
+    #[cfg(test)]
+    pub(crate) fn with_telemetry(self, telemetry: dch_telemetry::TelemetryHandle) -> Self {
+        Self { telemetry, ..self }
     }
 }
 
@@ -633,7 +666,8 @@ mod tests {
             Some("rust-dev"),
             "the flag's selection is the boot config's own"
         );
-        let (lanes, _permission_rx, _prompt_rx, _memory) = InteractiveLanes::bridges(&config);
+        let (lanes, _permission_rx, _prompt_rx, _memory) =
+            InteractiveLanes::bridges(&config, &dch_telemetry::TelemetryHandle::disabled());
         let rules = lanes
             .config_rules_cell
             .lock()
@@ -1001,6 +1035,7 @@ mod tests {
         let (permission, mut permission_rx) = permission_bridge();
         let (prompt_tx, mut prompt_rx) = mpsc::unbounded_channel();
         let lanes = InteractiveLanes {
+            telemetry: dch_telemetry::TelemetryHandle::disabled(),
             permission: Arc::clone(&permission),
             prompt_tx,
             overlay: overlay_prompt,

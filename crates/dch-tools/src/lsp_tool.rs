@@ -2115,13 +2115,35 @@ mod tests {
         dir
     }
 
+    /// One call's text, with the server's own "ask again" read as not yet.
+    ///
+    /// rust-analyzer answers `-32801 Content Modified` when a request races
+    /// a file notification it has not applied yet — under load, a request
+    /// sent moments after the fixture's last write. That answer is asked
+    /// again, up to twenty times with a short wait, so it costs one call
+    /// its delay and never a pin; any other error is the test's to fail on,
+    /// with the server's words.
+    async fn asked(input: serde_json::Value, ctx: &ToolContext) -> ToolOutput {
+        for _ in 0..20 {
+            match LspTool.call(input.clone(), ctx).await {
+                Ok(out) => return out,
+                Err(ToolError::Execution(text)) if text.contains("-32801") => {}
+                Err(error) => panic!("the language server refused the call: {error}"),
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the language server kept answering content modified");
+    }
+
     /// Drive one call per attempt until `ready` accepts the output or the
     /// attempts run out.
     ///
     /// The server answers position queries from its in-memory documents
     /// immediately, but full resolution arrives with the workspace load —
     /// a background cargo fetch whose speed depends on machine load. Live
-    /// tests therefore poll the call instead of trusting the first answer.
+    /// tests therefore poll the call instead of trusting the first answer,
+    /// and every call goes through [`asked`], so a "content modified"
+    /// answer costs its own short wait and never the pin.
     async fn eventually<F, Fut>(mut attempt: F, ready: fn(&str) -> bool)
     where
         F: FnMut() -> Fut,
@@ -2148,10 +2170,8 @@ mod tests {
         // `pub fn add` sits on line 1; `add` starts at character 8.
         eventually(
             || async {
-                LspTool
-                    .call(lsp_input("src/lib.rs", 1, 8), &ctx)
+                asked(lsp_input("src/lib.rs", 1, 8), &ctx)
                     .await
-                    .unwrap()
                     .text_content()
             },
             |text| {
@@ -2220,13 +2240,7 @@ mod tests {
         input["operation"] = json!("goToDefinition");
         let ctx = ctx_in(dir.path());
         eventually(
-            || async {
-                LspTool
-                    .call(input.clone(), &ctx)
-                    .await
-                    .unwrap()
-                    .text_content()
-            },
+            || async { asked(input.clone(), &ctx).await.text_content() },
             foreign_target_reports_character_counts,
         )
         .await;
@@ -2241,16 +2255,10 @@ mod tests {
         let dir = fixture_crate();
         let ctx = ctx_in(dir.path());
         let before = crate::lsp::pool::pool_spawn_count();
-        let first = LspTool
-            .call(lsp_input("src/lib.rs", 1, 8), &ctx)
-            .await
-            .unwrap();
+        let first = asked(lsp_input("src/lib.rs", 1, 8), &ctx).await;
         assert!(!first.is_error);
         let after_first = crate::lsp::pool::pool_spawn_count();
-        let second = LspTool
-            .call(lsp_input("src/lib.rs", 1, 8), &ctx)
-            .await
-            .unwrap();
+        let second = asked(lsp_input("src/lib.rs", 1, 8), &ctx).await;
         assert!(!second.is_error);
         assert_eq!(after_first, before + 1, "first call spawned one server");
         assert_eq!(
@@ -2268,10 +2276,7 @@ mod tests {
         let _guard = SPAWN_GATE.lock().await;
         let dir = fixture_crate();
         // Line 2 is `    a + b` — column 1 lands on whitespace.
-        let out = LspTool
-            .call(lsp_input("src/lib.rs", 2, 1), &ctx_in(dir.path()))
-            .await
-            .unwrap();
+        let out = asked(lsp_input("src/lib.rs", 2, 1), &ctx_in(dir.path())).await;
         assert!(!out.is_error, "{}", out.text_content());
         let text = out.text_content();
         assert!(text.contains("\"result\":null"), "{text}");
@@ -2308,7 +2313,7 @@ mod tests {
         eventually(
             || async {
                 let query = input.clone();
-                LspTool.call(query, &ctx).await.unwrap().text_content()
+                asked(query, &ctx).await.text_content()
             },
             |text| reference_lines(text).is_some_and(|lines| lines.len() == 3),
         )
@@ -2329,7 +2334,7 @@ mod tests {
         eventually(
             || async {
                 let query = without_declaration.clone();
-                LspTool.call(query, &ctx).await.unwrap().text_content()
+                asked(query, &ctx).await.text_content()
             },
             |text| reference_lines(text).is_some_and(|lines| lines.len() == 2),
         )
@@ -2377,7 +2382,7 @@ mod tests {
         eventually(
             || async {
                 let query = input.clone();
-                LspTool.call(query, &ctx).await.unwrap().text_content()
+                asked(query, &ctx).await.text_content()
             },
             |text| implementation_lines(text).is_some_and(|lines| lines.contains(&19)),
         )

@@ -44,7 +44,10 @@ pub use self::config::runner::{
     check_repetition_min_period_bytes,
 };
 pub use self::config::security::SecurityConfig;
-pub use self::config::telemetry::TelemetryConfig;
+pub use self::config::telemetry::{
+    CAPTURE_CONFIG_ALL, CaptureConfig, DetailConfig, LOG_LEVEL_NAMES, MetricsModeConfig,
+    ProtocolConfig, SinkConfig, TelemetryConfig, is_log_level,
+};
 pub use self::config::{DchConfig, DchConfigError, config_dir};
 
 #[cfg(test)]
@@ -70,6 +73,10 @@ mod tests {
     }
 
     /// The recursion behind [`collect_knobs`], carrying the path so far.
+    ///
+    /// An object contributes each key as a dotted path and descends; an
+    /// array records its own path and marks the segment with `[]` so the
+    /// entries inside are spelled the way the sweep expects them.
     fn walk_knobs(
         value: &serde_json::Value,
         path: &mut Vec<String>,
@@ -142,6 +149,9 @@ mod tests {
     }
 
     /// A dotted TOML path, split into trimmed segments.
+    ///
+    /// Whitespace around the dots is not part of a key, so a header or
+    /// assignment spelled with padding still names the path it spells.
     fn split_path(dotted: &str) -> Vec<String> {
         dotted
             .split('.')
@@ -150,6 +160,13 @@ mod tests {
     }
 
     /// Mark `path` and every table above it as documented.
+    ///
+    /// Each prefix is recorded once, in the spelling the walk gives a key
+    /// at that depth: `[]` after every inner segment `arrays` holds as an
+    /// array, plain otherwise — a prefix's plain spelling serves only to
+    /// look `arrays` up. A `[[telemetry.sinks]]` header thus documents
+    /// `telemetry.sinks` plainly, and a `# type = …` line under it as
+    /// `telemetry.sinks[].type`, exactly the names the walk collects.
     fn record_path(documented: &mut BTreeSet<String>, arrays: &BTreeSet<String>, path: &[String]) {
         for depth in 1..=path.len() {
             let (mut plain, mut qualified) = (Vec::new(), Vec::new());
@@ -194,11 +211,13 @@ mod tests {
         documented_paths(sample, &arrays).contains(path)
     }
 
-    /// The default config plus one role override and one technology.
+    /// The default config plus one role override, one technology, one
+    /// model entry, and one sink of each type.
     ///
     /// The default's nested tables are empty, so a walk of it sees
     /// `role_overrides` but never the fields inside an entry; the
-    /// fixture contributes those names mechanically.
+    /// fixture contributes those names mechanically — the telemetry
+    /// sinks included, so the sweep demands every sink's keys.
     fn config_with_nested_entries() -> DchConfig {
         let mut config = DchConfig::default();
         config.runner.role_overrides.push(RoleOverride {
@@ -216,6 +235,33 @@ mod tests {
             model: "a-hosted-model".to_string(),
             ..ModelProfile::default()
         });
+        config.telemetry.sinks = vec![
+            SinkConfig::File {
+                dir: None,
+                rotate_mb: 64,
+                keep_sessions: 50,
+                max_session_mb: 256,
+            },
+            SinkConfig::Http {
+                url: "https://logs.example.internal/dch/v1/events".to_string(),
+                headers_env: std::collections::BTreeMap::default(),
+                batch_records: 500,
+                batch_secs: 5,
+                timeout_secs: 10,
+                capture: Vec::new(),
+            },
+            SinkConfig::Otlp {
+                endpoint: "http://localhost:4318".to_string(),
+                protocol: ProtocolConfig::Http,
+                metrics: MetricsModeConfig::Pipeline,
+                service_name: "dch".to_string(),
+                headers_env: std::collections::BTreeMap::default(),
+                capture: Vec::new(),
+            },
+            SinkConfig::Langfuse {
+                host: Some("https://cloud.langfuse.com".to_string()),
+            },
+        ];
         config
     }
 
@@ -314,6 +360,117 @@ mod tests {
     }
 
     #[test]
+    fn the_example_lists_every_capture_class_the_loader_accepts() {
+        // The example's "Any of" list is the value set a config author
+        // builds on: it names every class the loader accepts, and nothing
+        // the loader refuses. Read as a list and checked both ways against
+        // the type, so a class added on one side and not the other fails.
+        let sample =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../example.config"))
+                .expect("example.config is readable");
+        // The list wraps in the example: "Any" ends one comment line and
+        // "of:" opens the next, so the names are read off that second line.
+        let any_of = sample
+            .lines()
+            .find(|line| line.trim_start().starts_with("# of: \""))
+            .and_then(|line| {
+                let start = line.find('"')?;
+                let end = line.rfind('.')?;
+                Some(line[start..end].to_owned())
+            })
+            .expect("the Any of line");
+        let listed: Vec<&str> = any_of
+            .split(',')
+            .map(|name| name.trim().trim_matches('"'))
+            .collect();
+        let expected = [
+            "prompts",
+            "responses",
+            "tool_io",
+            "deltas",
+            "input",
+            "env",
+            "wire",
+        ];
+        assert_eq!(listed, expected, "the list as the example spells it");
+        let every: Vec<String> = CAPTURE_CONFIG_ALL
+            .iter()
+            .map(|class| {
+                serde_json::to_value(class)
+                    .unwrap_or_default()
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            every, listed,
+            "the enum's own classes, spelled as the example lists them"
+        );
+        for name in listed {
+            let parsed: CaptureConfig = serde_json::from_value(serde_json::json!(name))
+                .unwrap_or_else(|error| panic!("{name} parses as a class: {error}"));
+            assert_eq!(
+                serde_json::to_value(parsed).unwrap_or_default(),
+                serde_json::json!(name),
+                "{name} round-trips to its own spelling"
+            );
+        }
+    }
+
+    #[test]
+    fn the_config_reference_says_one_thing_of_every_export_sink() {
+        // The example's sink preamble and the config reference's own enum
+        // doc both say the three export sinks are built in the default
+        // build, and neither calls one unbuilt — one sentence written for
+        // every export sink at the start, which the exporters have outgrown
+        // one by one while the overview stayed behind.
+        let sample =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../example.config"))
+                .expect("example.config is readable");
+        let reference = include_str!("config/telemetry.rs");
+        // The reference is raw source: its doc lines are read without their
+        // `///` and `//!` markers, as rustdoc would render them.
+        let one_line = |text: &str| {
+            text.lines()
+                .map(|line| {
+                    line.trim_start_matches("///")
+                        .trim_start_matches("//!")
+                        .trim()
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let (sample, reference) = (one_line(&sample), one_line(reference));
+        for (name, text) in [
+            ("example.config", &sample),
+            ("config/telemetry.rs", &reference),
+        ] {
+            for stale in [
+                "not built in this build",
+                "skipped as unsupported.",
+                "accepted and not built",
+                "accepted and validated at load",
+            ] {
+                assert!(
+                    !text.contains(stale),
+                    "{name} still calls a built sink unbuilt: {stale:?}"
+                );
+            }
+        }
+        assert!(
+            sample.contains("The http, otlp and langfuse sinks below are built in this build"),
+            "the example's preamble: {sample}"
+        );
+        assert!(
+            reference.contains(
+                "an `otlp` sink and a `langfuse` sink are built in the binary's default build"
+            ),
+            "the reference's enum doc: {reference}"
+        );
+    }
+
+    #[test]
     fn the_example_config_documents_every_configured_knob() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../example.config");
         let sample = std::fs::read_to_string(path).expect("example.config is readable");
@@ -349,7 +506,10 @@ mod tests {
         assert_eq!(c.runner.compact_threshold, 80);
         assert_eq!(c.runner.compactor, CompactorSelection::Qa);
         assert_eq!(c.runner.permission_mode, PermissionMode::Auto);
-        assert_eq!(c.telemetry.level, "info");
+        assert_eq!(
+            c.telemetry.level, "off",
+            "telemetry's level is off until asked"
+        );
         assert!(c.security.redact_secrets);
     }
 

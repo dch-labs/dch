@@ -9,7 +9,7 @@ pub(crate) mod clipboard;
 mod completion;
 mod composer;
 mod context;
-mod copies;
+pub mod copies;
 mod exit;
 mod keys;
 pub(crate) mod notices;
@@ -27,7 +27,7 @@ mod todos;
 
 pub use self::clipboard::CopyAnswer;
 
-use self::caches::{BakeMeta, BakeOutputs, LaneCaches, TranscriptBake};
+use self::caches::{BakeCause, BakeMeta, BakeOutputs, LaneCaches, TranscriptBake};
 use self::clipboard::{CopyState, SelectionCopier};
 #[cfg(test)]
 use self::completion::CompletionCycle;
@@ -51,6 +51,7 @@ use self::selection::{
 use self::session_commands::{ConfigWrites, Pickers, ThemeBrowse};
 use self::stream::FreezeCache;
 use self::todos::{ExpansionState, PlanState};
+use run::{Drain, repaint_cause};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -569,7 +570,7 @@ pub struct TuiApp {
     ///
     /// A glance-worthy event — a cancelled run — that is not a
     /// transcript row: it shows for
-    /// [`NOTICE_HOLD`](self::NOTICE_HOLD) and leaves the reserved
+    /// [`NOTICE_HOLD`] and leaves the reserved
     /// row blank again.
     transient_notice: Option<(String, Instant)>,
 
@@ -712,7 +713,7 @@ impl TuiApp {
     /// and the terminal's canvas are the caller's to land: they follow
     /// the palette by different routes and at different moments.
     pub(crate) fn swap_theme(&mut self, theme: Theme) -> Theme {
-        self.invalidate_conversation_renders();
+        self.invalidate_conversation_renders(BakeCause::Theme);
         std::mem::replace(&mut self.theme, theme)
     }
 
@@ -732,7 +733,7 @@ impl TuiApp {
             && self.expansion.expanded_tools.remove(&id)
         {
             self.note_call_reshape(&id);
-            self.bake.rebake_whole();
+            self.bake.rebake_whole(BakeCause::Fold);
         } else {
             self.bake.bump_generation();
         }
@@ -879,7 +880,7 @@ impl TuiApp {
         self.compaction_summary_owed.clear();
         self.plan.latest_todos.clear();
         self.plan.todo_section_changes.clear();
-        self.replace_conversation_with(transcript);
+        self.replace_conversation_with(transcript, BakeCause::Resume);
         self.queue.handed = None;
         self.state
             .queued
@@ -920,12 +921,12 @@ impl TuiApp {
     /// the old transcript's call ids die with it too: the seeding walk
     /// records the resumed transcript's own deltas afresh over the
     /// emptied map, and a cleared session carries none.
-    fn replace_conversation_with(&mut self, transcript: Vec<TuiMessage>) {
+    fn replace_conversation_with(&mut self, transcript: Vec<TuiMessage>, cause: BakeCause) {
         self.conversation.clear();
         self.plan.todo_changes.clear();
         self.plan.todo_section_changes.clear();
         self.seed_messages(transcript);
-        self.bake.rebake_whole();
+        self.bake.rebake_whole(cause);
         self.expansion.expanded_thinking.clear();
         self.expansion.expanded_compactions.clear();
         self.pointer.selection = None;
@@ -1349,7 +1350,7 @@ impl TuiApp {
     /// not linger until the next real event.
     pub fn set_verbosity(&mut self, verbosity: Verbosity) {
         self.display.verbosity = verbosity;
-        self.invalidate_conversation_renders();
+        self.invalidate_conversation_renders(BakeCause::Verbosity);
     }
 
     /// Advance to the next verbosity mode, wrapping around.
@@ -1431,7 +1432,10 @@ impl TuiApp {
     /// decision to leave. A read failure from the source propagates
     /// out instead of masquerading as a clean exit.
     ///
-    /// Returns whether anything in the burst requires a redraw.
+    /// Returns what the burst did: whether anything in it requires a
+    /// redraw, and whether an input — an event that is no repaint cause —
+    /// was handled, which the caller samples for pacing whatever caused
+    /// the draw.
     ///
     /// # Errors
     ///
@@ -1442,14 +1446,37 @@ impl TuiApp {
     where
         F: FnMut() -> Option<Result<Event, std::io::Error>>,
     {
-        let mut needs_redraw = false;
+        self.drain_burst(&mut || {
+            next().map(|result| result.map(|event| (std::time::Instant::now(), event)))
+        })
+        .map(|burst| burst.redraw)
+    }
+
+    /// Drain a burst as [`Self::drain_ready`] does, keeping what the frame
+    /// telemetry reads off it: each handled input's arrival at the channel,
+    /// and whether any drained event asks for a repaint.
+    ///
+    /// # Errors
+    ///
+    /// An event's read error.
+    pub(crate) fn drain_burst(
+        &mut self,
+        mut next: impl FnMut() -> Option<Result<crate::events::Stamped, std::io::Error>>,
+    ) -> Result<Drain, std::io::Error> {
+        let mut drain = Drain::default();
         while !self.quit.requested
             && let Some(result) = next()
         {
-            let event = result?;
-            needs_redraw |= self.handle_event(&event);
+            let (arrived, event) = result?;
+            let handled = self.handle_event(&event);
+            drain.redraw |= handled;
+            if repaint_cause(&event) {
+                drain.repaint = true;
+            } else if handled {
+                drain.inputs.push(arrived);
+            }
         }
-        Ok(needs_redraw)
+        Ok(drain)
     }
 
     /// Ask every overlay that can own the keyboard, innermost first.
@@ -2189,9 +2216,8 @@ impl TuiApp {
     /// own metadata lives on the bake's `conversation_bake_meta`
     /// field.
     fn bake_conversation_cache(&mut self, text_area: Rect, width: u16) {
-        if self.bake.conversation_cache_width != width
-            || self.conversation.len() < self.bake.conversation_baked_through
-        {
+        let resized = self.bake.conversation_cache_width != width;
+        if resized || self.conversation.len() < self.bake.conversation_baked_through {
             self.bake.conversation_cache.clear();
             self.bake.conversation_bake.clear();
             self.bake.conversation_bake_meta = BakeMeta::default();
@@ -2199,23 +2225,33 @@ impl TuiApp {
             self.bake.conversation_baked_prev_user = None;
             self.bake.conversation_cache_width = width;
         }
-        // Every rebuild forfeits the selection, as it always did:
-        // line indexes shift under it.
         self.pointer.selection = None;
         self.pointer.drag_position = None;
         let bake_end = self.conversation.len().saturating_sub(1);
         if bake_end > self.bake.conversation_baked_through {
+            let started = Instant::now();
             let mut prev_user = self.bake.conversation_baked_prev_user;
             let baked_start = self.bake.conversation_baked_through;
             let mut baked = BakeOutputs {
                 lines: std::mem::take(&mut self.bake.conversation_bake),
                 ..BakeOutputs::default()
             };
+            let rows_before = baked.lines.len();
             self.conversation_lines(text_area, baked_start, bake_end, &mut prev_user, &mut baked);
             self.bake.conversation_baked_prev_user = prev_user;
             self.bake.conversation_baked_through = bake_end;
+            let rows = baked.lines.len().saturating_sub(rows_before);
             self.bake.conversation_bake = baked.lines;
             self.bake.conversation_bake_meta.adopt(baked.meta);
+            let noted = self.bake.pending_cause.take();
+            let cause = if resized {
+                BakeCause::Resize
+            } else {
+                noted.unwrap_or(BakeCause::Stream)
+            };
+            Self::note_bake(started.elapsed(), rows, cause);
+        } else if self.conversation.len() <= 1 {
+            self.bake.pending_cause = None;
         }
         let mut tail = BakeOutputs::default();
         let mut tail_prev = self.bake.conversation_baked_prev_user;
@@ -2245,6 +2281,26 @@ impl TuiApp {
         self.bake.message_ranges = merged.message_ranges;
         self.bake.message_units = merged.message_units;
         self.bake.conversation_cache_generation = self.bake.conversation_generation;
+    }
+
+    /// Say how long one bake's increment took, as a `tui.bake` record.
+    ///
+    /// The duration around the increment the pass baked, the rows it
+    /// produced — the increment's own count, not the bake's whole length,
+    /// so a pass that appends a message reports that message's rows — and
+    /// the cause the invalidation noted; one record per pass that bakes
+    /// and none for a pass that had nothing to bake, so an idle frame
+    /// costs nothing. The relay lifts it at `full` detail.
+    fn note_bake(took: Duration, rows: usize, cause: BakeCause) {
+        let duration_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
+        tracing::debug!(
+            target: "dch::tui",
+            kind = "tui.bake",
+            duration_ms,
+            rows,
+            cause = cause.as_str(),
+            "transcript bake"
+        );
     }
 
     /// The running turn's live elapsed line, when one runs.
@@ -2724,7 +2780,7 @@ impl TuiApp {
                 if let Some(TuiMessage::System { text, .. }) = self.conversation.get_mut(index) {
                     *text = line.text;
                     if index < self.bake.conversation_baked_through {
-                        self.bake.rebake_whole();
+                        self.bake.rebake_whole(BakeCause::Stream);
                     } else {
                         self.bake.bump_generation();
                     }

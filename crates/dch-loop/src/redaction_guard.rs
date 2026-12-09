@@ -103,6 +103,7 @@ impl RedactionOverwriteGuard {
     /// sound way forward while redaction stands between the model
     /// and the file's true bytes.
     fn refusal(ctx: &ToolDispatchContext, target: &str) -> ToolDispatchResult {
+        refused(target);
         let mut refusal = ToolDispatchResult::err(
             &ctx.tool_name,
             format!(
@@ -126,6 +127,7 @@ impl RedactionOverwriteGuard {
     /// guess would cost. The message names the spelling so the model
     /// can restate the destination as a plain path.
     fn expansion_refusal(ctx: &ToolDispatchContext, target: &str) -> ToolDispatchResult {
+        refused(target);
         let mut refusal = ToolDispatchResult::err(
             &ctx.tool_name,
             format!(
@@ -150,6 +152,7 @@ impl RedactionOverwriteGuard {
     /// computed target, naming the heredoc because it, not a target
     /// word, is what the scan could not resolve.
     fn heredoc_refusal(ctx: &ToolDispatchContext, delimiter: &str) -> ToolDispatchResult {
+        refused(delimiter);
         let mut refusal = ToolDispatchResult::err(
             &ctx.tool_name,
             format!(
@@ -172,6 +175,7 @@ impl RedactionOverwriteGuard {
     /// different spelling, so it earns the same refusal and the same
     /// guidance.
     fn bash_refusal(ctx: &ToolDispatchContext, target: &str) -> ToolDispatchResult {
+        refused(target);
         let mut refusal = ToolDispatchResult::err(
             &ctx.tool_name,
             format!(
@@ -234,6 +238,20 @@ impl ToolMiddleware for RedactionOverwriteGuard {
             next.dispatch(ctx).await
         })
     }
+}
+
+/// Say a write was refused for the content it would overwrite.
+///
+/// A `tracing` event the telemetry relay lifts into `guard.redaction`: the
+/// action and the target — a file path, a heredoc's delimiter or a
+/// redirection's word — and never the secret the target holds.
+fn refused(target: &str) {
+    tracing::debug!(
+        target: "dch::guard",
+        kind = "guard.redaction",
+        action = "overwrite_refused",
+        target
+    );
 }
 
 /// Install the write-protection layers: the target-type gate, then the
@@ -1457,5 +1475,55 @@ mod tests {
             vec!["$".to_string()],
             "a computed target resolves to nothing the guard can check"
         );
+    }
+
+    #[test]
+    fn a_refused_overwrite_names_its_target_and_never_the_secret() {
+        // Each of the guard's refusals says what it refused — the file, the
+        // heredoc's delimiter, the expansion's spelling, the redirection's
+        // word — and never the secret the target holds: the seeded value is
+        // in no recorded value.
+        let (recorder, _guard) = crate::event_capture::capture();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = secret_file(dir.path());
+        let ctx = ToolDispatchContext {
+            tool_name: "Write".to_string(),
+            input: serde_json::json!({}),
+            call_id: "call_Write".to_string(),
+            turn_number: 0,
+            cancel: std::sync::Arc::new(loopctl::cancel::CancelSignal::new()),
+            permission: loopctl::tool::PermissionCheck::Allow,
+            tool_context: loopctl::tool::ToolContext::default(),
+        };
+        let spelled = path.display().to_string();
+        let _ = RedactionOverwriteGuard::refusal(&ctx, &spelled);
+        let _ = RedactionOverwriteGuard::heredoc_refusal(&ctx, "EOF");
+        let _ = RedactionOverwriteGuard::expansion_refusal(&ctx, "$HOME/env.conf");
+        let _ = RedactionOverwriteGuard::bash_refusal(&ctx, "env.conf");
+        let events = recorder.of_kind("guard.redaction");
+        assert_eq!(events.len(), 4, "one per refusal: {events:?}");
+        let targets: Vec<&str> = events
+            .iter()
+            .map(|event| event.field("target").expect("a target"))
+            .collect();
+        assert_eq!(
+            targets,
+            [spelled.as_str(), "EOF", "$HOME/env.conf", "env.conf"],
+            "{events:?}"
+        );
+        for event in &events {
+            assert_eq!(event.target(), "dch::guard", "{event:?}");
+            assert_eq!(
+                event.field("action"),
+                Some("overwrite_refused"),
+                "{event:?}"
+            );
+            assert!(
+                event
+                    .values()
+                    .all(|value| !value.contains("abcdefghijklmnop")),
+                "the secret in no value: {event:?}"
+            );
+        }
     }
 }

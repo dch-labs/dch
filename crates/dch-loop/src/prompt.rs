@@ -172,7 +172,8 @@ pub fn with_context(
 /// Append one `## <Name>` section per tool with a prompt fragment.
 ///
 /// Sections are appended in alphabetical order by tool name; tools whose
-/// [`Tool::system_prompt`] returns `None` are skipped — they contribute
+/// [`Tool::system_prompt`](loopctl::tool::Tool::system_prompt) returns `None`
+/// are skipped — they contribute
 /// nothing to the prompt. The ordering contract is owned here: the
 /// fragment order is settled by this module's own sort, whatever order
 /// [`ToolRegistry::all_tools`] hands it.

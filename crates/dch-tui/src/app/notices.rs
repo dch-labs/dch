@@ -3,6 +3,7 @@
 //! the tool blocks' line rendering.
 
 use super::TuiApp;
+use super::caches::BakeCause;
 use super::todos::ToolDetail;
 use std::collections::HashMap;
 use unicode_segmentation::UnicodeSegmentation as _;
@@ -476,7 +477,7 @@ impl TuiApp {
         };
         if attached {
             self.note_block_reshape(&format!("m{index}"));
-            self.bake.rebake_whole();
+            self.bake.rebake_whole(BakeCause::Stream);
         }
     }
 }

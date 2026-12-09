@@ -1,6 +1,7 @@
 //! The whole-app integration pins: frames rendered end to end,
 //! commands driven through the panel, and the loop's wake-and-drain
 //! rhythms.
+use super::caches::BakeCause;
 use super::composer::relativize;
 use super::context::{CONTEXT_BAR_CELLS, context_bar_fill, context_bar_readout};
 use super::keys::key_survives_the_sheet;
@@ -43,12 +44,12 @@ fn the_worst_draw_survives_the_second() {
         Duration::from_millis(120),
         epoch + Duration::from_millis(200),
     );
-    let lane = stats
-        .note_draw(
-            Duration::from_millis(4),
-            epoch + Duration::from_millis(1_000),
-        )
-        .expect("the second closes");
+    let crate::app::run::Noted::Lane(lane) = stats.note_draw(
+        Duration::from_millis(4),
+        epoch + Duration::from_millis(1_000),
+    ) else {
+        panic!("the second closes");
+    };
     assert_eq!(
         lane.worst_draw_ms, 120,
         "the window's maximum, not its last draw"
@@ -1559,13 +1560,14 @@ fn the_live_case_denies_only_what_was_refused_and_blessings_survive() {
     // no reader-deny rule is minted by association.
     let mut app = TuiApp::new(dch_config::DchConfig::default());
     let memory = crate::queue::PermissionMemory::default();
-    memory.remember_rules(&[PermissionRule::ShellPrefix {
+    let _gained = memory.remember_rules(&[PermissionRule::ShellPrefix {
         prefix: "cargo build".to_string(),
     }]);
     app.set_permission_memory(memory.clone());
     app.permission
         .pending_permissions
         .push_back(crate::permission::PermissionRequest {
+            asked_at: std::time::Instant::now(),
             tool_name: "Bash".to_string(),
             prompt: "Allow 'Bash' (ShellExecute) in Interactive mode?".to_string(),
             input: serde_json::json!({
@@ -2433,7 +2435,7 @@ fn a_render_invalidation_resets_the_frozen_stream_whole() {
         app.freeze.frozen_upto > 0,
         "fixture premise: a block settled into the freeze"
     );
-    app.invalidate_conversation_renders();
+    app.invalidate_conversation_renders(BakeCause::Fold);
     assert!(
         app.freeze.frozen_lines.is_empty() && app.freeze.frozen_upto == 0,
         "the invalidation drops the frozen prefix with the bake"
@@ -3847,22 +3849,26 @@ fn the_frame_window_opens_on_the_first_draw() {
         ..FrameStats::default()
     };
     assert!(
-        stats.note_draw(Duration::from_millis(5), epoch).is_none(),
+        matches!(
+            stats.note_draw(Duration::from_millis(5), epoch),
+            crate::app::run::Noted::Opened
+        ),
         "the opening draw seeds the window and reports nothing"
     );
     assert_eq!(stats.draws, 1, "and is counted itself");
     assert!(
-        stats
-            .note_draw(Duration::from_millis(5), epoch + Duration::from_millis(900))
-            .is_none(),
+        matches!(
+            stats.note_draw(Duration::from_millis(5), epoch + Duration::from_millis(900)),
+            crate::app::run::Noted::Open
+        ),
         "a draw inside the second leaves it standing"
     );
-    let lane = stats
-        .note_draw(
-            Duration::from_millis(5),
-            epoch + Duration::from_millis(1_100),
-        )
-        .expect("a draw past the second closes the window");
+    let crate::app::run::Noted::Lane(lane) = stats.note_draw(
+        Duration::from_millis(5),
+        epoch + Duration::from_millis(1_100),
+    ) else {
+        panic!("a draw past the second closes the window");
+    };
     assert_eq!(
         (lane.anim_wakes, lane.draws),
         (4, 3),
@@ -6020,7 +6026,7 @@ fn a_thinking_section_folding_above_the_pin_leaves_the_pinned_line_in_place() {
     app.expansion.expanded_thinking.remove("m0b0");
     app.note_block_reshape("m0b0");
     app.bake.conversation_generation = app.bake.conversation_generation.saturating_add(1);
-    app.bake.rebake_whole();
+    app.bake.rebake_whole(BakeCause::Fold);
     pane.draw(|frame| app.render(frame))
         .expect("the folding draw");
     assert_eq!(
@@ -6227,7 +6233,7 @@ fn a_replaced_transcript_takes_the_scroll_s_layout_bound_state_with_it() {
         "the click left a standing note"
     );
 
-    app.replace_conversation_with(Vec::new());
+    app.replace_conversation_with(Vec::new(), BakeCause::Resume);
     assert!(
         app.scroll.reshaped_blocks.is_empty(),
         "a note names rows of the transcript that stood: {:?}",
@@ -6467,7 +6473,7 @@ fn a_click_after_a_detached_frame_and_a_following_one_maps_through_the_following
 
     // A click and a draw at one width: the plain path, the top row kept.
     app.expansion.expanded_tools.remove(&call_id);
-    app.bake.rebake_whole();
+    app.bake.rebake_whole(BakeCause::Fold);
     follow_on_a_continuation(&mut app, &mut pane);
     let expected_line = line(&app);
     let summary_row = block_rows_of(&app, &call_id)[0];
@@ -6537,7 +6543,7 @@ fn an_occurrence_the_last_frame_did_not_paint_takes_no_note() {
     app.expansion.expanded_tools.remove(&retried);
     app.note_call_reshape(&retried);
     app.bake.conversation_generation = app.bake.conversation_generation.saturating_add(1);
-    app.bake.rebake_whole();
+    app.bake.rebake_whole(BakeCause::Fold);
     pane.draw(|frame| app.render(frame))
         .expect("the folding draw");
     assert_eq!(
@@ -7050,5 +7056,162 @@ fn a_detached_pin_follows_its_line_across_a_zoom() {
         top_line(&app),
         Some(scrolled_no),
         "un-zooming after a zoomed scroll must land on the line the reader scrolled to: {back_top:?}"
+    );
+}
+
+#[test]
+fn a_correction_on_a_bare_app_is_delivered_with_no_refusal_recorded() {
+    // No driver stands, so the corrected wording goes into the transcript
+    // as any prompt does — a delivery that succeeded. No `queue.refused`
+    // is written for it: the refusal is a driver's going silent, and the
+    // bare app never had one to lose.
+    let (recorder, _guard) = crate::event_capture::capture();
+    let mut subject = app();
+    assert!(
+        subject.host.submit_tx.is_none(),
+        "the bare app has no driver"
+    );
+    subject.correct_claimed(7, "the fixed wording".to_string());
+    assert!(
+        recorder.of_kind("queue.refused").is_empty(),
+        "no refusal for a delivery that succeeded: {:?}",
+        recorder.events()
+    );
+    assert!(
+        subject
+            .conversation
+            .iter()
+            .any(|message| matches!(message, crate::message::TuiMessage::User { text, .. } if text == "the fixed wording")),
+        "the words landed in the transcript"
+    );
+}
+
+#[test]
+fn a_correction_is_enqueued_as_a_correction_and_a_refused_send_says_why() {
+    // A correction the driver takes is one `queue.enqueue` of kind
+    // `correction` with its length — never its text; a send the driver
+    // cannot take, its channel gone, is one `queue.refused` naming why. A
+    // refused correction comes back the way a refused prompt does — the
+    // composer enqueues the words as a prompt and that is refused too — so
+    // the record shows the two attempts as the product made them.
+    let (recorder, _guard) = crate::event_capture::capture();
+    let mut subject = app();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    subject.host.submit_tx = Some(tx);
+    subject.correct_claimed(7, "the fixed wording".to_string());
+    drop(rx);
+    subject.submit_text("a prompt the driver cannot take".to_string());
+    subject.correct_claimed(8, "a correction it cannot take either".to_string());
+    let enqueued = recorder.of_kind("queue.enqueue");
+    let inputs: Vec<&str> = enqueued
+        .iter()
+        .map(|event| event.field("input").expect("an input kind"))
+        .collect();
+    assert_eq!(
+        inputs,
+        ["correction", "prompt", "prompt"],
+        "the correction, the prompt, and the refused correction's fallback: {enqueued:?}"
+    );
+    assert_eq!(enqueued[0].target(), "dch::queue", "{enqueued:?}");
+    assert_eq!(enqueued[0].field("chars"), Some("17"), "{enqueued:?}");
+    assert!(
+        enqueued.iter().all(
+            |event| event.values().all(|value| !value.contains("wording"))
+                && event.values().all(|value| !value.contains("cannot take"))
+        ),
+        "never the text: {enqueued:?}"
+    );
+    let refused = recorder.of_kind("queue.refused");
+    assert_eq!(
+        refused.len(),
+        3,
+        "the prompt, the correction, its fallback: {refused:?}"
+    );
+    assert!(
+        refused
+            .iter()
+            .all(|event| event.field("reason") == Some("the driver has gone")),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn a_resize_emits_the_new_size() {
+    // The resize event asks for a repaint and says the new size, as
+    // the event spelled it, on the relay's dch target.
+    let (recorder, _guard) = crate::event_capture::capture();
+    let mut app = TuiApp::new(dch_config::DchConfig::default());
+    assert!(
+        app.handle_event(&crossterm::event::Event::Resize(120, 40)),
+        "a resize is handled"
+    );
+    let resizes = recorder.of_kind("tui.resize");
+    assert_eq!(resizes.len(), 1, "{:?}", recorder.events());
+    assert_eq!(resizes[0].target(), "dch::tui");
+    assert_eq!(resizes[0].field("cols"), Some("120"));
+    assert_eq!(resizes[0].field("rows"), Some("40"));
+}
+
+#[tokio::test]
+async fn the_exit_settles_the_clipboard_helpers_under_a_bound() {
+    // A copy helper that takes a while is waited out by the exit, up to
+    // its bound: a helper still sending gets its chance before the runtime
+    // is shut down in the background, and a helper that hangs costs the
+    // exit the bound and no more. The helper says when it is running and
+    // waits to be let go, so each settle is read while a helper is known
+    // to stand — never guessed at by a sleep — and the answers come
+    // through the job counter the exit reads: false within a short bound
+    // while it stands, true once it is let go and lands its verdict.
+    use super::clipboard::{CopyOutcomes, CopyVerdict};
+    use super::copies::{Transports, copy_through, settle_copies};
+    use std::sync::atomic::AtomicU64;
+    let outcomes: CopyOutcomes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let attempts = Arc::new(AtomicU64::new(0));
+    let wake = Arc::new(event_listener::Event::new());
+    let (running_tx, running_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let helper = move |_attempt: u64, _attempts: &AtomicU64, _text: &str| {
+        let said = running_tx.send(());
+        debug_assert!(said.is_ok(), "the pin is still listening");
+        let let_go = go_rx.recv_timeout(std::time::Duration::from_secs(10));
+        debug_assert!(let_go.is_ok(), "the pin lets the helper go");
+        let_go.is_ok()
+    };
+    copy_through(
+        Transports::for_pin(Box::new(helper)),
+        1,
+        "the answer",
+        &attempts,
+        &outcomes,
+        &wake,
+    );
+    running_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the helper is running");
+    assert!(
+        !settle_copies(std::time::Duration::from_millis(50)),
+        "a helper known to stand: the settle answers false within the bound"
+    );
+    let let_go = go_tx.send(());
+    debug_assert!(let_go.is_ok(), "the helper is still waiting");
+    assert!(
+        settle_copies(std::time::Duration::from_secs(5)),
+        "let go, the helper lands and the settle answers true"
+    );
+    let verdicts = outcomes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(
+        verdicts
+            .iter()
+            .map(|verdict: &CopyVerdict| verdict.attempt)
+            .collect::<Vec<_>>(),
+        vec![1],
+        "the helper ran to its verdict once: {verdicts:?}"
+    );
+    assert!(
+        verdicts[0].verified,
+        "and its verdict says the delivery was verified: {verdicts:?}"
     );
 }

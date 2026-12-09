@@ -12,6 +12,7 @@ use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use std::time::Instant;
 
 use crossterm::event::Event;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -25,8 +26,10 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 const SHUTDOWN_POLL: Duration = Duration::from_millis(200);
 
 /// How long a quiesced reader sleeps between re-checking the release
-/// flag — short enough that resuming feels instant, long enough that
-/// the parked loop is invisible to the scheduler.
+/// flag.
+///
+/// Short enough that resuming feels instant, long enough that the parked
+/// loop is invisible to the scheduler.
 const PAUSE_SLEEP: Duration = Duration::from_millis(2);
 
 /// The pause handshake that lends stdin to one asker.
@@ -50,12 +53,15 @@ const PAUSE_SLEEP: Duration = Duration::from_millis(2);
 /// costs latency (bounded by one poll wait plus the query's own
 /// deadline), never input.
 pub struct InputQuiesce {
-    /// The asker's request: set before waiting for the acknowledgement,
-    /// cleared on release.
+    /// The asker's request.
+    ///
+    /// Set before waiting for the acknowledgement, cleared on release.
     pause: AtomicBool,
 
-    /// The reader's acknowledgement: set once the reader is parked and
-    /// reading nothing, cleared as it resumes.
+    /// The reader's acknowledgement.
+    ///
+    /// Set once the reader is parked and reading nothing, cleared as it
+    /// resumes.
     paused: AtomicBool,
 }
 
@@ -73,15 +79,19 @@ impl InputQuiesce {
         }
     }
 
-    /// Ask the reader to park. This only makes the request; the
-    /// acknowledgement arrives on [`wait_paused`](Self::wait_paused).
+    /// Ask the reader to park.
+    ///
+    /// This only makes the request; the acknowledgement arrives on
+    /// [`wait_paused`](Self::wait_paused).
     pub fn request(&self) {
         self.pause.store(true, Ordering::SeqCst);
     }
 
     /// Wait until the reader acknowledges it is parked, or `timeout`
-    /// expires. `false` means stdin is still contested — no reader
-    /// acknowledged — and the caller must not query.
+    /// expires.
+    ///
+    /// `false` means stdin is still contested — no reader acknowledged —
+    /// and the caller must not query.
     pub fn wait_paused(&self, timeout: Duration) -> bool {
         let Some(deadline) = std::time::Instant::now().checked_add(timeout) else {
             return self.paused.load(Ordering::SeqCst);
@@ -95,8 +105,10 @@ impl InputQuiesce {
         self.paused.load(Ordering::SeqCst)
     }
 
-    /// Let the reader resume. Keystrokes that arrived while it was
-    /// parked are its to deliver the moment it polls again.
+    /// Let the reader resume.
+    ///
+    /// Keystrokes that arrived while it was parked are its to deliver the
+    /// moment it polls again.
     pub fn release(&self) {
         self.pause.store(false, Ordering::SeqCst);
     }
@@ -145,7 +157,7 @@ pub struct TerminalEvents {
     /// Owned here so the source is the single face of terminal
     /// input: the app loop awaits and polls through it, and
     /// dropping the source is what ends the reader thread.
-    receiver: UnboundedReceiver<Result<Event, io::Error>>,
+    receiver: UnboundedReceiver<Result<Stamped, io::Error>>,
 
     /// The reader's shutdown signal, set on drop.
     ///
@@ -196,7 +208,8 @@ impl TerminalEvents {
                     Ok(event) => event,
                     Err(err) => return report_failure(&sender, err),
                 };
-                if sender.send(Ok(event)).is_err() {
+                let arrived = Instant::now();
+                if sender.send(Ok((arrived, event))).is_err() {
                     break;
                 }
             }
@@ -224,7 +237,7 @@ impl TerminalEvents {
     /// — reports as `None`, which the caller treats as a terminal
     /// exit; an `Err` item is a read failure the caller must
     /// propagate.
-    pub async fn recv(&mut self) -> Option<Result<Event, io::Error>> {
+    pub async fn recv(&mut self) -> Option<Result<Stamped, io::Error>> {
         self.receiver.recv().await
     }
 
@@ -232,7 +245,7 @@ impl TerminalEvents {
     ///
     /// `None` when nothing new has landed since the last take; safe
     /// to call in a loop to drain a burst.
-    pub fn poll(&mut self) -> Option<Result<Event, io::Error>> {
+    pub fn poll(&mut self) -> Option<Result<Stamped, io::Error>> {
         self.receiver.try_recv().ok()
     }
 }
@@ -242,8 +255,11 @@ impl TerminalEvents {
 /// The send's result is deliberately unread — the receiver may
 /// already be gone, in which case the channel close carries the
 /// same news — so the thread leaves quietly either way.
+/// An event with the instant the reader queued it.
+pub type Stamped = (Instant, Event);
+
 fn report_failure(
-    sender: &tokio::sync::mpsc::UnboundedSender<Result<Event, io::Error>>,
+    sender: &tokio::sync::mpsc::UnboundedSender<Result<Stamped, io::Error>>,
     err: io::Error,
 ) {
     drop(sender.send(Err(err)));

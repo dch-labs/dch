@@ -151,9 +151,14 @@ impl PermissionMemory {
     /// is sticky until [`forget_at`](Self::forget_at) — and an
     /// already-remembered rule is a no-op. The write-through fires
     /// only when the list actually grew.
-    pub fn remember_rules(&self, rules: &[PermissionRule]) {
+    ///
+    /// Answers how many rules the list gained — a skipped rule is not
+    /// counted — so the figure an answer's record carries is what the
+    /// memory kept, never what the press offered.
+    #[must_use]
+    pub fn remember_rules(&self, rules: &[PermissionRule]) -> usize {
         let mintable = Self::uncontradicted(&self.deny_rules, rules);
-        self.remember_into(&self.allow_rules, &mintable);
+        self.remember_into(&self.allow_rules, &mintable)
     }
 
     /// Record an "always deny" answer's rules and write them through.
@@ -163,10 +168,13 @@ impl PermissionMemory {
     /// the work the rules name never runs nor asks again — with the
     /// skip pointing the other way: same-shape rules the allow list
     /// already carries are skipped, so a chain refusal can never
-    /// retract a blessing by association.
-    pub fn remember_deny(&self, rules: &[PermissionRule]) {
+    /// retract a blessing by association. Answers as
+    /// [`remember_rules`](Self::remember_rules) does: the count the list
+    /// gained.
+    #[must_use]
+    pub fn remember_deny(&self, rules: &[PermissionRule]) -> usize {
         let mintable = Self::uncontradicted(&self.allow_rules, rules);
-        self.remember_into(&self.deny_rules, &mintable);
+        self.remember_into(&self.deny_rules, &mintable)
     }
 
     /// What a press on `rules` would actually record — on the deny
@@ -206,10 +214,11 @@ impl PermissionMemory {
             .collect()
     }
 
-    /// Append new rules to one list, deduped within the list (the
-    /// cross-list skip is the caller's), firing the write-through only
-    /// on growth.
-    fn remember_into(&self, list: &Mutex<Vec<PermissionRule>>, rules: &[PermissionRule]) {
+    /// Append new rules to one list, deduped within the list.
+    ///
+    /// The cross-list skip is the caller's; the write-through fires only
+    /// on growth, and the growth is the answer.
+    fn remember_into(&self, list: &Mutex<Vec<PermissionRule>>, rules: &[PermissionRule]) -> usize {
         let mut list = list
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -219,11 +228,13 @@ impl PermissionMemory {
                 list.push(rule.clone());
             }
         }
-        if list.len() == before {
-            return;
+        let gained = list.len().saturating_sub(before);
+        if gained == 0 {
+            return 0;
         }
         drop(list);
         self.fire_persist();
+        gained
     }
 
     /// Take the rule at `position` out of the memory, write-through and
@@ -524,8 +535,8 @@ mod tests {
         // deny precedence would make a contradicting rule dead anyway,
         // and the both-lists state is the confusion this avoids.
         let memory = PermissionMemory::default();
-        memory.remember_rules(&[prefix("cargo build")]);
-        memory.remember_deny(&[prefix("cargo build"), prefix("cargo check")]);
+        let _gained = memory.remember_rules(&[prefix("cargo build")]);
+        let _gained = memory.remember_deny(&[prefix("cargo build"), prefix("cargo check")]);
         assert_eq!(
             memory.deny_rules(),
             vec![prefix("cargo check")],
@@ -546,8 +557,8 @@ mod tests {
         // the guard lives here so an explicit press can never mint a
         // contradiction, whatever the gate's ordering does tomorrow.
         let memory = PermissionMemory::default();
-        memory.remember_deny(&[prefix("make ci")]);
-        memory.remember_rules(&[prefix("make ci"), prefix("make test")]);
+        let _gained = memory.remember_deny(&[prefix("make ci")]);
+        let _gained = memory.remember_rules(&[prefix("make ci"), prefix("make test")]);
         assert_eq!(
             memory.allow_rules(),
             vec![prefix("make test")],
@@ -562,17 +573,51 @@ mod tests {
         // own list, and a press the other list already carries records
         // nothing at all — one decision, one entry.
         let memory = PermissionMemory::default();
-        memory.remember_rules(&[prefix("cargo test"), prefix("tail")]);
-        memory.remember_rules(&[prefix("cargo test")]);
+        let _gained = memory.remember_rules(&[prefix("cargo test"), prefix("tail")]);
+        let _gained = memory.remember_rules(&[prefix("cargo test")]);
         assert_eq!(
             memory.allow_rules(),
             vec![prefix("cargo test"), prefix("tail")],
             "the repeated rule is a no-op"
         );
-        memory.remember_deny(&[prefix("cargo test")]);
+        let _gained = memory.remember_deny(&[prefix("cargo test")]);
         assert!(
             memory.deny_rules().is_empty(),
             "the blessed verb is skipped, the deny list stays empty"
+        );
+    }
+
+    #[test]
+    fn a_press_answers_how_many_rules_the_list_gained() {
+        // The figure an answer's record carries is the memory's own: of
+        // three rules offered, one the list already holds and one the
+        // other list contradicts, one is gained — and a repeat gains
+        // nothing. The deny side answers the same way.
+        let memory = PermissionMemory::default();
+        let _gained = memory.remember_deny(&[prefix("cargo check")]);
+        assert_eq!(
+            memory.remember_rules(&[prefix("cargo build")]),
+            1,
+            "the first blessing"
+        );
+        assert_eq!(
+            memory.remember_rules(&[
+                prefix("cargo build"),
+                prefix("cargo check"),
+                prefix("cargo test"),
+            ]),
+            1,
+            "the held rule and the contradicted one are not counted"
+        );
+        assert_eq!(
+            memory.remember_rules(&[prefix("cargo build"), prefix("cargo test")]),
+            0,
+            "nothing new is gained"
+        );
+        assert_eq!(
+            memory.remember_deny(&[prefix("cargo build"), prefix("cargo clean")]),
+            1,
+            "the deny side skips the blessing and counts the rest"
         );
     }
 
@@ -583,7 +628,7 @@ mod tests {
         // nothing, so the hook stays silent — the file never grows a
         // phantom rewrite of the pair it already holds.
         let memory = PermissionMemory::default();
-        memory.remember_rules(&[prefix("cargo build")]);
+        let _gained = memory.remember_rules(&[prefix("cargo build")]);
         let writes = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&writes);
         memory.persist_through(Arc::new(
@@ -591,12 +636,12 @@ mod tests {
                 sink.lock().unwrap().push((allow.to_vec(), deny.to_vec()));
             },
         ));
-        memory.remember_deny(&[prefix("cargo build")]);
+        let _gained = memory.remember_deny(&[prefix("cargo build")]);
         assert!(
             writes.lock().unwrap().is_empty(),
             "a fully skipped press is not a change — no write-through"
         );
-        memory.remember_deny(&[prefix("rm")]);
+        let _gained = memory.remember_deny(&[prefix("rm")]);
         assert_eq!(writes.lock().unwrap().len(), 1, "a real growth fires once");
     }
 
@@ -621,12 +666,12 @@ mod tests {
             memory.damage_standing(),
             "the mark stands the moment it is set"
         );
-        memory.remember_rules(&[prefix("cargo test")]);
+        let _gained = memory.remember_rules(&[prefix("cargo test")]);
         assert!(
             memory.damage_standing(),
             "an allow-always re-answer does not clear the verdict"
         );
-        memory.remember_deny(&[prefix("rm")]);
+        let _gained = memory.remember_deny(&[prefix("rm")]);
         assert!(
             memory.damage_standing(),
             "a deny-always re-answer does not clear it either"
@@ -757,8 +802,8 @@ mod tests {
         // recovery from the damage.
         let memory = PermissionMemory::default();
         memory.mark_damaged();
-        memory.remember_rules(&[prefix("cargo test")]);
-        memory.remember_deny(&[prefix("cargo publish")]);
+        let _gained = memory.remember_rules(&[prefix("cargo test")]);
+        let _gained = memory.remember_deny(&[prefix("cargo publish")]);
         let writes: Arc<Mutex<Vec<(usize, usize, bool)>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&writes);
         memory.persist_through(Arc::new(
@@ -791,14 +836,14 @@ mod tests {
         // existed — both sides preview the same filter the record
         // arms apply.
         let memory = PermissionMemory::default();
-        memory.remember_rules(&[prefix("tail"), prefix("cargo build")]);
+        let _gained = memory.remember_rules(&[prefix("tail"), prefix("cargo build")]);
         let never = vec![prefix("tail"), prefix("cargo build"), prefix("rm")];
         assert_eq!(
             memory.would_record(&never, true),
             vec![prefix("rm")],
             "the blessed verbs are skipped, the fresh one previews"
         );
-        memory.remember_deny(&never);
+        let _gained = memory.remember_deny(&never);
         let always = vec![prefix("rm"), prefix("cargo build")];
         assert_eq!(
             memory.would_record(&always, false),

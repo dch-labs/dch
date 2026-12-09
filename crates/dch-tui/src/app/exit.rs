@@ -484,7 +484,7 @@ pub(crate) struct ExitState {
     /// display: the failed-turn observer clears the streaming buffer
     /// without graduating its partial text, so a later read records
     /// the wreckage instead of the words. Consumed by
-    /// [`settle_exit_stop`](Self::settle_exit_stop), which keeps it
+    /// [`settle_exit_stop`](crate::app::TuiApp::settle_exit_stop), which keeps it
     /// only when the drain did not already graduate the reply.
     pub(crate) partial_reply: Option<Vec<ContentBlock>>,
 
@@ -504,7 +504,7 @@ pub(crate) struct ExitState {
     /// Snapshot at the confirming press for the same reason: the
     /// driver's cancel handling can requeue a prompt the run already
     /// claimed, and a queue read after the cancel double-counts it.
-    /// [`waiting_prompt_texts_at_exit`](Self::waiting_prompt_texts_at_exit)
+    /// [`waiting_prompt_texts_at_exit`](crate::app::TuiApp::waiting_prompt_texts_at_exit)
     /// serves this copy first and reads the live queue only when no
     /// exit armed one.
     pub(crate) unclaimed_prompts: Option<Vec<String>>,

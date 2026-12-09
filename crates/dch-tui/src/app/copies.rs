@@ -5,8 +5,8 @@
 use super::TuiApp;
 use super::clipboard::CopyAnswer;
 use super::clipboard::{
-    CopyOutcomes, CopyVerdict, clipboard_env, configured_copy_command, fenced_process_writes,
-    host_transports, next_attempt, transport_answer, transport_commands,
+    CopyOutcomes, CopyVerdict, configured_copy_command, fenced_process_writes, next_attempt,
+    transport_answer, transport_commands,
 };
 use super::{Arc, PoisonError};
 use crate::message::ContentBlock;
@@ -158,28 +158,118 @@ pub(in crate::app) fn copy_via_transports(
     outcomes: &CopyOutcomes,
     wake: &Arc<event_listener::Event>,
 ) -> CopyAnswer {
-    let escape_written = osc52_write(text);
-    let command_line = configured_copy_command(custom).map(str::to_string);
-    let transports_scheduled = command_line.is_some()
-        || cfg!(target_os = "macos")
-        || !host_transports(clipboard_env()).is_empty();
-    let answer = transport_answer(escape_written, transports_scheduled);
-    if !transports_scheduled {
+    copy_through(
+        Transports::from_environment(custom),
+        attempt,
+        text,
+        attempts,
+        outcomes,
+        wake,
+    )
+}
+
+/// One copy's helper chain, run for the attempt `id` under its fence.
+///
+/// Handed the attempt's id, the counter it is fenced by, and the text;
+/// answers whether a helper verified the delivery.
+pub(in crate::app) type Deliver =
+    Box<dyn FnOnce(u64, &std::sync::atomic::AtomicU64, &str) -> bool + Send>;
+
+/// The ways a copy reaches the operator.
+///
+/// The terminal's escape, and the helper commands behind it. Production
+/// builds the chain from the configuration and the environment; a pin names
+/// its own, so a unit-test run writes nothing to the developer's terminal
+/// or clipboard while the job count and the settle run as they do for real.
+pub(in crate::app) struct Transports {
+    /// Write the terminal's escape for the text.
+    ///
+    /// Answers whether its bytes left — the only signal available from this
+    /// side.
+    osc52: fn(&str) -> bool,
+
+    /// Whether any helper is scheduled behind the escape.
+    ///
+    /// What the immediate answer to the operator claims: a helper may
+    /// still verify the delivery the terminal has not confirmed.
+    scheduled: bool,
+
+    /// The helper chain, as [`Deliver`].
+    ///
+    /// Production runs the configured command and the host's transports; a
+    /// pin's says when it is running and waits to be let go, so the job
+    /// count is read while a helper is known to stand.
+    deliver: Deliver,
+}
+
+impl Transports {
+    /// The production chain.
+    ///
+    /// The escape, the configured command, and the host's transports as the
+    /// environment names them, run in order under the attempt's fence.
+    fn from_environment(custom: Option<&str>) -> Self {
+        let commands = transport_commands(configured_copy_command(custom));
+        let scheduled = !commands.is_empty() || cfg!(target_os = "macos");
+        Self {
+            osc52: osc52_write,
+            scheduled,
+            deliver: Box::new(move |attempt, attempts, text| {
+                fenced_process_writes(attempt, attempts, commands, text)
+            }),
+        }
+    }
+
+    /// A pin's chain.
+    ///
+    /// No escape leaves, and the delivery it names alone: a unit-test run
+    /// writes nothing to the developer's terminal or clipboard, and the pin
+    /// holds the helper's completion in its own hands.
+    #[cfg(test)]
+    pub(in crate::app) fn for_pin(deliver: Deliver) -> Self {
+        Self {
+            osc52: |_| true,
+            scheduled: true,
+            deliver,
+        }
+    }
+}
+
+/// [`copy_via_transports`] over a chain the caller names.
+///
+/// The production path names the environment's chain; a pin names its own,
+/// and the job count and the settle run the same for both.
+pub(in crate::app) fn copy_through(
+    transports: Transports,
+    attempt: u64,
+    text: &str,
+    attempts: &Arc<std::sync::atomic::AtomicU64>,
+    outcomes: &CopyOutcomes,
+    wake: &Arc<event_listener::Event>,
+) -> CopyAnswer {
+    let Transports {
+        osc52,
+        scheduled,
+        deliver,
+    } = transports;
+    let escape_written = osc52(text);
+    let answer = transport_answer(escape_written, scheduled);
+    if !scheduled {
         return answer;
     }
     let outcomes = Arc::clone(outcomes);
     let wake = Arc::clone(wake);
     let attempts = Arc::clone(attempts);
     let text = text.to_string();
+    COPY_JOBS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let job = move || {
-        let commands = transport_commands(command_line.as_deref());
-        let verified = fenced_process_writes(attempt, &attempts, commands, &text);
+        let verified = deliver(attempt, &attempts, &text);
         let mut slot = outcomes.lock().unwrap_or_else(PoisonError::into_inner);
         slot.push(CopyVerdict {
             attempt,
             escape_written,
             verified,
         });
+        COPY_JOBS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         wake.notify(1);
     };
     if tokio::runtime::Handle::try_current().is_ok() {
@@ -188,6 +278,32 @@ pub(in crate::app) fn copy_via_transports(
         drop(std::thread::spawn(job));
     }
     answer
+}
+
+/// The copy jobs in flight, on the blocking pool or a thread of their own.
+///
+/// Counted for the exit: a helper that is the selection's only transport,
+/// where the terminal ignores OSC 52, must get to send it before the
+/// runtime is shut down in the background and the process leaves.
+static COPY_JOBS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Wait for every copy job in flight to finish, up to `bound`.
+///
+/// Called by the exit ahead of the runtime's background shutdown, which
+/// would otherwise let the process leave with a helper still sending; a
+/// helper that hangs costs the exit the bound and no more. Whether
+/// everything finished by then.
+pub fn settle_copies(bound: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now()
+        .checked_add(bound)
+        .unwrap_or_else(std::time::Instant::now);
+    while COPY_JOBS.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    true
 }
 
 /// Write the OSC 52 clipboard escape for `text`.

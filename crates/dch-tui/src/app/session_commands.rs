@@ -4,6 +4,7 @@
 use crate::cells::for_display;
 
 use super::TuiApp;
+use super::caches::BakeCause;
 use super::copies::copy_via_transports;
 
 use super::keys::key_survives_the_sheet;
@@ -625,7 +626,7 @@ impl TuiApp {
                 self.set_verbosity(verbosity);
             }
             "diff_layout" | "diff_palette" => {
-                self.invalidate_conversation_renders();
+                self.invalidate_conversation_renders(BakeCause::Diff);
             }
             "strip_position" => {
                 self.display.strip_position = self.config.display.strip_position;
@@ -1141,7 +1142,7 @@ impl TuiApp {
             .remove("permission_mode");
         self.compaction_summary_owed.clear();
         self.plan.latest_todos.clear();
-        self.replace_conversation_with(Vec::new());
+        self.replace_conversation_with(Vec::new(), BakeCause::Clear);
         self.queue.handed = None;
         self.state
             .queued
@@ -1274,9 +1275,11 @@ impl TuiApp {
     /// until an unrelated event rebaked), and the freeze resets whole
     /// — the frozen prefix and the live segment both — or the cached
     /// half would keep serving the old rendering until the stream's
-    /// next delta or its graduation.
-    pub(crate) fn invalidate_conversation_renders(&mut self) {
-        self.bake.rebake_whole();
+    /// next delta or its graduation. `cause` is why the bake was
+    /// invalidated, kept in the bake for the pass that bakes next to
+    /// report with the duration only that pass can know.
+    pub(crate) fn invalidate_conversation_renders(&mut self, cause: BakeCause) {
+        self.bake.rebake_whole(cause);
         let _ = self.freeze.reset();
     }
 }

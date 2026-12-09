@@ -267,6 +267,86 @@ pub(super) struct LaneCaches {
     pub(super) live_tools_cache: Vec<Line<'static>>,
 }
 
+/// Why the transcript was laid out again, as the site that invalidated
+/// it knows — or the transcript's own growth, when no site did.
+///
+/// Noted at the invalidation and reported by the pass that bakes: the
+/// site knows the reason and the pass the duration, and no frame sits
+/// between the two to carry it. A pass that finds nothing noted baked
+/// because the transcript grew, and reports [`BakeCause::Stream`]. The
+/// wire spelling is the `tui.bake` record's `cause`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BakeCause {
+    /// The engine's own change: the transcript growing by a stream's
+    /// deltas, a retry-lines rewrite, a compaction summary landing.
+    ///
+    /// The cause of a pass that nothing invalidated, which extends the
+    /// cache over the new content; and of a whole re-bake when the engine
+    /// moved what was laid out, so no earlier row stands.
+    Stream,
+
+    /// A block folded or expanded, or a selection's shape changed.
+    ///
+    /// One block's height moved, and every row below it shifts with it.
+    Fold,
+
+    /// The terminal's width changed.
+    ///
+    /// Every wrapped line re-wraps at the new width, so no laid-out row
+    /// survives.
+    Resize,
+
+    /// The theme changed.
+    ///
+    /// The layout's shapes stand, but every row's styles are resolved
+    /// again against the new palette.
+    Theme,
+
+    /// The verbosity changed.
+    ///
+    /// What a detail level shows or hides changes the rows, so the layout
+    /// is rebuilt to the new setting.
+    Verbosity,
+
+    /// A resumed transcript replaced the conversation.
+    ///
+    /// The whole transcript is new to the view, as though the session had
+    /// just opened on it.
+    Resume,
+
+    /// A `/clear` emptied the conversation.
+    ///
+    /// The transcript is new to the view as an empty one; rows that come
+    /// after — a help page's, a notice's — are no resume's, and the bake
+    /// that lays them is not reported as one.
+    Clear,
+
+    /// The diff layout or palette changed.
+    ///
+    /// A tool result's rendered diff depends on the setting, so the
+    /// conversation's renders are invalidated and laid out again.
+    Diff,
+}
+
+impl BakeCause {
+    /// The wire spelling, the `tui.bake` record's `cause`.
+    ///
+    /// One lowercase word, the label the `dch.tui.bake_ms` series is split
+    /// by.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stream => "stream",
+            Self::Fold => "fold",
+            Self::Resize => "resize",
+            Self::Theme => "theme",
+            Self::Verbosity => "verbosity",
+            Self::Resume => "resume",
+            Self::Clear => "clear",
+            Self::Diff => "diff",
+        }
+    }
+}
+
 /// The settled conversation's cache and its incremental bake.
 ///
 /// The cache is the bake plus the last message's fresh tail,
@@ -289,9 +369,9 @@ pub(super) struct TranscriptBake {
     /// trait the streaming freeze cache has.
     pub(super) conversation_cache: Vec<Line<'static>>,
 
-    /// The baked prefix of [`conversation_cache`], growing by append.
+    /// The baked prefix of `conversation_cache`, growing by append.
     ///
-    /// [`conversation_cache`] is this bake plus the last message's
+    /// `conversation_cache` is this bake plus the last message's
     /// fresh tail, recomposed per rebuild — the bake is the only
     /// long-lived buffer, so a graduation never re-renders the baked
     /// lines' sources, only composes them beside a fresh tail.
@@ -334,6 +414,16 @@ pub(super) struct TranscriptBake {
     /// previous message's kind; the incremental bake needs the baked
     /// prefix's answer to render the next message's seam correctly.
     pub(super) conversation_baked_prev_user: Option<bool>,
+
+    /// The cause noted at the bake's last whole invalidation, for the
+    /// pass that bakes next to report.
+    ///
+    /// Set by [`rebake_whole`](Self::rebake_whole) and spent by the pass
+    /// that bakes — the only place a whole rebake's duration is known. A
+    /// pass that bakes nothing leaves it standing; a pass that finds the
+    /// width changed reports `resize` instead and spends it all the same,
+    /// so no stale cause surfaces at a later bake.
+    pub(super) pending_cause: Option<BakeCause>,
 
     /// The bake's own index metadata, in bake-absolute rows.
     ///
@@ -426,6 +516,7 @@ impl Default for TranscriptBake {
             conversation_cache_generation: 0,
             conversation_baked_through: 0,
             conversation_baked_prev_user: None,
+            pending_cause: None,
             conversation_bake_meta: BakeMeta::default(),
             user_turn_ranges: Vec::new(),
             user_prompt_marks: Vec::new(),
@@ -461,7 +552,15 @@ impl TranscriptBake {
     /// generation advances with it: the merged cache guards on that
     /// count, and a bake emptied under an unchanged count would keep
     /// serving the old rendering until an unrelated event moved it.
-    pub(super) fn rebake_whole(&mut self) {
+    /// `cause` is why, kept for the pass that bakes next to report with
+    /// the duration only that pass can know.
+    pub(super) fn rebake_whole(&mut self, cause: BakeCause) {
+        let owed = self.conversation_baked_through > 0
+            || !self.conversation_bake.is_empty()
+            || self.pending_cause.is_some();
+        if owed && self.pending_cause.is_none() {
+            self.pending_cause = Some(cause);
+        }
         self.bump_generation();
         self.conversation_bake.clear();
         self.conversation_bake_meta = BakeMeta::default();
@@ -501,10 +600,12 @@ impl TranscriptBake {
         rows
     }
 
-    /// The row the pin's identity names under the current bake, after a
-    /// rewrap moved every unit's rows: the unit opens at its new start,
-    /// and the offset scales by the unit's new row count over the old —
-    /// under uniform wrapping the same source line, give or take a row.
+    /// The row the pin's identity names under the current bake.
+    ///
+    /// After a rewrap moved every unit's rows: the unit opens at its new
+    /// start, and the offset scales by the unit's new row count over the
+    /// old — under uniform wrapping the same source line, give or take a
+    /// row.
     pub(super) fn pin_row_after_rewrap(&self, identity: PinIdentity) -> Option<usize> {
         let range = self.message_ranges.get(identity.message)?;
         let blocks = self.message_units.get(identity.message)?;
@@ -533,6 +634,7 @@ impl TranscriptBake {
 
 #[cfg(test)]
 mod tests {
+    use super::BakeCause;
     use crate::app::TuiApp;
     use crate::app::test_support::*;
     use crate::cells::{char_cells, str_width};
@@ -1010,7 +1112,7 @@ mod tests {
         // Force a whole-transcript rebake through the invalidation the
         // re-shaping paths use — no baked prefix, no baked metadata —
         // then lie about the generation so the next draw rebuilds.
-        subject.bake.rebake_whole();
+        subject.bake.rebake_whole(BakeCause::Fold);
         subject.bake.conversation_cache.clear();
         subject.bake.conversation_cache_generation =
             subject.bake.conversation_cache_generation.wrapping_sub(1);
@@ -1286,7 +1388,7 @@ mod tests {
         bake.conversation_baked_through = 3;
         bake.conversation_baked_prev_user = Some(true);
         let generation = bake.conversation_generation;
-        bake.rebake_whole();
+        bake.rebake_whole(BakeCause::Fold);
         assert_eq!(
             bake.conversation_generation,
             generation.saturating_add(1),
@@ -1466,5 +1568,434 @@ mod tests {
                 "{command} defers the palette with no reader to park for the ask"
             );
         }
+    }
+
+    #[test]
+    fn a_clear_bakes_under_its_own_cause_and_leaves_no_resume_behind() {
+        // A `/clear` empties the conversation under its own cause, and rows
+        // that come before the next draw — a help page's — bake under it,
+        // never under `resume`: the empty transcript's pass that would have
+        // discarded a resume cause never runs when rows follow at once.
+        let (recorder, _guard) = crate::event_capture::capture();
+        let mut subject = TuiApp::new(dch_config::DchConfig::default());
+        let now = chrono::Utc::now();
+        let draw = |subject: &mut TuiApp| {
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24))
+                .expect("a terminal");
+            terminal
+                .draw(|frame| subject.render(frame))
+                .expect("a frame");
+        };
+        let pair = |turn: &str| {
+            (
+                TuiMessage::User {
+                    text: format!("prompt {turn}"),
+                    timestamp: now,
+                    steered: false,
+                    unsent: false,
+                },
+                TuiMessage::Assistant {
+                    blocks: vec![ContentBlock::Text {
+                        text: format!("## answer {turn}\n\nsome **bold** text"),
+                    }],
+                    timestamp: now,
+                    duration_ms: Some(1),
+                },
+            )
+        };
+        let (user, assistant) = pair("one");
+        subject.replace_conversation_with(vec![user, assistant], BakeCause::Resume);
+        draw(&mut subject);
+        subject.replace_conversation_with(Vec::new(), BakeCause::Clear);
+        let (help, reply) = pair("help");
+        subject.push_message(help);
+        subject.push_message(reply);
+        draw(&mut subject);
+        let baked = recorder.of_kind("tui.bake");
+        let causes: Vec<&str> = baked
+            .iter()
+            .filter_map(|event| event.field("cause"))
+            .collect();
+        // The opening draw bakes under the resize that set the width; the
+        // draw after the clear, under the clear — never a resume.
+        assert_eq!(
+            causes,
+            ["resize", "clear"],
+            "the clear's rows bake under the clear: {baked:?}"
+        );
+    }
+
+    #[test]
+    fn a_bake_names_the_fold_the_diff_and_the_resume_that_asked_for_it() {
+        // The three causes no other pin reaches, each from its own site: a
+        // push that folds the auto-expanded plan block retires the bake
+        // under `fold`, a diff-layout change under `diff`, a replaced
+        // transcript under `resume`. The frame after each bakes once and
+        // names the cause the invalidation noted.
+        let (recorder, _guard) = crate::event_capture::capture();
+        let mut subject = TuiApp::new(dch_config::DchConfig::default());
+        let now = chrono::Utc::now();
+        let draw = |subject: &mut TuiApp| {
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24))
+                .expect("a terminal");
+            terminal
+                .draw(|frame| subject.render(frame))
+                .expect("a frame");
+        };
+        let pair = |turn: &str| {
+            (
+                TuiMessage::User {
+                    text: format!("prompt {turn}"),
+                    timestamp: now,
+                    steered: false,
+                    unsent: false,
+                },
+                TuiMessage::Assistant {
+                    blocks: vec![ContentBlock::Text {
+                        text: format!("## answer {turn}\n\nsome **bold** text"),
+                    }],
+                    timestamp: now,
+                    duration_ms: Some(1),
+                },
+            )
+        };
+        let (user, assistant) = pair("one");
+        subject.push_message(user);
+        subject.push_message(assistant);
+        draw(&mut subject);
+        assert_eq!(
+            recorder.of_kind("tui.bake").len(),
+            1,
+            "the first frame bakes once"
+        );
+
+        subject.expansion.auto_expanded_todo = Some("call-1".to_string());
+        subject
+            .expansion
+            .expanded_tools
+            .insert("call-1".to_string());
+        let (user, assistant) = pair("two");
+        subject.push_message(user);
+        draw(&mut subject);
+        let baked = recorder.of_kind("tui.bake");
+        assert_eq!(baked.len(), 2, "the frame after the fold bakes once");
+        assert_eq!(
+            baked[1].field("cause"),
+            Some("fold"),
+            "the push that folded the auto-expanded block names the fold"
+        );
+
+        subject.set_config_command("diff_layout", "side-by-side");
+        draw(&mut subject);
+        let baked = recorder.of_kind("tui.bake");
+        assert_eq!(baked.len(), 3, "the frame after the change bakes once");
+        assert_eq!(
+            baked[2].field("cause"),
+            Some("diff"),
+            "a diff-layout change names the diff"
+        );
+
+        subject.push_message(assistant);
+        let (user, assistant) = pair("three");
+        let transcript = vec![user, assistant];
+        subject.replace_conversation_with(transcript, BakeCause::Resume);
+        draw(&mut subject);
+        let baked = recorder.of_kind("tui.bake");
+        assert_eq!(baked.len(), 4, "the frame after the resume bakes once");
+        assert_eq!(
+            baked[3].field("cause"),
+            Some("resume"),
+            "a replaced transcript names the resume"
+        );
+    }
+
+    #[test]
+    fn a_cause_survives_a_second_invalidation_before_the_draw() {
+        // A verbosity switch and then a theme switch, both before the next
+        // draw: the first clears the baked prefix and records its cause;
+        // the second finds no prefix, and before, replaced the cause with
+        // none — the next bake reported the stream, and a full re-render
+        // went unexplained. The first cause stands until the bake consumes
+        // it.
+        let (recorder, _guard) = crate::event_capture::capture();
+        let mut subject = TuiApp::new(dch_config::DchConfig::default());
+        let now = chrono::Utc::now();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("a terminal");
+        subject.push_message(TuiMessage::User {
+            text: "the first prompt".to_string(),
+            timestamp: now,
+            steered: false,
+            unsent: false,
+        });
+        subject.push_message(TuiMessage::Assistant {
+            blocks: vec![ContentBlock::Text {
+                text: "## the first answer\n\nwith a line".to_string(),
+            }],
+            timestamp: now,
+            duration_ms: Some(1),
+        });
+        terminal
+            .draw(|frame| subject.render(frame))
+            .expect("a frame over the answer");
+        assert_eq!(
+            recorder.of_kind("tui.bake").len(),
+            1,
+            "the first bake is the stream's"
+        );
+        subject.set_verbosity(dch_config::Verbosity::Quiet);
+        subject.set_theme(crate::theme::Theme::default());
+        subject.push_message(TuiMessage::Assistant {
+            blocks: vec![ContentBlock::Text {
+                text: "## the second answer\n\nwith a line".to_string(),
+            }],
+            timestamp: now,
+            duration_ms: Some(1),
+        });
+        terminal
+            .draw(|frame| subject.render(frame))
+            .expect("a frame after both switches");
+        let baked = recorder.of_kind("tui.bake");
+        let last = baked.last().expect("a second bake");
+        assert_eq!(
+            last.field("cause"),
+            Some("verbosity"),
+            "the first invalidation's cause, kept through the second: {baked:?}"
+        );
+    }
+
+    #[test]
+    fn a_cause_over_nothing_baked_never_reaches_the_first_content_without_a_draw_between() {
+        // The theme switch lands while the transcript holds the prompt
+        // alone, and the answer arrives before any draw after it: no frame
+        // stands between to clear a cause, and none is needed — over
+        // nothing baked the cause is never noted, so the answer's bake
+        // reports the stream whatever the draw timing. A frame before the
+        // switch takes the pane's width, so the first width is not the
+        // cause either.
+        let (recorder, _guard) = crate::event_capture::capture();
+        let mut subject = TuiApp::new(dch_config::DchConfig::default());
+        let now = chrono::Utc::now();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("a terminal");
+        subject.push_message(TuiMessage::User {
+            text: "the first prompt".to_string(),
+            timestamp: now,
+            steered: false,
+            unsent: false,
+        });
+        terminal
+            .draw(|frame| subject.render(frame))
+            .expect("a frame over the prompt alone");
+        assert!(
+            recorder.of_kind("tui.bake").is_empty(),
+            "nothing to bake over one message"
+        );
+        subject.set_theme(crate::theme::Theme::default());
+        subject.push_message(TuiMessage::Assistant {
+            blocks: vec![ContentBlock::Text {
+                text: "## the first answer\n\nwith a line".to_string(),
+            }],
+            timestamp: now,
+            duration_ms: Some(1),
+        });
+        terminal
+            .draw(|frame| subject.render(frame))
+            .expect("a frame over the answer");
+        let baked = recorder.of_kind("tui.bake");
+        assert_eq!(baked.len(), 1, "the answer's bake is the first: {baked:?}");
+        assert_eq!(
+            baked[0].field("cause"),
+            Some("stream"),
+            "no cause over nothing baked, with no draw between to drop it"
+        );
+    }
+
+    #[test]
+    fn a_cause_noted_over_nothing_baked_is_not_spent_by_the_first_content() {
+        // A theme switch while the transcript holds only the prompt, so
+        // nothing is baked and nothing can be: the cause has no rows it
+        // could describe, and a frame bakes nothing. It is dropped there —
+        // kept, it would be spent by the answer's bake, labelling a bake
+        // the stream caused `theme`. The answer's bake reports `stream`, as
+        // an uninvalidated pass does. The pane's width is taken by a frame
+        // before the switch, so the first width is not the cause either.
+        let (recorder, _guard) = crate::event_capture::capture();
+        let mut subject = TuiApp::new(dch_config::DchConfig::default());
+        let now = chrono::Utc::now();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("a terminal");
+        subject.push_message(TuiMessage::User {
+            text: "the first prompt".to_string(),
+            timestamp: now,
+            steered: false,
+            unsent: false,
+        });
+        terminal
+            .draw(|frame| subject.render(frame))
+            .expect("a frame over the prompt alone");
+        assert!(
+            recorder.of_kind("tui.bake").is_empty(),
+            "nothing to bake over one message"
+        );
+        subject.set_theme(crate::theme::Theme::default());
+        terminal
+            .draw(|frame| subject.render(frame))
+            .expect("a frame after the switch");
+        assert!(
+            recorder.of_kind("tui.bake").is_empty(),
+            "and still nothing to bake: {:?}",
+            recorder.events()
+        );
+        subject.push_message(TuiMessage::Assistant {
+            blocks: vec![ContentBlock::Text {
+                text: "## the first answer\n\nwith a line".to_string(),
+            }],
+            timestamp: now,
+            duration_ms: Some(1),
+        });
+        terminal
+            .draw(|frame| subject.render(frame))
+            .expect("a frame over the answer");
+        let baked = recorder.of_kind("tui.bake");
+        assert_eq!(baked.len(), 1, "the answer's bake is the first: {baked:?}");
+        assert_eq!(
+            baked[0].field("cause"),
+            Some("stream"),
+            "not the theme set over nothing baked"
+        );
+    }
+
+    #[test]
+    fn a_bake_emits_its_duration_rows_and_cause_from_the_invalidation() {
+        // The invalidation site names the cause and the pass that bakes
+        // reports it with the duration only it knows. The first frame
+        // names `resize`: the pane's first width is a width change. A
+        // theme switch is `theme` on the next frame, a verbosity switch
+        // `verbosity`, a wider pane `resize`; a frame with nothing to bake
+        // says nothing.
+        let (recorder, _guard) = crate::event_capture::capture();
+        let mut subject = TuiApp::new(dch_config::DchConfig::default());
+        let now = chrono::Utc::now();
+        for turn in 0..20 {
+            subject.push_message(TuiMessage::User {
+                text: format!("prompt {turn}"),
+                timestamp: now,
+                steered: false,
+                unsent: false,
+            });
+            subject.push_message(TuiMessage::Assistant {
+                blocks: vec![ContentBlock::Text {
+                    text: format!("## answer {turn}\n\nsome **bold** text and a line"),
+                }],
+                timestamp: now,
+                duration_ms: Some(1),
+            });
+        }
+        let draw = |subject: &mut TuiApp, width: u16| {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 24))
+                    .expect("a terminal");
+            terminal
+                .draw(|frame| subject.render(frame))
+                .expect("a frame");
+        };
+        draw(&mut subject, 80);
+        let baked = recorder.of_kind("tui.bake");
+        assert_eq!(baked.len(), 1, "the first frame bakes everything once");
+        assert_eq!(
+            baked[0].field("cause"),
+            Some("resize"),
+            "the pane's first width"
+        );
+        let rows: usize = baked[0]
+            .field("rows")
+            .and_then(|rows| rows.parse().ok())
+            .expect("a row count");
+        assert!(
+            rows > 100,
+            "forty messages bake more than a hundred rows: {rows}"
+        );
+        assert!(
+            baked[0].field("duration_ms").is_some(),
+            "and the pass timed it"
+        );
+
+        let theme = subject.theme.clone();
+        subject.set_theme(theme);
+        draw(&mut subject, 80);
+        let baked = recorder.of_kind("tui.bake");
+        assert_eq!(
+            baked.len(),
+            2,
+            "the frame after the switch bakes it all again"
+        );
+        assert_eq!(baked[1].field("cause"), Some("theme"));
+        draw(&mut subject, 80);
+        assert_eq!(
+            recorder.of_kind("tui.bake").len(),
+            2,
+            "a frame with nothing to bake says nothing"
+        );
+
+        subject.set_verbosity(dch_config::Verbosity::Verbose);
+        draw(&mut subject, 80);
+        assert_eq!(
+            recorder.of_kind("tui.bake")[2].field("cause"),
+            Some("verbosity")
+        );
+
+        draw(&mut subject, 100);
+        assert_eq!(
+            recorder.of_kind("tui.bake")[3].field("cause"),
+            Some("resize")
+        );
+        let whole: usize = recorder.of_kind("tui.bake")[3]
+            .field("rows")
+            .and_then(|rows| rows.parse().ok())
+            .expect("a row count");
+        assert_eq!(
+            whole,
+            subject.bake.conversation_bake.len(),
+            "a whole rebake's rows are the bake's whole length"
+        );
+
+        // A pass that appends reports the increment alone: the rows it
+        // added, beside a duration that covers only them.
+        subject.push_message(TuiMessage::User {
+            text: "a late prompt".to_string(),
+            timestamp: now,
+            steered: false,
+            unsent: false,
+        });
+        subject.push_message(TuiMessage::Assistant {
+            blocks: vec![ContentBlock::Text {
+                text: "## a late answer\n\nwith a line".to_string(),
+            }],
+            timestamp: now,
+            duration_ms: Some(1),
+        });
+        draw(&mut subject, 100);
+        let baked = recorder.of_kind("tui.bake");
+        assert_eq!(baked.len(), 5, "the new messages bake on the next frame");
+        assert_eq!(
+            baked[4].field("cause"),
+            Some("stream"),
+            "nothing invalidated it"
+        );
+        let added: usize = baked[4]
+            .field("rows")
+            .and_then(|rows| rows.parse().ok())
+            .expect("a row count");
+        assert_eq!(
+            added,
+            subject.bake.conversation_bake.len() - whole,
+            "the record's rows are the increment, not the bake's whole length: {}",
+            subject.bake.conversation_bake.len()
+        );
+        assert!(
+            added < whole,
+            "and the increment is smaller than the bake it joined: {added} of {whole}"
+        );
     }
 }

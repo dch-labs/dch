@@ -10,7 +10,9 @@
 //! trouble — a session
 //! that could not be built, a resume that had to degrade, a run that
 //! ends with todos still open, a `--done-file` that refused to be
-//! written (each reported panic-proof, as every stderr word here is)
+//! written, and, when telemetry is asked for, what the telemetry cannot
+//! do — a sink skipped at configure, a sink the recorder could not keep
+//! filing (each reported panic-proof, as every stderr word here is)
 //! — beside one closing line, printed once the transcript has saved,
 //! naming the session id it saved under.
 //! `--verbose` hands the narration to the [`ConsoleObserver`]: one
@@ -47,8 +49,7 @@ const FORCE_CANCEL_MESSAGE: &str = "cancelled by a repeated interrupt";
 /// from the run-phase cancellations.
 const STARTUP_CANCEL_MESSAGE: &str = "cancelled during startup";
 
-/// The outcome of a headless run: the process exit code and any status
-/// message for the done-file.
+/// The outcome of a headless run: the exit code and the done-file's status message.
 ///
 /// Both variants carry the same fields so the done-file writer can treat
 /// them uniformly: counts appear only when a run completed — the engine's
@@ -216,17 +217,27 @@ pub async fn run_headless(
     args: &Args,
     startup_bridge: crate::signals::CancelBridge,
     control: crate::resume::ResumeControl,
+    install: std::sync::Arc<crate::telemetry::TracingInstall>,
 ) -> u8 {
     let inherited_mode = capture_marker_mode(args.done_file.as_ref());
-    finish_pipeline(run_headless_inner(args, startup_bridge, inherited_mode, None, control).await)
+    finish_pipeline(
+        run_headless_inner(
+            args,
+            startup_bridge,
+            inherited_mode,
+            None,
+            control,
+            &install,
+        )
+        .await,
+    )
 }
 
-/// Run the headless pipeline with the session transcript rooted at
-/// `saver_root` instead of the user's sessions directory.
+/// Run the headless pipeline with the transcript rooted at `saver_root`.
 ///
-/// The in-process test entry: every path that resolves a run —
-/// cancelled runs included — would otherwise write a transcript into
-/// a real home.
+/// The root stands in for the user's sessions directory. This is the
+/// in-process test entry: every path that resolves a run — cancelled runs
+/// included — would otherwise write a transcript into a real home.
 #[cfg(test)]
 pub(crate) async fn run_headless_rooted(
     args: &Args,
@@ -235,6 +246,7 @@ pub(crate) async fn run_headless_rooted(
     control: crate::resume::ResumeControl,
 ) -> u8 {
     let inherited_mode = capture_marker_mode(args.done_file.as_ref());
+    let install = std::sync::Arc::new(crate::telemetry::detached_install());
     finish_pipeline(
         run_headless_inner(
             args,
@@ -242,6 +254,7 @@ pub(crate) async fn run_headless_rooted(
             inherited_mode,
             Some(saver_root),
             control,
+            &install,
         )
         .await,
     )
@@ -299,6 +312,7 @@ async fn run_headless_inner(
     inherited_mode: Option<std::fs::Permissions>,
     saver_root: Option<std::path::PathBuf>,
     control: crate::resume::ResumeControl,
+    install: &crate::telemetry::TracingInstall,
 ) -> Result<HeadlessOutcome, HeadlessOutcome> {
     if let crate::resume::ResumeControl::Fresh {
         warn: Some(warning),
@@ -328,6 +342,7 @@ async fn run_headless_inner(
         inherited_mode.as_ref(),
         &control,
         saver_root.as_deref(),
+        install,
     )
     .await
     {
@@ -346,21 +361,22 @@ async fn run_headless_inner(
         streams_answer,
         resumed_compactions,
         compaction_counter,
+        telemetry,
     } = built;
 
     let session_id = resolve_session_id(&control, &runner);
-    let force_args = args.clone();
-    let hook_mode = inherited_mode.clone();
-    let outcome_recorded = Arc::new(AtomicBool::new(false));
-    let hook_recorded = Arc::clone(&outcome_recorded);
-    let bridge = crate::signals::install_cancel_handler(runner.cancel_signal(), move || {
-        write_force_marker_unless_recorded(
-            &force_args,
-            session_id,
-            &hook_recorded,
-            hook_mode.as_ref(),
-        );
-    });
+    let flags = OutcomeFlags::default();
+    let telemetry = telemetry.decided_by(Arc::clone(&flags.forced));
+    telemetry.handle.set_session_override(Some(session_id));
+    telemetry.handle.adopt_session(session_id);
+    let (flags, bridge) = install_force_bridge(
+        &runner,
+        &telemetry,
+        flags,
+        args,
+        session_id,
+        inherited_mode.clone(),
+    );
     startup_bridge.stop().await;
     let resumed_title = match &control {
         crate::resume::ResumeControl::Resumed(outcome) => outcome.title.clone(),
@@ -385,10 +401,14 @@ async fn run_headless_inner(
         crate::resume::ResumeControl::Resumed(outcome) => outcome.messages.clone(),
         crate::resume::ResumeControl::Fresh { .. } => Vec::new(),
     };
-    let naming = saver
-        .title()
-        .is_none()
-        .then(|| arm_naming_task(&api, &runner.committed_history(), &prompt));
+    let naming = saver.title().is_none().then(|| {
+        arm_naming_task(
+            &api,
+            &runner.committed_history(),
+            &prompt,
+            crate::telemetry::wire_tap(&telemetry.handle),
+        )
+    });
     let result = runner.run(&prompt).await;
     let turn_outputs = runner.session_turn_outputs();
     let outcome = match &result {
@@ -402,9 +422,11 @@ async fn run_headless_inner(
         }
         Err(err) => HeadlessOutcome::from_loop_error(err),
     };
-    write_done_file_if_requested(args, Some(session_id), &outcome, inherited_mode.as_ref());
-    outcome_recorded.store(true, Ordering::SeqCst);
-    bridge.begin_finalization();
+    if let Some(_outcome) = claim_outcome(&flags.forced) {
+        write_done_file_if_requested(args, Some(session_id), &outcome, inherited_mode.as_ref());
+        bridge.begin_finalization();
+    }
+    flags.recorded.store(true, Ordering::SeqCst);
     let saver = match naming {
         Some(task) => saver.with_title(settle_naming(task, NAMING_SETTLE_BUDGET).await),
         None => saver,
@@ -417,6 +439,7 @@ async fn run_headless_inner(
         result.as_ref().err(),
     ));
     save_transcript(&saver, &runner, &transcript, compactions);
+    flush_and_drop_recorder(install, telemetry).await;
     if result.is_ok() {
         let undone = runner.todo_undone();
         if undone > 0 {
@@ -427,9 +450,7 @@ async fn run_headless_inner(
         }
     }
     crate::signals::report(&session_notice(session_id));
-    let pending_force = bridge.pending_force();
-    bridge.stop().await;
-    if pending_force {
+    if bridge.stop().await {
         return Ok(HeadlessOutcome::failure(130, FORCE_CANCEL_MESSAGE));
     }
     Ok(outcome)
@@ -458,13 +479,14 @@ fn arm_naming_task(
     api: &dch_config::ApiConfig,
     history: &[loopctl::message::Message],
     prompt: &str,
+    tap: Option<std::sync::Arc<dyn loopctl::provider::wire::WireTap>>,
 ) -> tokio::task::JoinHandle<Option<String>> {
     let naming_api = api.clone();
     let naming_prompt = crate::messages::naming_subject(history, prompt);
     tokio::spawn(async move {
         tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            dch_loop::session_title(&naming_api, &naming_prompt),
+            dch_loop::session_title_with(&naming_api, &naming_prompt, tap),
         )
         .await
         .unwrap_or_default()
@@ -524,11 +546,10 @@ fn session_notice(session_id: uuid::Uuid) -> String {
     format!("dch: session {session_id}")
 }
 
-/// Persist the run's transcript, the engine's committed history,
-/// and the loop's context estimate as the run left it; a failed save
-/// never fails the run.
+/// Persist the run's transcript, the engine's history, and the context estimate.
 ///
-/// The machine history lands first, so a crash between the two writes
+/// Both are written as the run left it, and a failed save never fails the
+/// run. The machine history lands first, so a crash between the two writes
 /// leaves the older display file beside it — the stale-pair rule then
 /// degrades a resume to the derive walk instead of trusting a
 /// snapshot that predates the transcript. The transcript is the
@@ -558,30 +579,198 @@ fn save_transcript(
     }
 }
 
-/// The force hook's marker write, stood down once a run outcome exists.
+/// Flush the exporters within their bound, drop the recorder off the runtime, then flush the log.
 ///
-/// The bridge stays armed through the run's own finalization so an
-/// interrupt during the write fails closed; after that write completes,
-/// the recorded outcome is authoritative — a repeat interrupt still
-/// exits 130 through the force path, but no longer replaces the
-/// done-file's real outcome with the fixed cancel message. The
-/// marker carries the session id the run was bound to — the hook is
-/// armed only after the id resolves.
-fn write_force_marker_unless_recorded(
+/// The exporters' last batches go out before the recorder is dropped, and
+/// the drop — the sinks' finishes among it — runs on the blocking pool so
+/// the runtime polls the HTTP batcher through it. The log is flushed last,
+/// within its own bound, so the lines the exit itself logged land too; a
+/// headless run has no threaded writer and the call returns at once.
+async fn flush_and_drop_recorder(
+    install: &crate::telemetry::TracingInstall,
+    telemetry: crate::telemetry::Recorder,
+) {
+    crate::telemetry::flush_exporters(&telemetry.handle, std::time::Duration::from_secs(2)).await;
+    tokio::task::spawn_blocking(move || drop(telemetry))
+        .await
+        .ok();
+    install.flush_log();
+}
+
+/// Claim the run's right to the outcome, under the outcome's lock.
+///
+/// `None` when the force won it: its marker stands, no outcome replaces it
+/// and no finalization begins, whichever of the two ran first past the
+/// other's check. Held, the claim keeps the force hook's check-and-write
+/// out until it drops.
+fn claim_outcome(forced: &AtomicBool) -> Option<std::sync::MutexGuard<'static, ()>> {
+    let outcome = OUTCOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if forced.load(Ordering::SeqCst) {
+        return None;
+    }
+    Some(outcome)
+}
+
+/// The force's claim on the outcome, held under the outcome's lock.
+///
+/// Taken when neither an outcome is recorded nor finalization has begun —
+/// both read under the lock, since a hook that waited for it saw them clear
+/// when it started — and held through the marker's write, so the normal
+/// path's write and finalization cannot straddle it. The force that holds
+/// the claim won: its marker, then its close.
+struct ForceClaim {
+    /// The outcome's lock.
+    ///
+    /// Held until the claim drops: the marker is written under it.
+    _outcome: std::sync::MutexGuard<'static, ()>,
+}
+
+/// The flags a headless run's outcome turns on.
+///
+/// One set, shared by the force hook, the outcome write and the cancel
+/// bridge: the hook commits the force and reads the other two, the write
+/// claims the outcome against the force and sets the record, the bridge
+/// sets the finalization. Each is read or set under the outcome's lock
+/// where the decision is made.
+#[derive(Clone, Default)]
+struct OutcomeFlags {
+    /// The run's own outcome is on record.
+    ///
+    /// Set by the outcome write once its done-file is written; read by the
+    /// force hook, which claims nothing once it stands.
+    recorded: Arc<AtomicBool>,
+
+    /// The force won the outcome: its marker stands and the close is forced.
+    ///
+    /// Set by the hook under the outcome's lock, before its marker; read by
+    /// the outcome write, which writes nothing once it stands, and by the
+    /// recorder's guard, which then closes forced.
+    forced: Arc<AtomicBool>,
+
+    /// Finalization has begun; the force writes nothing past it.
+    ///
+    /// Set by the bridge as the outcome write begins one; read by the force
+    /// hook's claim and by the bridge itself, which then defers the exit.
+    finalizing: Arc<AtomicBool>,
+}
+
+/// Claim the force's right to the outcome.
+///
+/// `None` when the run's own outcome or its finalization won: the marker
+/// and the close are both skipped then, by the one decision. The force is
+/// committed under the lock, before the claim is returned, so a run that
+/// takes the lock after it finds the force won and writes no outcome.
+fn claim_force(flags: &OutcomeFlags) -> Option<ForceClaim> {
+    let outcome = OUTCOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if flags.recorded.load(Ordering::SeqCst) || flags.finalizing.load(Ordering::SeqCst) {
+        return None;
+    }
+    flags.forced.store(true, Ordering::SeqCst);
+    Some(ForceClaim { _outcome: outcome })
+}
+
+/// The lock the done-file's writers take in turn.
+///
+/// The normal path's outcome write with the finalization it begins, and
+/// the force hook's check with its marker: one order or the other, never
+/// a marker's rename landing over a success the run wrote between the
+/// hook's check and its write.
+static OUTCOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The force hook over a run's recorder and flags.
+///
+/// Names the outcome's exit in the done-file and asks the recorder for a
+/// forced close; a failure of either is the operator's to see on stderr,
+/// through the terminal line the recorder keeps.
+fn forced_exit_hook(
+    args: Args,
+    session_id: uuid::Uuid,
+    flags: OutcomeFlags,
+    inherited_mode: Option<std::fs::Permissions>,
+    telemetry: dch_telemetry::TelemetryHandle,
+) -> impl Fn() + Send + 'static {
+    forced_exit_hook_with(args, session_id, flags, inherited_mode, telemetry, None)
+}
+
+/// [`forced_exit_hook`] with a guard the pin runs past the hook's first finalization check.
+///
+/// A pin's seam: it waits for that word before it changes what the claim
+/// reads, so the hook it parks is one already past the unlocked check —
+/// never one that would turn back there.
+fn forced_exit_hook_with(
+    args: Args,
+    session_id: uuid::Uuid,
+    flags: OutcomeFlags,
+    inherited_mode: Option<std::fs::Permissions>,
+    telemetry: dch_telemetry::TelemetryHandle,
+    passed_guard: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+) -> impl Fn() + Send + 'static {
+    move || {
+        if flags.finalizing.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(passed_guard) = &passed_guard {
+            passed_guard();
+        }
+        let Some(claim) = claim_force(&flags) else {
+            return;
+        };
+        write_done_file_if_requested(
+            &args,
+            Some(session_id),
+            &HeadlessOutcome::failure(130, FORCE_CANCEL_MESSAGE),
+            inherited_mode.as_ref(),
+        );
+        drop(claim);
+        crate::telemetry::forced(&telemetry);
+    }
+}
+
+/// Install the run's cancel bridge with its force hook over `telemetry`.
+///
+/// The recorder's handle closes forced through the hook, the flags are the
+/// ones the run's guard, outcome write and bridge share, and the set is
+/// returned for the run to mark once the outcome is on record.
+fn install_force_bridge(
+    runner: &dch_loop::Runner,
+    telemetry: &crate::telemetry::Recorder,
+    flags: OutcomeFlags,
     args: &Args,
     session_id: uuid::Uuid,
-    recorded: &AtomicBool,
-    inherited_mode: Option<&std::fs::Permissions>,
-) {
-    if recorded.load(Ordering::SeqCst) {
-        return;
-    }
-    write_done_file_if_requested(
-        args,
-        Some(session_id),
-        &HeadlessOutcome::failure(130, FORCE_CANCEL_MESSAGE),
-        inherited_mode,
+    inherited_mode: Option<std::fs::Permissions>,
+) -> (OutcomeFlags, crate::signals::CancelBridge) {
+    let bridge = crate::signals::install_cancel_handler(
+        runner.cancel_signal(),
+        Arc::clone(&flags.finalizing),
+        forced_exit_hook(
+            args.clone(),
+            session_id,
+            flags.clone(),
+            inherited_mode,
+            telemetry.handle.clone(),
+        ),
     );
+    (flags, bridge)
+}
+
+/// The force hook over a lock the pin holds, as the normal path would mid-write.
+///
+/// `telemetry` is the recorder the close would land in, `flags` are the
+/// run's own, kept by the pin, and `passed_guard` is the word for the pin
+/// once the hook is past its first check.
+#[cfg(test)]
+fn hook_for_pin(
+    args: Args,
+    session_id: uuid::Uuid,
+    flags: OutcomeFlags,
+    telemetry: dch_telemetry::TelemetryHandle,
+    passed_guard: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+) -> impl Fn() + Send + 'static {
+    forced_exit_hook_with(args, session_id, flags, None, telemetry, passed_guard)
 }
 
 /// The product of a successful construction phase.
@@ -644,6 +833,15 @@ struct ConstructedRun {
     /// [`ConstructedRun::resumed_compactions`] produce is the count
     /// the machine snapshot persists.
     compaction_counter: std::sync::Arc<std::sync::atomic::AtomicU32>,
+
+    /// The run's recorder, kept alive as long as the run.
+    ///
+    /// Started when the configuration was resolved; the recorder lives
+    /// while its handle does, and dropping it with the run drains the
+    /// queue and flushes the sinks, waiting for the drain when it drops.
+    /// Disabled for a run at `off`, which costs the run one branch per
+    /// call site.
+    telemetry: crate::telemetry::Recorder,
 }
 
 /// Resolve the prompt, load the config, and build the runner.
@@ -671,6 +869,7 @@ async fn construct_run(
     inherited_mode: Option<&std::fs::Permissions>,
     control: &crate::resume::ResumeControl,
     saver_root: Option<&std::path::Path>,
+    install: &crate::telemetry::TracingInstall,
 ) -> Result<ConstructedRun, HeadlessOutcome> {
     let prompt = resolve_prompt_nonblocking(args)
         .await
@@ -678,6 +877,14 @@ async fn construct_run(
 
     let (config, _config_base, _config_file) = resolve_session_config_pair(args, control)
         .map_err(|message| construction_failure(args, message, inherited_mode))?;
+    let telemetry = crate::telemetry::Recorder::new(crate::telemetry::configure(
+        install,
+        &config,
+        args,
+        &crate::telemetry::Instance::now(crate::telemetry::Mode::Headless),
+        crate::telemetry::terminal_line(),
+        control,
+    ));
 
     let verbosity = resolve_verbosity(args);
     let streams_answer = !matches!(verbosity, Verbosity::Quiet);
@@ -686,9 +893,17 @@ async fn construct_run(
         console_use_color(ConsoleObserver::detect_color(), &config),
     ));
 
-    let workdir = std::env::current_dir().map_err(|err| {
-        construction_failure(args, format!("cannot determine cwd: {err}"), inherited_mode)
-    })?;
+    let workdir = match std::env::current_dir() {
+        Ok(workdir) => workdir,
+        Err(err) => {
+            return Err(abandon_construction(
+                install,
+                telemetry,
+                construction_failure(args, format!("cannot determine cwd: {err}"), inherited_mode),
+            )
+            .await);
+        }
+    };
 
     let resumed_compactions = match &control {
         crate::resume::ResumeControl::Resumed(outcome) => outcome.machine_compactions,
@@ -726,14 +941,30 @@ async fn construct_run(
                  run /permissions repair",
                 outcome.session_id
             );
-            return Err(construction_failure(args, message, inherited_mode));
+            return Err(abandon_construction(
+                install,
+                telemetry,
+                construction_failure(args, message, inherited_mode),
+            )
+            .await);
         }
         let snapshot: dch_loop::MemorySnapshot = std::sync::Arc::new(move || memory.snapshot());
         builder = builder.with_permission_memory(snapshot);
     }
-    let runner = builder.build().await.map_err(|err| {
-        construction_failure(args, format!("agent construction: {err}"), inherited_mode)
-    })?;
+    let runner = match crate::telemetry::attach(builder, &telemetry.handle)
+        .build()
+        .await
+    {
+        Ok(runner) => runner,
+        Err(err) => {
+            return Err(abandon_construction(
+                install,
+                telemetry,
+                construction_failure(args, format!("agent construction: {err}"), inherited_mode),
+            )
+            .await);
+        }
+    };
     if let crate::resume::ResumeControl::Resumed(outcome) = control {
         for path in crate::resume::resumed_read_paths_with_machine(
             &outcome.messages,
@@ -752,13 +983,14 @@ async fn construct_run(
         streams_answer,
         resumed_compactions,
         compaction_counter: observer.compaction_counter(),
+        telemetry,
     })
 }
 
-/// Write the done-file for an interrupt that lands before the runner
-/// exists — the startup bridge's hook.
+/// Write the done-file for an interrupt that lands before the runner exists.
 ///
-/// Public to `main` so the handler can be armed the moment the runtime is
+/// This is the startup bridge's hook. Public to `main` so the handler can be
+/// armed the moment the runtime is
 /// up, ahead of prompt resolution and agent construction. The mode
 /// captured before the bridge was armed is applied to the replacement
 /// atomically: the stale marker this write replaces was cleared while the
@@ -787,8 +1019,23 @@ fn construction_failure(
     outcome
 }
 
-/// Resolve the prompt from the parsed arguments without blocking the
-/// runtime thread.
+/// The exit of a run that failed to construct once its recorder stood.
+///
+/// The exporters flushed, the guard dropped on the blocking pool and the log
+/// flushed, as the completed run's exit does them: a construction failure
+/// lands the same close in the file and gives its exporters the same flush,
+/// so no exit after [`construct_run`] drops the recorder on the runtime
+/// thread.
+async fn abandon_construction(
+    install: &crate::telemetry::TracingInstall,
+    telemetry: crate::telemetry::Recorder,
+    outcome: HeadlessOutcome,
+) -> HeadlessOutcome {
+    flush_and_drop_recorder(install, telemetry).await;
+    outcome
+}
+
+/// Resolve the prompt from the parsed arguments without blocking the runtime thread.
 ///
 /// A terminal stdin resolves synchronously — the task argument alone
 /// or the usage error, nothing to read. A piped stdin is read to EOF
@@ -1004,10 +1251,10 @@ pub(crate) fn apply_non_model_overrides(config: &mut dch_config::DchConfig, args
     }
 }
 
-/// Resolve the session's (live, base, file) config triple: the shared
-/// override order both run modes stand on.
+/// Resolve the session's (live, base, file) config triple.
 ///
-/// The live config is the file with every CLI override applied and the
+/// The override order is the one both run modes stand on. The live config
+/// is the file with every CLI override applied and the
 /// boot model selection made; the base is the same file with every
 /// override *except* that selection; the file element is the file as
 /// loaded — no overrides, no selection — the panel's write-through
@@ -1058,8 +1305,7 @@ pub(crate) fn resolve_session_config_pair(
     Ok((config, base, file))
 }
 
-/// Re-apply the flag overrides the config's own selection steps may
-/// have displaced.
+/// Re-apply the flag overrides the config's own selection steps may have displaced.
 ///
 /// The reasoning-effort dial is the one flag those steps can overwrite
 /// after the flag first landed: a `[[models]]` entry may state its own
@@ -1123,8 +1369,7 @@ fn console_use_color(detected: bool, config: &dch_config::DchConfig) -> bool {
     detected && !config.display.no_color
 }
 
-/// Print the run's final answer to stdout when the observer did not
-/// stream it.
+/// Print the run's final answer to stdout when the observer did not stream it.
 ///
 /// The quiet default leaves the observer's stdout empty, so the answer —
 /// and only the answer — arrives here, once, at run end. The real
@@ -1178,8 +1423,7 @@ fn outcome_after_delivery(run: &Run, delivery: std::io::Result<()>) -> HeadlessO
     }
 }
 
-/// The resumed session's remembered permissions, as the headless host
-/// installs them on the runner.
+/// The resumed session's remembered permissions, as the headless host installs them.
 ///
 /// The TUI resume path's equal: without them a headless continuation
 /// would start from an empty memory and re-run exactly the work the
@@ -1236,7 +1480,12 @@ fn write_done_file_if_requested(
     }
 }
 
+// The signal tests hold `SIGNAL_TEST_LOCK` across their awaits on purpose:
+// each run installs an interrupt bridge, and a signal another test delivers
+// while a bridge is live would land in it and exit the process. The module
+// carries the one allowance, rather than each of those tests.
 #[cfg(test)]
+#[allow(clippy::await_holding_lock)]
 mod tests {
     use super::*;
     use crate::signals::SIGNAL_TEST_LOCK;
@@ -1244,67 +1493,137 @@ mod tests {
     use loopctl::engine::RunConfig;
     use tokio::io::AsyncWriteExt as _;
 
-    /// Point the process's real stderr at `/dev/null` for a scope.
-    ///
-    /// The failure-path pins below exercise the product's own stderr
-    /// reporting — a refused delivery, an unwritable done-file — and
-    /// their assertions pin the outcome, not the emission; without the
-    /// hush the suite's own report lines leak into `make test`'s
-    /// output and read as trouble they are not. The guard holds a
-    /// dedicated lock for its whole lifetime — create to restore — so
-    /// two overlapping guards cannot capture each other's redirect
-    /// and restore `/dev/null` over the real stderr; the signal-test
-    /// lock is deliberately not relied on, because callers acquire it
-    /// only after the guard already stands.
-    #[cfg(unix)]
-    struct HushedStderr {
-        _serializes: std::sync::MutexGuard<'static, ()>,
-        saved: i32,
-    }
-
-    #[cfg(unix)]
-    impl Drop for HushedStderr {
-        fn drop(&mut self) {
-            // SAFETY: dup2 on the process's own stderr descriptor is the
-            // documented restore path; a failure leaves the sink in place,
-            // which costs test-output tidiness, never correctness.
-            unsafe {
-                if libc::dup2(self.saved, libc::STDERR_FILENO) == -1 {
-                    std::fs::write("/dev/null", []).ok();
-                }
+    /// The text of every events file under `root`, in walk order.
+    fn events_text_under(root: &std::path::Path) -> String {
+        let mut text = String::new();
+        for entry in std::fs::read_dir(root).expect("a readable root").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                text.push_str(&events_text_under(&path));
+            } else if entry.file_name() == "events.jsonl" {
+                text.push_str(&std::fs::read_to_string(&path).expect("the file reads"));
             }
         }
+        text
     }
 
-    #[cfg(unix)]
-    fn hush_stderr() -> HushedStderr {
-        use std::os::fd::AsRawFd as _;
-        static STDERR_HUSH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        // The guard is stored under its underscore-free name inside
-        // the struct; the shorthand-field syntax would bind it under
-        // an underscore-prefixed name here, which the used-underscore
-        // lint refuses.
-        let serializes = STDERR_HUSH_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let sink = std::fs::OpenOptions::new()
-            .write(true)
-            .open("/dev/null")
-            .expect("/dev/null opens");
-        // SAFETY: dup/dup2 on this process's own descriptors; both fds are
-        // valid for the whole call and the save happens before the redirect,
-        // under the lock every other guard also takes.
-        let (saved, redirected) = unsafe {
-            (libc::dup(libc::STDERR_FILENO), {
-                libc::dup2(sink.as_raw_fd(), libc::STDERR_FILENO)
-            })
+    #[test]
+    fn the_force_hook_writes_the_marker_then_closes_the_session() {
+        // A live recorder over a file sink and a done-file asked for: by the
+        // time the hook returns it has left the marker behind and closed the
+        // session as forced — the close a process exit skips, since no
+        // guard drops on that path. The run never started here, so the file
+        // is the staged one.
+        let dir = tempfile::tempdir().expect("a temp home");
+        let done = dir.path().join("done.json");
+        let args = Args::try_parse_from(["dch", "--done-file", done.to_str().expect("a path")])
+            .expect("the arguments parse");
+        let mut file = dch_telemetry::config::FileSinkOptions::new("force".to_string());
+        file.dir = Some(dir.path().join("telemetry"));
+        let sink = dch_telemetry::FileSink::new(&file, dir.path()).expect("the file sink opens");
+        let options = dch_telemetry::TelemetryOptions {
+            policy: dch_telemetry::ContentPolicy::with_default_capture(dch_telemetry::Detail::Full),
+            flush_ms: 60_000,
+            snapshot_secs: 0,
+            ..dch_telemetry::TelemetryOptions::defaults()
         };
-        assert!(saved != -1, "stderr duplicates for the restore");
-        assert!(redirected != -1, "stderr redirects to the sink");
-        HushedStderr {
-            _serializes: serializes,
-            saved,
-        }
+        let (handle, _join) = dch_telemetry::Recorder::spawn(options, vec![Box::new(sink)], None);
+        let hook = forced_exit_hook(
+            args,
+            uuid::Uuid::new_v4(),
+            OutcomeFlags::default(),
+            None,
+            handle,
+        );
+        hook();
+        let marker = std::fs::read_to_string(&done).expect("the hook left the marker");
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&marker).is_ok(),
+            "the marker is JSON: {marker}"
+        );
+        let written = events_text_under(dir.path());
+        let close = written
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|record| record["kind"] == serde_json::json!("session.close"));
+        assert!(close.is_some(), "the hook closed the session: {written:?}");
+        assert_eq!(
+            close.map(|record| record["data"]["exit"].clone()),
+            Some(serde_json::json!("forced")),
+            "written as forced: {written:?}"
+        );
+    }
+
+    #[test]
+    fn the_force_hook_leaves_the_recorder_to_the_guard_once_finalization_began() {
+        // Once finalization begins the bridge defers an interrupt's exit
+        // until the transcript is saved, and the run goes on to its guard's
+        // drop; the hook writes neither the marker nor the close — the
+        // outcome is the run's own — and leaves the recorder running, so
+        // the session closes normally after the run's last records rather
+        // than as forced in the middle of them.
+        let dir = tempfile::tempdir().expect("a temp home");
+        let done = dir.path().join("done.json");
+        let args = Args::try_parse_from(["dch", "--done-file", done.to_str().expect("a path")])
+            .expect("the arguments parse");
+        let mut file = dch_telemetry::config::FileSinkOptions::new("force".to_string());
+        file.dir = Some(dir.path().join("telemetry"));
+        let sink = dch_telemetry::FileSink::new(&file, dir.path()).expect("the file sink opens");
+        let options = dch_telemetry::TelemetryOptions {
+            policy: dch_telemetry::ContentPolicy::with_default_capture(dch_telemetry::Detail::Full),
+            flush_ms: 60_000,
+            snapshot_secs: 0,
+            ..dch_telemetry::TelemetryOptions::defaults()
+        };
+        let (handle, _join) = dch_telemetry::Recorder::spawn(options, vec![Box::new(sink)], None);
+        let guard = crate::telemetry::Recorder::new(handle.clone());
+        let hook = forced_exit_hook(
+            args,
+            uuid::Uuid::new_v4(),
+            OutcomeFlags {
+                finalizing: Arc::new(AtomicBool::new(true)),
+                ..OutcomeFlags::default()
+            },
+            None,
+            handle,
+        );
+        hook();
+        assert!(
+            !done.exists(),
+            "no marker over the run's own outcome: {:?}",
+            std::fs::read_to_string(&done)
+        );
+        let staged = events_text_under(dir.path());
+        assert!(
+            !staged.contains("session.close"),
+            "no close while the run is still finalizing: {staged:?}"
+        );
+        drop(guard);
+        let written = events_text_under(dir.path());
+        let close = written
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|record| record["kind"] == serde_json::json!("session.close"));
+        assert_eq!(
+            close.map(|record| record["data"]["exit"].clone()),
+            Some(serde_json::json!("normal")),
+            "the guard's drop closes the session normally: {written:?}"
+        );
+    }
+
+    /// Silence the process's stderr for as long as the guard stands.
+    ///
+    /// The headless paths say their own words to the terminal line —
+    /// degradation warnings, the forced-exit reporting, a refused delivery
+    /// or an unwritable done-file — and their assertions pin the outcome,
+    /// not the emission; without the hush the suite's own report lines
+    /// leak into `make test`'s output and read as trouble they are not.
+    /// One redirect under the shared lock, so two guards never capture
+    /// each other; the signal-test lock is deliberately not relied on,
+    /// because callers acquire it only after the guard already stands.
+    #[cfg(unix)]
+    fn hush_stderr() -> crate::telemetry::test_support::StderrTo {
+        crate::telemetry::test_support::stderr_to(std::path::Path::new("/dev/null"))
     }
 
     /// Parse a flag list into [`Args`], prefixing the program name.
@@ -1612,7 +1931,91 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    async fn a_construction_failure_with_a_live_recorder_closes_the_file() {
+        // The same refusal with telemetry on and a file sink listed: the
+        // recorder stands when the damage is read, and the exit through
+        // `abandon_construction` lands a `session.close` with a normal exit
+        // in the file, as the completed run's exit would — the guard is not
+        // dropped on the runtime thread, where it would starve.
+        let _signal_lock = SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let telemetry = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        // The path as a TOML string, escaped as the format spells it: a
+        // Windows temporary directory carries backslashes, and interpolated
+        // raw into a basic string they would start an escape the parser
+        // refuses, failing the run before the branch under test.
+        let telemetry_dir = toml::Value::String(telemetry.path().display().to_string()).to_string();
+        std::fs::write(
+            &config_path,
+            format!(
+                "[api]\nmodel = \"test-model\"\n\n[telemetry]\ndetail = \"lifecycle\"\n\n\
+                 [[telemetry.sinks]]\ntype = \"file\"\ndir = {telemetry_dir}\n"
+            ),
+        )
+        .unwrap();
+        let sessions = tempfile::tempdir().unwrap();
+        let id = uuid::Uuid::new_v4();
+        crate::session::SessionSaver::with_base_dir(
+            id,
+            "test-model".to_string(),
+            sessions.path().to_path_buf(),
+        )
+        .save_permissions(&[], &[], true)
+        .expect("the damaged marker saves");
+        let args = parse(&[
+            "continue the work",
+            "--config",
+            config_path.to_str().unwrap(),
+        ]);
+        let control = crate::resume::ResumeControl::Resumed(crate::resume::ResumeOutcome {
+            session_id: id,
+            model: "test-model".to_string(),
+            permission_mode: None,
+            messages: Vec::new(),
+            tokens: crate::session::SessionTokens::default(),
+            machine: None,
+            machine_compactions: 0,
+            title: None,
+        });
+        let code = run_headless_rooted(
+            &args,
+            crate::signals::install_construction_handler(|| {}),
+            sessions.path().to_path_buf(),
+            control,
+        )
+        .await;
+        assert_eq!(code, 1, "the refusal stands with telemetry on");
+        let mut files = Vec::new();
+        collect_events(telemetry.path(), &mut files);
+        let mut closes = Vec::new();
+        for file in &files {
+            for line in std::fs::read_to_string(file).unwrap_or_default().lines() {
+                if let Ok(record) = serde_json::from_str::<serde_json::Value>(line)
+                    && record["kind"] == "session.close"
+                {
+                    closes.push(record);
+                }
+            }
+        }
+        assert_eq!(closes.len(), 1, "one close in the file: {closes:?}");
+        assert_eq!(closes[0]["data"]["exit"], "normal", "{closes:?}");
+    }
+
+    /// Every events file under `dir`, at any depth.
+    fn collect_events(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+        if dir.is_dir() {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                collect_events(&entry.path(), found);
+            }
+        } else if dir.file_name().is_some_and(|name| name == "events.jsonl") {
+            found.push(dir.to_path_buf());
+        }
+    }
+
+    #[tokio::test]
     async fn a_damaged_permissions_restore_refuses_the_headless_run() {
         // The fail-open this round closed, pinned end to end: the
         // snapshot the runner carries exports only the rule lists, so
@@ -1681,7 +2084,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn a_healthy_permissions_restore_rides_the_injected_root() {
         // The root threading's healthy side: a sibling carrying a real
         // remembered pair under the injected root loads without a
@@ -1792,13 +2194,388 @@ mod tests {
     }
 
     #[test]
-    fn the_force_hook_stands_down_once_an_outcome_is_recorded() {
+    fn the_force_hook_waits_for_the_outcome_write_and_writes_nothing_once_finalizing() {
+        // The normal path holds the outcome's lock through its write and
+        // the finalization it begins. A hook arriving meanwhile waits for
+        // the lock — before, its check passed, it paused, the run wrote
+        // its success and began finalizing, and the hook's rename then
+        // replaced the success with a forced marker. The hook says when it
+        // is past its first check, and the finalization is begun only then,
+        // so the hook parked is one already committed to the claim: the
+        // test's setting the flag earlier would turn it back at the
+        // unlocked check and prove nothing of the lock. Released, the hook
+        // finds finalization begun and writes nothing — the success stands,
+        // and the telemetry is not forced: one decision for both effects,
+        // through a live telemetry.
         let tmp = tempfile::TempDir::new().unwrap();
         let path = tmp.path().join("done.json");
         let args = parse(&["x", "--done-file", path.to_str().unwrap()]);
+        let recorded = Arc::new(AtomicBool::new(false));
+        let finalizing = Arc::new(AtomicBool::new(false));
+        let PinRecorder {
+            handle: telemetry,
+            kept,
+            join,
+            marker_at_close: _,
+        } = recorder_for_pin();
+        let (passed_tx, passed_rx) = std::sync::mpsc::channel::<()>();
+        let hook = hook_for_pin(
+            args,
+            uuid::Uuid::nil(),
+            OutcomeFlags {
+                recorded: Arc::clone(&recorded),
+                finalizing: Arc::clone(&finalizing),
+                ..OutcomeFlags::default()
+            },
+            telemetry.clone(),
+            Some(Arc::new(move || {
+                let said = passed_tx.send(());
+                debug_assert!(said.is_ok(), "the pin is still listening");
+            })),
+        );
+        let held = OUTCOME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let writer = std::thread::spawn(move || {
+            hook();
+            "the hook returned"
+        });
+        passed_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the hook passed its first check");
+        assert!(
+            !writer.is_finished(),
+            "and waits for the outcome's write to finish"
+        );
+        // The normal path's transition, under the lock it still holds.
+        finalizing.store(true, Ordering::SeqCst);
+        drop(held);
+        assert_eq!(
+            writer.join().unwrap(),
+            "the hook returned",
+            "and goes through once the write is done"
+        );
+        assert!(
+            !path.exists(),
+            "nothing was written over the outcome: the done-file {path:?}"
+        );
+        assert!(
+            !recorded.load(Ordering::SeqCst),
+            "and the hook recorded nothing"
+        );
+        assert!(
+            telemetry.is_on(),
+            "the telemetry was not forced: the run's own close is still to come"
+        );
+        let closes = kept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|record| record.kind == dch_telemetry::Kind::SessionClose)
+            .count();
+        assert_eq!(closes, 0, "no forced close reached the sink");
+        drop(telemetry);
+        if let Some(join) = join {
+            join.join().expect("the telemetry exits");
+        }
+    }
 
-        let recorded = AtomicBool::new(false);
-        write_force_marker_unless_recorded(&args, uuid::Uuid::nil(), &recorded, None);
+    #[test]
+    fn a_force_committed_under_the_lock_keeps_the_outcome_from_the_run() {
+        // The force claims the outcome under the lock and commits its
+        // decision there, before its marker: a run that comes to write its
+        // own outcome afterwards — the finalization that would replace the
+        // marker — finds the force won and writes nothing. A run that
+        // comes first claims as it always did.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("done.json");
+        let args = parse(&["x", "--done-file", path.to_str().unwrap()]);
+        let flags = OutcomeFlags::default();
+        let PinRecorder {
+            handle: telemetry,
+            kept: _,
+            join,
+            marker_at_close: _,
+        } = recorder_for_pin();
+        let with_file = hook_for_pin(args, uuid::Uuid::nil(), flags.clone(), telemetry, None);
+        assert!(
+            claim_outcome(&flags.forced).is_some(),
+            "before the force, the run claims the outcome"
+        );
+        with_file();
+        assert!(
+            flags.forced.load(Ordering::SeqCst),
+            "the force committed its decision under the lock"
+        );
+        assert!(
+            claim_outcome(&flags.forced).is_none(),
+            "and the run's own outcome cannot replace the forced marker"
+        );
+        let marker = std::fs::read_to_string(&path).expect("the force's marker");
+        let status: DoneStatus = serde_json::from_str(&marker).expect("the marker is the status");
+        assert!(
+            !status.success && status.message.as_deref() == Some(FORCE_CANCEL_MESSAGE),
+            "the forced marker stands: {status:?}"
+        );
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+    }
+
+    #[test]
+    fn a_guard_decided_by_a_committed_force_closes_forced_however_it_drops() {
+        // Two recorders over keeping sinks, each behind a guard: one decided
+        // by a force that won, one by no force. The force commits its
+        // decision over a recorder of its own — here none, a disabled
+        // handle — and each guard then drops: the decided one closes
+        // forced, the decision's and not the hook's own doing, and the other
+        // closes normally.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("done.json");
+        let args = parse(&["x", "--done-file", path.to_str().unwrap()]);
+        let flags = OutcomeFlags::default();
+        let PinRecorder {
+            handle: decided_handle,
+            kept: decided_kept,
+            join: decided_join,
+            marker_at_close: _,
+        } = recorder_for_pin();
+        let PinRecorder {
+            handle: plain_handle,
+            kept: plain_kept,
+            join: plain_join,
+            marker_at_close: _,
+        } = recorder_for_pin();
+        let with_file = hook_for_pin(
+            args,
+            uuid::Uuid::nil(),
+            flags.clone(),
+            dch_telemetry::TelemetryHandle::disabled(),
+            None,
+        );
+        let decided =
+            crate::telemetry::Recorder::new(decided_handle).decided_by(Arc::clone(&flags.forced));
+        let plain = crate::telemetry::Recorder::new(plain_handle);
+        with_file();
+        drop(decided);
+        drop(plain);
+        for join in [decided_join, plain_join].into_iter().flatten() {
+            join.join().expect("the recorder exits");
+        }
+        let exit_of = |kept: &Arc<std::sync::Mutex<Vec<dch_telemetry::Record>>>| {
+            kept.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .rev()
+                .find(|record| record.kind == dch_telemetry::Kind::SessionClose)
+                .map(|close| close.data["exit"].clone())
+        };
+        assert_eq!(
+            exit_of(&decided_kept),
+            Some(serde_json::json!("forced")),
+            "the decided guard's close is the decision's"
+        );
+        assert_eq!(
+            exit_of(&plain_kept),
+            Some(serde_json::json!("normal")),
+            "a guard with no force closes normally"
+        );
+    }
+
+    #[test]
+    fn a_force_that_wins_writes_its_marker_then_forces_the_recorder() {
+        // The other side of the one decision: with no outcome recorded and
+        // no finalization begun, the force claims the outcome, writes its
+        // marker, and forces the telemetry — the close lands behind the
+        // marker, with a done-file or without.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("done.json");
+        let args = parse(&["x", "--done-file", path.to_str().unwrap()]);
+        let PinRecorder {
+            handle: telemetry,
+            kept,
+            join,
+            marker_at_close,
+        } = recorder_watching(Some(path.clone()));
+        let with_file = hook_for_pin(
+            args,
+            uuid::Uuid::nil(),
+            OutcomeFlags::default(),
+            telemetry,
+            None,
+        );
+        with_file();
+        assert!(
+            path.exists(),
+            "the force claimed the outcome and wrote its marker"
+        );
+        let closes: Vec<dch_telemetry::Record> = kept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|record| record.kind == dch_telemetry::Kind::SessionClose)
+            .cloned()
+            .collect();
+        assert_eq!(closes.len(), 1, "one forced close behind it");
+        assert_eq!(closes[0].data["exit"], serde_json::json!("forced"));
+        assert_eq!(
+            *marker_at_close
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            Some(true),
+            "the marker stood when the sink received the close: marker first"
+        );
+        if let Some(join) = join {
+            join.join().expect("the telemetry exits");
+        }
+    }
+
+    /// A sink that keeps every record it is handed.
+    ///
+    /// A pin reads what a forced close reached through it, and whether a
+    /// done-file stood when the close arrived — the two facts the recorder's
+    /// close path is pinned on.
+    struct Keeping {
+        /// Every record the sink was handed.
+        ///
+        /// Read by the pin once the close has been forced through the
+        /// recorder, in the order the sink saw them.
+        kept: Arc<std::sync::Mutex<Vec<dch_telemetry::Record>>>,
+        /// The done-file whose existence is noted as the close arrives.
+        ///
+        /// `None` leaves the fact unrecorded: a recorder watching no file
+        /// reports `marker_at_close` as `None`.
+        marker: Option<std::path::PathBuf>,
+        /// Whether the marker stood when the close arrived.
+        ///
+        /// Shared with the pin once it has: the sink notes it as the close
+        /// arrives, and the pin reads it after the recorder's thread is joined.
+        marker_at_close: Arc<std::sync::Mutex<Option<bool>>>,
+    }
+
+    impl dch_telemetry::sink::Sink for Keeping {
+        fn name(&self) -> &'static str {
+            "keeping"
+        }
+        fn accepts(&self, _kind: dch_telemetry::Kind) -> bool {
+            true
+        }
+        fn write_batch(
+            &mut self,
+            records: &[dch_telemetry::Record],
+        ) -> Result<(), dch_telemetry::SinkError> {
+            if let Some(marker) = &self.marker
+                && let Ok(mut seen) = self.marker_at_close.lock()
+                && seen.is_none()
+                && records
+                    .iter()
+                    .any(|record| record.kind == dch_telemetry::Kind::SessionClose)
+            {
+                *seen = Some(marker.exists());
+            }
+            self.kept
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(records);
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<(), dch_telemetry::SinkError> {
+            Ok(())
+        }
+        fn rekey(&mut self, _session: Option<uuid::Uuid>) -> Result<(), dch_telemetry::SinkError> {
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), dch_telemetry::SinkError> {
+            Ok(())
+        }
+        fn refused(&self) -> u64 {
+            0
+        }
+        fn export(&self) -> Option<&dch_telemetry::ContentPolicy> {
+            None
+        }
+    }
+
+    /// A live recorder over a keeping sink.
+    ///
+    /// For a pin that reads what a forced close reached: the recorder is
+    /// real, so the close runs the production drop path against the sink.
+    struct PinRecorder {
+        /// The recorder's handle.
+        ///
+        /// The close is forced through it, so the pin drives the production entry
+        /// point rather than the sink directly.
+        handle: dch_telemetry::TelemetryHandle,
+        /// Every record the sink was handed.
+        ///
+        /// The sink's own list, shared with it: what the forced close reached is
+        /// read from here after the join.
+        kept: Arc<std::sync::Mutex<Vec<dch_telemetry::Record>>>,
+        /// The recorder's thread.
+        ///
+        /// Joined once the pin is done reading, so the thread's exit cannot race
+        /// the assertions over `kept`.
+        join: Option<std::thread::JoinHandle<()>>,
+        /// Whether the done-file stood when the close arrived.
+        ///
+        /// `None` until the close has noted it; the pin reads it after the join.
+        marker_at_close: Arc<std::sync::Mutex<Option<bool>>>,
+    }
+
+    /// Start a [`PinRecorder`], recording everything and watching no file.
+    fn recorder_for_pin() -> PinRecorder {
+        recorder_watching(None)
+    }
+
+    /// Start a [`PinRecorder`] that notes whether `marker` stands at the close.
+    ///
+    /// The marker is watched from the start; the fact is noted only as the
+    /// close arrives, into the recorder's `marker_at_close`.
+    fn recorder_watching(marker: Option<std::path::PathBuf>) -> PinRecorder {
+        let options = dch_telemetry::TelemetryOptions {
+            policy: dch_telemetry::ContentPolicy::with_default_capture(dch_telemetry::Detail::Full),
+            flush_ms: 1,
+            ..dch_telemetry::TelemetryOptions::defaults()
+        };
+        let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let sink = Keeping {
+            kept: Arc::clone(&kept),
+            marker,
+            marker_at_close: Arc::clone(&seen),
+        };
+        let (handle, join) = dch_telemetry::Recorder::spawn(options, vec![Box::new(sink)], None);
+        PinRecorder {
+            handle,
+            kept,
+            join,
+            marker_at_close: seen,
+        }
+    }
+
+    #[test]
+    fn the_force_hook_stands_down_once_an_outcome_is_recorded() {
+        // The force claims the outcome unless one is already recorded:
+        // before, the hook's marker lands; once the run's own outcome is
+        // recorded — the flag the hook reads under the claim's lock — the
+        // same hook writes nothing over it.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("done.json");
+        let args = parse(&["x", "--done-file", path.to_str().unwrap()]);
+        let recorded = Arc::new(AtomicBool::new(false));
+        let hook = |recorded: Arc<AtomicBool>| {
+            hook_for_pin(
+                parse(&["x", "--done-file", path.to_str().unwrap()]),
+                uuid::Uuid::nil(),
+                OutcomeFlags {
+                    recorded,
+                    ..OutcomeFlags::default()
+                },
+                dch_telemetry::TelemetryHandle::disabled(),
+                None,
+            )
+        };
+        hook(Arc::clone(&recorded))();
         let first: DoneStatus =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(first.message.as_deref(), Some(FORCE_CANCEL_MESSAGE));
@@ -1810,13 +2587,14 @@ mod tests {
             None,
         );
         recorded.store(true, Ordering::SeqCst);
-        write_force_marker_unless_recorded(&args, uuid::Uuid::nil(), &recorded, None);
-        let final_status: DoneStatus =
+        hook(Arc::clone(&recorded))();
+
+        let second: DoneStatus =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(
-            final_status.message.as_deref(),
+            second.message.as_deref(),
             Some("engine error text"),
-            "a recorded outcome is authoritative — the hook must not replace it"
+            "the recorded outcome stands: the force wrote nothing over it"
         );
     }
 
@@ -2368,7 +3146,6 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs a configured provider; run manually to prove the pipeline"]
-    #[allow(clippy::await_holding_lock)]
     async fn a_live_headless_run_succeeds() {
         let _signal_lock = SIGNAL_TEST_LOCK
             .lock()
@@ -2379,16 +3156,16 @@ mod tests {
                 &args,
                 crate::signals::install_construction_handler(|| {}),
                 fresh_control(),
+                std::sync::Arc::new(crate::telemetry::detached_install()),
             )
             .await,
             0
         );
     }
 
-    /// A local server that answers the agent's request with one streamed
-    /// text delta and then holds the connection open, so the run is still
-    /// mid-stream when the test delivers its signal.
+    /// A local server that holds the connection open after one streamed text delta.
     ///
+    /// The run is then still mid-stream when the test delivers its signal.
     /// Unix-only like the mid-run signal tests it serves: the armed
     /// signal is delivered with `libc::kill`, which does not exist on
     /// other targets.
@@ -2486,7 +3263,6 @@ mod tests {
     /// the run reached mid-stream: a signal fired earlier would exercise
     /// the startup path instead of the mid-run one under test.
     #[cfg(unix)]
-    #[allow(clippy::await_holding_lock)]
     async fn run_signaled_mid_stream(signal: i32, done_file: Option<&std::path::Path>) -> u8 {
         let _signal_lock = SIGNAL_TEST_LOCK
             .lock()
@@ -2554,7 +3330,6 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn a_stale_done_file_is_cleared_before_the_run_proceeds() {
         let _signal_lock = SIGNAL_TEST_LOCK
             .lock()
@@ -2603,7 +3378,6 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn an_unclearable_stale_done_file_fails_the_run() {
         use std::os::unix::fs::PermissionsExt as _;
         let _hush = hush_stderr();
@@ -2640,6 +3414,7 @@ mod tests {
             &parse(&flags),
             crate::signals::install_construction_handler(|| {}),
             fresh_control(),
+            std::sync::Arc::new(crate::telemetry::detached_install()),
         )
         .await;
         let mut writable = std::fs::metadata(dir.path()).unwrap().permissions();
@@ -2664,7 +3439,6 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn a_restrictive_marker_mode_survives_the_stale_clear() {
         use std::os::unix::fs::PermissionsExt as _;
         let _signal_lock = SIGNAL_TEST_LOCK
@@ -2687,6 +3461,7 @@ mod tests {
             &parse(&flags),
             crate::signals::install_construction_handler(|| {}),
             fresh_control(),
+            std::sync::Arc::new(crate::telemetry::detached_install()),
         )
         .await;
         assert_eq!(code, 1, "the malformed config must fail construction");
@@ -2699,9 +3474,9 @@ mod tests {
         );
     }
 
-    /// A local server answering every connection with one complete
-    /// streamed text turn, so any number of successive runs each
-    /// resolve successfully.
+    /// A local server answering every connection with one complete streamed text turn.
+    ///
+    /// Any number of successive runs each resolve successfully against it.
     struct TurnServer {
         /// The ephemeral port the agent's requests arrive on.
         ///
@@ -2918,7 +3693,6 @@ mod tests {
     /// interrupt bridge, and a signal another test delivers while a
     /// bridge is live would land in it and exit the process.
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn a_resumed_headless_run_appends_to_the_resumed_session_file() {
         let _signal_lock = SIGNAL_TEST_LOCK
             .lock()
@@ -3013,7 +3787,6 @@ mod tests {
     /// run's one save lands after the naming task resolves, and the
     /// envelope on disk carries the name a listing or resume reads.
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn a_fresh_headless_run_files_the_session_under_its_canned_title() {
         let _signal_lock = SIGNAL_TEST_LOCK
             .lock()
@@ -3111,7 +3884,6 @@ mod tests {
     /// request timeout in the config keeps the settle budget the only
     /// bound in play.
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn a_stalled_naming_call_never_delays_the_headless_outcome() {
         #[cfg(unix)]
         let _hush = hush_stderr();
@@ -3194,7 +3966,6 @@ mod tests {
     /// user message — not the follow-up — while the run itself rides
     /// the follow-up.
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn a_resumed_untitled_session_names_from_the_restored_first_prompt() {
         #[cfg(unix)]
         let _hush = hush_stderr();
@@ -3294,7 +4065,6 @@ mod tests {
     /// interrupt's 130 beside the intact success done-file.
     #[cfg(unix)]
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn a_repeated_interrupt_inside_the_title_settle_spares_the_transcript() {
         let _signal_lock = crate::signals::SIGNAL_TEST_LOCK
             .lock()
@@ -3382,7 +4152,6 @@ mod tests {
     /// throughout — each run installs an interrupt bridge, which a
     /// concurrently delivered test signal would hijack.
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn a_resumed_run_continues_the_sessions_last_model_until_the_cli_overrides_it() {
         let _signal_lock = SIGNAL_TEST_LOCK
             .lock()

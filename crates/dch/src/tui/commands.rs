@@ -117,7 +117,7 @@ pub(crate) async fn apply_session_command(
             false
         }
         SessionCommand::Clear => {
-            land_session_clear(runner.rewind_history_to(0), transcript, session_tx, context)
+            land_session_clear(runner.rewind_history_to(0), transcript, session_tx, context).await
         }
         SessionCommand::SwitchProvider {
             model,
@@ -175,10 +175,17 @@ pub(crate) async fn apply_session_command(
 ///
 /// The notice lane's single throat: every refusal, failure, and result
 /// the driver owes the user reads the same way, and a display that has
-/// already left is a warn rather than an error.
+/// already left is a warn rather than an error — carrying the notice's
+/// text, so the log at least holds what the operator did not see.
 pub(crate) fn post_session_notice(session_tx: &mpsc::UnboundedSender<SessionUpdate>, text: String) {
-    if session_tx.send(SessionUpdate::Notice { text }).is_err() {
-        tracing::warn!("a session notice was lost with the display gone");
+    if let Err(mpsc::error::SendError(SessionUpdate::Notice { text })) =
+        session_tx.send(SessionUpdate::Notice { text })
+    {
+        // The display is gone, so the terminal is the operator's again:
+        // said there, whatever the log level — a warning alone reached no
+        // one under quiet logging, and a sink's failure went unheard.
+        crate::signals::report(&format!("dch: {text}"));
+        tracing::warn!(notice = %text, "a session notice went to the terminal, the display gone");
     }
 }
 
@@ -278,7 +285,7 @@ fn rewind_earned_fresh_session<E>(rewind: &Result<usize, E>) -> bool {
 /// resume adopts the resumed file's own standing instead of
 /// re-reading the cleared default as an override — a refused rewind
 /// keeps the statement, the still-open session still runs under it.
-fn land_session_clear<E: std::fmt::Display>(
+async fn land_session_clear<E: std::fmt::Display>(
     rewind: Result<usize, E>,
     transcript: &TranscriptHandle,
     session_tx: &mpsc::UnboundedSender<SessionUpdate>,
@@ -286,12 +293,24 @@ fn land_session_clear<E: std::fmt::Display>(
 ) -> bool {
     let rotated = rewind_earned_fresh_session(&rewind);
     if rotated {
+        // The boundary: a naming call the ended session fired is reaped
+        // before the fresh session stands, so its late answer and wire
+        // records never land under the fresh session's name.
+        transcript.reap_naming().await;
         let _adoption = context
             .lanes
             .adoption_guard
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let id = transcript.rotate(&context.config.api.model);
+        // Telemetry follows the transcript: the next run files under the
+        // fresh session's id, not the cleared one's.
+        if let Ok(telemetry_id) = uuid::Uuid::parse_str(&id) {
+            context
+                .lanes
+                .telemetry
+                .set_session_override(Some(telemetry_id));
+        }
         let default = context.overrides.permission_default;
         context.config.runner.permission_mode = default;
         *context
@@ -421,6 +440,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_clear_moves_telemetry_to_the_fresh_session() {
+        // The rotation opened a fresh transcript; the recorder's session
+        // moves with it, so the next run's records file under the fresh
+        // id and never under the cleared session's.
+        let runner = unreachable_runner().await;
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let id = uuid::Uuid::new_v4();
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            id,
+            "m".to_string(),
+            dir.path().to_path_buf(),
+        ));
+        let (transcript, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (submit_tx, submit_rx) = mpsc::unbounded_channel();
+        let (session_tx, mut session_rx) = mpsc::unbounded_channel();
+        let (recorder, recorder_join) = dch_telemetry::Recorder::spawn(
+            dch_telemetry::TelemetryOptions {
+                policy: dch_telemetry::ContentPolicy::with_default_capture(
+                    dch_telemetry::Detail::Full,
+                ),
+                ..dch_telemetry::TelemetryOptions::defaults()
+            },
+            Vec::new(),
+            None,
+        );
+        let (lanes, permission_rx, prompt_rx, memory) =
+            InteractiveLanes::bridges(&dch_config::DchConfig::default(), &recorder);
+        drop((permission_rx, prompt_rx, memory));
+        recorder.set_session_override(Some(id));
+        submit_tx
+            .send(Submission::Command {
+                command: SessionCommand::Clear,
+            })
+            .expect("driver channel open");
+        drop(submit_tx);
+        let driver = tokio::spawn(Box::pin(run_driver_loop(
+            runner,
+            submit_rx,
+            DriverContext {
+                config: dch_config::DchConfig::default(),
+                config_base: std::sync::Arc::new(dch_config::DchConfig::default()),
+                workdir: std::path::PathBuf::from("."),
+                sessions_root: dir.path().to_path_buf(),
+                state,
+                shutting_down: shutdown_flag(false),
+                lanes,
+                overrides: RunOverrides::default(),
+            },
+            transcript.clone(),
+            session_tx,
+        )));
+        let update = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
+            .await
+            .expect("a session id is published")
+            .expect("the session channel is open");
+        let SessionUpdate::SessionId { id: published } = update else {
+            panic!("a clear publishes a fresh session id, got {update:?}");
+        };
+        let published = uuid::Uuid::parse_str(&published).expect("an id");
+        assert_ne!(published, id, "the rotation moved off the old session");
+        assert_eq!(
+            recorder.session_override(),
+            Some(published),
+            "telemetry follows the transcript to the fresh session"
+        );
+        worker.join();
+        let _ = driver.await;
+        drop(recorder);
+        if let Some(join) = recorder_join {
+            join.join().expect("the recorder exits");
+        }
+    }
+
+    #[tokio::test]
     async fn a_refused_clear_lands_as_a_notice_and_rotates_nothing() {
         // The Clear arm's caller-side wiring, not only its predicate: a
         // rewind that refuses must post the notice, publish no fresh
@@ -446,7 +540,7 @@ mod tests {
             lanes: InteractiveLanes::detached(),
             overrides: RunOverrides::default(),
         };
-        land_session_clear(Err(refused), &handle, &session_tx, &mut context);
+        land_session_clear(Err(refused), &handle, &session_tx, &mut context).await;
         let notice = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
             .await
             .expect("the refusal is said aloud")
@@ -515,7 +609,8 @@ mod tests {
             &handle,
             &session_tx,
             &mut context,
-        );
+        )
+        .await;
         let SessionUpdate::SessionId { id: fresh } =
             tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
                 .await
@@ -555,8 +650,31 @@ mod tests {
         worker.join();
     }
 
+    #[cfg(unix)]
     #[test]
-    fn a_cleared_session_retires_the_launch_permission_statement() {
+    fn a_notice_the_closed_display_cannot_take_is_said_on_the_terminal() {
+        // The display is gone and its channel with it: the exporter's
+        // notice, which under quiet logging a warning alone would take
+        // nowhere, is said on the terminal line — the operator's again.
+        let (session_tx, session_rx) = mpsc::unbounded_channel();
+        drop(session_rx);
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let said = dir.path().join("stderr");
+        let stderr = crate::telemetry::test_support::stderr_to(&said);
+        post_session_notice(
+            &session_tx,
+            "the http sink was taken out of the run".to_owned(),
+        );
+        drop(stderr);
+        let text = std::fs::read_to_string(&said).expect("the terminal line's file");
+        assert!(
+            text.contains("dch: the http sink was taken out of the run"),
+            "said where the operator reads, whatever the log level: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cleared_session_retires_the_launch_permission_statement() {
         // The flag named the launch's mode; the rotation adopted the
         // file default, so the statement retires with the session it
         // named — a later `/resume` must adopt the resumed file's own
@@ -592,7 +710,8 @@ mod tests {
             &handle,
             &session_tx,
             &mut context,
-        );
+        )
+        .await;
         assert!(
             !context.overrides.permission_named,
             "the rotation retires the launch statement it ended"
@@ -623,7 +742,8 @@ mod tests {
             &handle,
             &session_tx,
             &mut kept,
-        );
+        )
+        .await;
         assert!(
             kept.overrides.permission_named,
             "a refused rewind keeps the launch statement — the session it named still stands"
@@ -1045,7 +1165,8 @@ mod tests {
             &handle,
             &session_tx,
             &mut context,
-        );
+        )
+        .await;
 
         assert!(
             !context.lanes.memory.damage_standing(),
@@ -1134,7 +1255,8 @@ mod tests {
             &handle,
             &session_tx,
             &mut context,
-        );
+        )
+        .await;
 
         assert_eq!(
             context
@@ -1193,7 +1315,8 @@ mod tests {
             &handle,
             &session_tx,
             &mut context,
-        );
+        )
+        .await;
         let SessionUpdate::SessionId { id: fresh } =
             tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
                 .await
@@ -1266,7 +1389,8 @@ mod tests {
             &handle,
             &session_tx,
             &mut context,
-        );
+        )
+        .await;
         let SessionUpdate::SessionId { .. } =
             tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
                 .await
@@ -2330,12 +2454,13 @@ mod tests {
         );
         // The laundering attempt itself: the next remembered answer
         // saves, and the file it writes still says damaged.
-        context
-            .lanes
-            .memory
-            .remember_rules(&[dch_tui::PermissionRule::ShellPrefix {
-                prefix: "cargo fmt".to_string(),
-            }]);
+        let _gained =
+            context
+                .lanes
+                .memory
+                .remember_rules(&[dch_tui::PermissionRule::ShellPrefix {
+                    prefix: "cargo fmt".to_string(),
+                }]);
         let raw = std::fs::read_to_string(root.join(b.to_string()).join("permissions.json"))
             .expect("the write-through fired");
         assert!(

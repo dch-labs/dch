@@ -15,6 +15,7 @@ use loopctl::message::Message;
 use loopctl::middleware::PermissionAskResolver;
 use loopctl::middleware::ToolMiddleware;
 use loopctl::observer::LoopObserver;
+use loopctl::provider::wire::WireTap;
 use loopctl::tool::builtin::fs::FileSession;
 
 use crate::DchClient;
@@ -48,6 +49,7 @@ impl Runner {
             config,
             workdir: workdir.to_path_buf(),
             observers: Vec::new(),
+            wire_tap: None,
             middleware: Vec::new(),
             mcp_providers: Vec::new(),
             history: Vec::new(),
@@ -115,6 +117,14 @@ pub struct RunnerBuilder<'a> {
     /// secrets-redaction pass, in the order added, so they see the enriched
     /// context and scrubbed output.
     middleware: Vec<Arc<dyn ToolMiddleware>>,
+
+    /// The host's wire tap on every provider client the runner builds.
+    ///
+    /// The main client's and the compactor's, each exchange reported to it
+    /// under loopctl's `wire-tap` feature; `None` builds the clients as they
+    /// always were. The title request's client is the host's to build, with
+    /// [`session_title_with`](crate::session_title_with) and the same tap.
+    wire_tap: Option<Arc<dyn WireTap>>,
 
     /// Pre-connected MCP tool providers supplied by the host.
     ///
@@ -219,6 +229,20 @@ impl RunnerBuilder<'_> {
         self
     }
 
+    /// Install a wire tap on every provider client the runner builds.
+    ///
+    /// The tap sees each exchange's request head and body, its response
+    /// head and its frames as they arrive, under loopctl's `wire-tap`
+    /// feature; a runner built without one sends what it always sent. One
+    /// tap serves the main and the compactor clients; the host builds the
+    /// title request's client with [`session_title_with`](crate::session_title_with)
+    /// and the tap it hands here.
+    #[must_use]
+    pub fn with_wire_tap(mut self, tap: Arc<dyn WireTap>) -> Self {
+        self.wire_tap = Some(tap);
+        self
+    }
+
     /// Register a dispatch middleware.
     ///
     /// Middleware runs in registration order, inside the runner's context
@@ -230,6 +254,36 @@ impl RunnerBuilder<'_> {
     pub fn with_middleware(mut self, middleware: Arc<dyn ToolMiddleware>) -> Self {
         self.middleware.push(middleware);
         self
+    }
+
+    /// How many observers are registered so far.
+    ///
+    /// For the host that adds its own and wants to know what it added;
+    /// the count a builder starts at is zero.
+    #[cfg(feature = "testing")]
+    #[must_use]
+    pub fn observer_count(&self) -> usize {
+        self.observers.len()
+    }
+
+    /// The registered middleware's names, in registration order.
+    ///
+    /// Each as its [`ToolMiddleware::name`] spells it, so a host can tell
+    /// its own from the runner's and see where in the order it landed.
+    #[cfg(feature = "testing")]
+    #[must_use]
+    pub fn middleware_names(&self) -> Vec<&str> {
+        self.middleware.iter().map(|step| step.name()).collect()
+    }
+
+    /// Whether a wire tap stands on the builder.
+    ///
+    /// For a host's pin that its gate installed one; a runner built without
+    /// [`with_wire_tap`](Self::with_wire_tap) answers false.
+    #[cfg(feature = "testing")]
+    #[must_use]
+    pub fn has_wire_tap(&self) -> bool {
+        self.wire_tap.is_some()
     }
 
     /// Register an already-connected MCP tool provider.
@@ -408,8 +462,9 @@ impl RunnerBuilder<'_> {
     /// (context injector → whole-result output cap → permission gate →
     /// host middleware → secrets redaction when enabled → builtin tools),
     /// installs the compactor
-    /// `[runner] compactor` selects (the qa summarizer by default, bound
-    /// to the same client the conversation itself uses), installs the
+    /// `[runner] compactor` selects (the qa summarizer by default, speaking
+    /// to the session's endpoint and model over its own client, with the
+    /// thinking budget stripped), installs the
     /// resilient stream handler (retry ladder with jittered backoff,
     /// rate-limit backoff, non-streaming transport fallback — a transient
     /// stream failure retries instead of failing the run), and — when
@@ -439,7 +494,10 @@ impl RunnerBuilder<'_> {
         let fs_session = FileSession::new(self.workdir.clone())
             .with_resolve_policy(fs_resolve_policy_for(&self.config.runner));
 
-        let client = Arc::new(crate::create_client(&self.config.api)?);
+        let client = Arc::new(crate::create_client_with(
+            &self.config.api,
+            self.wire_tap.clone(),
+        )?);
         let connections = connect_mcp_servers(self.config, &context.cwd).await?;
         let read_windows = read_windows_for(&self.config.runner);
         let (registry, core_registry) = compose_twin_registries(
@@ -463,13 +521,24 @@ impl RunnerBuilder<'_> {
             session_config.context_window = discovered;
             resolved_window = discovered;
         }
+        crate::model_events::request_shape(
+            &loopctl::api::ApiClient::model(client.as_ref()),
+            &loopctl::api::ApiClient::base_url(client.as_ref()),
+            self.config,
+            &registry,
+            resolved_window,
+            session_config.system_prompt.as_deref(),
+        );
         let run_config = self.config.to_run_config();
 
         let mut managers = LoopManagers::new()
             .with_stream_handler(stream_handler(&self.config.runner))
             .with_context_manager(Arc::new(context_manager_for(
                 self.config.runner.compactor,
-                &Arc::new(crate::provider::create_compactor_client(&self.config.api)?),
+                &Arc::new(crate::provider::create_compactor_client_with(
+                    &self.config.api,
+                    self.wire_tap.clone(),
+                )?),
                 &session_config,
             )));
         for observer in self.observers {
@@ -558,6 +627,64 @@ mod tests {
     use serde_json::Value;
     use std::sync::Mutex;
     use tempfile::TempDir;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_runner_with_a_tap_sees_every_request_and_one_without_runs_as_before() {
+        // The census's two: a runner built with a tap reports every request
+        // the server took — the same count, and the body the tap saw is the
+        // body the server received — with each exchange ended; a runner
+        // built without one runs the same script as it always did, and
+        // today's pins beside this one are the proof it is unchanged.
+        let script = vec![sse_text_turn("done for now")];
+        let server = SseServer::start(script).await;
+        let dir = TempDir::new().expect("tempdir");
+        let tap = Arc::new(crate::wire_test_support::RecordingTap::default());
+        let mut runner = Runner::builder(&wire_config(server.port, 10), dir.path())
+            .with_wire_tap(Arc::clone(&tap) as Arc<dyn WireTap>)
+            .build()
+            .await
+            .expect("constructs");
+        let run = tokio::time::timeout(std::time::Duration::from_secs(10), runner.run("do it"))
+            .await
+            .expect("run settles within timeout")
+            .expect("the run succeeds");
+        assert_eq!(run.output.as_deref(), Some("done for now"));
+        let requests = recorded_requests(&server);
+        let seen = tap.requests.lock().expect("the log").clone();
+        assert_eq!(
+            seen.len(),
+            requests.len(),
+            "every request the server took, the tap saw first"
+        );
+        for (request, (_, _, _, body)) in requests.iter().zip(&seen) {
+            assert!(
+                request.contains(String::from_utf8_lossy(body).as_ref()),
+                "the body the tap reported is the body the server received: {request}"
+            );
+        }
+        assert_eq!(
+            tap.ends.lock().expect("the log").len(),
+            seen.len(),
+            "every exchange ended"
+        );
+
+        let server = SseServer::start(vec![sse_text_turn("done for now")]).await;
+        let dir = TempDir::new().expect("tempdir");
+        let mut runner = Runner::builder(&wire_config(server.port, 10), dir.path())
+            .build()
+            .await
+            .expect("constructs");
+        let run = tokio::time::timeout(std::time::Duration::from_secs(10), runner.run("do it"))
+            .await
+            .expect("run settles within timeout")
+            .expect("the run succeeds");
+        assert_eq!(run.output.as_deref(), Some("done for now"));
+        assert_eq!(
+            recorded_requests(&server).len(),
+            1,
+            "the one request, untapped"
+        );
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_run_working_without_a_runner_gets_the_start_reminder() {

@@ -3,6 +3,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::time::Instant;
 
 use loopctl::tool::Tool;
 use loopctl::tool::ToolContext;
@@ -171,22 +172,35 @@ impl AskTool {
             return Ok(dismissed());
         }
 
+        let started = Instant::now();
         let total = parsed.responses.len();
         let mut lines = Vec::with_capacity(total);
+        let mut cut_short = false;
         for response in parsed.responses {
             let answered = tokio::select! {
-                // Priority order is load-bearing: an answer that has
-                // arrived and a channel that has closed can be ready
-                // in the same poll, and the answer must win — the
-                // model's context loses the answer, not the turn.
                 biased;
                 outcome = response => outcome,
-                () = question_tx.closed() => return Ok(unanswered_report(&lines, total)),
+                () = question_tx.closed() => {
+                    cut_short = true;
+                    break;
+                }
             };
             match answered {
                 Ok(resp) if !resp.answers.is_empty() => lines.push(format_response(&resp)),
-                Ok(_) | Err(_) => {}
+                Ok(_) => {}
+                Err(_) => cut_short = true,
             }
+        }
+        tracing::debug!(
+            target: "dch::question",
+            kind = "question.answered",
+            count = total,
+            answered = lines.len(),
+            latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            cut_short,
+        );
+        if cut_short {
+            return Ok(unanswered_report(&lines, total));
         }
         if lines.len() == total {
             return Ok(ToolOutput::text(lines.join("\n\n")));
@@ -369,4 +383,156 @@ fn read_multi_select(question_value: &Value) -> bool {
 /// call's output stays self-correlating.
 fn format_response(resp: &QuestionResponse) -> String {
     format!("{} → {}", resp.question, resp.answers.join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+    use loopctl::tool::ToolContext;
+
+    use super::*;
+
+    /// A context with a live question channel, and the receiver the UI
+    /// would hold.
+    fn ctx_with_channel() -> (
+        ToolContext,
+        tokio::sync::mpsc::UnboundedReceiver<QuestionRequest>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let runner = crate::context::RunnerContext::new(std::path::PathBuf::from("/tmp"))
+            .with_question_tx(tx);
+        let mut ctx = ToolContext::default();
+        ctx.set_extension(runner);
+        (ctx, rx)
+    }
+
+    /// A two-question input.
+    fn two_questions() -> Value {
+        let option = json!({ "label": "yes" });
+        json!({ "questions": [
+            { "question": "Deploy now?", "options": [option] },
+            { "question": "Tag it?", "options": [option] },
+        ] })
+    }
+
+    /// Answer every question of `request` with `answers`.
+    fn answer_all(request: QuestionRequest, answers: &[&str]) {
+        for question in request.questions {
+            let answers: Vec<String> = answers.iter().map(|answer| (*answer).to_string()).collect();
+            question
+                .response_tx
+                .send(QuestionResponse {
+                    question: question.question,
+                    answers,
+                })
+                .expect("the tool still waits");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answered_question_reports_its_count_and_latency() {
+        // One `question.answered` per call: how many questions were asked,
+        // how many were answered, and how long the tool waited — for a
+        // request answered in full, and for one whose reader vanished.
+        let (recorder, _guard) = crate::event_capture::capture();
+        let (ctx, mut rx) = ctx_with_channel();
+        let answered = tokio::spawn({
+            let ctx = ctx.clone();
+            async move { AskTool.call(two_questions(), &ctx).await }
+        });
+        let request = rx.recv().await.expect("the request arrives");
+        answer_all(request, &["yes", "no"]);
+        let _ = answered
+            .await
+            .expect("the call finishes")
+            .expect("a result");
+        // The reader vanishes mid-batch: the first question is answered, the
+        // second's answer channel stays open with nobody to fill it, and the
+        // question channel's receiver is dropped. The tool must not wait on
+        // the second answer for ever — the closed channel is the cut, the
+        // call finishes, and the record says the batch was cut short.
+        let (ctx, mut rx) = ctx_with_channel();
+        let vanished = tokio::spawn(async move { AskTool.call(two_questions(), &ctx).await });
+        let mut request = rx.recv().await.expect("the request arrives");
+        let first = request.questions.remove(0);
+        first
+            .response_tx
+            .send(QuestionResponse {
+                question: first.question,
+                answers: vec!["yes".to_string()],
+            })
+            .expect("the first answer is taken");
+        drop(rx);
+        let _second_answer_open = request;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), vanished)
+            .await
+            .expect("a vanished reader cuts the batch short rather than waiting")
+            .expect("the call finishes")
+            .expect("a result");
+        let events = recorder.of_kind("question.answered");
+        assert_eq!(events.len(), 2, "one per call: {events:?}");
+        for event in &events {
+            assert_eq!(event.target(), "dch::question", "{event:?}");
+            assert_eq!(event.field("count"), Some("2"), "{event:?}");
+            assert!(
+                event.field("latency_ms").is_some(),
+                "the wait rides: {event:?}"
+            );
+        }
+        assert_eq!(events[0].field("answered"), Some("2"), "{events:?}");
+        // The fixture's own words: a question, an answer and the option
+        // label appear in no field — a canary the fixture never carried
+        // could not fail here.
+        for words in ["Deploy now?", "Tag it?", "yes"] {
+            assert!(
+                events
+                    .iter()
+                    .all(|event| event.values().all(|value| !value.contains(words))),
+                "no field carries the question's or the answer's words ({words}): {events:?}"
+            );
+        }
+        assert_eq!(
+            events[0].field("cut_short"),
+            Some("false"),
+            "a request answered in full is not cut: {events:?}"
+        );
+        assert_eq!(
+            events[1].field("answered"),
+            Some("1"),
+            "the answer before the cut counts; the open one is not waited for: {events:?}"
+        );
+        assert_eq!(
+            events[1].field("cut_short"),
+            Some("true"),
+            "the closed question channel is the cut: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_response_channel_closed_under_the_question_is_the_cut_too() {
+        // The bridge drops every pending response sender when the question
+        // UI closes, and the answer futures then resolve to an error before
+        // the question channel's own closing is seen: the biased select
+        // takes that answer first. The reader vanished all the same, and
+        // the record says so — before, the error path reported the batch
+        // answered in full.
+        let (recorder, _guard) = crate::event_capture::capture();
+        let (ctx, mut rx) = ctx_with_channel();
+        let vanished = tokio::spawn(async move { AskTool.call(two_questions(), &ctx).await });
+        let request = rx.recv().await.expect("the request arrives");
+        drop(request);
+        let _rx_open = rx;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), vanished)
+            .await
+            .expect("the error answers end the batch")
+            .expect("the call finishes")
+            .expect("a result");
+        let events = recorder.of_kind("question.answered");
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].field("answered"), Some("0"), "{events:?}");
+        assert_eq!(
+            events[0].field("cut_short"),
+            Some("true"),
+            "the vanished reader is reported through the error path: {events:?}"
+        );
+    }
 }

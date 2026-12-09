@@ -29,6 +29,13 @@ use std::sync::Mutex;
 /// runs dry the server answers 500 and closes, which is how a
 /// scripted stream ends.
 struct CannedResponse {
+    /// The status code the response answers with.
+    ///
+    /// `200` for every scripted turn and plain fixture; a failure scenario
+    /// answers the provider's own error status, with the body a provider
+    /// would send beside it.
+    status: u16,
+
     /// The `Content-Type` header value the response carries.
     ///
     /// The scripted body decides it: `text/event-stream` for provider
@@ -49,6 +56,136 @@ struct CannedResponse {
     /// mid-turn — a kill or a cancel landing before the response
     /// arrives.
     delay: std::time::Duration,
+}
+
+/// A latch a pin closes on the provider's answer and opens when it wills.
+///
+/// A latched [`CannedServer`] takes each turn's request — recording it, so
+/// the pin reads what the model was shown — counts the take, and waits on
+/// the latch before answering. [`Latch::release`] lets exactly one held
+/// answer go, so a pin can answer a turn and hold the next; [`Latch::open`]
+/// opens the latch for good, and every answer after is immediate. Clones
+/// share one latch, as a pin and its server do.
+#[derive(Clone, Default)]
+pub struct Latch {
+    taken: Arc<(Mutex<usize>, std::sync::Condvar)>,
+    gate: Arc<(Mutex<Gate>, std::sync::Condvar)>,
+}
+
+/// The latch's state: how many answers may go, and whether all may.
+#[derive(Default)]
+struct Gate {
+    permits: usize,
+    open: bool,
+}
+
+/// The guard [`Latch::open_on_drop`] returns: the latch opens when it drops.
+///
+/// Held across a scoped run from before the run's thread is spawned, its
+/// drop is the scope body's last act on every exit, a panic's included, and
+/// it precedes the scope's join of the run's thread.
+pub struct OpenOnDrop(Latch);
+
+impl Drop for OpenOnDrop {
+    fn drop(&mut self) {
+        self.0.open();
+    }
+}
+
+impl Latch {
+    /// A latch closed: every answer is held until the first release.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The server's side: count the take, then wait for a permit.
+    fn hold(&self) {
+        let (taken, counted) = &*self.taken;
+        {
+            let mut taken = taken
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *taken = taken.saturating_add(1);
+        }
+        counted.notify_all();
+        let (gate, released) = &*self.gate;
+        let gate = gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut gate = released
+            .wait_while(gate, |gate| gate.permits == 0 && !gate.open)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !gate.open {
+            gate.permits = gate.permits.saturating_sub(1);
+        }
+    }
+
+    /// Wait until the server has taken `n` held requests.
+    ///
+    /// Whether it had within `timeout`; a pin that hears `false` failed to
+    /// reach the moment and must not go on to act on a run not in flight.
+    pub fn wait_taken(&self, n: usize, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now()
+            .checked_add(timeout)
+            .expect("deadline computable");
+        let (taken, counted) = &*self.taken;
+        let taken = taken
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *taken >= n {
+            return true;
+        }
+        let (taken, _) = counted
+            .wait_timeout_while(
+                taken,
+                deadline.saturating_duration_since(std::time::Instant::now()),
+                |taken| *taken < n,
+            )
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *taken >= n
+    }
+
+    /// Let exactly one held answer go — the next one waiting, or the next
+    /// to arrive — and hold the rest.
+    pub fn release(&self) {
+        let (gate, released) = &*self.gate;
+        let mut gate = gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gate.permits = gate.permits.saturating_add(1);
+        released.notify_all();
+    }
+
+    /// Let every held answer go, and hold none after.
+    pub fn open(&self) {
+        let (gate, released) = &*self.gate;
+        let mut gate = gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gate.open = true;
+        released.notify_all();
+    }
+
+    /// A guard that opens the latch when it drops, on a pin's every exit.
+    ///
+    /// Taken in a scope's body before the run's thread is spawned: a pin
+    /// that panics between two holds leaves its child waiting on the latch,
+    /// and the scope joins the run's thread before it resumes the panic —
+    /// the suite hangs where the assertion failed. The guard's drop opens
+    /// the latch first, so the held answer arrives, the run ends and the
+    /// thread joins, and the failure is the assertion's own.
+    pub fn open_on_drop(&self) -> OpenOnDrop {
+        OpenOnDrop(self.clone())
+    }
+
+    /// The requests taken and held so far.
+    pub fn taken(&self) -> usize {
+        *self
+            .taken
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 /// A canned provider endpoint on an ephemeral local port.
@@ -85,6 +222,7 @@ impl CannedServer {
             bodies
                 .into_iter()
                 .map(|body| CannedResponse {
+                    status: 200,
                     content_type: "text/event-stream".to_string(),
                     body,
                     delay: std::time::Duration::ZERO,
@@ -104,12 +242,43 @@ impl CannedServer {
             bodies
                 .into_iter()
                 .map(|body| CannedResponse {
+                    status: 200,
                     content_type: "text/event-stream".to_string(),
                     body,
                     delay,
                 })
                 .collect(),
             false,
+        )
+    }
+
+    /// Start an SSE server that takes each turn's request and then holds
+    /// its answer until [`Latch::release`].
+    ///
+    /// For scenarios that must act between the provider's taking a request
+    /// and its answering: the pin waits for the take with
+    /// [`Latch::wait_taken`], does its work against a run in flight, and
+    /// lets the answer go when it wills — no sleep guesses the moment, and
+    /// the hold is as long as the pin needs. [`Latch::release`] lets one
+    /// held answer go and [`Latch::open`] opens the latch for good, so every
+    /// answer after is immediate. A session-title request is answered at
+    /// once, as every server here answers it.
+    pub fn sse_latched(bodies: Vec<String>, latch: Latch) -> Self {
+        let latch = Arc::new(latch);
+        Self::start_split_held(
+            bodies
+                .into_iter()
+                .map(|body| CannedResponse {
+                    status: 200,
+                    content_type: "text/event-stream".to_string(),
+                    body,
+                    delay: std::time::Duration::ZERO,
+                })
+                .collect(),
+            false,
+            None,
+            String::new(),
+            Some(latch),
         )
     }
 
@@ -126,6 +295,7 @@ impl CannedServer {
             bodies
                 .into_iter()
                 .map(|(body, delay)| CannedResponse {
+                    status: 200,
                     content_type: "text/event-stream".to_string(),
                     body,
                     delay,
@@ -144,12 +314,49 @@ impl CannedServer {
     pub fn plain(content_type: &str, body: &str) -> Self {
         Self::start(
             vec![CannedResponse {
+                status: 200,
                 content_type: content_type.to_string(),
                 body: body.to_string(),
                 delay: std::time::Duration::ZERO,
             }],
             true,
         )
+    }
+
+    /// Start a server whose every provider-turn answer is `status` with one
+    /// fixed body.
+    ///
+    /// For a provider failure with a body to read: a provider's own error
+    /// status and its JSON, answered to every turn and non-stream request —
+    /// a session-title request is still answered from the canned title, as
+    /// every server here answers it — so a scenario reads what the client
+    /// made of the error.
+    pub fn failing(status: u16, content_type: &str, body: &str) -> Self {
+        Self::start(
+            vec![CannedResponse {
+                status,
+                content_type: content_type.to_string(),
+                body: body.to_string(),
+                delay: std::time::Duration::ZERO,
+            }],
+            true,
+        )
+    }
+
+    /// The reason phrase a canned status answers with.
+    ///
+    /// `OK` for the success every scripted turn answers, the server's own
+    /// phrase for the four failures a scenario names, and a bare word for any
+    /// other; a client reads the code.
+    fn reason_phrase(status: u16) -> &'static str {
+        match status {
+            200 => "OK",
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            429 => "Too Many Requests",
+            500 => "Internal Server Error",
+            _ => "Response",
+        }
     }
 
     /// Start an SSE server whose non-stream requests are answered with
@@ -165,12 +372,14 @@ impl CannedServer {
             bodies
                 .into_iter()
                 .map(|body| CannedResponse {
+                    status: 200,
                     content_type: "text/event-stream".to_string(),
                     body,
                     delay: std::time::Duration::ZERO,
                 })
                 .collect(),
             CannedResponse {
+                status: 200,
                 content_type: "application/json".to_string(),
                 body: nonstream,
                 delay: std::time::Duration::ZERO,
@@ -178,18 +387,55 @@ impl CannedServer {
         )
     }
 
+    /// An SSE server whose every scripted response carries the three
+    /// rate-limit headers the provider's forensics read, so each response
+    /// emits one forensics event with the figures sent here: limit 100,
+    /// remaining 50, reset 7 — above the provider's low-water mark, so no
+    /// warning event joins them. The no-canned-response 500 the server
+    /// writes on its own carries none.
+    pub fn sse_with_rate_limits(bodies: Vec<String>) -> Self {
+        Self::start_split(
+            bodies
+                .into_iter()
+                .map(|body| CannedResponse {
+                    status: 200,
+                    content_type: "text/event-stream".to_string(),
+                    body,
+                    delay: std::time::Duration::ZERO,
+                })
+                .collect(),
+            false,
+            None,
+            "x-ratelimit-limit: 100\r\nx-ratelimit-remaining: 50\r\nx-ratelimit-reset: 7\r\n"
+                .to_string(),
+        )
+    }
+
     fn start(responses: Vec<CannedResponse>, repeat_last: bool) -> Self {
-        Self::start_split(responses, repeat_last, None)
+        Self::start_split(responses, repeat_last, None, String::new())
     }
 
     fn start_with_nonstream(responses: Vec<CannedResponse>, nonstream: CannedResponse) -> Self {
-        Self::start_split(responses, false, Some(nonstream))
+        Self::start_split(responses, false, Some(nonstream), String::new())
     }
 
     fn start_split(
         responses: Vec<CannedResponse>,
         repeat_last: bool,
         nonstream: Option<CannedResponse>,
+        head_extra: String,
+    ) -> Self {
+        Self::start_split_held(responses, repeat_last, nonstream, head_extra, None)
+    }
+
+    /// [`Self::start_split`] over a server that may hold its answers on a
+    /// latch.
+    fn start_split_held(
+        responses: Vec<CannedResponse>,
+        repeat_last: bool,
+        nonstream: Option<CannedResponse>,
+        head_extra: String,
+        latch: Option<Arc<Latch>>,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("ephemeral bind");
         let port = listener.local_addr().expect("bound address").port();
@@ -201,14 +447,13 @@ impl CannedServer {
                 let Ok(mut stream) = stream else {
                     break;
                 };
-                let mut logged = String::new();
-                let mut naming = false;
-                if let Some(request) = read_request(&mut stream) {
-                    logged.clone_from(&request);
-                    naming = request.contains(dch_loop::NAME_SYSTEM_PROMPT);
-                    if !naming && let Ok(mut log) = recorded.lock() {
-                        log.push(request);
-                    }
+                let Some(request) = read_request(&mut stream) else {
+                    continue;
+                };
+                let logged = request;
+                let naming = logged.contains(dch_loop::NAME_SYSTEM_PROMPT);
+                if !naming && let Ok(mut log) = recorded.lock() {
+                    log.push(logged.clone());
                 }
                 if naming {
                     let body = serde_json::json!({
@@ -223,9 +468,10 @@ impl CannedServer {
                     })
                     .to_string();
                     let head = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{extra}\
                          Content-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
+                        body.len(),
+                        extra = head_extra
                     );
                     stream.write_all(head.as_bytes()).ok();
                     stream.write_all(body.as_bytes()).ok();
@@ -235,10 +481,13 @@ impl CannedServer {
                     && let Some(response) = nonstream.as_ref()
                 {
                     let head = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\n\
+                        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\n{extra}Content-Length: {}\r\n\
                          Connection: close\r\n\r\n",
+                        response.status,
+                        Self::reason_phrase(response.status),
                         response.content_type,
-                        response.body.len()
+                        response.body.len(),
+                        extra = head_extra
                     );
                     if response.delay > std::time::Duration::ZERO {
                         std::thread::sleep(response.delay);
@@ -247,15 +496,21 @@ impl CannedServer {
                     stream.write_all(response.body.as_bytes()).ok();
                     continue;
                 }
+                if let Some(latch) = &latch {
+                    latch.hold();
+                }
                 let served = queue.front().map(|response| {
                     if response.delay > std::time::Duration::ZERO {
                         std::thread::sleep(response.delay);
                     }
                     let head = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\n\
+                        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\n{extra}Content-Length: {}\r\n\
                          Connection: close\r\n\r\n",
+                        response.status,
+                        Self::reason_phrase(response.status),
                         response.content_type,
-                        response.body.len()
+                        response.body.len(),
+                        extra = head_extra
                     );
                     stream.write_all(head.as_bytes()).ok();
                     stream.write_all(response.body.as_bytes()).ok();
@@ -352,6 +607,350 @@ pub fn dch_binary() -> PathBuf {
     resolve_binary(std::env::var_os("DCH_BIN"))
 }
 
+/// How long a spawn is asked again while the binary answers busy.
+///
+/// A writer's hold on a file is short by nature — a linker finishing its
+/// output, a runner's own tooling touching a file just written — and five
+/// seconds is far past any of them, while costing a spawn that is truly
+/// stuck one more wait than it had.
+const SPAWN_BUSY_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The pause between two attempts of a spawn the binary answered busy.
+///
+/// Short by the same reasoning as the budget: a writer's hold is a
+/// moment, and ten milliseconds asks again well within it without burning
+/// the runner while the hold lasts.
+const SPAWN_BUSY_RETRY: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Ask for the child while the kernel answers "Text file busy", until `deadline`.
+///
+/// [`std::io::ErrorKind::ExecutableFileBusy`] is the kernel's refusal of an
+/// `exec` on a file a writer holds open. A stand-in a test writes and execs
+/// at once meets it on a shared runner, where the writer is not the test's
+/// own; the answer is transient by construction, so the spawn is asked again
+/// every 10 ms until the answer changes or the deadline passes. `on_busy`
+/// hears of each busy answer as it comes — the ear a pin holds its writer on
+/// until the spawner's own first refusal — and the deadline is one absolute
+/// moment, [`spawn_deadline`]'s, so no clock restarts when the retries begin:
+/// one attempt is made whatever it says, and the deadline is looked at again
+/// after every pause, a pause that ends at it answering the busy error it
+/// slept on rather than asking once more past it. Any other error is the
+/// spawn's own, returned as it is.
+///
+/// # Errors
+///
+/// The spawn's own error: `ExecutableFileBusy` once the deadline has passed,
+/// as the last attempt met it.
+pub(crate) fn spawn_retrying_while_busy(
+    mut spawn: impl FnMut() -> std::io::Result<std::process::Child>,
+    deadline: std::time::Instant,
+    mut on_busy: impl FnMut(),
+) -> std::io::Result<std::process::Child> {
+    loop {
+        match spawn() {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                on_busy();
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Err(error);
+                }
+                std::thread::sleep(SPAWN_BUSY_RETRY.min(left));
+                if deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .is_zero()
+                {
+                    return Err(error);
+                }
+            }
+            outcome => return outcome,
+        }
+    }
+}
+
+/// Spawn `command`, asked again while the binary answers busy, until `deadline`.
+///
+/// The spawner's own use of the retry: the attempt is the command's spawn,
+/// and each busy answer reaches `on_busy` before the next attempt.
+/// `dch_env_within` is the caller — [`spawn_deadline`] over the run's own,
+/// and the pin's hook when one stands.
+///
+/// # Errors
+///
+/// The spawn's own error: `ExecutableFileBusy` once the deadline has passed.
+fn spawn_asking_again_while_busy(
+    command: &mut std::process::Command,
+    deadline: std::time::Instant,
+    on_busy: impl FnMut(),
+) -> std::io::Result<std::process::Child> {
+    spawn_retrying_while_busy(|| command.spawn(), deadline, on_busy)
+}
+
+/// What the wait asks of the child and of the clock, as a pin can script both.
+///
+/// The production wait stands a [`std::process::Child`] here; a pin stands a
+/// script of looks, each with the clock's reading the look returns at, so a
+/// look can be made to begin before a deadline and answer after it.
+pub(crate) trait Watched {
+    /// Look the child over once: its exit, `None` while it runs.
+    ///
+    /// A look is not instant, and an exit observed past the deadline is not
+    /// an exit in time: the wait reads the clock once the look has
+    /// answered, never before it.
+    ///
+    /// # Errors
+    ///
+    /// The look's own error.
+    fn look(&mut self) -> std::io::Result<Option<std::process::ExitStatus>>;
+
+    /// The clock's reading now.
+    fn now(&self) -> std::time::Instant;
+
+    /// Sleep for `pause`, never past the deadline as the wait has bounded it.
+    fn sleep(&mut self, pause: std::time::Duration);
+
+    /// Kill the child.
+    fn kill(&mut self);
+
+    /// Reap the child, waiting for the kill to take.
+    fn reap(&mut self);
+}
+
+impl Watched for std::process::Child {
+    fn look(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.try_wait()
+    }
+
+    fn now(&self) -> std::time::Instant {
+        std::time::Instant::now()
+    }
+
+    fn sleep(&mut self, pause: std::time::Duration) {
+        std::thread::sleep(pause);
+    }
+
+    fn kill(&mut self) {
+        let _killed = self.kill();
+    }
+
+    fn reap(&mut self) {
+        let _reaped = self.wait();
+    }
+}
+
+/// Wait for the child to exit, no later than `deadline`, asking `watched` for the child and the clock.
+///
+/// The body of [`wait_within`] over anything that can be looked over: one
+/// look at a time, the clock read once each look has answered, and judged
+/// by that moment. An exit observed before the deadline is the answer; one
+/// first observed at or past it answers `TimedOut`, the child reaped by the
+/// look rather than killed, since an exit observed past the bound is not an
+/// exit in time — a deadline-sensitive scenario must not pass on a run that
+/// went past its bound between two polls. A child still running is slept
+/// on, the pause never crossing the deadline, and once the deadline has
+/// come it is killed and then reaped, and the wait answers `TimedOut`.
+///
+/// # Errors
+///
+/// [`std::io::ErrorKind::TimedOut`] when the child outlived the deadline,
+/// killed and reaped, or when its exit was first seen past it, reaped; the
+/// look's own error otherwise.
+pub(crate) fn wait_out(
+    watched: &mut impl Watched,
+    deadline: std::time::Instant,
+) -> std::io::Result<std::process::ExitStatus> {
+    loop {
+        let seen = watched.look()?;
+        let observed = watched.now();
+        match seen {
+            Some(status) if observed < deadline => return Ok(status),
+            Some(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the child's exit was first seen past the run's deadline",
+                ));
+            }
+            None => {
+                let left = deadline.saturating_duration_since(observed);
+                if left.is_zero() {
+                    watched.kill();
+                    watched.reap();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "the child outlived the run's deadline",
+                    ));
+                }
+                watched.sleep(std::time::Duration::from_millis(20).min(left));
+            }
+        }
+    }
+}
+
+/// Wait for the child to exit, no later than `deadline`.
+///
+/// The run's own bound, spent from before its spawn: the wait polls every
+/// 20 ms while time is left, the pause never crossing the deadline, and a
+/// child still running at the deadline is killed and reaped, its output so
+/// far kept — a scenario whose exit hangs on a destination it cannot see
+/// would otherwise wait for the fixture's own patience, and its bound never
+/// be judged. An exit the wait first sees at or past the deadline is not in
+/// time either — the clock read once the look has answered, so the moment
+/// the exit is observed is the moment judged — and it answers the same
+/// `TimedOut`, the child reaped by the look rather than killed, since a
+/// deadline-sensitive scenario must not pass on a run that went past its
+/// bound between two polls. The deadline is one
+/// absolute moment for the whole run, so a spawn that spent part of the
+/// bound leaves the wait only the rest. The rule itself is
+/// [`wait_out`]'s, over anything that can be looked over.
+///
+/// # Errors
+///
+/// [`std::io::ErrorKind::TimedOut`] when the child outlived the deadline,
+/// killed and reaped, or when its exit was first seen past it, reaped; the
+/// wait's own error otherwise.
+pub(crate) fn wait_within(
+    mut child: std::process::Child,
+    deadline: std::time::Instant,
+) -> std::io::Result<std::process::ExitStatus> {
+    wait_out(&mut child, deadline)
+}
+
+/// The wait for the child and the reading of its captures, over anything that can be looked over.
+///
+/// The body of [`Sandbox::dch_env_within`] past the spawn, so a pin can
+/// hand it a watch it scripts over capture files it filled: a timeout then
+/// carries output whose bytes are known with no clock and no child — the
+/// wait's rule is [`wait_out`]'s, the error's shape [`timeout_error`]'s,
+/// and the two are read together here as the harness makes them. On the
+/// run's own deadline the child is killed and reaped by the look; a
+/// successful wait reads its captures whole.
+///
+/// # Errors
+///
+/// [`std::io::ErrorKind::TimedOut`] with the captures' excerpts, as
+/// [`timeout_error`] makes it; the captures' metadata or read.
+pub(crate) fn run_within(
+    watched: &mut impl Watched,
+    deadline: std::time::Instant,
+    out_file: &tempfile::NamedTempFile,
+    err_file: &tempfile::NamedTempFile,
+) -> std::io::Result<Output> {
+    let status = match wait_out(watched, deadline) {
+        Ok(status) => status,
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+            return Err(timeout_error(&error, out_file, err_file));
+        }
+        Err(error) => return Err(error),
+    };
+    let stdout = read_so_far(out_file, None)?;
+    let stderr = read_so_far(err_file, None)?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// How much of each capture a timeout's error carries.
+///
+/// A scenario that timed out reads its error to learn why; the capture
+/// behind it can be megabytes, and the first lines of a stream are where a
+/// stand-in or the binary says what it was doing. Eight kilobytes — a
+/// screenful or two of an ordinary log — is read into the error's words.
+const CAPTURE_IN_ERROR: usize = 8 * 1024;
+
+/// What a capture's file holds so far, read to the length it had and no further than `cap`.
+///
+/// The length is taken before the read, so a descendant still writing to
+/// the file appends behind what is read and nothing of it is waited for. A
+/// `cap` bounds the read itself — the first bytes of the file, one more
+/// than an error's excerpt will keep, so the excerpt can say it was cut —
+/// since a child that wrote megabytes before its deadline is not to be
+/// read whole on the way to a timeout; `None` reads all of it, the
+/// successful run's snapshot.
+///
+/// # Errors
+///
+/// The file's metadata, or its read.
+pub(crate) fn read_so_far(
+    capture: &tempfile::NamedTempFile,
+    cap: Option<u64>,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let len = capture.as_file().metadata()?.len();
+    let mut bytes = Vec::new();
+    std::fs::File::open(capture.path())?
+        .take(cap.unwrap_or(u64::MAX).min(len))
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// The timeout's error: the wait's own, carrying what the child wrote to each stream before it ran out.
+///
+/// The one place a timeout's error is made, over the two capture files, so
+/// a pin can read its shape without a clock: each stream's first
+/// [`CAPTURE_IN_ERROR`] bytes as [`snippet`] spells them, or why they could
+/// not be read. The kind stays [`std::io::ErrorKind::TimedOut`], so a
+/// caller still tells it from a spawn error. No more than an excerpt's
+/// worth and one byte is read of either file, whatever the child wrote.
+pub(crate) fn timeout_error(
+    cause: &std::io::Error,
+    out_file: &tempfile::NamedTempFile,
+    err_file: &tempfile::NamedTempFile,
+) -> std::io::Error {
+    let so_far = |capture: &tempfile::NamedTempFile| {
+        read_so_far(
+            capture,
+            Some(u64::try_from(CAPTURE_IN_ERROR.saturating_add(1)).unwrap_or(u64::MAX)),
+        )
+        .map_or_else(|err| format!("<not read: {err}>"), |bytes| snippet(&bytes))
+    };
+    std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!(
+            "{cause}; the child's stdout so far: {}; its stderr so far: {}",
+            so_far(out_file),
+            so_far(err_file)
+        ),
+    )
+}
+
+/// The first [`CAPTURE_IN_ERROR`] bytes of a capture, as text for an error's words.
+///
+/// Bounded so the error stays readable whatever the child wrote; the text is
+/// lossy, since a stand-in's bytes need not be Unicode, and an empty capture
+/// says so rather than showing nothing.
+fn snippet(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return "<nothing>".to_string();
+    }
+    let kept = bytes
+        .iter()
+        .copied()
+        .take(CAPTURE_IN_ERROR)
+        .collect::<Vec<u8>>();
+    let mut text = String::from_utf8_lossy(&kept).into_owned();
+    if bytes.len() > CAPTURE_IN_ERROR {
+        text.push_str(" …");
+    }
+    text
+}
+
+/// The deadline a run's spawn asks again until: the run's own, or [`SPAWN_BUSY_BUDGET`] from now, whichever comes first.
+///
+/// One absolute moment, so the retries spend what the run has left rather
+/// than a clock of their own. Taken after the command and its capture files
+/// are set up, so the setup's own share of the run's bound is not spent
+/// twice: a bound nearly spent leaves the spawn nearly nothing, and a child
+/// is never started past the run's deadline — the caller answers that
+/// itself before the spawner is reached ([`Sandbox::dch_env_within`]), since
+/// the spawner's first attempt is unconditional.
+pub(crate) fn spawn_deadline(run_deadline: std::time::Instant) -> std::time::Instant {
+    let budget = std::time::Instant::now()
+        .checked_add(SPAWN_BUSY_BUDGET)
+        .unwrap_or(run_deadline);
+    run_deadline.min(budget)
+}
+
 /// An isolated environment for one acceptance scenario.
 ///
 /// Owns the canned provider endpoint, a throwaway HOME (so session
@@ -374,6 +973,14 @@ pub struct Sandbox {
     /// is touched.
     home: tempfile::TempDir,
 
+    /// A stand-in for the binary, when a scenario drives the spawner
+    /// itself rather than dch.
+    ///
+    /// `None` for every ordinary scenario: the spawners run the dch this
+    /// build produced, or the `DCH_BIN` override. A pin about the spawner's
+    /// own conduct — how it waits, what it captures — sets a script here.
+    binary: Option<PathBuf>,
+
     /// The directory the binary and its tools operate in.
     ///
     /// Spawned as the child's working directory, so relative tool paths
@@ -385,6 +992,14 @@ pub struct Sandbox {
     /// Written at construction and passed as `--config` by every
     /// spawner, so no scenario ever reads a user config.
     config_path: PathBuf,
+
+    /// A pin's ear on the spawner's own busy answers, when it needs one.
+    ///
+    /// `None` for every ordinary scenario. Set by `observe_spawn_busy` and
+    /// heard by `dch_env_within` as each `ExecutableFileBusy` comes: a pin
+    /// holds the writer it put on the stand-in until the spawner itself has
+    /// been refused once, so the retry is the only way its run starts.
+    spawn_busy: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl Sandbox {
@@ -421,10 +1036,33 @@ impl Sandbox {
         .expect("config written");
         Self {
             server,
+            binary: None,
             home,
             workdir,
             config_path,
+            spawn_busy: None,
         }
+    }
+
+    /// Run `binary` in place of dch for every spawn from this sandbox.
+    ///
+    /// For a pin on the spawner's own conduct; the stand-in receives the
+    /// arguments and the environment dch would.
+    pub fn with_binary(mut self, binary: impl Into<PathBuf>) -> Self {
+        self.binary = Some(binary.into());
+        self
+    }
+
+    /// Hear each busy answer the spawner meets while it asks for the binary again.
+    ///
+    /// For a pin on the spawner's own retry: `hook` is called as each
+    /// `ExecutableFileBusy` comes, before the next attempt, so a pin can
+    /// release the writer it holds only then — a release on a timer could
+    /// land before the spawner's first attempt, and a spawner that never
+    /// asked again would pass every assertion.
+    pub fn observe_spawn_busy(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.spawn_busy = Some(Box::new(hook));
+        self
     }
 
     /// The workdir the spawned binary and its tools operate in.
@@ -444,6 +1082,16 @@ impl Sandbox {
     /// settles on.
     pub fn sessions_dir(&self) -> PathBuf {
         self.home.path().join(".dch").join("sessions")
+    }
+
+    /// The sandbox's home, where the binary makes `.dch`.
+    pub fn home(&self) -> PathBuf {
+        self.home.path().to_path_buf()
+    }
+
+    /// The telemetry root under the home, when a run made one.
+    pub fn telemetry_dir(&self) -> PathBuf {
+        self.home.path().join(".dch").join("telemetry")
     }
 
     /// The recorded provider request bodies so far.
@@ -501,9 +1149,11 @@ impl Sandbox {
         .expect("config written");
         Self {
             server,
+            binary: None,
             home,
             workdir,
             config_path,
+            spawn_busy: None,
         }
     }
 
@@ -525,12 +1175,14 @@ impl Sandbox {
             bodies
                 .into_iter()
                 .map(|body| CannedResponse {
+                    status: 200,
                     content_type: "text/event-stream".to_string(),
                     body,
                     delay,
                 })
                 .collect(),
             CannedResponse {
+                status: 200,
                 content_type: "application/json".to_string(),
                 body: nonstream,
                 delay,
@@ -584,12 +1236,14 @@ impl Sandbox {
             bodies
                 .into_iter()
                 .map(|(body, delay)| CannedResponse {
+                    status: 200,
                     content_type: "text/event-stream".to_string(),
                     body,
                     delay,
                 })
                 .collect(),
             CannedResponse {
+                status: 200,
                 content_type: "application/json".to_string(),
                 body: nonstream,
                 delay: std::time::Duration::ZERO,
@@ -620,9 +1274,11 @@ impl Sandbox {
         .expect("config written");
         Self {
             server,
+            binary: None,
             home,
             workdir,
             config_path,
+            spawn_busy: None,
         }
     }
 
@@ -663,9 +1319,86 @@ impl Sandbox {
         self.dch_args_env(args, stdin, &[])
     }
 
+    /// The run, waiting no longer than `bound`.
+    ///
+    /// A child that outlives the bound is killed and reaped, its output so
+    /// far kept, and the wait answers `TimedOut`: a scenario whose exit
+    /// hangs on a destination it cannot see would otherwise wait for the
+    /// fixture's own patience, and its bound never be judged. The bound is
+    /// spent from before the spawn: a binary that answers busy while a
+    /// writer holds it is asked again for at most the bound's remainder
+    /// (and never past the spawner's own budget), the spawn's error is
+    /// returned as it is, and the wait gets only what is left. A bound the
+    /// setup has already spent starts no child at all — the spawner's first
+    /// attempt is unconditional, and a stand-in's work is not undone by the
+    /// timeout that follows it — and answers `TimedOut` there.
+    ///
+    /// # Errors
+    ///
+    /// The spawn's own error; [`std::io::ErrorKind::TimedOut`] when the
+    /// child outlived the bound, killed and reaped, or when the bound was
+    /// spent before any child could start — the error's words carrying what
+    /// the child wrote to its stdout and stderr so far, a bounded snapshot
+    /// of each, since the capture's files go with the call; the wait's own
+    /// error otherwise.
+    pub fn dch_env_within(
+        &self,
+        args: &[&str],
+        extra: &[(&str, &str)],
+        bound: std::time::Duration,
+    ) -> std::io::Result<Output> {
+        let started = std::time::Instant::now();
+        let deadline = started
+            .checked_add(bound)
+            .unwrap_or_else(std::time::Instant::now);
+        let mut command = self.command(args, false, extra);
+        let out_file = tempfile::NamedTempFile::new().expect("a capture file");
+        let err_file = tempfile::NamedTempFile::new().expect("a capture file");
+        command.stdout(std::process::Stdio::from(
+            out_file.as_file().try_clone().expect("cloned"),
+        ));
+        command.stderr(std::process::Stdio::from(
+            err_file.as_file().try_clone().expect("cloned"),
+        ));
+        command.stdin(std::process::Stdio::null());
+        if std::time::Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the run's bound was spent before the child could be started",
+            ));
+        }
+        let on_busy = self.spawn_busy.as_deref();
+        let spawn_by = spawn_deadline(deadline);
+        let mut child = spawn_asking_again_while_busy(&mut command, spawn_by, || {
+            if let Some(hook) = on_busy {
+                hook();
+            }
+        })?;
+        run_within(&mut child, deadline, &out_file, &err_file)
+    }
+
     fn dch_args_env(&self, args: &[&str], stdin: Option<&str>, extra: &[(&str, &str)]) -> Output {
+        let mut command = self.command(args, stdin.is_some(), extra);
+        let mut child = command.spawn().expect("dch spawns");
+        if let Some(text) = stdin {
+            let mut pipe = child.stdin.take().expect("stdin pipe");
+            pipe.write_all(text.as_bytes()).expect("stdin written");
+        }
+        child.wait_with_output().expect("dch runs to completion")
+    }
+
+    /// The child's command, as every run of the sandbox starts it.
+    ///
+    /// The binary over `args`, this sandbox's config, home and directory,
+    /// its output piped, `RUST_LOG` unset and `extra` in its environment.
+    fn command(
+        &self,
+        args: &[&str],
+        piped_stdin: bool,
+        extra: &[(&str, &str)],
+    ) -> std::process::Command {
         use std::process::Command;
-        let mut command = Command::new(dch_binary());
+        let mut command = Command::new(self.binary.clone().unwrap_or_else(dch_binary));
         command
             .args(args)
             .arg("--config")
@@ -673,22 +1406,40 @@ impl Sandbox {
             .current_dir(self.workdir.path())
             .env("HOME", self.home.path())
             .env("XDG_CONFIG_HOME", self.home.path())
-            .stdin(if stdin.is_some() {
+            .stdin(if piped_stdin {
                 Stdio::piped()
             } else {
                 Stdio::null()
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        command.env_remove("RUST_LOG");
         for (key, value) in extra {
             command.env(key, value);
         }
-        let mut child = command.spawn().expect("dch spawns");
-        if let Some(text) = stdin {
-            let mut pipe = child.stdin.take().expect("stdin pipe");
-            pipe.write_all(text.as_bytes()).expect("stdin written");
-        }
-        child.wait_with_output().expect("dch runs to completion")
+        command
+    }
+
+    /// Run the real binary with arguments that need not be Unicode.
+    ///
+    /// A path with a byte UTF-8 cannot name is a legal argument, and the
+    /// `&str` routes cannot spell it; this one takes the words as the OS
+    /// does, with the same config, home and directory as [`Self::dch`].
+    pub fn dch_os(&self, args: &[std::ffi::OsString]) -> Output {
+        use std::process::Command;
+        let mut command = Command::new(self.binary.clone().unwrap_or_else(dch_binary));
+        command
+            .args(args)
+            .arg("--config")
+            .arg(&self.config_path)
+            .current_dir(self.workdir.path())
+            .env("HOME", self.home.path())
+            .env("XDG_CONFIG_HOME", self.home.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command.env_remove("RUST_LOG");
+        command.output().expect("dch runs to completion")
     }
 
     /// Run the real binary on a 100×40 pseudoterminal and hand back the
@@ -1112,6 +1863,28 @@ impl PtySession {
     /// takes the child back.
     pub fn pid(&self) -> u32 {
         self.child.process_id().expect("child reports its pid")
+    }
+
+    /// Wait for the child to exit on its own, pressing nothing.
+    ///
+    /// For an exit the test brought about itself — the forced one, whose
+    /// presses it sent — where [`Self::quit_and_finish`]'s repeated Ctrl+C
+    /// would be one press too many; the outcome is read, never forced.
+    pub fn wait_exit(&mut self, timeout: std::time::Duration) -> portable_pty::ExitStatus {
+        let deadline = std::time::Instant::now()
+            .checked_add(timeout)
+            .expect("deadline computable");
+        loop {
+            if let Some(status) = self.child.try_wait().expect("child is waitable") {
+                return status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the child never exited on its own; screen so far:\n{}",
+                self.snapshot()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     }
 
     /// Reap without signaling: the exit status once the child is dead.
@@ -1846,6 +2619,94 @@ pub fn sse_thinking_tool_turn(thinking: &str, tool: &str, args: &serde_json::Val
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_connection_that_leaves_without_asking_costs_no_scripted_answer() {
+        // An answer is spent by the request that takes it: a probe that
+        // connects and closes before asking is not served and takes no
+        // answer off the script, so the first real request still gets the
+        // first answer, not the one behind it.
+        use std::io::Read as _;
+        let server = ScriptedServer::start_defaulting(
+            vec![Serve::status(201), Serve::status(202)],
+            Serve::status(200),
+        );
+        for _ in 0..3 {
+            drop(
+                std::net::TcpStream::connect(("127.0.0.1", server.port))
+                    .expect("the probe connects"),
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let mut stream =
+            std::net::TcpStream::connect(("127.0.0.1", server.port)).expect("the request connects");
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
+            .expect("the request is written");
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .expect("the answer is read");
+        assert!(
+            response.starts_with("HTTP/1.1 201"),
+            "the first answer is still the first request's: {response}"
+        );
+    }
+
+    #[test]
+    fn a_request_cut_short_is_no_turn_for_the_latch_and_costs_no_scripted_answer() {
+        // The server skips a connection whose request never arrived whole:
+        // the latch counts nothing, no answer is spent on it, and the next
+        // whole request still takes the first. Read once the whole
+        // request's answer is in — the one accept loop served the cut
+        // connection first — with no sleep standing in for the order.
+        use std::io::Read as _;
+        let latch = Latch::new();
+        let server = CannedServer::sse_latched(
+            vec![
+                sse_text_turn("first answer"),
+                sse_text_turn("second answer"),
+            ],
+            latch.clone(),
+        );
+        let mut partial =
+            std::net::TcpStream::connect(("127.0.0.1", server.port())).expect("the probe connects");
+        partial
+            .write_all(
+                b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 400\r\n\r\n{\"partial",
+            )
+            .expect("the cut-short request is written");
+        drop(partial);
+        let body = r#"{"model":"test-model","messages":[]}"#;
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", server.port()))
+            .expect("the request connects");
+        write!(
+            stream,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .expect("the whole request is written");
+        assert!(
+            latch.wait_taken(1, std::time::Duration::from_secs(5)),
+            "the whole request is the turn the latch holds"
+        );
+        latch.open();
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .expect("the answer is read");
+        assert!(
+            response.contains("first answer"),
+            "the first scripted answer is still the first turn's: {response}"
+        );
+        let requests = server.requests();
+        assert_eq!(
+            requests,
+            vec![body.to_owned()],
+            "the log holds the whole request alone: the cut-short one is no turn"
+        );
+        assert_eq!(latch.taken(), 1, "and the latch counted that one turn");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn dropping_a_live_session_reaps_its_child() {
@@ -1867,6 +2728,43 @@ mod tests {
         assert!(
             !std::path::Path::new(&format!("/proc/{pid}")).exists(),
             "the dropped session reaped its child — no zombie outlives the lane"
+        );
+    }
+
+    #[test]
+    fn a_failing_server_answers_its_status_and_body_to_every_request() {
+        // `failing` answers the status it was asked for with the body beside
+        // it, to every request that reaches it: the status line carries the
+        // code and its reason phrase, and the body follows whole.
+        let server = CannedServer::failing(429, "application/json", "{\"error\":\"slow down\"}");
+        let mut first =
+            std::net::TcpStream::connect(("127.0.0.1", server.port())).expect("the server listens");
+        first
+            .write_all(b"GET /v1/x HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")
+            .expect("the request writes");
+        let mut raw = Vec::new();
+        first.read_to_end(&mut raw).expect("the answer reads");
+        let answer = String::from_utf8_lossy(&raw).into_owned();
+        assert!(
+            answer.starts_with("HTTP/1.1 429 Too Many Requests\r\n"),
+            "the status line: {answer}"
+        );
+        assert!(
+            answer.ends_with("{\"error\":\"slow down\"}"),
+            "the body: {answer}"
+        );
+        let mut second = std::net::TcpStream::connect(("127.0.0.1", server.port()))
+            .expect("the server still listens");
+        second
+            .write_all(
+                b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}",
+            )
+            .expect("the request writes");
+        let mut raw = Vec::new();
+        second.read_to_end(&mut raw).expect("the answer reads");
+        assert!(
+            String::from_utf8_lossy(&raw).starts_with("HTTP/1.1 429 Too Many Requests\r\n"),
+            "the next request too: the answer repeats"
         );
     }
 
@@ -1904,5 +2802,313 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(30),
             "each probe fails within its bound rather than waiting the socket out"
         );
+    }
+}
+
+/// One scripted response of a [`ScriptedServer`].
+#[derive(Debug, Clone)]
+pub struct Serve {
+    /// The status to answer.
+    pub status: u16,
+
+    /// The headers to send with it.
+    pub headers: Vec<(&'static str, String)>,
+
+    /// The body to answer.
+    pub body: &'static str,
+}
+
+impl Serve {
+    /// Answer `status` with an empty body.
+    pub fn status(status: u16) -> Self {
+        Self {
+            status,
+            headers: Vec::new(),
+            body: "",
+        }
+    }
+}
+
+/// One request a [`ScriptedServer`] took.
+#[derive(Debug, Clone)]
+pub struct Served {
+    /// The method.
+    pub method: String,
+
+    /// The path and query.
+    pub path: String,
+
+    /// The headers, in the order they came.
+    pub headers: Vec<(String, String)>,
+
+    /// The body.
+    pub body: String,
+}
+
+/// A scripted HTTP server on `127.0.0.1`, a thread per connection.
+///
+/// The export sink's destination in a scenario: it reads one request by its
+/// `Content-Length`, answers the next scripted response — the constructor's
+/// fallback once the script runs out — and keeps the request.
+pub struct ScriptedServer {
+    port: u16,
+
+    /// The script and the log of what was served, under one lock.
+    ///
+    /// One lock, so a request's place in the log is the place of the answer
+    /// it took: under two, two requests completing together could be logged
+    /// in one order and answered in the other, and a test would read the
+    /// first answer as the first request's when it was the second's.
+    script: Arc<Mutex<Script>>,
+}
+
+/// What the scripted server holds between requests.
+struct Script {
+    /// The answers left to give.
+    answers: std::collections::VecDeque<Serve>,
+
+    /// The requests served so far, in the order they took an answer.
+    requests: Vec<Served>,
+}
+
+impl ScriptedServer {
+    /// Start the server answering `answers` in order, `200` once the
+    /// script runs out.
+    pub fn start(answers: Vec<Serve>) -> Self {
+        Self::start_defaulting(answers, Serve::status(200))
+    }
+
+    /// Start the server answering `answers` in order, `fallback` once the
+    /// script runs out. An answer is spent by the request that takes it,
+    /// never by a connection that closes before asking: a probe that
+    /// connects and leaves costs the script nothing.
+    pub fn start_defaulting(answers: Vec<Serve>, fallback: Serve) -> Self {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
+        let port = listener.local_addr().expect("bound").port();
+        let script = Arc::new(Mutex::new(Script {
+            answers: answers.into(),
+            requests: Vec::new(),
+        }));
+        let shared = Arc::clone(&script);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let script = Arc::clone(&shared);
+                let fallback = fallback.clone();
+                std::thread::spawn(move || {
+                    let Some(served) = read_served(&mut stream) else {
+                        return;
+                    };
+                    // Logged and answered under the one lock, released
+                    // before the response is written.
+                    let answer = {
+                        let mut script = script
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        script.requests.push(served);
+                        script.answers.pop_front().unwrap_or(fallback)
+                    };
+                    let mut lines = vec![format!(
+                        "HTTP/1.1 {} X\r\nContent-Length: {}",
+                        answer.status,
+                        answer.body.len()
+                    )];
+                    for (name, value) in &answer.headers {
+                        lines.push(format!("{name}: {value}"));
+                    }
+                    let response = format!("{}\r\n\r\n{}", lines.join("\r\n"), answer.body);
+                    let _written = stream.write_all(response.as_bytes());
+                });
+            }
+        });
+        Self { port, script }
+    }
+
+    /// The URL to post to.
+    pub fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/", self.port)
+    }
+
+    /// The requests taken so far.
+    pub fn requests(&self) -> Vec<Served> {
+        self.script
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .requests
+            .clone()
+    }
+
+    /// Wait until `n` requests were taken, within `timeout`.
+    pub fn wait_for_requests(&self, n: usize, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(std::time::Instant::now);
+        while std::time::Instant::now() < deadline {
+            if self.requests().len() >= n {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        self.requests().len() >= n
+    }
+}
+
+/// Read one request off `stream`: head by its blank line, then the body by
+/// its `Content-Length`; `None` when the client hung up first.
+fn read_served(stream: &mut TcpStream) -> Option<Served> {
+    use std::io::Read as _;
+    let mut raw = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !raw.windows(4).any(|window| window == b"\r\n\r\n") {
+        let Ok(n) = stream.read(&mut byte) else {
+            return None;
+        };
+        if n == 0 {
+            return None;
+        }
+        raw.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&raw).into_owned();
+    let mut lines = head.lines();
+    let request_line = lines.next().unwrap_or_default().to_owned();
+    let mut headers = Vec::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.push((name.trim().to_owned(), value.trim().to_owned()));
+        }
+    }
+    let length: usize = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.parse().ok())
+        .unwrap_or(0);
+    let mut body = vec![0_u8; length];
+    stream.read_exact(&mut body).ok()?;
+    let mut parts = request_line.split(' ');
+    Some(Served {
+        method: parts.next().unwrap_or_default().to_owned(),
+        path: parts.next().unwrap_or_default().to_owned(),
+        headers,
+        body: String::from_utf8_lossy(&body).into_owned(),
+    })
+}
+
+/// What Langfuse answers an accepted batch with.
+const INGESTED: &str = "{\"events\":{\"failures\":[]}}";
+
+/// Langfuse's batch-ingest endpoint, standing in for the instance.
+///
+/// A [`ScriptedServer`] on `127.0.0.1` that answers every ingest with the
+/// API's success body unless scripted otherwise, and hands the requests back
+/// as the pins read them: the `Authorization` header, the bodies as they
+/// came, and the envelopes of every batch. [`IngestServer::holding`] takes
+/// every request and never answers.
+pub struct IngestServer {
+    server: ScriptedServer,
+}
+
+impl IngestServer {
+    /// Start answering every ingest with the success body.
+    pub fn start() -> Self {
+        Self::answering(Vec::new())
+    }
+
+    /// Start answering `answers` in order, the success body after.
+    pub fn answering(answers: Vec<Serve>) -> Self {
+        let accepted = Serve {
+            status: 200,
+            headers: vec![("Content-Type", "application/json".to_owned())],
+            body: INGESTED,
+        };
+        Self {
+            server: ScriptedServer::start_defaulting(answers, accepted),
+        }
+    }
+
+    /// Start answering every ingest with `status` and an empty body: a 4xx
+    /// the client drops the batch on, a 5xx it retries.
+    pub fn rejecting(status: u16) -> Self {
+        Self {
+            server: ScriptedServer::start_defaulting(Vec::new(), Serve::status(status)),
+        }
+    }
+
+    /// Take every ingest and never answer it.
+    pub fn holding() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
+        let port = listener.local_addr().expect("bound").port();
+        let script = Arc::new(Mutex::new(Script {
+            answers: std::collections::VecDeque::new(),
+            requests: Vec::new(),
+        }));
+        let shared = Arc::clone(&script);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let script = Arc::clone(&shared);
+                std::thread::spawn(move || {
+                    if let Some(served) = read_served(&mut stream) {
+                        script
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .requests
+                            .push(served);
+                    }
+                    // The socket stays open, and unanswered, for 120 s —
+                    // far past any client's flush bound and the exit's; no
+                    // scenario holds one longer.
+                    std::thread::sleep(std::time::Duration::from_secs(120));
+                });
+            }
+        });
+        Self {
+            server: ScriptedServer { port, script },
+        }
+    }
+
+    /// The host to configure the sink with: the origin, no path.
+    pub fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.server.port)
+    }
+
+    /// The ingest requests taken so far.
+    pub fn requests(&self) -> Vec<Served> {
+        self.server.requests()
+    }
+
+    /// Every body as it came, for the pins that read by substring.
+    pub fn bodies(&self) -> Vec<String> {
+        self.requests()
+            .into_iter()
+            .map(|served| served.body)
+            .collect()
+    }
+
+    /// Every envelope of every batch, in arrival order.
+    pub fn envelopes(&self) -> Vec<serde_json::Value> {
+        self.requests()
+            .into_iter()
+            .filter_map(|served| serde_json::from_str::<serde_json::Value>(&served.body).ok())
+            .flat_map(|body| {
+                body.get("batch")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    /// The envelopes of `event_type`, as upstream names it (`"trace-create"`,
+    /// `"span-create"`, `"score-create"`, ...), in arrival order.
+    pub fn envelopes_of(&self, event_type: &str) -> Vec<serde_json::Value> {
+        self.envelopes()
+            .into_iter()
+            .filter(|envelope| envelope["type"] == event_type)
+            .collect()
     }
 }

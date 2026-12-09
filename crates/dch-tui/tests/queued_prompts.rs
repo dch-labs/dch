@@ -1525,6 +1525,7 @@ fn a_permission_prompt_outranks_the_queue_chords() {
     let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
     requests_tx
         .send(dch_tui::PermissionRequest {
+            asked_at: std::time::Instant::now(),
             tool_name: "Bash".to_string(),
             prompt: "allow bash?".to_string(),
             input: serde_json::Value::Null,
