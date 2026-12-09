@@ -2503,6 +2503,7 @@ mod tests {
     }
 
     /// The check itself, run in the child [`in_a_child_process`] starts.
+    #[cfg(unix)]
     fn the_dropped_words_body() {
         // The log's destination failed and the exit has its words to say;
         // the OS refuses the worker that would say them, and stderr is a
@@ -2831,6 +2832,7 @@ mod tests {
     }
 
     /// The check itself, run in the child [`in_a_child_process`] starts.
+    #[cfg(unix)]
     fn the_bounded_words_body() {
         // The log's destination failed, and the exit has its words to say;
         // stderr is a pipe nobody reads and nothing more fits into. The

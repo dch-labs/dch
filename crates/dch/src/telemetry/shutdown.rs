@@ -88,6 +88,7 @@ mod forced_close_tests {
     }
 
     /// The check itself, run in the child [`in_a_child_process`] starts.
+    #[cfg(unix)]
     fn the_forced_close_s_notice_body() {
         // The close does not finish within its bound, and the hook has its
         // word to say — on a stderr nobody reads and nothing more fits

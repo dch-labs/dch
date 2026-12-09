@@ -770,9 +770,9 @@ impl FileSink {
     /// [`SinkError::Io`] when the orphan's directory cannot be looked up,
     /// when the unnamed file cannot be read back or when its bytes cannot
     /// be carried into the orphan's; the sink is then as it was.
-    fn take_orphan(&mut self, session: Uuid, by: Option<Instant>) -> Result<bool, SinkError> {
+    fn take_orphan(&mut self, session: Uuid, by: Option<Instant>) -> Result<Orphan, SinkError> {
         let Some((_, dir)) = self.orphans.iter().find(|(owner, _)| *owner == session) else {
-            return Ok(false);
+            return Ok(Orphan::None);
         };
         let dir = dir.clone();
         let stale = match fs::metadata(&dir) {
@@ -782,7 +782,7 @@ impl FileSink {
         };
         if stale {
             self.orphans.retain(|(owner, _)| *owner != session);
-            return Ok(false);
+            return Ok(Orphan::None);
         }
         let path = dir.join(EVENTS_FILE);
         let unnamed = match (self.session, &self.staging_owner, self.writer.as_ref()) {
@@ -810,10 +810,10 @@ impl FileSink {
             drop(fs::remove_dir_all(unnamed_dir));
             self.session = None;
             self.staging_owner = Some(session);
-            return Ok(true);
+            return Ok(Orphan::Taken(None));
         }
         let Ok(file) = (self.open)(&path) else {
-            return Ok(false);
+            return Ok(Orphan::None);
         };
         self.orphans.retain(|(owner, _)| *owner != session);
         match self.staging_owner {
@@ -821,9 +821,6 @@ impl FileSink {
             None => self.writer = None,
         }
         self.session = None;
-        if let Some((unnamed_dir, _)) = unnamed {
-            drop(fs::remove_dir_all(unnamed_dir));
-        }
         let bytes = fs::metadata(&path).map_or(0, |meta| meta.len());
         self.writer = Some(SessionFile {
             dir,
@@ -832,7 +829,7 @@ impl FileSink {
             bytes,
         });
         self.staging_owner = Some(session);
-        Ok(true)
+        Ok(Orphan::Taken(unnamed.map(|(unnamed_dir, _)| unnamed_dir)))
     }
 
     /// Flush the current file and make it durable, as a switch away from it begins.
@@ -1241,9 +1238,30 @@ impl FileSink {
         }
         self.settle_current(by)?;
         let held = by.map(|_| HeldBack::of(self));
-        if self.take_orphan(session, by)? {
+        if let Orphan::Taken(aside) = self.take_orphan(session, by)? {
             let staged = self.writer.as_ref().map_or(0, |current| current.bytes);
             self.cap = SessionCap::resumed(self.cap_limit, staged);
+            let adopted = self.adopt(session, by);
+            match adopted {
+                Ok(()) => {
+                    if let Some(aside) = aside {
+                        drop(fs::remove_dir_all(aside));
+                    }
+                }
+                Err(error) => {
+                    if let Some(held) = held {
+                        self.take_back(held, None);
+                    }
+                    return Err(error);
+                }
+            }
+            return Ok(());
+        }
+        if self.staging_owner == Some(session)
+            || (self.staging_owner.is_none() && self.session.is_none())
+        {
+            let held = by.map(|_| HeldBack::of(self));
+            self.staging_owner = Some(session);
             let adopted = self.adopt(session, by);
             if adopted.is_err()
                 && let Some(held) = held
@@ -1251,12 +1269,6 @@ impl FileSink {
                 self.take_back(held, None);
             }
             return adopted;
-        }
-        if self.staging_owner == Some(session)
-            || (self.staging_owner.is_none() && self.session.is_none())
-        {
-            self.staging_owner = Some(session);
-            return self.adopt(session, by);
         }
         let Some(deadline) = by else {
             self.switch_to_fresh_staging(Some(session))?;
@@ -1274,6 +1286,26 @@ impl FileSink {
         }
         Ok(())
     }
+}
+
+/// What [`FileSink::take_orphan`] answers.
+///
+/// Read by [`FileSink::rekey_by`] as the branch it is in: no orphan leaves
+/// the switch to the staging branches, and a taken one carries the one
+/// thing the caller must do once the adoption commits.
+#[derive(Debug)]
+enum Orphan {
+    /// Nothing was set aside for the session, or none could be opened.
+    ///
+    /// The sink is as it was, and the session's adoption takes the other
+    /// paths — the staging file it holds, or a fresh one.
+    None,
+
+    /// The orphan is current; the empty unnamed staging directory it left goes once the adoption commits, when there was one.
+    ///
+    /// Removed after the commit by [`FileSink::rekey_by`], never before: a
+    /// deferred or failed adoption puts the sink back on that unnamed file.
+    Taken(Option<PathBuf>),
 }
 
 /// The file a sink held before a switch it may have to undo.
@@ -1795,9 +1827,15 @@ fn spent(before: &'static str) -> SinkError {
 /// the copy of the staged records is a write the device may keep as long as
 /// it likes, and its rollback would be one too — so with records to copy
 /// the adoption is deferred, and the staged records stay where they are,
-/// for the run's own unbounded rekey or the next run's. A lock and a sync
-/// are asked within the bound, and nothing is written to the target before
-/// its budget is known to stand.
+/// for the run's own unbounded rekey, or in the staging file after it —
+/// which the next run does not adopt: that run opens a staging directory of
+/// its own and starts with no orphans, so records left there stay readable
+/// only through an explicit pending-session reference, until the retention
+/// removes them. A repair of the target's torn last line is a write under the
+/// same rule, deferred with the copy. A lock and a sync are asked within the
+/// bound, and nothing is written to the target on the recorder's stopping
+/// thread: a bounded failure that made no write is not truncated either,
+/// and an empty bounded append does not mark the target's time.
 ///
 /// # Errors
 ///
@@ -1830,18 +1868,28 @@ fn resume_into_with(
     }
     let prior = resumed.metadata()?.len();
     let newline_first = prior > 0 && !ends_on_newline(&mut resumed)?;
+    if newline_first && by.is_some() {
+        return Err(SinkError::Io(
+            "the adoption's repair of the session file's torn last line is deferred: no bound \
+             holds a write on the recorder's stopping thread"
+                .to_string(),
+        ));
+    }
     if newline_first {
         resumed.write_all(b"\n")?;
     }
     let copied = match append(&mut resumed, staged) {
         Ok(copied) => copied,
         Err(error) => {
-            roll_back_to(&mut resumed, prior);
+            if by.is_none() {
+                roll_back_to(&mut resumed, prior);
+            }
             return Err(error.into());
         }
     };
     if copied == 0
         && !newline_first
+        && by.is_none()
         && let Err(error) = resumed.set_modified(SystemTime::now())
     {
         tracing::debug!(
@@ -2412,7 +2460,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::test_support::{SESSION_X, SESSION_Y, permission_bits_enforced, record};
+    use crate::test_support::{SESSION_X, SESSION_Y, SESSION_Z, permission_bits_enforced, record};
 
     const INSTANCE: &str = "inst-1";
 
@@ -3800,6 +3848,138 @@ mod tests {
             sink.staging_dir(),
             root.join(PENDING_DIR).join(INSTANCE),
             "and none was even prepared: the sink's next staging file is still its first"
+        );
+    }
+
+    #[test]
+    fn an_empty_unnamed_staging_stays_until_the_orphan_adoption_commits() {
+        // The process's staging file is empty, and Y's orphan holds records
+        // with Y's session already on the disk. The bounded rekey to Y takes
+        // the orphan back and would copy its records into Y's file: deferred,
+        // as no bound holds a copy. The sink is put back on its unnamed
+        // staging file — whose directory stayed until the adoption committed,
+        // for exactly this — and Y's orphan is still on the list; the
+        // ordinary rekey then adopts it, and only then does the unnamed
+        // directory go. Before, the empty directory was removed as the orphan
+        // was taken, so a deferred adoption could not put the sink back, and
+        // the close would have landed in Y's pending file.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let mut sink = FileSink::new(&options(&root), dir.path()).expect("the sink opens");
+        sink.finish().expect("durable, and empty");
+        let unnamed = root.join(PENDING_DIR).join(INSTANCE).join(EVENTS_FILE);
+        let y_dir = sink.session_dir(SESSION_Y);
+        fs::create_dir_all(&y_dir).expect("Y's directory, from an earlier run");
+        let y_file = y_dir.join(EVENTS_FILE);
+        fs::write(&y_file, "").expect("Y's file, empty");
+        let orphan = root.join(PENDING_DIR).join("orphaned-for-y");
+        fs::create_dir_all(&orphan).expect("the orphan's directory");
+        let mut line = serde_json::to_string(&record(7, Kind::TurnEnd)).expect("serializes");
+        line.push('\n');
+        fs::write(orphan.join(EVENTS_FILE), &line).expect("the orphan's file, with a record");
+        sink.orphans.push((SESSION_Y, orphan.clone()));
+        let outcome = sink.rekey_within(Some(SESSION_Y), std::time::Duration::from_millis(50));
+        assert!(
+            matches!(&outcome, Err(SinkError::Io(text)) if text.contains("the staged records is deferred")),
+            "the orphan's records are not copied under a bound: {outcome:?}"
+        );
+        assert_eq!(sink.session(), None, "the sink is on no session, as it was");
+        assert_eq!(
+            sink.destination(None),
+            None,
+            "and its destination is its unnamed staging file again, not Y's pending one"
+        );
+        assert!(
+            unnamed.is_file(),
+            "the unnamed staging file stayed: its directory goes only once an adoption commits"
+        );
+        assert!(
+            orphan.join(EVENTS_FILE).is_file(),
+            "and Y's orphan is still set aside"
+        );
+        sink.rekey(Some(SESSION_Y))
+            .expect("the ordinary rekey takes the orphan back and adopts it");
+        assert_eq!(sink.session(), Some(SESSION_Y), "Y adopted");
+        assert_eq!(seqs(&y_file), [7], "with the orphan's record in Y's file");
+        assert!(
+            !unnamed.exists(),
+            "and the unnamed staging file gone, the adoption having committed"
+        );
+    }
+
+    #[test]
+    fn a_bounded_adoption_is_deferred_when_the_target_s_last_line_is_torn() {
+        // The staging file is empty and Y's file ends in a torn line. The
+        // ordinary adoption repairs it with a newline before the append;
+        // under a bound that repair is a write on the stopping recorder's
+        // thread, and it is deferred with the copy: the file is left as it
+        // was, and the sink on no session. The ordinary rekey makes the
+        // repair and adopts. Before, the bounded call wrote the newline.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let mut sink = FileSink::new(&options(&root), dir.path()).expect("the sink opens");
+        sink.finish().expect("durable, and empty");
+        let y_dir = sink.session_dir(SESSION_Y);
+        fs::create_dir_all(&y_dir).expect("Y's directory, from an earlier run");
+        let y_file = y_dir.join(EVENTS_FILE);
+        let torn = "{\"seq\":40,\"kind\":\"run.end\"}";
+        fs::write(&y_file, torn).expect("Y's file, its last line torn");
+        let outcome = sink.rekey_within(Some(SESSION_Y), std::time::Duration::from_millis(50));
+        assert!(
+            matches!(&outcome, Err(SinkError::Io(text)) if text.contains("torn last line is deferred")),
+            "the repair is not made under a bound: {outcome:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&y_file).expect("Y's file reads"),
+            torn,
+            "and Y's file is as it was, newline and all"
+        );
+        assert_eq!(sink.session(), None, "the sink on no session");
+        sink.rekey(Some(SESSION_Y))
+            .expect("the ordinary rekey repairs and adopts");
+        assert_eq!(sink.session(), Some(SESSION_Y));
+        assert!(
+            std::fs::read_to_string(&y_file)
+                .expect("Y's file reads")
+                .ends_with("}\n"),
+            "the torn line closed, so the next record starts on a fresh line"
+        );
+    }
+
+    #[test]
+    fn a_spent_budget_leaves_the_unnamed_records_unnamed() {
+        // Records sit in the process's staging file, and Y has no directory
+        // yet, so adopting them is a rename. With no budget at all the
+        // switch is refused before the rename — and the sink is put back as
+        // it was: the records unnamed again, the destination no session's,
+        // not Y's. Z named next takes them into Z's file. Before, the
+        // ownership had passed to Y before the refusal, and Z's switch set
+        // the records aside for Y instead.
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let root = dir.path().join("telemetry");
+        let mut sink = FileSink::new(&options(&root), dir.path()).expect("the sink opens");
+        let records: Vec<Record> = (1_u64..=2).map(|seq| record(seq, Kind::TurnEnd)).collect();
+        sink.write_batch(&records).expect("staged");
+        // Durable first, so the spent budget is refused at the rename, past
+        // the ownership's passing — not at the file's sync, before it.
+        sink.finish().expect("durable");
+        let outcome = sink.rekey_within(Some(SESSION_Y), std::time::Duration::ZERO);
+        assert!(
+            matches!(&outcome, Err(SinkError::Io(text)) if text.contains("before the session could be named")),
+            "a spent budget names no session: {outcome:?}"
+        );
+        assert_eq!(sink.session(), None, "no session named");
+        assert_eq!(
+            sink.destination(None),
+            None,
+            "and the records are unnamed again, not Y's: a later session takes them"
+        );
+        sink.rekey(Some(SESSION_Z)).expect("Z names itself");
+        assert_eq!(sink.session(), Some(SESSION_Z));
+        assert_eq!(
+            seqs(&sink.session_dir(SESSION_Z).join(EVENTS_FILE)),
+            [1, 2],
+            "and Z's file holds them"
         );
     }
 

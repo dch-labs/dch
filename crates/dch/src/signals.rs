@@ -524,12 +524,22 @@ pub(crate) fn note_log_written_inline() {
     LOG_WRITTEN_INLINE.store(true, Ordering::SeqCst);
 }
 
+/// How many signal events may wait for the saying thread.
+///
+/// A thread held by the stream holds one event, and the events behind it
+/// wait in the queue with their dispatchers. Eight is a burst of presses far
+/// past what the window's two seconds admits; past it an event is dropped
+/// rather than queued, since the thread is held and the bridge has gone on.
+const SIGNAL_EVENTS_BOUND: usize = 8;
+
 /// The one thread the signal events are said from where the bridge must not say them.
 ///
-/// A sender into a thread started once: the events keep their order, each
-/// said whole through the dispatcher of the thread that saw the signal.
-/// `None` when the OS refused the thread, and the events are dropped.
-static SIGNAL_EVENTS: std::sync::OnceLock<Option<std::sync::mpsc::Sender<SignalEvent>>> =
+/// A bounded sender into a thread started once: the events keep their order,
+/// each said whole through the dispatcher of the thread that saw the signal,
+/// and the bridge admits one without waiting — a full queue drops it, as a
+/// last word is dropped past its pool. `None` when the OS refused the
+/// thread, and the events are dropped.
+static SIGNAL_EVENTS: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<SignalEvent>>> =
     std::sync::OnceLock::new();
 
 /// One signal as the bridge saw it, on its way to the thread that says it.
@@ -615,6 +625,8 @@ fn say_signal(signal: &'static str, phase: &'static str, forced: bool) {
 
 /// Hand the signal event to the thread that says it, where the bridge's own thread must not, and wait for word that it was said.
 ///
+/// Admitted without waiting: an event past the queue's bound is dropped at
+/// once, and no word is waited for it.
 /// The wait is the event's own bound: a stream that takes the line has the
 /// word back in microseconds, and the bridge acts with the record queued
 /// ahead of it; a stream that holds the line keeps the saying thread, and the
@@ -622,7 +634,7 @@ fn say_signal(signal: &'static str, phase: &'static str, forced: bool) {
 /// exit's words may be, rather than the action.
 fn say_signal_from_the_thread(signal: &'static str, phase: &'static str, forced: bool) {
     let sender = SIGNAL_EVENTS.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<SignalEvent>();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<SignalEvent>(SIGNAL_EVENTS_BOUND);
         let started = std::thread::Builder::new()
             .name(SIGNAL_EVENT_THREAD_NAME.to_string())
             .spawn(move || {
@@ -639,13 +651,16 @@ fn say_signal_from_the_thread(signal: &'static str, phase: &'static str, forced:
     let Some(sender) = sender else {
         return;
     };
-    let _sent = sender.send(SignalEvent {
+    let event = SignalEvent {
         signal,
         phase,
         forced,
         dispatch: tracing::dispatcher::get_default(tracing::Dispatch::clone),
         said,
-    });
+    };
+    if sender.try_send(event).is_err() {
+        return;
+    }
     let _heard = said_on.recv_timeout(LAST_WORD_BOUND);
 }
 
@@ -1570,6 +1585,7 @@ mod tests {
     /// the bridge is driven to its cancel and its word is waited for where
     /// the pin redirected stderr, so what follows measures the repeat and
     /// the hook alone.
+    #[cfg(unix)]
     async fn interrupted_bridge(said: &std::path::Path) -> BridgeHarness {
         let harness = spawn_bridge_loop();
         let _sent = harness.interrupts.send("SIGINT");
@@ -1589,6 +1605,7 @@ mod tests {
     }
 
     /// Drive the bridge to its forced outcome, and answer the outcome with how long the repeat took.
+    #[cfg(unix)]
     async fn forced_outcome(harness: BridgeHarness) -> (BridgeOutcome, Duration) {
         let started = Instant::now();
         let _sent = harness.interrupts.send("SIGINT");
@@ -1625,6 +1642,7 @@ mod tests {
     /// past the lock, a best effort the stream allows. Before, the last
     /// word took the lock itself, and the forced exit waited out every
     /// writer blocked ahead of it.
+    #[cfg(unix)]
     fn the_bridge_s_last_word_body() {
         crate::telemetry::test_support::current_thread_runtime().block_on(async {
             let dir = tempfile::tempdir().expect("a tempdir");
@@ -1678,6 +1696,7 @@ mod tests {
     /// within their bounds, and the exit the operator forced is reached.
     /// Before, the first word blocked the loop itself, and the repeat that
     /// forces the exit could never be read.
+    #[cfg(unix)]
     fn the_bridge_on_a_blocked_stream_body() {
         crate::telemetry::test_support::current_thread_runtime().block_on(async {
             let blocked = crate::telemetry::test_support::stderr_blocked();
@@ -1723,6 +1742,7 @@ mod tests {
     /// within its bounds — the stream holds the event, not the bridge.
     /// Before, the event was the bridge's own synchronous write, and a
     /// full pipe held the loop before the cancel or the hook.
+    #[cfg(unix)]
     fn the_bridge_s_own_event_body() {
         use tracing_subscriber::Layer as _;
         use tracing_subscriber::layer::SubscriberExt as _;
@@ -1794,6 +1814,7 @@ mod tests {
     /// a line on the same stream from the caller's own thread, where no
     /// bound holds it: the destination is never entered, and the call
     /// returns at once. Before, the refusal was logged inline.
+    #[cfg(unix)]
     fn the_refused_last_word_body() {
         use tracing_subscriber::Layer as _;
         use tracing_subscriber::layer::SubscriberExt as _;
@@ -1851,6 +1872,159 @@ mod tests {
         );
     }
 
+    /// An inline log's destination that holds every line it is given until released.
+    ///
+    /// Each line marks the thread's arrival, waits on the one release, and is
+    /// then kept in order: a pin sees what reached the stream and when, and
+    /// lets the thread go when it chooses.
+    #[cfg(unix)]
+    #[derive(Clone)]
+    struct Holding {
+        lines: Arc<std::sync::Mutex<Vec<String>>>,
+        entered: Arc<std::sync::atomic::AtomicBool>,
+        release: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    #[cfg(unix)]
+    impl Holding {
+        fn new() -> Self {
+            Self {
+                lines: Arc::new(std::sync::Mutex::new(Vec::new())),
+                entered: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                release: Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
+            }
+        }
+
+        fn entered(&self) -> bool {
+            self.entered.load(Ordering::SeqCst)
+        }
+
+        fn lines(&self) -> Vec<String> {
+            self.lines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+
+        fn release(&self) {
+            let (lock, woken) = &*self.release;
+            *lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+            woken.notify_all();
+        }
+
+        fn lines_once(&self, count: usize) -> Vec<String> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.lines().len() < count && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.lines()
+        }
+    }
+
+    #[cfg(unix)]
+    struct HeldLine(Holding);
+
+    #[cfg(unix)]
+    impl std::io::Write for HeldLine {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.entered.store(true, Ordering::SeqCst);
+            let (lock, woken) = &*self.0.release;
+            let mut open = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !*open {
+                open = woken
+                    .wait_timeout_while(open, Duration::from_secs(10), |open| !*open)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0;
+            }
+            self.0
+                .lines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(String::from_utf8_lossy(buf).into_owned());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Holding {
+        type Writer = HeldLine;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            HeldLine(self.clone())
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_signal_event_past_the_queue_s_bound_is_dropped() {
+        in_a_child_process(
+            concat!(
+                module_path!(),
+                "::a_signal_event_past_the_queue_s_bound_is_dropped"
+            ),
+            the_signal_event_queue_body,
+        );
+    }
+
+    /// The log is written inline, and its destination holds the first line
+    /// it is given: the thread that says the signal events is kept on it.
+    /// Two more events than the queue's bound arrive. The first is in the
+    /// thread's hand, the next as many as the bound takes wait behind it,
+    /// each given its bound to be said, and the last is dropped at once —
+    /// no word is waited for an event the queue would not take. Released,
+    /// the thread says the bound and one, in order, and the dropped one is
+    /// nowhere. Before, every event queued behind a thread that might never
+    /// come back.
+    #[cfg(unix)]
+    fn the_signal_event_queue_body() {
+        use tracing_subscriber::Layer as _;
+        use tracing_subscriber::layer::SubscriberExt as _;
+        note_log_written_inline();
+        let holding = Holding::new();
+        let inline = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(holding.clone())
+                .with_ansi(false)
+                .with_filter(tracing_subscriber::filter::LevelFilter::INFO),
+        );
+        let inline_on_this_thread = tracing::subscriber::set_default(inline);
+        let burst = SIGNAL_EVENTS_BOUND.saturating_add(2);
+        for _ in 1..burst {
+            signal_arrived("SIGINT", "run", false);
+            assert!(
+                holding.entered(),
+                "the first event reached the stream, which holds the thread"
+            );
+        }
+        let started = Instant::now();
+        signal_arrived("SIGINT", "run", false);
+        let dropped_after = started.elapsed();
+        drop(inline_on_this_thread);
+        holding.release();
+        let lines = holding.lines_once(SIGNAL_EVENTS_BOUND.saturating_add(1));
+        assert_eq!(
+            lines.len(),
+            SIGNAL_EVENTS_BOUND.saturating_add(1),
+            "the thread's one and the bound's worth were said, and the one past them nowhere: {lines:?}"
+        );
+        assert!(
+            lines.iter().all(|line| line.contains("forced=false")),
+            "each whole, in the order it arrived: {lines:?}"
+        );
+        assert!(
+            dropped_after < Duration::from_millis(40),
+            "and the dropped one cost the bridge no wait: {dropped_after:?}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_signal_event_is_given_its_bound_to_be_said_before_the_bridge_acts() {
@@ -1872,62 +2046,22 @@ mod tests {
     /// thread says both, in order, and the one said second is the forcing
     /// one. Before this bound, the bridge's own write was what the stream
     /// held.
+    #[cfg(unix)]
     fn the_signal_event_s_bound_body() {
         use tracing_subscriber::Layer as _;
         use tracing_subscriber::layer::SubscriberExt as _;
-        type Released = Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
-        struct Held {
-            lines: Arc<std::sync::Mutex<Vec<String>>>,
-            entered: Arc<std::sync::atomic::AtomicBool>,
-            release: Released,
-        }
-        impl std::io::Write for Held {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.entered.store(true, Ordering::SeqCst);
-                let (lock, woken) = &*self.release;
-                let mut open = lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                while !*open {
-                    open = woken
-                        .wait_timeout_while(open, Duration::from_secs(10), |open| !*open)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .0;
-                }
-                self.lines
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(String::from_utf8_lossy(buf).into_owned());
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
         note_log_written_inline();
-        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let release: Released = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-        let making = {
-            let lines = Arc::clone(&lines);
-            let entered = Arc::clone(&entered);
-            let release = Arc::clone(&release);
-            move || Held {
-                lines: Arc::clone(&lines),
-                entered: Arc::clone(&entered),
-                release: Arc::clone(&release),
-            }
-        };
-        let held_layer = tracing_subscriber::registry().with(
+        let holding = Holding::new();
+        let inline = tracing_subscriber::registry().with(
             tracing_subscriber::fmt::layer()
-                .with_writer(making)
+                .with_writer(holding.clone())
                 .with_ansi(false)
                 .with_filter(tracing_subscriber::filter::LevelFilter::INFO),
         );
-        let held_on_this_thread = tracing::subscriber::set_default(held_layer);
+        let held_on_this_thread = tracing::subscriber::set_default(inline);
         signal_arrived("SIGINT", "run", false);
         assert!(
-            entered.load(Ordering::SeqCst),
+            holding.entered(),
             "the first event reached the stream, which holds it"
         );
         let started = Instant::now();
@@ -1938,32 +2072,12 @@ mod tests {
             "the second event was given its bound to be said, and no more: {waited:?}"
         );
         assert!(
-            lines
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_empty(),
+            holding.lines().is_empty(),
             "and neither had been said while the stream held them"
         );
         drop(held_on_this_thread);
-        let (lock, woken) = &*release;
-        *lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
-        woken.notify_all();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while lines
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
-            < 2
-            && Instant::now() < deadline
-        {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let lines = lines
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        holding.release();
+        let lines = holding.lines_once(2);
         assert_eq!(lines.len(), 2, "released, both are said: {lines:?}");
         assert!(
             lines[0].contains("forced=false") && lines[1].contains("forced=true"),
@@ -1989,6 +2103,7 @@ mod tests {
     /// standing and are dropped at once, each call returning without a
     /// thread of its own. Before, every word was another thread the live
     /// process kept, one for each interrupt on a full stream.
+    #[cfg(unix)]
     fn the_last_word_pool_body() {
         let blocked = crate::telemetry::test_support::stderr_blocked();
         let started = Instant::now();
@@ -2022,6 +2137,26 @@ mod tests {
         );
     }
 
+    /// The signal events the capture holds once `count` of them are made, waiting no longer than the test's patience.
+    ///
+    /// Read in every case alike: another test may have noted an inline log
+    /// for the process, and the bridge then says its events from its own
+    /// thread, through this thread's dispatcher, a moment after the outcome
+    /// — a capture read at once could be one event short of the truth.
+    async fn signal_events(
+        recorder: &Arc<dch_test_support::event_capture::Recorder>,
+        count: usize,
+    ) -> Vec<dch_test_support::event_capture::Captured> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while recorder.of_kind("process.signal").len() < count {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("the signal events are made");
+        recorder.of_kind("process.signal")
+    }
+
     #[tokio::test]
     async fn each_signal_is_recorded_with_its_name_and_phase() {
         // Every interrupt the bridge classifies is one `process.signal`
@@ -2040,17 +2175,7 @@ mod tests {
             .expect("the bridge must decide within the test timeout")
             .unwrap();
         assert_eq!(outcome, BridgeOutcome::Forced, "{outcome:?}");
-        // Read once both are made: where another test has noted an inline
-        // log for the process, the bridge says them from its own thread,
-        // through this thread's dispatcher, a moment later.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while recorder.of_kind("process.signal").len() < 2 {
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-        })
-        .await
-        .expect("both signal events are made");
-        let events = recorder.of_kind("process.signal");
+        let events = signal_events(&recorder, 2).await;
         assert_eq!(events.len(), 2, "one per press: {events:?}");
         assert_eq!(events[0].target(), "dch::signal", "{events:?}");
         assert_eq!(events[0].field("signal"), Some("SIGINT"), "{events:?}");
@@ -2070,7 +2195,7 @@ mod tests {
             .expect("the bridge must decide within the test timeout")
             .unwrap();
         assert_eq!(outcome, BridgeOutcome::Deferred, "{outcome:?}");
-        let events = recorder.of_kind("process.signal");
+        let events = signal_events(&recorder, 2).await;
         assert_eq!(
             events.len(),
             2,
@@ -2094,7 +2219,7 @@ mod tests {
             tokio::spawn(async move { construction_loop(&mut source, &mut stop_rx, || {}).await });
         let _sent = interrupts.send("SIGINT");
         assert!(forced.await.expect("the loop ends"), "construction forces");
-        let events = recorder.of_kind("process.signal");
+        let events = signal_events(&recorder, 1).await;
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].field("phase"), Some("construction"), "{events:?}");
         assert_eq!(events[0].field("forced"), Some("true"), "{events:?}");
