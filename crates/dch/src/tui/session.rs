@@ -1048,10 +1048,11 @@ fn install_turn_end_hook(
     let hook_state = state.clone();
     let memory = memory.clone();
     app.set_turn_end_hook(Box::new(move |conversation, machine| {
-        if transcript_handle.send(conversation.to_vec(), snapshot_tokens(&hook_tokens)) {
-            if memory.stands_to_write() {
-                memory.persist_now();
-            }
+        let was_opened = transcript_handle.is_opened();
+        let published =
+            transcript_handle.send(conversation.to_vec(), snapshot_tokens(&hook_tokens));
+        if published && !was_opened && memory.stands_to_write() {
+            memory.persist_now();
         }
         let history = machine.map(Arc::clone).or_else(|| {
             hook_state

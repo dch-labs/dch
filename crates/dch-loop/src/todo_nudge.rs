@@ -526,12 +526,13 @@ impl TodoReminderContributor {
             .iter()
             .any(|entry| !matches!(entry.2, TodoStatus::Completed))
         {
-            // A clean or empty plan owes nothing, and any open start
-            // episode is over: its entry completed or its plan emptied.
-            self.dampers
+            let mut dampers = self
+                .dampers
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .start = None;
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            dampers.start = None;
+            dampers.state = None;
+            dampers.stale = None;
             return None;
         }
         let mut dampers = self
@@ -794,12 +795,17 @@ pub(crate) fn reminder_text(todos: &Mutex<Vec<TodoEntry>>) -> Option<(usize, Str
 /// slot, and a host that refuses to persist or replay a reminder as the
 /// user's words uses this to drop exactly those messages at its save,
 /// render, and resume sites. The recognition is the wording set's own:
-/// the fixed mid-run openings match by prefix, and the count-led shape —
+/// the fixed mid-run openings match by prefix, the count-led shape —
 /// a count, then the todo-item phrase — carries the staleness and
-/// closing wordings that name their undone count.
+/// closing wordings that name their undone count, and the retirement
+/// note matches its whole generated shape — opening, count, and
+/// closing instruction — so a user's words that merely begin the same
+/// way are never taken for it.
 #[must_use]
 pub fn is_nudge_wording(text: &str) -> bool {
-    if text.starts_with("note: the plan you last saw") {
+    if text.starts_with("note: the plan you last saw — ")
+        && text.ends_with("do not re-file the retired entries.")
+    {
         return true;
     }
     if text.starts_with("note: this run is several turns in with no plan") {
@@ -985,6 +991,14 @@ mod tests {
         assert!(!is_nudge_wording(
             "reminder: 4 items of some other kind remain"
         ));
+        assert!(!is_nudge_wording(
+            "note: the plan you last saw looked fine, keep it"
+        ));
+        assert!(!is_nudge_wording(
+            "note: the plan you last saw — 2 entries, all completed — was retired"
+        ));
+        assert!(is_nudge_wording(&closing_wording(1)));
+        assert!(is_nudge_wording(&closing_wording(2)));
         assert!(!is_nudge_wording(
             "note: this run is several turns in with a different opening"
         ));
@@ -1393,6 +1407,54 @@ mod tests {
                 .subject = format!("subject {turn}");
             turn += 2;
         }
+    }
+
+    #[test]
+    fn completing_then_re_filing_the_same_entries_starts_a_fresh_stale_clock() {
+        // The stale episode is tied to the state it fired for: when a
+        // consult observes the plan completed, the episode — state and
+        // damper alike — ends. A model that then re-files the identical
+        // undone entries starts a fresh clock, and its first stale
+        // reminder names the fresh age, not the old episode's.
+        let store = todos(&[entry("a", TodoStatus::Pending)]);
+        let contributor = contributor(&store);
+        assert!(contributor.pending_reminder(0).is_none());
+        assert!(
+            contributor.pending_reminder(STALE_GRACE_TURNS).is_some(),
+            "the stale reminder fires at the grace edge"
+        );
+        // The plan completes: the episode ends.
+        *store.lock().expect("store lock") = vec![entry("a", TodoStatus::Completed)];
+        assert!(
+            contributor
+                .pending_reminder(STALE_GRACE_TURNS + 1)
+                .is_none(),
+            "a completed plan owes nothing"
+        );
+        // The identical undone entries come back.
+        *store.lock().expect("store lock") = vec![entry("a", TodoStatus::Pending)];
+        assert!(
+            contributor
+                .pending_reminder(STALE_GRACE_TURNS + 2)
+                .is_none(),
+            "quiet inside the fresh window"
+        );
+        assert!(
+            contributor
+                .pending_reminder(STALE_GRACE_TURNS + 3)
+                .is_none(),
+            "still quiet on the fresh clock's last quiet turn"
+        );
+        // The re-file consult ran at turn 5 (the grace-edge turn plus
+        // the completing consult), so the fresh clock fires at 5 + 3.
+        let fresh_birth = STALE_GRACE_TURNS + 2;
+        let reminder = contributor
+            .pending_reminder(fresh_birth + STALE_GRACE_TURNS)
+            .expect("the fresh episode re-earns the reminder at its own edge");
+        assert!(
+            reminder.contains(&format!("unchanged for {STALE_GRACE_TURNS}")),
+            "the age names the fresh episode, not the old one's: {reminder}"
+        );
     }
 
     #[test]

@@ -758,6 +758,7 @@ impl TuiApp {
         self.exit
             .shutdown_flag
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.drain_shared_state();
         self.snapshot_exit_state_before_cancel();
         self.cancel_run_in_flight();
         self.quit.requested = true;
@@ -2876,6 +2877,32 @@ mod tests {
         assert!(
             !dir.path().join("config.toml").exists(),
             "a refused set persists nothing"
+        );
+    }
+
+    #[test]
+    fn the_exit_notice_reads_a_prompt_whose_sent_event_is_still_pending() {
+        // A prompt submitted in the same instant as `/exit` can leave
+        // its Sent graduation undrained when the command runs: without
+        // the drain the notice would claim nothing was sent while the
+        // exit's own save writes the prompt. The drain lands the row
+        // first, and the notice says the session is saved.
+        let mut subject = TuiApp::new(dch_config::DchConfig::default());
+        subject
+            .state
+            .graduations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(crate::observer::Graduation::Sent {
+                text: "the instant prompt".to_string(),
+                steered: false,
+            });
+        subject.exit_command();
+        assert_eq!(
+            subject.notice_text().as_deref(),
+            Some("exiting — the session is saved"),
+            "the drained prompt counts as sent: {:?}",
+            subject.notice_text()
         );
     }
 

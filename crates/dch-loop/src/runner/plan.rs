@@ -57,11 +57,16 @@ pub(super) fn seed_standing_plan(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = entries;
     } else if !entries.is_empty()
-        && let Some(count) = carried.or(Some(entries.len()))
-        && count > 0
         && let Some(gate) = gate
     {
-        gate.latch_retirement(count);
+        let announced = history.iter().any(|message| {
+            message.role == loopctl::message::Role::User
+                && Message::text_content(message).starts_with("note: the plan you last saw — ")
+        });
+        let owed = carried.filter(|count| *count > 0);
+        if !announced && let Some(count) = owed.or(Some(entries.len())) {
+            gate.latch_retirement(count);
+        }
     }
 }
 
@@ -73,18 +78,23 @@ mod tests {
     #[test]
     fn a_carried_latch_replaces_the_derived_count() {
         // The warm rebuild's law: the carried count is the replaced
-        // runner's own, taken when its note was announced — `Some(0)`
-        // after the announcement latches nothing even though the
-        // history's last render is still the completed list, and
-        // `Some(n)` latches `n` rather than the list's length. `None`
-        // derives, as the cold path always has.
+        // runner's own — the count it still owes. A rebuild between the
+        // plan's completion and the run that announces it carries
+        // `Some(0)` — nothing was latched — and the render's own count
+        // is owed, so the announcement happens at that run's first
+        // turn. A rebuild after the announcement walks a history whose
+        // committed note names the retirement: nothing is latched,
+        // however the latch stood. `Some(n)` latches `n` rather than
+        // the list's length; `None` derives, as the cold path always
+        // has.
         let context = sample_context("/tmp/tx52-seed-carried");
         let gate = Arc::new(crate::todo_nudge::PlanGate::new());
         seed_standing_plan(&context, &completed_history(), Some(&gate), Some(0));
         assert_eq!(
             gate.take_retirement(),
-            0,
-            "an announced retirement is not announced again"
+            1,
+            "nothing was latched — a rebuild between the plan's completion \
+             and its announcing run owes the render's count"
         );
         let gate = Arc::new(crate::todo_nudge::PlanGate::new());
         seed_standing_plan(&context, &completed_history(), Some(&gate), Some(3));
@@ -96,6 +106,22 @@ mod tests {
         let gate = Arc::new(crate::todo_nudge::PlanGate::new());
         seed_standing_plan(&context, &completed_history(), Some(&gate), None);
         assert_eq!(gate.take_retirement(), 1, "the cold derive reads the list");
+        // The announcement commits its note into the history: a rebuild
+        // walking that history latches nothing, whatever the latch read.
+        let mut announced = completed_history();
+        announced.push(loopctl::message::Message::user(
+            "note: the plan you last saw — 1 entry, all completed — was \
+             retired when this prompt was claimed; the plan is empty. File \
+             a new plan only for new work; do not re-file the retired \
+             entries.",
+        ));
+        let gate = Arc::new(crate::todo_nudge::PlanGate::new());
+        seed_standing_plan(&context, &announced, Some(&gate), Some(0));
+        assert_eq!(
+            gate.take_retirement(),
+            0,
+            "the committed note says the retirement was announced"
+        );
     }
 
     /// The completed one-entry render the carried pins share, as a

@@ -2426,6 +2426,65 @@ fn the_first_prompt_row_fires_the_save_hook() {
 }
 
 #[test]
+fn a_restored_todo_block_seats_no_plan_when_the_funnel_is_switched_off() {
+    // A session saved while `[runner] todos` was on can carry TodoWrite
+    // blocks in its transcript; resumed under the switch off, the
+    // historical block stays in the transcript but seats no plan — the
+    // lane follows the switch, and a funnel that is off shows no plan
+    // the model cannot touch.
+    let tool_block = || ContentBlock::Tool {
+        name: "TodoWrite".to_string(),
+        call_id: "call_t".to_string(),
+        input_preview: String::new(),
+        output_preview: "# Task List\n\nSummary: 1 pending, 0 in progress, 0 \
+             completed\n\u{25cb} [t5] the work\n"
+            .to_string(),
+        retained_input: r#"{"todos": [{"id": "t5", "subject": "the work", "status": "pending"}]}"#
+            .to_string(),
+        success: true,
+        elapsed_secs: 0.1,
+    };
+    let message_with = |block: ContentBlock| TuiMessage::Assistant {
+        blocks: vec![block],
+        timestamp: chrono::Utc::now(),
+        duration_ms: None,
+    };
+
+    let mut off = TuiApp::new({
+        let mut config = dch_config::DchConfig::default();
+        config.runner.todos = false;
+        config
+    });
+    off.seed_messages(vec![message_with(tool_block())]);
+    assert!(
+        off.plan.latest_todos.is_empty(),
+        "the funnel is off: no plan rows are seated"
+    );
+    let still_shown = off.conversation.iter().any(|message| {
+        matches!(
+            message,
+            TuiMessage::Assistant {
+                blocks,
+                ..
+            } if blocks.iter().any(|block| {
+                matches!(block, ContentBlock::Tool { name, .. } if name == "TodoWrite")
+            })
+        )
+    });
+    assert!(
+        still_shown,
+        "the historical tool block stays in the transcript"
+    );
+
+    let mut on = TuiApp::new(dch_config::DchConfig::default());
+    on.seed_messages(vec![message_with(tool_block())]);
+    assert!(
+        !on.plan.latest_todos.is_empty(),
+        "the funnel is on: the restored rows seat"
+    );
+}
+
+#[test]
 fn the_exit_notice_says_whether_a_session_is_saved() {
     // A session exists once a prompt is submitted, and `/exit`'s notice
     // says which exit this is: a conversation that holds no prompt

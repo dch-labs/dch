@@ -4561,7 +4561,7 @@ mod langfuse {
             &ingest,
             "full",
         );
-        let mut session = sandbox.dch_pty(&["--telemetry"]);
+        let mut session = sandbox.dch_pty_in_env(&["--telemetry"], &KEYS);
         session.expect("test-model", std::time::Duration::from_secs(20));
         session.send(b"beforeword prompt\r");
         session.expect("firstword", std::time::Duration::from_secs(30));

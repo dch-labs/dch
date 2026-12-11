@@ -1182,16 +1182,19 @@ impl TuiApp {
                         })
                         .or_else(|| crate::todo_view::parse_submission(retained_input))
                 {
-                    let changes = crate::todo_view::status_changes(&rows, &self.plan.latest_todos);
-                    self.plan
-                        .todo_changes
-                        .insert(call_id.clone(), changes.clone());
-                    self.plan.todo_section_changes = changes;
-                    self.plan.latest_todos = rows;
-                    self.plan.todo_generation = self
-                        .state
-                        .todo_graduation_generation
-                        .load(std::sync::atomic::Ordering::SeqCst);
+                    if self.config.runner.todos {
+                        let changes =
+                            crate::todo_view::status_changes(&rows, &self.plan.latest_todos);
+                        self.plan
+                            .todo_changes
+                            .insert(call_id.clone(), changes.clone());
+                        self.plan.todo_section_changes = changes;
+                        self.plan.latest_todos = rows;
+                        self.plan.todo_generation = self
+                            .state
+                            .todo_graduation_generation
+                            .load(std::sync::atomic::Ordering::SeqCst);
+                    }
                     self.expansion.expanded_tools.insert(call_id.clone());
                     self.expansion.auto_expanded_todo = Some(call_id.clone());
                 }
