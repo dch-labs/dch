@@ -78,6 +78,17 @@ pub(crate) struct PlanGate {
     /// a count that moved means a plan write landed after that fire.
     writes: AtomicUsize,
 
+    /// Whether a write has landed the plan completed since the last
+    /// consult.
+    ///
+    /// The staleness rule's other half: the transition to Completed
+    /// ends a stale episode even when no turn top observes it — two
+    /// writes between consults (to Completed, then back) would
+    /// otherwise leave the episode's fingerprint standing, and the
+    /// restored plan would inherit the old episode's birth. The
+    /// post-tool hook sets it; the consult spends it.
+    completed_seen: AtomicBool,
+
     /// The number of entries the last claim or resume retired, `0` when none.
     ///
     /// The retirement note's half: latched at the edge that emptied the
@@ -103,6 +114,7 @@ impl PlanGate {
         Self {
             work_unmarked: AtomicBool::new(false),
             writes: AtomicUsize::new(0),
+            completed_seen: AtomicBool::new(false),
             retired: AtomicUsize::new(0),
         }
     }
@@ -122,6 +134,18 @@ impl PlanGate {
             if ok {
                 self.clear();
                 self.writes.fetch_add(1, Ordering::SeqCst);
+                let completed = {
+                    let store = todos
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    !store.is_empty()
+                        && store
+                            .iter()
+                            .all(|entry| matches!(entry.status, TodoStatus::Completed))
+                };
+                if completed {
+                    self.mark_completed();
+                }
             }
             return;
         }
@@ -158,6 +182,24 @@ impl PlanGate {
     /// when its reminder fired.
     fn writes(&self) -> usize {
         self.writes.load(Ordering::SeqCst)
+    }
+
+    /// Record that a write landed the plan completed.
+    ///
+    /// The post-tool hook's signal for the transition to Completed: the
+    /// stale episode the consult would otherwise keep — fingerprint and
+    /// birth — ends here, before any later consult reads it.
+    fn mark_completed(&self) {
+        self.completed_seen.store(true, Ordering::SeqCst);
+    }
+
+    /// Spend the recorded transition.
+    ///
+    /// `true` once since the last consult: the consult that sees it
+    /// clears the stale episode and starts the restored plan's own
+    /// clock.
+    fn take_completed_seen(&self) -> bool {
+        self.completed_seen.swap(false, Ordering::SeqCst)
     }
 
     /// Latch `count` entries retired at the claim or the resume.
@@ -539,6 +581,10 @@ impl TodoReminderContributor {
             .dampers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.gate.take_completed_seen() {
+            dampers.state = None;
+            dampers.stale = None;
+        }
         let birth = match dampers.state.as_ref() {
             Some((seen, birth)) if *seen == state => *birth,
             _ => {
@@ -1454,6 +1500,79 @@ mod tests {
         assert!(
             reminder.contains(&format!("unchanged for {STALE_GRACE_TURNS}")),
             "the age names the fresh episode, not the old one's: {reminder}"
+        );
+    }
+
+    #[test]
+    fn a_transition_to_completed_resets_the_stale_clock_even_unobserved() {
+        // The transition to Completed is recorded by the post-tool
+        // hook: two writes between consults — to Completed, then back
+        // to the identical pending entries — would otherwise leave the
+        // old episode's fingerprint and birth standing, and the
+        // restored plan would be branded stale with an age it never
+        // lived. The transition, recorded before any consult, restarts
+        // the clock: the restored plan is quiet on the old clock's
+        // turns and earns its reminder on the fresh one.
+        let store = todos(&[entry("a", TodoStatus::Pending)]);
+        let gate = Arc::new(PlanGate::new());
+        let hook = TodoNudgeHook::new(
+            Arc::clone(&store),
+            Arc::clone(&gate),
+            Arc::new(|_| {}),
+            Arc::new(|| true),
+        );
+        let contributor = contributor_with_gate(&store, &gate);
+        assert!(contributor.pending_reminder(0).is_none());
+        assert!(
+            contributor.pending_reminder(STALE_GRACE_TURNS).is_some(),
+            "the stale reminder fires at the grace edge"
+        );
+        // A completed write lands between consults.
+        *store.lock().expect("store lock") = vec![entry("a", TodoStatus::Completed)];
+        hook.on_post_tool_use(&PostToolUseContext {
+            tool_name: "TodoWrite".to_string(),
+            input: serde_json::json!({}),
+            output: String::new(),
+            is_error: false,
+            duration_ms: 0,
+            session_id: uuid::Uuid::new_v4(),
+            turn_number: 1,
+        });
+        // …then a write returns the identical pending entries, before
+        // any consult can see the completed state.
+        *store.lock().expect("store lock") = vec![entry("a", TodoStatus::Pending)];
+        hook.on_post_tool_use(&PostToolUseContext {
+            tool_name: "TodoWrite".to_string(),
+            input: serde_json::json!({}),
+            output: String::new(),
+            is_error: false,
+            duration_ms: 0,
+            session_id: uuid::Uuid::new_v4(),
+            turn_number: 1,
+        });
+        // The transition spent the old episode: the restored plan starts
+        // a fresh clock — quiet where the old clock's turns would drum,
+        // and the reminder at the fresh edge names the fresh age.
+        assert!(
+            contributor
+                .pending_reminder(STALE_GRACE_TURNS + 1)
+                .is_none(),
+            "quiet on the restored plan's fresh clock"
+        );
+        assert!(
+            contributor
+                .pending_reminder(STALE_GRACE_TURNS + 2)
+                .is_none(),
+            "still inside the fresh window"
+        );
+        // The restored plan's consult was turn 4 (its birth), so the
+        // fresh grace edge is three turns later.
+        let reminder = contributor
+            .pending_reminder(STALE_GRACE_TURNS + 1 + STALE_GRACE_TURNS)
+            .expect("the fresh edge reminds");
+        assert!(
+            reminder.contains(&format!("unchanged for {STALE_GRACE_TURNS}")),
+            "the age names the fresh episode: {reminder}"
         );
     }
 
