@@ -412,8 +412,6 @@ impl LoopObserver for TelemetryObserver {
         if !self.handle.records(Kind::RunStart) {
             return;
         }
-        // The transcript's session when the host named one: a resumed
-        // session's restored id, which the rebuilt engine's own is not.
         let session = self.handle.session_override().unwrap_or(ctx.session_id);
         self.offer(
             Kind::RunStart,
@@ -1627,11 +1625,12 @@ mod tests {
 
     #[test]
     fn a_run_start_names_the_transcripts_session_when_the_host_named_one() {
-        // A resumed session keeps the restored transcript id while the
-        // rebuilt engine mints its own: the host names the transcript's on
-        // the handle, and `run.start` publishes that one, so the recorder
-        // files the continuation under the restored session. With none
-        // named, the engine's, as before.
+        // An engine that still answers an older id — a rebuild its host
+        // could not stand — would file the run under a session the
+        // transcript left: the host names the transcript's on the handle,
+        // and `run.start` publishes that one, so the recorder files the
+        // run under the transcript's session. With none named, the
+        // engine's.
         let (observer, handle, sink, _clock) = observer_at(Detail::Full, &ALL);
         let restored = uuid::Uuid::from_u128(0x5151);
         handle.set_session_override(Some(restored));

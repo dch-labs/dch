@@ -922,6 +922,7 @@ async fn construct_run(
             outcome,
             config.security.redact_secrets,
         ));
+        builder = builder.with_session_id(outcome.session_id);
         let saver = match saver_root {
             Some(root) => crate::session::SessionSaver::with_base_dir(
                 outcome.session_id,

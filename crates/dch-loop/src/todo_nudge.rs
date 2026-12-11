@@ -11,8 +11,13 @@
 //! request — the moment the flow broke, not turns later. A plan left
 //! untouched while undone work stands earns the staleness reminder,
 //! naming the undone entries so the model can act without rebuilding
-//! the list from memory; a plan being worked stays silent. And a run
-//! that lands with undone items still earns one follow-up turn. All
+//! the list from memory; a plan write that answers it — changed or not —
+//! keeps the reminder silent until the plan changes, and a reminder no
+//! write answers re-arms, so a plan being worked stays silent while an
+//! abandoned one does not drift. A plan a finished run leaves behind
+//! retires at the next claim, and the run that follows is told once, so
+//! the model does not file the retired entries again. And a run that
+//! lands with undone items still earns one follow-up turn. All
 //! mid-run wordings travel through the loop's steering slot — a
 //! user message appended at the tail of the next request — so a
 //! prefix-cache provider never re-prefills the standing conversation
@@ -27,6 +32,7 @@ use std::fmt::Write;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use dch_tools::TodoEntry;
@@ -60,10 +66,25 @@ type PlanState = Vec<(String, String, TodoStatus)>;
 pub(crate) struct PlanGate {
     /// Whether unclaimed work has fired since the last plan write.
     ///
-    /// The whole state of the gate: `true` means a tool succeeded
+    /// The start rule's half of the gate: `true` means a tool succeeded
     /// against a plan with open work and no runner, and the contributor
     /// owes the start reminder for that episode.
     work_unmarked: AtomicBool,
+
+    /// How many successful `TodoWrite` calls have landed.
+    ///
+    /// The staleness rule's half: monotonic across runs, and only ever
+    /// read as the change since a reminder fired, so it needs no reset —
+    /// a count that moved means a plan write landed after that fire.
+    writes: AtomicUsize,
+
+    /// The number of entries the last claim or resume retired, `0` when none.
+    ///
+    /// The retirement note's half: latched at the edge that emptied the
+    /// plan — a claim over an all-completed store, a resume that declines
+    /// a completed list — and taken by the contributor at the next run's
+    /// first turn, so the note is owed once and never twice.
+    retired: AtomicUsize,
 }
 
 impl Default for PlanGate {
@@ -81,20 +102,26 @@ impl PlanGate {
     pub(crate) fn new() -> Self {
         Self {
             work_unmarked: AtomicBool::new(false),
+            writes: AtomicUsize::new(0),
+            retired: AtomicUsize::new(0),
         }
     }
 
     /// Record one completed tool call against the plan.
     ///
     /// A successful `TodoWrite` clears the gate — the plan was just
-    /// touched, so no start violation stands. Any other successful call
-    /// sets it when the plan holds undone work and nothing is in
-    /// progress, and leaves it untouched otherwise: failed calls never
-    /// signal work, and a plan with a runner has nothing to claim.
+    /// touched, so no start violation stands — and counts as a plan
+    /// write whether or not it changed anything: the staleness rule reads
+    /// the count to tell an answered reminder from an ignored one. Any
+    /// other successful call sets the gate when the plan holds undone
+    /// work and nothing is in progress, and leaves it untouched
+    /// otherwise: failed calls never signal work, and a plan with a
+    /// runner has nothing to claim.
     pub(crate) fn record_tool_call(&self, tool: &str, ok: bool, todos: &Mutex<Vec<TodoEntry>>) {
         if tool == "TodoWrite" {
             if ok {
                 self.clear();
+                self.writes.fetch_add(1, Ordering::SeqCst);
             }
             return;
         }
@@ -123,6 +150,43 @@ impl PlanGate {
     /// same turn reproduces its message.
     fn work_unmarked(&self) -> bool {
         self.work_unmarked.load(Ordering::SeqCst)
+    }
+
+    /// How many successful `TodoWrite` calls have landed.
+    ///
+    /// The staleness rule's answer signal, read against the count taken
+    /// when its reminder fired.
+    fn writes(&self) -> usize {
+        self.writes.load(Ordering::SeqCst)
+    }
+
+    /// Latch `count` entries retired at the claim or the resume.
+    ///
+    /// The one write: a claim that clears an all-completed store, or a
+    /// resume that declines a completed list, stores what it emptied so
+    /// the next run's first turn can tell the model. A later retirement
+    /// replaces the count; nothing retired latches zero.
+    pub(crate) fn latch_retirement(&self, count: usize) {
+        self.retired.store(count, Ordering::SeqCst);
+    }
+
+    /// Take the latched retirement count, leaving none.
+    ///
+    /// The contributor's read at a run's first turn: the count leaves
+    /// with the reading, so a same-turn re-consult finds nothing to
+    /// deliver twice.
+    pub(crate) fn take_retirement(&self) -> usize {
+        self.retired.swap(0, Ordering::SeqCst)
+    }
+
+    /// The latched retirement count, left where it is.
+    ///
+    /// The read a warm rebuild hands to its successor: unlike
+    /// [`take_retirement`](Self::take_retirement) it spends nothing, so a
+    /// build that is refused leaves the note owed to the runner that keeps
+    /// running.
+    pub(crate) fn retirement(&self) -> usize {
+        self.retired.load(Ordering::SeqCst)
     }
 
     /// Clear the episode signal.
@@ -239,16 +303,19 @@ impl Hook for TodoNudgeHook {
 /// earns one creation note; work recorded against an unclaimed plan
 /// earns the start-discipline reminder for that episode; a plan frozen
 /// past the grace window with undone work standing earns the staleness
-/// reminder naming the undone entries. The reminder text is delivered
-/// through the loop's steering slot, so it appends at the tail of the
+/// reminder naming the undone entries; a plan the claim or the resume
+/// retired earns one note, at the run's first turn. The reminder text
+/// is delivered through the loop's steering slot, so it appends at the
+/// tail of the
 /// next request's conversation — a head-side insertion would mutate
 /// the standing prefix and force a prefix-cache provider to re-prefill
 /// the whole context on every nudged turn. Steering commits the
 /// message into history, so the wording is one [`is_nudge_wording`]
 /// recognizes and every host filter — transcript render, resume
 /// replay — already drops. A plan being worked stays silent — the
-/// staleness clock resets on any write, so the belts never drumbeat
-/// into active list work.
+/// staleness clock restarts on any change to the plan, and a reminder a
+/// plan write answers is consumed for as long as the plan stands — so
+/// the belts never drumbeat into active list work.
 pub(crate) struct TodoReminderContributor {
     /// The plan store the run's `TodoWrite` calls filed into.
     ///
@@ -324,14 +391,20 @@ struct Dampers {
     /// reminder immediately.
     start: Option<usize>,
 
-    /// The turn the staleness reminder last fired for the standing state.
+    /// The staleness reminder's last fire for the standing state: the
+    /// turn it fired, and the gate's plan-write count at that moment.
     ///
-    /// Cleared whenever the state changes, so a fresh clock always
-    /// starts unreminded.
-    stale: Option<usize>,
+    /// The pair tells an answered reminder from an ignored one. A plan
+    /// write that lands after the fire changes the count, and the
+    /// reminder is consumed for as long as the state stands — changed or
+    /// not, the model was told to write and it wrote. A count unchanged
+    /// past the re-arm window means no write answered, and the reminder
+    /// fires again. Cleared whenever the state changes, so a fresh clock
+    /// always starts unreminded.
+    stale: Option<(usize, usize)>,
 }
 
-/// The per-run latches behind the planless creation note.
+/// The per-run latches behind the creation and retirement notes.
 ///
 /// Private state of [`TodoReminderContributor`]; reset together at each
 /// run's first turn.
@@ -348,6 +421,12 @@ struct RunShape {
     /// Set with the note's one contribution, so however long the run
     /// drifts planless afterward it is never told twice.
     noted: bool,
+
+    /// Whether the plan-retirement note has been contributed this run.
+    ///
+    /// Set with the note's one contribution, so a run is told of a
+    /// retired plan once, whatever later turns consult.
+    retirement_noted: bool,
 }
 
 impl TodoReminderContributor {
@@ -371,6 +450,7 @@ impl TodoReminderContributor {
             run_shape: Mutex::new(RunShape {
                 saw_plan: false,
                 noted: false,
+                retirement_noted: false,
             }),
         }
     }
@@ -405,6 +485,7 @@ impl TodoReminderContributor {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = RunShape {
                 saw_plan: false,
                 noted: false,
+                retirement_noted: false,
             };
             self.gate.clear();
         }
@@ -416,6 +497,18 @@ impl TodoReminderContributor {
             .run_shape
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !shape.retirement_noted {
+            let retired = self.gate.take_retirement();
+            if retired > 0 {
+                shape.retirement_noted = true;
+                tracing::debug!(
+                    target: "dch_loop::todo_nudge",
+                    retired,
+                    "plan retirement note contributed"
+                );
+                return Some(retirement_note_text(retired));
+            }
+        }
         if !state.is_empty() {
             shape.saw_plan = true;
         }
@@ -479,13 +572,15 @@ impl TodoReminderContributor {
             dampers.start = None;
         }
         if turn.saturating_sub(birth) >= STALE_GRACE_TURNS {
-            if let Some(answered) = dampers.stale
-                && turn >= answered
-                && turn.saturating_sub(answered) <= STALE_REARM_TURNS
-            {
-                return None;
+            if let Some((answered, writes_then)) = dampers.stale {
+                if self.gate.writes() != writes_then {
+                    return None;
+                }
+                if turn >= answered && turn.saturating_sub(answered) <= STALE_REARM_TURNS {
+                    return None;
+                }
             }
-            dampers.stale = Some(turn);
+            dampers.stale = Some((turn, self.gate.writes()));
             let age = turn.saturating_sub(birth);
             let reminder = stale_wording(&state, age);
             tracing::debug!(
@@ -524,7 +619,10 @@ const STALE_GRACE_TURNS: usize = 3;
 /// The belt against a model that ignores a reminder outright: the same
 /// frozen state — or the same unclaimed-work episode — re-earns its
 /// reminder every so many turns, so a whole run cannot drift on one
-/// unanswered word. Eight is rare enough never to drumbeat into active
+/// unanswered word. For the staleness rule unanswered is exact: a
+/// reminder a successful plan write answers is consumed for as long as
+/// the state stands, changed or not, and only one no write answers
+/// re-arms. Eight is rare enough never to drumbeat into active
 /// work and frequent enough that a 90-turn drift meets it a dozen
 /// times.
 const STALE_REARM_TURNS: usize = 8;
@@ -577,6 +675,24 @@ fn creation_note_text() -> String {
         .to_string()
 }
 
+/// The plan-retirement note wording for `retired` entries.
+///
+/// The one state change the model could never see: the claim, or the
+/// resume, emptied the plan while the model's context still showed it
+/// as the authoritative list. The note states what was retired and what
+/// not to do about it — a new plan is for new work — so the creation
+/// note that follows never gets the retired entries filed back. Fixed
+/// wording like every belt, and its opening is one
+/// [`is_nudge_wording`] recognizes, so no host persists or replays it.
+fn retirement_note_text(retired: usize) -> String {
+    format!(
+        "note: the plan you last saw — {retired} {}, all completed — was \
+         retired when this prompt was claimed; the plan is empty. File a new \
+         plan only for new work; do not re-file the retired entries.",
+        if retired == 1 { "entry" } else { "entries" }
+    )
+}
+
 /// The start-discipline reminder wording.
 ///
 /// The root-flow catch: tool work has fired against a plan whose
@@ -597,17 +713,31 @@ fn start_wording() -> String {
 /// begun. The list is the point: each undone entry's icon, id, and
 /// subject ride the reminder so the model can act on exactly them
 /// without rebuilding the plan from transcript memory, and the
-/// instruction covers both directions of the moment rule. Past
-/// [`ITEM_CAP`] entries the tail elides with a count.
+/// instruction covers both directions of the moment rule. With an entry
+/// in progress the instruction carries the out that exists: the running
+/// entry may be the work underway, in which case no write is owed — an
+/// imperative whose only legal write changes nothing invites that same
+/// write over and over. Past [`ITEM_CAP`] entries the tail elides
+/// with a count.
 fn stale_wording(state: &PlanState, age: usize) -> String {
     let undone: Vec<&(String, String, TodoStatus)> = state
         .iter()
         .filter(|entry| !matches!(entry.2, TodoStatus::Completed))
         .collect();
+    let instruction = if undone
+        .iter()
+        .any(|entry| matches!(entry.2, TodoStatus::InProgress))
+    {
+        "if the in-progress entry is the work underway, carry on; otherwise \
+         mark finished entries completed and the one you are working on \
+         in_progress with TodoWrite:"
+    } else {
+        "mark finished entries completed and the entry you are starting \
+         in_progress with TodoWrite:"
+    };
     let mut text = format!(
         "reminder: {} todo item{} still not completed, the plan unchanged \
-         for {} turns — mark finished entries completed and the entry you \
-         are starting in_progress with TodoWrite:",
+         for {} turns — {instruction}",
         undone.len(),
         if undone.len() == 1 { "" } else { "s" },
         age
@@ -658,17 +788,20 @@ pub(crate) fn reminder_text(todos: &Mutex<Vec<TodoEntry>>) -> Option<(usize, Str
 
 /// Whether a message's text is one of this module's reminder wordings.
 ///
-/// Every reminder — the creation note, the start-discipline and
-/// staleness belts, and the end-of-run follow-up — reaches committed
-/// history as a user message through the steering slot, and a host
-/// that refuses to persist or replay a reminder as the user's words
-/// uses this to drop exactly those messages at its save, render, and
-/// resume sites. The recognition is the wording set's own: the two
-/// fixed mid-run openings match by prefix, and the count-led shape —
+/// Every reminder — the creation and retirement notes, the
+/// start-discipline and staleness belts, and the end-of-run follow-up —
+/// reaches committed history as a user message through the steering
+/// slot, and a host that refuses to persist or replay a reminder as the
+/// user's words uses this to drop exactly those messages at its save,
+/// render, and resume sites. The recognition is the wording set's own:
+/// the fixed mid-run openings match by prefix, and the count-led shape —
 /// a count, then the todo-item phrase — carries the staleness and
 /// closing wordings that name their undone count.
 #[must_use]
 pub fn is_nudge_wording(text: &str) -> bool {
+    if text.starts_with("note: the plan you last saw") {
+        return true;
+    }
     if text.starts_with("note: this run is several turns in with no plan") {
         return true;
     }
@@ -1212,10 +1345,11 @@ mod tests {
 
     #[test]
     fn a_plan_write_resets_the_staleness_clock() {
-        // Any write to the plan starts a new clock, so a plan being
-        // worked never meets the reminder — the drumbeat the old
+        // A write that changes the plan starts a new clock, so a plan
+        // being worked never meets the reminder — the drumbeat the old
         // per-state law beat into active list work is structurally
-        // gone.
+        // gone. A write that changes nothing is the answered-reminder
+        // pins' case, beside the re-arm pin below.
         let store = todos(&[entry("a", TodoStatus::Pending)]);
         let contributor = contributor(&store);
         assert!(
@@ -1287,6 +1421,273 @@ mod tests {
         assert!(
             contributor.pending_reminder(next_edge).is_some(),
             "the next window edge re-earns the reminder"
+        );
+    }
+
+    #[test]
+    fn an_answered_staleness_reminder_is_consumed_for_the_standing_state() {
+        // One entry legitimately in progress for a long piece of work:
+        // the reminder fires at the grace edge, the model answers with
+        // the only write the tool contract leaves it — the status
+        // re-assertion, the store untouched — and that answer consumes
+        // the reminder for as long as the state stands. The plan
+        // changing earns it afresh, on the new state's own clock.
+        let store = todos(&[entry("a", TodoStatus::InProgress)]);
+        let gate = Arc::new(PlanGate::new());
+        let contributor = contributor_with_gate(&store, &gate);
+        assert!(
+            contributor.pending_reminder(0).is_none(),
+            "the clock starts at the plan's first sight"
+        );
+        let reminder = contributor
+            .pending_reminder(STALE_GRACE_TURNS)
+            .expect("the grace edge reminds");
+        assert!(
+            reminder.contains("◐ [a] subject a"),
+            "it names the entry in progress: {reminder}"
+        );
+        gate.record_tool_call("TodoWrite", true, &store);
+        for turn in STALE_GRACE_TURNS + 1..=40 {
+            assert!(
+                contributor.pending_reminder(turn).is_none(),
+                "turn {turn}: the answered reminder stays consumed while the \
+                 state stands"
+            );
+        }
+        store
+            .lock()
+            .expect("store lock")
+            .push(entry("b", TodoStatus::Pending));
+        assert!(
+            contributor.pending_reminder(41).is_none(),
+            "the changed plan starts its own clock"
+        );
+        assert!(
+            contributor
+                .pending_reminder(41 + STALE_GRACE_TURNS)
+                .is_some(),
+            "and earns its reminder at its own grace edge"
+        );
+    }
+
+    #[test]
+    fn a_failed_write_does_not_consume_the_staleness_reminder() {
+        let store = todos(&[entry("a", TodoStatus::InProgress)]);
+        let gate = Arc::new(PlanGate::new());
+        let contributor = contributor_with_gate(&store, &gate);
+        assert!(
+            contributor.pending_reminder(0).is_none(),
+            "the clock starts at the plan's first sight"
+        );
+        contributor
+            .pending_reminder(STALE_GRACE_TURNS)
+            .expect("the grace edge reminds");
+        gate.record_tool_call("TodoWrite", false, &store);
+        assert!(
+            contributor
+                .pending_reminder(STALE_GRACE_TURNS + STALE_REARM_TURNS + 1)
+                .is_some(),
+            "a write that failed answered nothing — the reminder re-arms at \
+             the next edge"
+        );
+    }
+
+    #[test]
+    fn a_non_todo_write_does_not_consume_the_staleness_reminder() {
+        let store = todos(&[entry("a", TodoStatus::InProgress)]);
+        let gate = Arc::new(PlanGate::new());
+        let contributor = contributor_with_gate(&store, &gate);
+        assert!(
+            contributor.pending_reminder(0).is_none(),
+            "the clock starts at the plan's first sight"
+        );
+        contributor
+            .pending_reminder(STALE_GRACE_TURNS)
+            .expect("the grace edge reminds");
+        gate.record_tool_call("Bash", true, &store);
+        assert!(
+            contributor
+                .pending_reminder(STALE_GRACE_TURNS + STALE_REARM_TURNS + 1)
+                .is_some(),
+            "work that is not a plan write answered nothing — the reminder \
+             re-arms at the next edge"
+        );
+    }
+
+    #[test]
+    fn an_answer_inside_the_rearm_window_still_consumes() {
+        // The answer may land turns after the reminder, inside the quiet
+        // window: it consumes all the same, and the window's edge stays
+        // quiet.
+        let store = todos(&[entry("a", TodoStatus::InProgress)]);
+        let gate = Arc::new(PlanGate::new());
+        let contributor = contributor_with_gate(&store, &gate);
+        assert!(
+            contributor.pending_reminder(0).is_none(),
+            "the clock starts at the plan's first sight"
+        );
+        contributor
+            .pending_reminder(STALE_GRACE_TURNS)
+            .expect("the grace edge reminds");
+        assert!(
+            contributor
+                .pending_reminder(STALE_GRACE_TURNS + 1)
+                .is_none(),
+            "quiet inside the window"
+        );
+        gate.record_tool_call("TodoWrite", true, &store);
+        for turn in STALE_GRACE_TURNS + 2..=40 {
+            assert!(
+                contributor.pending_reminder(turn).is_none(),
+                "turn {turn}: the late answer consumed the reminder all the same"
+            );
+        }
+    }
+
+    #[test]
+    fn the_staleness_wording_owes_no_write_while_the_in_progress_entry_is_the_work() {
+        // The incident's instruction asked for a write in a state whose
+        // only legal write changed nothing: one entry, in progress,
+        // being worked, nothing finished. With an entry running, the
+        // wording carries the out that exists — the running entry may be
+        // the work underway — and keeps the opening the wire pins and the
+        // save filters read. The no-runner case keeps its sentence.
+        let running = stale_wording(
+            &vec![(
+                "a".to_string(),
+                "A subject".to_string(),
+                TodoStatus::InProgress,
+            )],
+            4,
+        );
+        assert!(
+            running.starts_with(
+                "reminder: 1 todo item still not completed, the plan unchanged \
+                 for 4 turns — "
+            ),
+            "the opening stands: {running}"
+        );
+        assert!(
+            running.contains("if the in-progress entry is the work underway, carry on"),
+            "the in-progress case carries the out that exists: {running}"
+        );
+        let unstarted = stale_wording(
+            &vec![(
+                "a".to_string(),
+                "A subject".to_string(),
+                TodoStatus::Pending,
+            )],
+            4,
+        );
+        assert!(
+            !unstarted.contains("carry on"),
+            "nothing running owes the instruction as before: {unstarted}"
+        );
+        assert!(
+            unstarted.contains(
+                "mark finished entries completed and the entry you are starting \
+                 in_progress with TodoWrite:"
+            ),
+            "the no-runner sentence is unchanged: {unstarted}"
+        );
+        assert!(
+            is_nudge_wording(&running) && is_nudge_wording(&unstarted),
+            "both openings stay recognized for the save filters"
+        );
+    }
+
+    #[test]
+    fn a_retired_plan_is_announced_once_at_the_run_s_first_turn() {
+        // A plan the claim retired is the one state change the model
+        // could never see: the store emptied behind its back while its
+        // context still showed the plan. The note rides the run's first
+        // turn, once — a same-turn re-consult finds the latch taken —
+        // and the creation note still follows at its own turn when the
+        // run files nothing. A later retirement is the next run's news.
+        let store = todos(&[]);
+        let gate = Arc::new(PlanGate::new());
+        gate.latch_retirement(2);
+        let contributor = contributor_with_gate(&store, &gate);
+        let note = contributor
+            .pending_reminder(0)
+            .expect("the run's first turn carries the note");
+        assert!(
+            note.contains("2 entries, all completed")
+                && note.contains("do not re-file the retired entries"),
+            "it names what was retired and what not to do: {note}"
+        );
+        assert!(
+            contributor.pending_reminder(0).is_none(),
+            "a same-turn re-consult stays quiet — the latch was taken"
+        );
+        assert!(
+            contributor.pending_reminder(1).is_none() && contributor.pending_reminder(2).is_none(),
+            "quiet behind the note"
+        );
+        let creation = contributor
+            .pending_reminder(PLANLESS_TURNS)
+            .expect("the planless run is still told to file");
+        assert!(
+            creation.contains("file one with TodoWrite now"),
+            "the creation note follows at its own turn: {creation}"
+        );
+        gate.latch_retirement(1);
+        let again = contributor
+            .pending_reminder(0)
+            .expect("the next run's first turn carries its own note");
+        assert!(
+            again.contains("1 entry, all completed"),
+            "the count and the singular are the latched plan's: {again}"
+        );
+    }
+
+    #[test]
+    fn no_retirement_earns_no_note() {
+        let contributor = contributor(&todos(&[]));
+        assert!(
+            contributor.pending_reminder(0).is_none(),
+            "nothing was retired — the first turn is quiet"
+        );
+        assert!(contributor.pending_reminder(1).is_none());
+    }
+
+    #[test]
+    fn the_retirement_note_is_recognized_and_never_persists_as_the_user_s_words() {
+        // The note rides the steering slot as a user message like every
+        // belt: the save, render, and resume filters drop it by its
+        // opening, and the orphaned answer merges into the run's own so
+        // the saved history still alternates.
+        let note = retirement_note_text(1);
+        assert!(is_nudge_wording(&note), "recognized by its opening");
+        let history = vec![
+            Message::user("do the thing"),
+            Message::assistant("working on it"),
+            Message::user(note),
+            Message::assistant("on it"),
+        ];
+        let saved = history_without_nudge(&history);
+        let roles: Vec<Role> = saved.iter().map(|message| message.role).collect();
+        assert_eq!(
+            roles,
+            vec![Role::User, Role::Assistant],
+            "dropped, and its answer merged into the run's own: {saved:?}"
+        );
+        assert_eq!(
+            saved.last().expect("merged tail").text_content(),
+            "working on it\n\non it"
+        );
+    }
+
+    #[test]
+    fn the_retirement_latch_is_taken_once() {
+        let gate = PlanGate::new();
+        assert_eq!(gate.take_retirement(), 0, "nothing latched reads as none");
+        gate.latch_retirement(3);
+        assert_eq!(gate.take_retirement(), 3);
+        assert_eq!(
+            gate.take_retirement(),
+            0,
+            "taken once — a second read finds none"
         );
     }
 

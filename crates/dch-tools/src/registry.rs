@@ -122,7 +122,7 @@ impl ReadWindows {
 /// [`non_interactive_registry`] instead.
 #[must_use]
 pub fn builtin_registry(session: &FileSession, windows: ReadWindows) -> ToolRegistry {
-    compose_registry(session, windows, true)
+    compose_registry(session, windows, true, true)
 }
 
 /// Build the builtin registry without the interaction-only tools.
@@ -135,15 +135,54 @@ pub fn builtin_registry(session: &FileSession, windows: ReadWindows) -> ToolRegi
 /// construction, the same way the full composition's do.
 #[must_use]
 pub fn non_interactive_registry(session: &FileSession, windows: ReadWindows) -> ToolRegistry {
-    compose_registry(session, windows, false)
+    compose_registry(session, windows, false, true)
 }
 
-/// The shared construction both registry compositions route through.
+/// Build either builtin composition with the todo tool gated.
 ///
-/// `ask` gates the one interaction-only registration; everything else
-/// is identical between the compositions, so the omission is provably
-/// the only difference.
-fn compose_registry(session: &FileSession, windows: ReadWindows, ask: bool) -> ToolRegistry {
+/// The parameterized forms behind [`builtin_registry`] and
+/// [`non_interactive_registry`], which are this function at
+/// `todos = true`. `todos = false` omits `TodoWrite` — the one
+/// registration the `[runner] todos` switch turns off — and changes
+/// nothing else, so the interactive and dispatch gates compose
+/// independently: whatever the two flags select, both registry legs
+/// a runner serves build through this one function and stay
+/// identical by construction.
+#[must_use]
+pub fn builtin_registry_with(
+    session: &FileSession,
+    windows: ReadWindows,
+    todos: bool,
+) -> ToolRegistry {
+    compose_registry(session, windows, true, todos)
+}
+
+/// The non-interactive composition with the todo tool gated.
+///
+/// [`non_interactive_registry`] at `todos = false` — the headless
+/// composition a `[runner] todos = false` config serves. Everything
+/// but the todo tool's presence matches [`builtin_registry_with`]
+/// with the same `todos` value.
+#[must_use]
+pub fn non_interactive_registry_with(
+    session: &FileSession,
+    windows: ReadWindows,
+    todos: bool,
+) -> ToolRegistry {
+    compose_registry(session, windows, false, todos)
+}
+
+/// The shared construction every registry composition routes through.
+///
+/// `ask` gates the one interaction-only registration and `todos` the
+/// todo tool; everything else is identical between the compositions,
+/// so each omission is provably the only difference its flag makes.
+fn compose_registry(
+    session: &FileSession,
+    windows: ReadWindows,
+    ask: bool,
+    todos: bool,
+) -> ToolRegistry {
     let lint: Arc<dyn ContentValidator> = Arc::new(LintGate);
     let registry = ToolRegistry::new();
     let reader = windows.session_reader(session);
@@ -159,7 +198,9 @@ fn compose_registry(session: &FileSession, windows: ReadWindows, ask: bool) -> T
     registry.register(GrepInput::default());
     registry.register(CodeSearchInput::default());
     registry.register(TreeInput::default());
-    registry.register(TodoTool);
+    if todos {
+        registry.register(TodoTool);
+    }
     registry.register(WebFetchTool);
     if ask {
         registry.register(AskTool);
@@ -227,5 +268,44 @@ mod tests {
         let mut expected = full;
         expected.retain(|name| name != "AskUserQuestion");
         assert_eq!(bare, expected, "nothing else is omitted");
+    }
+
+    #[test]
+    fn todos_false_omits_only_the_todo_tool() {
+        // The `[runner] todos = false` composition: the todo tool drops
+        // out of both compositions and nothing else moves — the gate is
+        // the one difference its flag makes, in either interactive mode.
+        let session = FileSession::new(std::path::PathBuf::from("."));
+        for (label, with, without) in [
+            (
+                "interactive",
+                builtin_registry(&session, ReadWindows::default()),
+                builtin_registry_with(&session, ReadWindows::default(), false),
+            ),
+            (
+                "headless",
+                non_interactive_registry(&session, ReadWindows::default()),
+                non_interactive_registry_with(&session, ReadWindows::default(), false),
+            ),
+        ] {
+            let names = |registry: &ToolRegistry| {
+                registry
+                    .all_tools()
+                    .into_iter()
+                    .map(|tool| tool.name().to_string())
+                    .collect::<Vec<_>>()
+            };
+            let (on, off) = (names(&with), names(&without));
+            assert!(
+                on.contains(&"TodoWrite".to_string()),
+                "{label}: the todos-on composition offers the todo tool"
+            );
+            let mut expected = on;
+            expected.retain(|name| name != "TodoWrite");
+            assert_eq!(
+                off, expected,
+                "{label}: todos = false omits the todo tool and nothing else"
+            );
+        }
     }
 }

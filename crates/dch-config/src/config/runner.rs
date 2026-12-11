@@ -277,6 +277,38 @@ pub enum CompactorSelection {
     Rolling,
 }
 
+/// The automatic-compaction knobs.
+///
+/// Flattened into [`RunnerConfig`], so the file's two keys —
+/// `auto_compact` and `compact_threshold` — keep their names and their
+/// places in `[runner]`. Defaults via the manual [`Default`] impl below.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct CompactionConfig {
+    /// Whether to auto-compact the conversation when it grows large.
+    ///
+    /// When true, the session compacts itself once it crosses
+    /// [`CompactionConfig::compact_threshold`]. Defaults to `true`.
+    pub auto_compact: bool,
+
+    /// Compaction threshold as a percentage (0–100) of the context window.
+    ///
+    /// Defaults to `80`. Matches the `u8` percentage loopctl's
+    /// `SessionConfig` expects, so the value passes through
+    /// `to_session_config` with no conversion; that conversion clamps values
+    /// above 100 to 100. The meaningful range is `0..=100`.
+    pub compact_threshold: u8,
+}
+
+impl Default for CompactionConfig {
+    fn default() -> Self {
+        Self {
+            auto_compact: true,
+            compact_threshold: 80,
+        }
+    }
+}
+
 /// Runner runtime behavior.
 ///
 /// Per-run and per-session execution knobs: turn budget, compaction, permission
@@ -344,19 +376,14 @@ pub struct RunnerConfig {
     /// `[runner] repetition_min_period_bytes`.
     pub repetition_min_period_bytes: usize,
 
-    /// Whether to auto-compact the conversation when it grows large.
+    /// The automatic-compaction knobs, flattened into `[runner]`.
     ///
-    /// When true, the session compacts itself once it crosses
-    /// [`RunnerConfig::compact_threshold`]. Defaults to `true`.
-    pub auto_compact: bool,
-
-    /// Compaction threshold as a percentage (0–100) of the context window.
-    ///
-    /// Defaults to `80`. Matches the `u8` percentage loopctl's
-    /// `SessionConfig` expects, so the value passes through
-    /// `to_session_config` with no conversion; that conversion clamps values
-    /// above 100 to 100. The meaningful range is `0..=100`.
-    pub compact_threshold: u8,
+    /// The two keys — `auto_compact` and `compact_threshold` — keep
+    /// their names and their places in the file; the group gathers them
+    /// with the threshold they are read against, so the section's
+    /// switches never drift from the values that tune them.
+    #[serde(flatten)]
+    pub compaction: CompactionConfig,
 
     /// Which compaction strategy automatic compaction runs.
     ///
@@ -389,6 +416,21 @@ pub struct RunnerConfig {
     /// default via the container-level serde default, which reads this
     /// struct's own [`Default`] impl rather than the type's.
     pub parallel_tool_dispatch: bool,
+
+    /// Whether the agent's todo-plan feature is on.
+    ///
+    /// `true` (the default) gives a run the whole todo funnel: the
+    /// `TodoWrite` tool, the nudge with its steering reminders, the
+    /// plan lane, and the resume seeding that carries an unfinished
+    /// plan across a session boundary. `false` turns the funnel fully
+    /// off: the tool is not registered (so neither the prompt's
+    /// per-tool section nor the shared discipline's todo paragraph
+    /// appears), a host's `with_todo_nudge` arming is ignored, a
+    /// resumed session seeds nothing, and every surface that reports
+    /// undone work — the plan lane, the headless warning, the exit
+    /// line — stays quiet, because the store can never hold entries.
+    /// Loaded from `[runner] todos`.
+    pub todos: bool,
 
     /// Which role the agent takes on for this session.
     ///
@@ -509,11 +551,11 @@ impl Default for RunnerConfig {
             turn_timeout_secs: 300,
             rate_limit_delay_secs: 15,
             repetition_min_period_bytes: 384,
-            auto_compact: true,
-            compact_threshold: 80,
+            compaction: CompactionConfig::default(),
             compactor: CompactorSelection::Qa,
             permission_mode: PermissionMode::default(),
             parallel_tool_dispatch: true,
+            todos: true,
             role: Role::default(),
             role_overrides: Vec::new(),
             unsafe_paths: false,
@@ -587,6 +629,47 @@ mod tests {
     use super::*;
     use crate::config::test_support::write_config;
     use crate::{DchConfig, DchConfigError, PermissionMode};
+
+    #[test]
+    fn a_section_without_the_compaction_keys_defaults_both() {
+        // The flattened group answers for itself: a `[runner]` table
+        // that names neither key still carries both defaults —
+        // auto-compact on, the threshold at 80.
+        let config: DchConfig = toml::from_str("[runner]\nmax_turns = 5\n").expect("parses");
+        assert!(
+            config.runner.compaction.auto_compact,
+            "auto-compact defaults on"
+        );
+        assert_eq!(
+            config.runner.compaction.compact_threshold, 80,
+            "the threshold default"
+        );
+        assert_eq!(
+            config.runner.max_turns, 5,
+            "the table's own key still lands"
+        );
+    }
+
+    #[test]
+    fn the_compaction_keys_serialize_flat_into_the_runner_table() {
+        // The group is flattened: serializing the config writes the two
+        // keys at `[runner]`'s own level and never a `[runner.compaction]`
+        // table, so a file written back reads the same as one written by
+        // hand.
+        let rendered = toml::to_string(&RunnerConfig::default()).expect("serializes");
+        assert!(
+            rendered.contains("auto_compact = true"),
+            "the key rides flat: {rendered}"
+        );
+        assert!(
+            rendered.contains("compact_threshold = 80"),
+            "the threshold rides flat: {rendered}"
+        );
+        assert!(
+            !rendered.contains("compaction"),
+            "no group table of its own: {rendered}"
+        );
+    }
 
     #[test]
     fn from_toml_str_rejects_a_turn_timeout_below_the_floor() {
@@ -817,6 +900,21 @@ mod tests {
         assert!(
             toml::from_str::<RunnerConfig>("compactor = \"beam\"").is_err(),
             "an unknown spelling fails the load instead of silently compacting another way"
+        );
+    }
+
+    #[test]
+    fn todos_are_on_by_default_and_the_opt_out_parses() {
+        assert!(
+            RunnerConfig::default().todos,
+            "the todo funnel is on until the config turns it off"
+        );
+        let off: RunnerConfig = toml::from_str("todos = false").unwrap();
+        assert!(!off.todos, "the opt-out parses through");
+        let silent: RunnerConfig = toml::from_str("").unwrap();
+        assert!(
+            silent.todos,
+            "a section that never mentions the knob keeps the funnel on"
         );
     }
 

@@ -837,7 +837,7 @@ mod tests {
         let server = SseServer::start_with_completion(script, canned_completion_body()).await;
         let mut config = wire_config(server.port, 70);
         config.api.context_window = Some(130_000);
-        config.runner.compact_threshold = 40;
+        config.runner.compaction.compact_threshold = 40;
         config.runner.compactor = dch_config::CompactorSelection::Rolling;
         let observer = Arc::new(RecordingObserver::new());
         let mut runner = Runner::builder(&config, dir.path())
@@ -929,7 +929,7 @@ mod tests {
         let server = SseServer::start_with_failing_completion(script).await;
         let mut config = wire_config(server.port, 60);
         config.api.context_window = Some(130_000);
-        config.runner.compact_threshold = 40;
+        config.runner.compaction.compact_threshold = 40;
         config.runner.compactor = selection;
         let observer = Arc::new(RecordingObserver::new());
         let mut runner = Runner::builder(&config, dir.path())
@@ -1052,7 +1052,7 @@ mod tests {
         }
         let mut config = wire_config(server.port, 60);
         config.api.context_window = Some(350_000);
-        config.runner.compact_threshold = 60;
+        config.runner.compaction.compact_threshold = 60;
         config.runner.compactor = dch_config::CompactorSelection::Qa;
         let observer = Arc::new(RecordingObserver::new());
         let mut runner = Runner::builder(&config, dir.path())

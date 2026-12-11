@@ -678,9 +678,8 @@ pub struct OtlpSinkOptions {
     /// from the environment.
     ///
     /// Resolved as the http sink's and never printed by the `Debug`; the
-    /// exporter cannot carry a header yet, so the binary refuses the sink
-    /// while any is configured rather than post without the credential a
-    /// collector expects.
+    /// exporter puts them on every export request, so a collector behind
+    /// authentication takes the credential it expects.
     pub headers: Vec<(String, String)>,
 
     /// The configured headers whose variable the environment did not hold

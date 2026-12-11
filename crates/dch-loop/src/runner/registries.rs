@@ -5,7 +5,6 @@
 use std::path::Path;
 
 use dch_tools::ResolvePolicy;
-use dch_tools::builtin_registry;
 use loopctl::mcp::CommandSpec;
 use loopctl::mcp::McpClient;
 use loopctl::mcp::McpToolProvider;
@@ -151,17 +150,21 @@ pub(super) fn fs_resolve_policy_for(runner: &dch_config::RunnerConfig) -> FsReso
 /// each gets its own composition from the same connections (an MCP tool
 /// clones into both, keeping the two positions identical by construction).
 /// `ask_tools` selects the builtin half: the full composition or the
-/// non-interactive one that omits `AskUserQuestion`.
+/// non-interactive one that omits `AskUserQuestion`. `todos` gates the
+/// todo tool the same way — the `[runner] todos` switch mapped onto the
+/// composition, so a config that turns the funnel off drops `TodoWrite`
+/// from both legs a runner serves.
 fn compose_registry(
     connections: &[McpConnection],
     fs_session: &FileSession,
     windows: dch_tools::ReadWindows,
     ask_tools: bool,
+    todos: bool,
 ) -> ToolRegistry {
     let registry = if ask_tools {
-        builtin_registry(fs_session, windows)
+        dch_tools::builtin_registry_with(fs_session, windows, todos)
     } else {
-        dch_tools::non_interactive_registry(fs_session, windows)
+        dch_tools::non_interactive_registry_with(fs_session, windows, todos)
     };
     for connection in connections {
         match &connection.allowed {
@@ -195,10 +198,11 @@ pub(super) fn compose_twin_registries(
     fs_session: &FileSession,
     windows: dch_tools::ReadWindows,
     ask_tools: bool,
+    todos: bool,
     mcp_providers: &[McpToolProvider],
 ) -> (ToolRegistry, ToolRegistry) {
-    let registry = compose_registry(connections, fs_session, windows, ask_tools);
-    let core_registry = compose_registry(connections, fs_session, windows, ask_tools);
+    let registry = compose_registry(connections, fs_session, windows, ask_tools, todos);
+    let core_registry = compose_registry(connections, fs_session, windows, ask_tools, todos);
     for provider in mcp_providers {
         provider.register_into(&registry);
         provider.register_into(&core_registry);
@@ -348,7 +352,7 @@ mod tests {
             .expect("tool discovery");
         let providers = [provider];
         let (advertised, core) =
-            compose_twin_registries(&[], &fs_session, windows, true, &providers);
+            compose_twin_registries(&[], &fs_session, windows, true, true, &providers);
         assert_eq!(
             names(&advertised),
             names(&core),
@@ -369,7 +373,7 @@ mod tests {
         // The interactive gating holds identically on both legs: the
         // one interaction-only tool drops out together or not at all.
         let (quiet_advertised, quiet_core) =
-            compose_twin_registries(&[], &fs_session, windows, false, &[]);
+            compose_twin_registries(&[], &fs_session, windows, false, true, &[]);
         assert!(
             !names(&quiet_advertised)
                 .iter()
@@ -377,6 +381,18 @@ mod tests {
             "the quiet composition drops the interaction-only tool"
         );
         assert_eq!(names(&quiet_advertised), names(&quiet_core));
+        // The todo gate holds identically on both legs: the
+        // `[runner] todos` switch drops `TodoWrite` from the
+        // advertised and the dispatchable half together.
+        let (todo_advertised, todo_core) =
+            compose_twin_registries(&[], &fs_session, windows, true, false, &[]);
+        assert!(
+            !names(&todo_advertised)
+                .iter()
+                .any(|name| name == "TodoWrite"),
+            "the todos-off composition drops the todo tool"
+        );
+        assert_eq!(names(&todo_advertised), names(&todo_core));
     }
 
     #[tokio::test]
@@ -402,11 +418,13 @@ mod tests {
             &session,
             dch_tools::ReadWindows::default(),
             true,
+            true,
         );
         let core = compose_registry(
             std::slice::from_ref(&connection),
             &session,
             dch_tools::ReadWindows::default(),
+            true,
             true,
         );
         for registry in [&engine, &core] {
@@ -537,6 +555,7 @@ mod tests {
             &FileSession::new(PathBuf::from(".")),
             dch_tools::ReadWindows::default(),
             true,
+            true,
         );
 
         assert!(
@@ -547,7 +566,7 @@ mod tests {
             !registry.contains("demo__farewell"),
             "an unlisted tool must stay unregistered"
         );
-        let expected = builtin_registry(
+        let expected = dch_tools::builtin_registry(
             &FileSession::new(PathBuf::from(".")),
             dch_tools::ReadWindows::default(),
         )

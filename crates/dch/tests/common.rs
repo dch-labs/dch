@@ -387,6 +387,47 @@ impl CannedServer {
         )
     }
 
+    /// Start a server that answers each provider turn with the body
+    /// `choose` returns for that turn's request.
+    ///
+    /// For the scenario whose model must react to what rides a request —
+    /// a reminder at its tail — rather than follow a fixed script. Every
+    /// other request is served the way the scripted servers serve it:
+    /// the naming call is answered off-script and withheld from the
+    /// recorded turns.
+    pub fn sse_conditional(choose: impl Fn(&str) -> String + Send + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("ephemeral bind");
+        let port = listener.local_addr().expect("bound address").port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let Some(request) = read_request(&mut stream) else {
+                    continue;
+                };
+                if request.contains(dch_loop::NAME_SYSTEM_PROMPT) {
+                    answer_naming(&mut stream);
+                    continue;
+                }
+                if let Ok(mut log) = recorded.lock() {
+                    log.push(request.clone());
+                }
+                let body = choose(&request);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).ok();
+                stream.write_all(body.as_bytes()).ok();
+            }
+        });
+        Self { port, requests }
+    }
+
     /// An SSE server whose every scripted response carries the three
     /// rate-limit headers the provider's forensics read, so each response
     /// emits one forensics event with the figures sent here: limit 100,
@@ -582,6 +623,32 @@ fn read_request(stream: &mut TcpStream) -> Option<String> {
     let mut body = vec![0u8; length];
     stream.read_exact(&mut body).ok()?;
     Some(String::from_utf8_lossy(&body).to_string())
+}
+
+/// Answer a session's naming request the way every server here does.
+///
+/// The one-shot title call is answered off-script, as the scripted
+/// servers answer it, so a server that chooses by content never hands
+/// an event stream to a caller expecting JSON.
+fn answer_naming(stream: &mut TcpStream) {
+    let body = serde_json::json!({
+        "id": "title", "model": "test-model",
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": "Canned Session Title"
+            },
+            "finish_reason": "stop"
+        }]
+    })
+    .to_string();
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).ok();
+    stream.write_all(body.as_bytes()).ok();
 }
 
 /// Resolve the `dch` binary a scenario drives from an optional override.

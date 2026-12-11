@@ -160,13 +160,15 @@ pub(crate) fn launch_saver(
 /// forward the session's own — otherwise the resumed file's record,
 /// and none at all on a fresh start without the flag. Returns the
 /// saver, the id the status bar shows, and the machine snapshot the
-/// engine seeding consumes later.
-/// Resolve the session the transcript is keyed by and start saving it.
+/// engine seeding consumes later. A fresh launch's target stands
+/// closed until its first prompt: the id is assigned here — the status
+/// bar's and telemetry's — while the session itself is the first
+/// prompt's to open.
 ///
-/// The id also becomes telemetry's session for the run: a resumed
-/// session keeps the restored id while the rebuilt engine mints its own,
-/// and the recorder must file the continuation under the restored
-/// session's name, not the engine's.
+/// The id also becomes telemetry's session for the run. A resumed
+/// session keeps the restored id, and the runner built for it takes the
+/// same id as its engine's, so the recorder and the exporters alike file
+/// the continuation under the restored session's name.
 pub(crate) fn launch_identity(
     app: &mut TuiApp,
     control: ResumeControl,
@@ -263,8 +265,17 @@ async fn build_launch_runner(
     control: &ResumeControl,
 ) -> Result<dch_loop::Runner, dch_loop::RunnerError> {
     let history = resume_history_for_launch(control, config.security.redact_secrets);
-    let runner =
-        build_session_runner(config, workdir, state, lanes, shutting_down, history).await?;
+    let session = resumed_session_of(control);
+    let runner = build_session_runner(
+        config,
+        workdir,
+        state,
+        lanes,
+        shutting_down,
+        history,
+        session,
+    )
+    .await?;
     if let ResumeControl::Resumed(outcome) = control {
         record_resumed_reads(&runner, outcome).await;
     }
@@ -390,22 +401,30 @@ fn wire_display_app(
 ///
 /// The persistence half of the launch's staging: the worker opens on
 /// the launch saver; the saved permission memory is replayed into the
-/// lane cells — and when its file was damaged the session closes the
-/// permission lane outright before the first frame, the same refusal a
-/// headless run makes; the turn-end hook goes onto the app beside the
-/// handle it publishes through; and the opening snapshot rides out
-/// immediately, so the file the exit lines name exists before the first
-/// frame can fail. Returns the handle the driver and the machine seed
-/// publish through, the worker to join at the exit, and the saver cell
-/// the exit lines read the final id from.
+/// lane cells — and when its file was damaged, `on_damaged_restore` closes
+/// the permission lane outright before the first frame, the same refusal
+/// a headless run makes; and the turn-end hook goes onto the app beside
+/// the handle it publishes through. A resume's session file stands, so
+/// `resumed` opens the target before anything publishes through it —
+/// the machine seed and the permission write-through are never
+/// withheld from a session the store already answers for, an empty
+/// saved session included — and the opening snapshot rides out at once
+/// when the transcript holds one, so the file the exit lines name is
+/// re-seeded before the first frame can fail. A launch that
+/// seeded nothing publishes nothing — no prompt has been submitted,
+/// so no session exists; the first prompt opens it, and until then
+/// the store holds nothing for the exit or `/sessions` to name.
+/// Returns
+/// the handle the driver and the machine seed publish through, the
+/// worker to join at the exit, and the saver cell the exit lines read
+/// the final id from.
 fn stage_transcript_worker(
     app: &mut TuiApp,
-    driver_config: &mut dch_config::DchConfig,
     state: &TuiObserverState,
-    lanes: &InteractiveLanes,
-    session_tx: &mpsc::UnboundedSender<SessionUpdate>,
     saver: Arc<crate::session::SessionSaver>,
     permission_memory: &dch_tui::PermissionMemory,
+    resumed: bool,
+    on_damaged_restore: impl FnOnce(&mut TuiApp),
 ) -> (
     TranscriptHandle,
     TranscriptWorker,
@@ -415,11 +434,16 @@ fn stage_transcript_worker(
     let initial_transcript = transcript_handle.clone();
     let permission_restore = wire_permission_memory(permission_memory, &initial_transcript);
     if permission_restore.damage_stands() {
-        fail_permission_restore_closed_at_startup(app, driver_config, lanes, session_tx);
+        on_damaged_restore(app);
     }
     let exit_saver = Arc::clone(&initial_transcript.saver);
-    install_turn_end_hook(app, state, transcript_handle);
-    initial_transcript.send(app.conversation().to_vec(), snapshot_tokens(&state.tokens));
+    install_turn_end_hook(app, state, transcript_handle, permission_memory);
+    if resumed {
+        initial_transcript.mark_opened();
+    }
+    if !app.conversation().is_empty() {
+        initial_transcript.send(app.conversation().to_vec(), snapshot_tokens(&state.tokens));
+    }
     (initial_transcript, transcript_worker, exit_saver)
 }
 
@@ -636,9 +660,6 @@ async fn session_under_recorder(
         &lanes,
         &workdir,
     );
-    // Every line the lane is handed is kept beside it: if the display
-    // never stands to drain the channel, the startup's failure says them
-    // on the terminal line, which is the operator's again.
     let queued_notices = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let notice_lane = session_tx.clone();
     let queued = Arc::clone(&queued_notices);
@@ -649,6 +670,7 @@ async fn session_under_recorder(
             .push(text.to_owned());
         post_session_notice(&notice_lane, text.to_owned());
     });
+    let resumed = matches!(control, ResumeControl::Resumed(_));
     let (saver, _session_id, resumed_machine) = launch_identity(
         &mut app,
         control,
@@ -660,22 +682,18 @@ async fn session_under_recorder(
     );
     let (initial_transcript, transcript_worker, exit_saver) = stage_transcript_worker(
         &mut app,
-        &mut driver_config,
         &state,
-        &lanes,
-        &session_tx,
         saver,
         &permission_memory,
+        resumed,
+        |app| {
+            fail_permission_restore_closed_at_startup(app, &mut driver_config, &lanes, &session_tx);
+        },
     );
     let (guard, mut terminal) =
         match open_session_terminal(&mut app, driver_config.display.mouse_capture) {
             Ok(opened) => opened,
             Err(error) => {
-                // The display never stood, and the recorder's lane had
-                // opened onto it: a notice queued for the display would
-                // die with the channel, un-drained, and the operator would
-                // learn only the terminal's error. Said on the terminal
-                // line, which is theirs again, before that error.
                 say_queued_notices(
                     &queued_notices
                         .lock()
@@ -765,9 +783,6 @@ pub(crate) fn session_driver_context(
 /// Join the writer inside the deaf window, then print the exit lines
 /// as one write.
 ///
-/// Join the transcript writer, restore the terminal, and print the
-/// exit lines.
-///
 /// The transcript writer joins with fatal signals deaf so a straggler
 /// interrupt cannot take the process out mid-join, and before the
 /// terminal restore stands the fatal net down outright — its
@@ -780,7 +795,8 @@ pub(crate) fn session_driver_context(
 /// The command's id is read from the save target after the join — the
 /// session the LAST save wrote, whatever a `/clear` rotation or a
 /// `/resume` retarget left in the cell, never the id the session
-/// started under.
+/// started under. A target no prompt opened has no file: there is no
+/// session to resume, and the exit prints nothing.
 fn restore_and_print_exit(
     transcript_worker: TranscriptWorker,
     guard: dch_tui::TerminalGuard,
@@ -792,11 +808,12 @@ fn restore_and_print_exit(
     dch_tui::exit_signal_deaf_window();
     dch_tui::ignore_fatal_signals();
     drop(guard);
-    let session_id = saver
+    let saver = saver
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .session_id();
-    print_session_exit(session_id, todos_undone);
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(lines) = session_exit_line_for(&saver, todos_undone) {
+        print_session_exit(&lines);
+    }
 }
 
 /// Assemble the session's runner builder with every host axis attached.
@@ -825,35 +842,52 @@ pub(crate) fn assemble_runner_builder<'a>(
     state: &dch_tui::TuiObserverState,
     lanes: &InteractiveLanes,
     shutting_down: &Arc<AtomicBool>,
+    session: Option<uuid::Uuid>,
 ) -> dch_loop::RunnerBuilder<'a> {
     let nudge_gate = Arc::clone(shutting_down);
     let retirements = retirement_publisher(state);
-    crate::telemetry::attach(
-        dch_loop::Runner::builder(config, workdir)
-            .with_observer(Arc::new(observer) as Arc<dyn loopctl::observer::LoopObserver>)
-            .with_middleware(Arc::new(
-                dch_tui::CapturingMiddleware::new_with_input_redaction(
-                    Arc::clone(&state.tool_captures),
-                    config.security.redact_secrets,
-                ),
-            ))
-            .with_permission_resolver(Arc::clone(&lanes.permission))
-            .with_permission_mode_cell(Arc::clone(&lanes.mode_cell))
-            .with_permission_config_rules(lanes.config_rules_view())
-            .with_permission_memory(lanes.memory_snapshot())
-            .with_retirement_sink(retirements)
-            .with_todo_nudge(
-                move |_reminder| {
-                    // No row: the reminder must not surface as the user's
-                    // words anywhere a user reads — not the transcript, not
-                    // the saved files, not the listing. The turn itself is
-                    // the engine's to run; its answer lands in the
-                    // transcript on its own.
-                },
-                move || !nudge_gate.load(Ordering::SeqCst),
+    let builder = dch_loop::Runner::builder(config, workdir)
+        .with_observer(Arc::new(observer) as Arc<dyn loopctl::observer::LoopObserver>)
+        .with_middleware(Arc::new(
+            dch_tui::CapturingMiddleware::new_with_input_redaction(
+                Arc::clone(&state.tool_captures),
+                config.security.redact_secrets,
             ),
-        &lanes.telemetry,
-    )
+        ))
+        .with_permission_resolver(Arc::clone(&lanes.permission))
+        .with_permission_mode_cell(Arc::clone(&lanes.mode_cell))
+        .with_permission_config_rules(lanes.config_rules_view())
+        .with_permission_memory(lanes.memory_snapshot())
+        .with_retirement_sink(retirements)
+        .with_todo_nudge(
+            move |_reminder| {
+                // No row: the reminder must not surface as the user's
+                // words anywhere a user reads — not the transcript, not
+                // the saved files, not the listing. The turn itself is
+                // the engine's to run; its answer lands in the
+                // transcript on its own.
+            },
+            move || !nudge_gate.load(Ordering::SeqCst),
+        );
+    let builder = match session {
+        Some(session) => builder.with_session_id(session),
+        None => builder,
+    };
+    crate::telemetry::attach(builder, &lanes.telemetry)
+}
+
+/// The session a launch resume continues, for the engine to answer as its
+/// own.
+///
+/// `None` on a fresh start: the engine mints an id and the transcript
+/// adopts it. A resumed control names the saved session, and the runner
+/// built for it takes that id
+/// (see [`dch_loop::RunnerBuilder::with_session_id`]).
+fn resumed_session_of(control: &ResumeControl) -> Option<uuid::Uuid> {
+    match control {
+        ResumeControl::Resumed(outcome) => Some(outcome.session_id),
+        ResumeControl::Fresh { .. } => None,
+    }
 }
 
 /// The machine history a resumed launch seeds the engine with.
@@ -881,8 +915,10 @@ fn resume_history_for_launch(
 /// assembled, the machine history mounted only when the resume's own
 /// record brought one, and the build awaited. The observer rides the
 /// shared state's own clone, so the engine's events land in the cells
-/// the display already reads. Each caller words its own failure; the
-/// construction itself says nothing about which entry asked.
+/// the display already reads. A `session` names a session that already
+/// stands, and the engine takes it as its own id. Each caller words its
+/// own failure; the construction itself says nothing about which entry
+/// asked.
 ///
 /// # Errors
 ///
@@ -895,10 +931,18 @@ async fn build_session_runner(
     lanes: &InteractiveLanes,
     shutting_down: &Arc<AtomicBool>,
     history: Option<Vec<loopctl::message::Message>>,
+    session: Option<uuid::Uuid>,
 ) -> Result<dch_loop::Runner, dch_loop::RunnerError> {
     let observer = state.clone().into_observer().0;
-    let mut builder =
-        assemble_runner_builder(config, workdir, observer, state, lanes, shutting_down);
+    let mut builder = assemble_runner_builder(
+        config,
+        workdir,
+        observer,
+        state,
+        lanes,
+        shutting_down,
+        session,
+    );
     if let Some(history) = history {
         builder = builder.with_history(history);
     }
@@ -982,7 +1026,12 @@ pub(crate) async fn tear_down_driver_bounded(driver: tokio::task::JoinHandle<()>
 ///
 /// Every hook fire publishes the conversation and then the machine
 /// half beside it — display first, machine second, so the machine
-/// stamp stays the newer of the pair. The engine truth comes from the
+/// stamp stays the newer of the pair — and each taken publish replays
+/// the permission write-through after it when something stands to
+/// write: the opening one, the first prompt's, lands a rule remembered
+/// before that prompt and withheld, the target having no file, and the
+/// pair as it stands is written then.
+/// The engine truth comes from the
 /// fire's own history when a turn end just graduated, and otherwise
 /// from the newest history however it was last known: a run's
 /// trailing error rows re-stamp the display half after the engine
@@ -993,11 +1042,17 @@ fn install_turn_end_hook(
     app: &mut TuiApp,
     state: &dch_tui::TuiObserverState,
     transcript_handle: TranscriptHandle,
+    memory: &dch_tui::PermissionMemory,
 ) {
     let hook_tokens = Arc::clone(&state.tokens);
     let hook_state = state.clone();
+    let memory = memory.clone();
     app.set_turn_end_hook(Box::new(move |conversation, machine| {
-        transcript_handle.send(conversation.to_vec(), snapshot_tokens(&hook_tokens));
+        if transcript_handle.send(conversation.to_vec(), snapshot_tokens(&hook_tokens)) {
+            if memory.stands_to_write() {
+                memory.persist_now();
+            }
+        }
         let history = machine.map(Arc::clone).or_else(|| {
             hook_state
                 .machine_history
@@ -1042,11 +1097,10 @@ pub(crate) fn filtered_machine_history(
 /// line — and, when the session ends with unfinished plan entries, a
 /// third line stating that work as a fact (`N todo item(s) left
 /// unfinished`). Nothing else, so the exit leaves exactly the
-/// instruction and the standing work behind. An initial snapshot
-/// persists before the first frame, so the file the command names
-/// exists however the session ended; printed after the transcript
-/// writer joins and the terminal is restored, on clean exits and
-/// failures alike.
+/// instruction and the standing work behind. Printed after the
+/// transcript writer joins and the terminal is restored, on clean
+/// exits and failures alike, and only for a session whose file stands
+/// ([`session_exit_line_for`]).
 fn session_exit_line(session_id: uuid::Uuid, todos_undone: Option<usize>) -> String {
     let resume = format!("Resume with:\ndch --resume {session_id}");
     match todos_undone {
@@ -1062,6 +1116,23 @@ fn session_exit_line(session_id: uuid::Uuid, todos_undone: Option<usize>) -> Str
     }
 }
 
+/// The exit lines for the session the save target names, when its
+/// file stands.
+///
+/// A launch no prompt opened holds an id and no file: there is no
+/// session to resume, and a command for it would name nothing a resume
+/// could load, so the exit says nothing. A target whose file stands —
+/// the first prompt's, a `/clear`'s successor once prompted, a resumed
+/// one — is named, with the plan's figure beside the command.
+fn session_exit_line_for(
+    saver: &crate::session::SessionSaver,
+    todos_undone: Option<usize>,
+) -> Option<String> {
+    saver
+        .exists()
+        .then(|| session_exit_line(saver.session_id(), todos_undone))
+}
+
 /// Print the exit lines as one write, once the terminal is restored.
 ///
 /// `println!` would send the label and the command as separate
@@ -1073,10 +1144,10 @@ fn session_exit_line(session_id: uuid::Uuid, todos_undone: Option<usize>) -> Str
 /// the label standing over a command that never printed. One
 /// `write_all` of the whole two-line string leaves through a single
 /// flush, so the lines reach the terminal together or not at all.
-fn print_session_exit(session_id: uuid::Uuid, todos_undone: Option<usize>) {
+fn print_session_exit(lines: &str) {
     use std::io::Write as _;
 
-    let mut lines = session_exit_line(session_id, todos_undone);
+    let mut lines = lines.to_string();
     lines.push('\n');
     let mut stdout = std::io::stdout().lock();
     drop(stdout.write_all(lines.as_bytes()));
@@ -1253,6 +1324,7 @@ async fn adopt_resumed_runner(
     config: &dch_config::DchConfig,
     machine: &[loopctl::message::Message],
     id: &str,
+    session: uuid::Uuid,
     session_tx: &mpsc::UnboundedSender<SessionUpdate>,
 ) -> Option<dch_loop::Runner> {
     let built = build_session_runner(
@@ -1262,6 +1334,7 @@ async fn adopt_resumed_runner(
         &context.lanes,
         &context.shutting_down,
         Some(machine.to_vec()),
+        Some(session),
     )
     .await;
     match built {
@@ -1375,7 +1448,15 @@ pub(crate) async fn resume_into_session(
     let previous = context.lanes.telemetry.session();
     let restore = SessionRestore::armed(&context.lanes.telemetry, previous);
     quiesce_naming_then_adopt(transcript, &context.lanes.telemetry, outcome.session_id).await;
-    let Some(built) = adopt_resumed_runner(context, &config, &machine, &id, session_tx).await
+    let Some(built) = adopt_resumed_runner(
+        context,
+        &config,
+        &machine,
+        &id,
+        outcome.session_id,
+        session_tx,
+    )
+    .await
     else {
         return false;
     };
@@ -1831,6 +1912,76 @@ mod tests {
             "the second line is the copy-pasteable command"
         );
         assert_eq!(printed.next(), None, "the exit leaves exactly two lines");
+    }
+
+    #[test]
+    fn the_exit_names_only_a_session_whose_file_stands() {
+        // A launch no prompt opened leaves no file, so the exit owes it
+        // no command: one for a session that never ran would name
+        // nothing a resume could load. A file the first save stood turns
+        // the command back on, with the plan's figure beside it.
+        let (saver, dir, id) = crate::tui::test_support::worker_saver();
+        assert_eq!(
+            session_exit_line_for(&saver, Some(0)),
+            None,
+            "no file, no command"
+        );
+        saver
+            .save_at(
+                &[],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the save");
+        assert_eq!(
+            session_exit_line_for(&saver, Some(2)),
+            Some(session_exit_line(id, Some(2))),
+            "a standing file is named"
+        );
+        drop(dir);
+    }
+
+    #[test]
+    fn the_opening_publish_replays_the_permission_write_through() {
+        // A rule remembered while the launch still has no session is
+        // withheld — the directory must not appear before a prompt does
+        // — and the publish that opens the session replays the
+        // write-through with the pair as it then stands.
+        let (saver, dir, id) = crate::tui::test_support::worker_saver();
+        let (handle, worker) = TranscriptWorker::spawn(saver);
+        let memory = dch_tui::PermissionMemory::default();
+        let _restored = wire_permission_memory(&memory, &handle);
+        let _gained = memory.remember_rules(&[dch_tui::PermissionRule::Tool {
+            tool: "Bash".to_string(),
+        }]);
+        let file = dir.path().join(id.to_string()).join("permissions.json");
+        assert!(
+            !file.exists(),
+            "nothing is written while no prompt opened the session"
+        );
+        let state = TuiObserverState::new();
+        let mut app = TuiApp::from_observer_state(
+            crate::tui::test_support::unreachable_config(),
+            state.clone(),
+        );
+        install_turn_end_hook(&mut app, &state, handle, &memory);
+        app.seed_messages(vec![dch_tui::TuiMessage::User {
+            text: "the first question".to_string(),
+            timestamp: chrono::Utc::now(),
+            steered: false,
+            unsent: false,
+        }]);
+        app.flush_turn_end();
+        worker.join();
+        assert!(
+            file.is_file(),
+            "the opening publish replays the write-through"
+        );
+        assert_eq!(
+            crate::tui::test_support::saved_messages(dir.path(), id).len(),
+            1,
+            "and the snapshot that opened the session is its first record"
+        );
     }
 
     #[test]

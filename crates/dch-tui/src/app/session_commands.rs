@@ -749,7 +749,11 @@ impl TuiApp {
     /// the confirmed `Ctrl+C` press runs — raise the shared shutdown flag so
     /// the driver refuses anything still queued, cancel a run in flight if one
     /// is going, then ask the frame loop to stop. There is no second press to
-    /// wait for: typing the command is itself the confirmation.
+    /// wait for: typing the command is itself the confirmation. The notice
+    /// says which exit it is, truthfully in every state: a conversation that
+    /// holds a prompt opened a session and is saved on the way out; one that
+    /// holds none opened nothing here, while the store's own sessions — a
+    /// cleared conversation, an earlier one — stand as they were saved.
     fn exit_command(&mut self) {
         self.exit
             .shutdown_flag
@@ -757,7 +761,18 @@ impl TuiApp {
         self.snapshot_exit_state_before_cancel();
         self.cancel_run_in_flight();
         self.quit.requested = true;
-        self.post_notice("exiting — the session is saved".to_string());
+        if self
+            .conversation
+            .iter()
+            .any(|message| matches!(message, TuiMessage::User { .. }))
+        {
+            self.post_notice("exiting — the session is saved".to_string());
+        } else {
+            self.post_notice(
+                "exiting — no prompt was sent; sessions already in the store stand as saved"
+                    .to_string(),
+            );
+        }
     }
 
     /// Stop the run in flight without leaving the session.
@@ -782,7 +797,9 @@ impl TuiApp {
     /// the newest conversation.
     pub(crate) fn open_session_picker(&mut self, rows: Vec<SessionPick>) {
         if rows.is_empty() {
-            self.post_notice("no saved sessions yet — one is saved on exit".to_string());
+            self.post_notice(
+                "no saved sessions yet — one is saved when its first prompt is sent".to_string(),
+            );
             return;
         }
         self.pickers.session_picker = Some(SessionPicker { rows, cursor: 0 });
@@ -2181,13 +2198,16 @@ mod tests {
             "the notice names honestly when a startup-read value lands: {out:?}"
         );
         assert!(
-            !app.config.runner.auto_compact,
+            !app.config.runner.compaction.auto_compact,
             "the value is written to the session's config, ready for the next start"
         );
         // And /unset hands back what the file gave.
         let out = command_output(&mut app, "/unset auto_compact");
         assert!(out.contains("restored to true"), "got {out:?}");
-        assert!(app.config.runner.auto_compact, "the original is back");
+        assert!(
+            app.config.runner.compaction.auto_compact,
+            "the original is back"
+        );
     }
 
     #[test]
@@ -2856,6 +2876,36 @@ mod tests {
         assert!(
             !dir.path().join("config.toml").exists(),
             "a refused set persists nothing"
+        );
+    }
+
+    #[test]
+    fn the_exit_notice_is_truthful_about_what_stood_before_it() {
+        // The no-prompt wording must not claim "no session was saved":
+        // false after a `/clear`, whose conversation stands saved under
+        // its own id, and false for a resumed empty session, whose file
+        // stands. It names the store; the prompt wording is unchanged.
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.exit_command();
+        let said = app.transient_notice.as_ref().map(|(text, _)| text.clone());
+        assert!(
+            said.as_deref()
+                .is_some_and(|text| text.contains("sessions already in the store stand as saved")),
+            "the cleared-shaped exit names the store: {said:?}"
+        );
+
+        app.push_message(TuiMessage::User {
+            text: "a sent prompt".to_string(),
+            timestamp: chrono::Utc::now(),
+            steered: false,
+            unsent: false,
+        });
+        app.exit_command();
+        let said = app.transient_notice.as_ref().map(|(text, _)| text.clone());
+        assert!(
+            said.as_deref()
+                .is_some_and(|text| text.contains("the session is saved")),
+            "the prompt-shaped exit names the save: {said:?}"
         );
     }
 }

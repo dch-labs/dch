@@ -21,6 +21,57 @@ use super::rebuilds::{
 use super::session::{assemble_runner_builder, resume_into_session};
 use super::transcript::TranscriptHandle;
 
+/// Rebuild the runner under the fresh session's own id.
+///
+/// A landed clear rotates the transcript onto a fresh identity and
+/// rewinds the engine's history to nothing; this rebuild seats a new
+/// loop under the rotated id, so the native routes file the runs after
+/// the clear under the session they belong to, at once and not at the
+/// next rebuild. The history is empty here, and no retirement latch is
+/// owed — a cleared session carries no finished plan. A rebuild that
+/// cannot stand leaves the old runner in place and says so: the loop
+/// keeps running, its id the cleared session's until something rebuilds
+/// it again.
+async fn rebuild_engine_under_the_fresh_id(
+    runner: &mut dch_loop::Runner,
+    transcript: &TranscriptHandle,
+    session_tx: &mpsc::UnboundedSender<SessionUpdate>,
+    context: &mut DriverContext,
+) {
+    let history = runner.committed_history();
+    let observer = context.state.clone().into_observer().0;
+    let new_runner = assemble_runner_builder(
+        &context.config,
+        &context.workdir,
+        observer,
+        &context.state,
+        &context.lanes,
+        &context.shutting_down,
+        Some(transcript.current_session_id()),
+    )
+    .with_history(history)
+    .build()
+    .await;
+    match new_runner {
+        Ok(built) => {
+            context.lanes.attach(&built);
+            let window = built.context_window();
+            context.state.context_window.store(window, Ordering::SeqCst);
+            *runner = built;
+            context.state.adopt_runner_handles(
+                runner.cancel_signal(),
+                Some(Arc::new(LoopGuidance {
+                    steering: runner.steering(),
+                })),
+            );
+        }
+        Err(err) => post_session_notice(
+            session_tx,
+            format!("the loop kept its engine: the rebuild failed ({err})"),
+        ),
+    }
+}
+
 /// Carry out one session command on the driver's loop, at rest.
 ///
 /// Every command's effect lands on the runner or the session state the
@@ -66,6 +117,7 @@ pub(crate) async fn apply_session_command(
             let history = runner.committed_history();
             let read_paths = crate::resume::resumed_read_paths_with_machine(&[], Some(&history));
             let observer = context.state.clone().into_observer().0;
+            let carried = runner.carried_retirement();
             let new_runner = assemble_runner_builder(
                 &config,
                 &context.workdir,
@@ -73,8 +125,10 @@ pub(crate) async fn apply_session_command(
                 &context.state,
                 &context.lanes,
                 &context.shutting_down,
+                Some(transcript.current_session_id()),
             )
             .with_history(history)
+            .with_carried_retirement(carried)
             .build()
             .await;
             match new_runner {
@@ -117,7 +171,13 @@ pub(crate) async fn apply_session_command(
             false
         }
         SessionCommand::Clear => {
-            land_session_clear(runner.rewind_history_to(0), transcript, session_tx, context).await
+            let rotated =
+                land_session_clear(runner.rewind_history_to(0), transcript, session_tx, context)
+                    .await;
+            if rotated {
+                rebuild_engine_under_the_fresh_id(runner, transcript, session_tx, context).await;
+            }
+            rotated
         }
         SessionCommand::SwitchProvider {
             model,
@@ -303,8 +363,11 @@ async fn land_session_clear<E: std::fmt::Display>(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let id = transcript.rotate(&context.config.api.model);
-        // Telemetry follows the transcript: the next run files under the
-        // fresh session's id, not the cleared one's.
+        *context
+            .state
+            .machine_history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         if let Ok(telemetry_id) = uuid::Uuid::parse_str(&id) {
             context
                 .lanes

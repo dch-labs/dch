@@ -1155,10 +1155,13 @@ impl TelemetryHandle {
 
     /// Name the session the transcript is keyed by, for the observer.
     ///
-    /// Set by the host when it differs from the engine's own id — a
-    /// resumed session's restored id, a `/clear`'s fresh one — and read by
-    /// the observer at `run.start`, so telemetry files the run under the
-    /// transcript's session. `None` returns to the engine's.
+    /// Set by the host with the transcript's own id at every launch,
+    /// resume and rotation, and read by the observer at `run.start`, so
+    /// the recorder files each run under the session the transcript is
+    /// saved in. It agrees with the engine's id wherever the runner was
+    /// built for that session, and stands in for it where the engine kept
+    /// an older one — a rebuild the host could not stand. `None` returns
+    /// to the engine's.
     pub fn set_session_override(&self, session: Option<uuid::Uuid>) {
         if let Some(inner) = &self.inner {
             *inner
@@ -1171,9 +1174,8 @@ impl TelemetryHandle {
 
     /// The session the transcript is keyed by, when the host named one.
     ///
-    /// `None` when the host named none, and then the engine's own id is
-    /// the session — the case before a resume or a `/clear` moved the
-    /// transcript off it.
+    /// `None` when the host named none or withdrew the name, and then the
+    /// engine's own id is the session.
     #[must_use]
     pub fn session_override(&self) -> Option<uuid::Uuid> {
         self.inner.as_ref().and_then(|inner| {

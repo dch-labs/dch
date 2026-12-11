@@ -163,6 +163,14 @@ pub struct Runner {
     /// host that registered a sink reads the change here and leaves
     /// the polling accessor to the hosts that never registered one.
     retirement_sink: Option<RetirementSink>,
+
+    /// The todo funnel's gate, when the host armed the nudge.
+    ///
+    /// The runner's one write into it: a claim that retires a finished
+    /// plan latches the count, for the contributor to announce at the
+    /// run's first turn. `None` for a host that armed no nudge — there
+    /// is no gate to tell and no contributor to tell it to.
+    plan_gate: Option<Arc<crate::todo_nudge::PlanGate>>,
 }
 
 impl Runner {
@@ -208,7 +216,8 @@ impl Runner {
     /// session default for this one call without rebuilding the `Runner` (a
     /// rebuild constructs a fresh `BareLoop` and discards the conversation).
     /// The session's todo plan carries into this run when it holds unfinished
-    /// entries and retires when the prior run finished everything; a claim
+    /// entries and retires when the prior run finished everything — a
+    /// retirement the todo funnel announces to the run that follows; a claim
     /// past the runner's first also retires entries still pending — never
     /// started, so a new prompt inherits the owed work (in progress) and
     /// the history (completed) but not the ideas an earlier prompt filed
@@ -241,6 +250,11 @@ impl Runner {
                 .iter()
                 .all(|entry| matches!(entry.status, dch_tools::TodoStatus::Completed))
             {
+                if !store.is_empty()
+                    && let Some(gate) = &self.plan_gate
+                {
+                    gate.latch_retirement(store.len());
+                }
                 store.clear();
                 self.claim_retirements.clear();
             } else if self.claimed_once {
@@ -328,11 +342,10 @@ impl Runner {
     ///
     /// A UUID minted once when the engine is constructed and stable
     /// across every `run()` call on this runner — hosts key
-    /// per-session artifacts (saved transcripts) by it. A resumed
-    /// host keys by the restored session's id instead, so its
-    /// artifacts keep appending to the resumed file; this accessor
-    /// reports the engine's own identity either way. The runner
-    /// never rotates it.
+    /// per-session artifacts (saved transcripts) by it. A runner built
+    /// with [`RunnerBuilder::with_session_id`] mints the given one, so a
+    /// resumed session's engine answers the restored id and its artifacts
+    /// keep appending to the resumed file. The runner never rotates it.
     #[must_use]
     pub fn session_id(&self) -> uuid::Uuid {
         self.inner.session().id
@@ -374,6 +387,21 @@ impl Runner {
             .iter()
             .filter(|entry| !matches!(entry.status, dch_tools::TodoStatus::Completed))
             .count()
+    }
+
+    /// The retirement latch this runner still owes a replacement.
+    ///
+    /// A warm rebuild — a model, mode or provider switch — builds a new
+    /// runner over the same history, and the rebuilt gate would derive
+    /// the latch from that history's last `TodoWrite` render, announcing
+    /// a retirement this runner may already have announced. The count
+    /// read is what this runner still owes (`0` after its note was
+    /// announced); the caller passes it to
+    /// [`RunnerBuilder::with_carried_retirement`]. The read spends
+    /// nothing: a build that stands takes this runner with it, and one
+    /// that is refused leaves the note owed here.
+    pub fn carried_retirement(&self) -> Option<usize> {
+        self.plan_gate.as_ref().map(|gate| gate.retirement())
     }
 
     /// The engine's context-size estimate, as the run left it.
@@ -677,6 +705,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_claim_that_retires_a_finished_plan_latches_its_count() {
+        // The retirement note's source: a claim over an all-completed
+        // store latches the count it cleared, for the next run's first
+        // turn to announce. A claim over unfinished work retires nothing
+        // whole and latches nothing, and nothing accumulates across
+        // claims. The gate is read through a declining host's lane, which
+        // never takes the latch.
+        let config = offline_config();
+        let dir = TempDir::new().expect("tempdir");
+        let mut runner = Runner::builder(&config, dir.path())
+            .with_todo_nudge(|_| {}, || false)
+            .build()
+            .await
+            .expect("constructs");
+        {
+            let mut store = runner.context.todos.lock().expect("todos lock");
+            store.push(standing_entry("a", dch_tools::TodoStatus::Completed));
+            store.push(standing_entry("b", dch_tools::TodoStatus::Completed));
+        }
+        drop(runner.run("first prompt").await);
+        let gate = runner.plan_gate.clone().expect("the nudge's gate");
+        assert_eq!(
+            gate.take_retirement(),
+            2,
+            "the claim that cleared the finished plan latched its count"
+        );
+        {
+            let mut store = runner.context.todos.lock().expect("todos lock");
+            store.push(standing_entry("owed", dch_tools::TodoStatus::InProgress));
+        }
+        drop(runner.run("second prompt").await);
+        assert_eq!(
+            gate.take_retirement(),
+            0,
+            "a claim over unfinished work latches nothing"
+        );
+        drop(runner.run("third prompt").await);
+        assert_eq!(
+            gate.take_retirement(),
+            0,
+            "and nothing accumulates across claims"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rebuild_that_cannot_stand_leaves_the_retirement_owed() {
+        // A warm rebuild reads the replaced runner's latch without
+        // spending it: a build that stands takes the old runner with it,
+        // and one that is refused leaves the old runner running with the
+        // note still owed. A read that spent the count lost the note to a
+        // switch that never happened, and the model kept seeing a plan
+        // it was never told had been retired.
+        let config = offline_config();
+        let mut refused = config.clone();
+        refused.runner.repetition_min_period_bytes = 47;
+        let dir = TempDir::new().expect("tempdir");
+        let mut runner = Runner::builder(&config, dir.path())
+            .with_todo_nudge(|_| {}, || false)
+            .build()
+            .await
+            .expect("constructs");
+        runner
+            .context
+            .todos
+            .lock()
+            .expect("todos lock")
+            .push(standing_entry("a", dch_tools::TodoStatus::Completed));
+        drop(runner.run("first prompt").await);
+        let owed = runner.carried_retirement();
+        assert_eq!(owed, Some(1), "the claim latched the finished plan's count");
+        let history = runner.committed_history();
+        let refusal = Runner::builder(&refused, dir.path())
+            .with_todo_nudge(|_| {}, || true)
+            .with_history(history)
+            .with_carried_retirement(owed)
+            .build()
+            .await
+            .err();
+        assert!(
+            matches!(refusal, Some(crate::RunnerError::Config(_))),
+            "the rebuild is refused: {refusal:?}"
+        );
+        assert_eq!(
+            runner.carried_retirement(),
+            Some(1),
+            "a refused rebuild leaves the retirement owed to the runner that keeps running"
+        );
+    }
+
+    #[tokio::test]
     async fn a_second_claim_retires_never_started_entries() {
         // The plan a new prompt inherits: owed work, not abandoned
         // ideas. Entries still pending were never started — the rung
@@ -971,6 +1089,52 @@ mod tests {
             runner.session_id(),
             first,
             "the identity survives run boundaries — two refused runs did not rotate it"
+        );
+    }
+
+    #[test]
+    fn a_pinned_session_id_answers_once_then_mints_fresh_ids() {
+        // The generator's whole contract: the first draw is the session's
+        // id — the engine takes it as its own — and every draw after it, a
+        // run's, is a fresh v4 nothing else answered.
+        use super::build::ResumedSessionId;
+        use loopctl::determinism::IdGen as _;
+
+        let kept = uuid::Uuid::new_v4();
+        let ids = ResumedSessionId::new(kept);
+        assert_eq!(ids.next_id(), kept, "the first draw is the pinned id");
+        let later: Vec<uuid::Uuid> = (0..8).map(|_| ids.next_id()).collect();
+        assert!(
+            later
+                .iter()
+                .all(|id| *id != kept && id.get_version_num() == 4),
+            "fresh v4 values after it: {later:?}"
+        );
+        let distinct: std::collections::BTreeSet<uuid::Uuid> = later.iter().copied().collect();
+        assert_eq!(distinct.len(), later.len(), "no two alike: {later:?}");
+    }
+
+    #[tokio::test]
+    async fn a_runner_built_for_a_session_answers_that_session_s_id() {
+        let mut config = offline_config();
+        config.api.base_url = "http://127.0.0.1:1".to_string();
+        let dir = TempDir::new().expect("tempdir");
+        let kept = uuid::Uuid::new_v4();
+        let mut runner = Runner::builder(&config, dir.path())
+            .with_session_id(kept)
+            .build()
+            .await
+            .expect("Runner::new constructs");
+        assert_eq!(
+            runner.session_id(),
+            kept,
+            "the engine's own id is the session's"
+        );
+        drop(runner.run("first").await);
+        assert_eq!(
+            runner.session_id(),
+            kept,
+            "and stays the session's across a run"
         );
     }
 

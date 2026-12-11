@@ -13,10 +13,24 @@ use loopctl::message::MessagePart;
 /// the standing plan — the prior session's open work carries, ids and
 /// rungs intact — while a completed list, an empty plan notice, or no
 /// list at all leaves the store empty: a finished plan retires with
-/// its run. Fresh sessions pass an empty history and seed nothing.
+/// its run. A completed list is a retirement the todo funnel announces:
+/// `gate`, when the host armed the nudge, latches its count for the
+/// next run's first turn. Fresh sessions pass an empty history and seed
+/// nothing.
+///
+/// `carried` is the latch a replaced runner handed over. A warm rebuild
+/// — a `/mode` or `/model` switch — walks the same history, whose last
+/// render is still the completed list, and re-deriving the latch from
+/// it would announce the retirement a second time; the carried count is
+/// the previous runner's own, taken when its note was announced, so a
+/// rebuild after the announcement carries `Some(0)` and latches
+/// nothing. `None` is the cold path — a launch or a resume — and
+/// derives the count from the history as it always has.
 pub(super) fn seed_standing_plan(
     context: &Arc<dch_tools::context::RunnerContext>,
     history: &[Message],
+    gate: Option<&Arc<crate::todo_nudge::PlanGate>>,
+    carried: Option<usize>,
 ) {
     let Some(render) = history.iter().rev().find_map(|message| {
         message.parts.iter().rev().find_map(|part| match part {
@@ -42,6 +56,12 @@ pub(super) fn seed_standing_plan(
             .todos
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = entries;
+    } else if !entries.is_empty()
+        && let Some(count) = carried.or(Some(entries.len()))
+        && count > 0
+        && let Some(gate) = gate
+    {
+        gate.latch_retirement(count);
     }
 }
 
@@ -51,12 +71,61 @@ mod tests {
     use crate::runner::test_support::sample_context;
 
     #[test]
+    fn a_carried_latch_replaces_the_derived_count() {
+        // The warm rebuild's law: the carried count is the replaced
+        // runner's own, taken when its note was announced — `Some(0)`
+        // after the announcement latches nothing even though the
+        // history's last render is still the completed list, and
+        // `Some(n)` latches `n` rather than the list's length. `None`
+        // derives, as the cold path always has.
+        let context = sample_context("/tmp/tx52-seed-carried");
+        let gate = Arc::new(crate::todo_nudge::PlanGate::new());
+        seed_standing_plan(&context, &completed_history(), Some(&gate), Some(0));
+        assert_eq!(
+            gate.take_retirement(),
+            0,
+            "an announced retirement is not announced again"
+        );
+        let gate = Arc::new(crate::todo_nudge::PlanGate::new());
+        seed_standing_plan(&context, &completed_history(), Some(&gate), Some(3));
+        assert_eq!(
+            gate.take_retirement(),
+            3,
+            "the carried count is what latches, not the list's length"
+        );
+        let gate = Arc::new(crate::todo_nudge::PlanGate::new());
+        seed_standing_plan(&context, &completed_history(), Some(&gate), None);
+        assert_eq!(gate.take_retirement(), 1, "the cold derive reads the list");
+    }
+
+    /// The completed one-entry render the carried pins share, as a
+    /// turn's tool result.
+    fn completed_history() -> Vec<Message> {
+        let completed_render = "# Task List\n\nSummary: 0 pending, 0 in progress, 1 \
+             completed\n\n● [only] the work\n\n";
+        vec![
+            loopctl::message::Message::user("do it"),
+            loopctl::message::Message::new(
+                loopctl::message::Role::User,
+                vec![loopctl::message::MessagePart::tool_result(
+                    "c1",
+                    "TodoWrite",
+                    completed_render,
+                    false,
+                )],
+            ),
+        ]
+    }
+
+    #[test]
     fn seed_standing_plan_adopted_iff_undone() {
         // The resume half: a restored history whose last TodoWrite render
-        // holds undone entries seeds the store; a completed list (or no
-        // list at all) leaves it empty — the finished plan retired with
-        // its session, the unfinished one carried across the process
-        // boundary.
+        // holds undone entries seeds the store and latches nothing; a
+        // completed list leaves it empty and latches its count for the
+        // next run's first turn — the finished plan retired with its
+        // session, the unfinished one carried across the process
+        // boundary. No list at all seeds and latches nothing.
+        let gate = Arc::new(crate::todo_nudge::PlanGate::new());
         let undone_render = "# Task List\n\nSummary: 1 pending, 0 in progress, 0 \
              completed\n\n○ [only] the work\n\n";
         let undone_history = vec![
@@ -72,7 +141,7 @@ mod tests {
             ),
         ];
         let context = sample_context("/tmp/tx51-seed-undone");
-        seed_standing_plan(&context, &undone_history);
+        seed_standing_plan(&context, &undone_history, Some(&gate), None);
         let store = context.todos.lock().expect("todos lock").clone();
         assert_eq!(
             store.len(),
@@ -83,6 +152,11 @@ mod tests {
             store.first().map(|entry| entry.id.as_str()),
             Some("only"),
             "ids and statuses carry from the render"
+        );
+        assert_eq!(
+            gate.take_retirement(),
+            0,
+            "an undone list is carried, not retired — nothing is latched"
         );
 
         let completed_render = "# Task List\n\nSummary: 0 pending, 0 in progress, 1 \
@@ -97,17 +171,30 @@ mod tests {
             )],
         )];
         let clean = sample_context("/tmp/tx51-seed-complete");
-        seed_standing_plan(&clean, &completed_history);
+        seed_standing_plan(&clean, &completed_history, Some(&gate), None);
         assert!(
             clean.todos.lock().expect("todos lock").is_empty(),
             "a completed plan retires — nothing seeds"
         );
+        assert_eq!(
+            gate.take_retirement(),
+            1,
+            "and its count is latched for the next run's first turn"
+        );
 
         let bare = sample_context("/tmp/tx51-seed-bare");
-        seed_standing_plan(&bare, &[]);
+        seed_standing_plan(&bare, &[], Some(&gate), None);
         assert!(
             bare.todos.lock().expect("todos lock").is_empty(),
             "a history with no plan seeds nothing"
+        );
+        assert_eq!(gate.take_retirement(), 0, "and retires nothing to announce");
+
+        let hostless = sample_context("/tmp/tx51-seed-hostless");
+        seed_standing_plan(&hostless, &completed_history, None, None);
+        assert!(
+            hostless.todos.lock().expect("todos lock").is_empty(),
+            "a host that armed no nudge seeds the same way, with no gate to tell"
         );
     }
 }

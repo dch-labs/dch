@@ -377,6 +377,19 @@ impl PermissionMemory {
         self.damage.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Whether anything stands to write.
+    ///
+    /// A rule on either list, or a damage verdict still standing — the
+    /// states a persisted file would carry as more than an empty pair.
+    /// The publish that opens a session consults this before asking for
+    /// a save: a session where no permission was ever answered leaves
+    /// no file behind, per the standing invariant that a fresh
+    /// session's own file stays empty until its own press.
+    #[must_use]
+    pub fn stands_to_write(&self) -> bool {
+        self.damage_standing() || !self.allow_rules().is_empty() || !self.deny_rules().is_empty()
+    }
+
     /// Clear the standing damage verdict — the explicit repair.
     ///
     /// The one door out, and the host's `/permissions repair` holds
@@ -430,6 +443,18 @@ impl PermissionMemory {
             .persist
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(persist);
+    }
+
+    /// Fire the write-through with both lists and the verdict as they stand.
+    ///
+    /// The host's catch-up for a save it withheld: a session that writes
+    /// no file until a prompt opens it cannot take the hook's earlier
+    /// fires, so the host asks for the pair again once the file stands.
+    /// Nothing in the memory changes — the lists and the verdict are
+    /// read, not written — and a memory with no write-through installed
+    /// keeps its silence.
+    pub fn persist_now(&self) {
+        self.fire_persist();
     }
 
     /// Fire the write-through with both lists and the damage verdict,
@@ -643,6 +668,38 @@ mod tests {
         );
         let _gained = memory.remember_deny(&[prefix("rm")]);
         assert_eq!(writes.lock().unwrap().len(), 1, "a real growth fires once");
+    }
+
+    #[test]
+    fn a_persist_now_hands_the_standing_pair_and_verdict_to_the_write_through() {
+        // The host's catch-up: a session that withholds its first file
+        // until a prompt opens it cannot take the hook's earlier fires,
+        // so it asks for the pair as it stands once the file does. The
+        // lists and the verdict are read, not changed, and a memory with
+        // no write-through installed keeps its silence.
+        let memory = PermissionMemory::default();
+        memory.persist_now();
+        let _gained = memory.remember_rules(&[prefix("cargo build")]);
+        memory.mark_damaged();
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&writes);
+        memory.persist_through(Arc::new(
+            move |allow: &[PermissionRule], deny: &[PermissionRule], damaged: bool| {
+                sink.lock()
+                    .unwrap()
+                    .push((allow.to_vec(), deny.to_vec(), damaged));
+            },
+        ));
+        memory.persist_now();
+        let writes = writes.lock().unwrap();
+        assert_eq!(writes.len(), 1, "one fire, on the ask alone");
+        assert_eq!(writes[0].0.len(), 1, "the allow list as it stands");
+        assert!(
+            matches!(&writes[0].0[0], PermissionRule::ShellPrefix { .. }),
+            "and the rule itself: {:?}",
+            writes[0].0
+        );
+        assert!(writes[0].2, "the verdict rides beside the pair");
     }
 
     #[test]

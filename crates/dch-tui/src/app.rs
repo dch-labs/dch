@@ -2308,14 +2308,14 @@ impl TuiApp {
     /// The completed reply prints its total duration as a dim `duration`
     /// line at its foot; the running turn owes the same line while it
     /// runs — the total so far, the same figure format, the same dim
-    /// register — named by a quiet `elapsed` word while it still
-    /// counts, the `duration` word arriving only when the total is
-    /// final. A breathing row of margin stands above the line, so the
-    /// ticking figure never touches the streaming text it closes. A
-    /// spinner dot leads it in the accent — the same braille orbit,
-    /// the same animation beat, as the running tools' own indicators,
-    /// so everything in flight pulses together. Empty while nothing
-    /// runs: between turns nothing ticks.
+    /// register — named by a quiet `elapsed` word while it still counts,
+    /// the `duration` word arriving only when the total is final. A
+    /// breathing row of margin stands above the line, so the ticking
+    /// figure never touches the streaming text it closes. A spinner dot
+    /// leads it in the accent — the same braille orbit, the same
+    /// animation beat, as the running tools' own indicators, so
+    /// everything in flight pulses together. Empty while nothing runs:
+    /// between turns nothing ticks.
     fn live_run_timer(&self) -> Vec<Line<'static>> {
         let started = self
             .state
@@ -2768,7 +2768,9 @@ impl TuiApp {
     /// Whenever a reply, a tool completion, a failure, or a turn-end
     /// history lands, the turn-end hook — when installed — receives
     /// the conversation snapshot beside the newest engine history,
-    /// the host's save point. A poisoned lock is
+    /// the host's save point — and the moment the conversation's first
+    /// user row lands, since a session exists once a prompt has been
+    /// submitted and that row is what opens it. A poisoned lock is
     /// recovered — the same policy the observer writes with — so
     /// finalized data still graduates.
     fn drain_shared_state(&mut self) {
@@ -2800,6 +2802,7 @@ impl TuiApp {
         let mut turn_ended = graduations
             .iter()
             .any(|graduation| !matches!(graduation, Graduation::Sent { .. }));
+        let mut first_prompt = false;
         let turn_histories = take_locked(&self.state.turn_histories);
         let machine_history = turn_histories
             .last()
@@ -2808,16 +2811,7 @@ impl TuiApp {
         for graduation in graduations {
             match graduation {
                 Graduation::Sent { text, steered } => {
-                    self.push_message(TuiMessage::User {
-                        text,
-                        timestamp: now,
-                        steered,
-                        unsent: false,
-                    });
-                    if !steered && !self.plan.plan_interrupted {
-                        self.plan.retire_finished_plan();
-                    }
-                    self.plan.plan_interrupted = false;
+                    first_prompt |= self.land_sent_prompt(text, steered, now);
                 }
                 Graduation::Reply { text, thinking } => {
                     let mut blocks = Vec::new();
@@ -2916,9 +2910,40 @@ impl TuiApp {
                     })
             });
         }
-        if turn_ended && let Some(hook) = &self.host.turn_end_hook {
+        if (turn_ended || first_prompt)
+            && let Some(hook) = &self.host.turn_end_hook
+        {
             hook(&self.conversation, machine_history.as_ref());
         }
+    }
+
+    /// Land a sent prompt's row, and say whether it is the conversation's
+    /// first.
+    ///
+    /// The row joins the conversation, and the plan a non-steered prompt
+    /// interrupts is retired. The answer is `true` when no user row stood
+    /// before it: the first prompt is the save point that opens the session.
+    fn land_sent_prompt(
+        &mut self,
+        text: String,
+        steered: bool,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> bool {
+        let first = !self
+            .conversation
+            .iter()
+            .any(|message| matches!(message, TuiMessage::User { .. }));
+        self.push_message(TuiMessage::User {
+            text,
+            timestamp: now,
+            steered,
+            unsent: false,
+        });
+        if !steered && !self.plan.plan_interrupted {
+            self.plan.retire_finished_plan();
+        }
+        self.plan.plan_interrupted = false;
+        first
     }
 
     /// Flatten the conversation into styled lines for the given width.

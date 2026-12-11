@@ -72,6 +72,9 @@ name = "resume_stale_real"
 [[test]]
 name = "tui_final_settle"
 
+[[test]]
+name = "lazy_session"
+
 [dependencies]
 dch-permissions = { workspace = true }
 dch-loop = { workspace = true }
