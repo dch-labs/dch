@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use dch_tools::RunnerContext;
+use loopctl::determinism::IdGen;
 use loopctl::engine::BareLoop;
 use loopctl::engine::LoopMachine;
 use loopctl::managers::LoopManagers;
@@ -53,6 +54,8 @@ impl Runner {
             middleware: Vec::new(),
             mcp_providers: Vec::new(),
             history: Vec::new(),
+            carried_retirement: None,
+            session_id: None,
             permission_resolver: None,
             permission_mode_cell: None,
             permission_config_rules: std::sync::Arc::new(Vec::new),
@@ -141,6 +144,22 @@ pub struct RunnerBuilder<'a> {
     /// continues from the restored point instead of an empty history.
     history: Vec<Message>,
 
+    /// The retirement latch a replaced runner handed to this build.
+    ///
+    /// `Some(count)` latches the rebuilt gate with that count instead of
+    /// re-deriving it from the history's last `TodoWrite` render — a
+    /// warm rebuild walks the same history and the derive would announce
+    /// an already-announced retirement again. `None` (a launch or a
+    /// resume) derives the count from the history.
+    carried_retirement: Option<usize>,
+
+    /// The id the built engine answers for a session that already exists.
+    ///
+    /// `None` for a fresh session: the engine mints its own id and the host
+    /// adopts it. [`RunnerBuilder::with_session_id`] sets it for a resumed
+    /// one, so the engine's own id is the resumed session's.
+    session_id: Option<uuid::Uuid>,
+
     /// Optional typed resolver for the permission gate's `Ask` verdicts.
     ///
     /// Interactive hosts (the TUI) supply one so `Ask` cells prompt the
@@ -217,6 +236,38 @@ type TodoNudgeRegistration = (
     Arc<dyn Fn(String) + Send + Sync>,
     Arc<dyn Fn() -> bool + Send + Sync>,
 );
+
+/// The id source of a runner built for a session that already exists.
+///
+/// loopctl draws a loop's session id — and every run id after it — from
+/// the [`IdGen`] on its managers, in that order. This one answers the
+/// first draw with the id the transcript kept and mints a fresh UUID v4
+/// for each after it, so the session's id is the engine's own while its
+/// runs keep ids nothing else has answered.
+#[derive(Debug)]
+pub(super) struct ResumedSessionId(std::sync::Mutex<Option<uuid::Uuid>>);
+
+impl ResumedSessionId {
+    /// Pin the first id drawn to the resumed session's own.
+    ///
+    /// The pin is spent by that first draw — the engine's session id —
+    /// and every later draw, a run's or an ask's, mints a fresh UUID v4
+    /// as an unresumed engine would, so the runs of the resumed session
+    /// carry ids nothing outside the loop has answered for.
+    pub(super) fn new(session_id: uuid::Uuid) -> Self {
+        Self(std::sync::Mutex::new(Some(session_id)))
+    }
+}
+
+impl IdGen for ResumedSessionId {
+    fn next_id(&self) -> uuid::Uuid {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .unwrap_or_else(uuid::Uuid::new_v4)
+    }
+}
 
 impl RunnerBuilder<'_> {
     /// Register a lifecycle observer.
@@ -321,6 +372,32 @@ impl RunnerBuilder<'_> {
         self
     }
 
+    /// Carry a replaced runner's retirement latch into this build.
+    ///
+    /// A warm rebuild hands the previous runner's own latch over, so the
+    /// rebuilt gate owes exactly what was still owed — after the
+    /// announcement, nothing. `None` leaves the cold derive in place.
+    #[must_use]
+    pub fn with_carried_retirement(mut self, carried: Option<usize>) -> Self {
+        self.carried_retirement = carried;
+        self
+    }
+
+    /// Give the built engine `session_id` as its session id.
+    ///
+    /// For a session that already exists: one a resume continues, or the
+    /// current one a model or provider switch rebuilds the runner for. The
+    /// engine stamps its own id on every run it starts, and the exporters
+    /// file a run by that stamp — a rebuilt engine left to mint an id of
+    /// its own would file the session's later runs under a session nobody
+    /// saved. The session's id is the first the engine draws; every id
+    /// after it, a run's, is fresh, as it always was.
+    #[must_use]
+    pub fn with_session_id(mut self, session_id: uuid::Uuid) -> Self {
+        self.session_id = Some(session_id);
+        self
+    }
+
     /// Register the typed resolver the permission gate consults on `Ask`.
     ///
     /// The gate is always installed — it enforces the configured
@@ -420,6 +497,12 @@ impl RunnerBuilder<'_> {
     /// the teardown then stops — the same window a flag check beside
     /// any engine turn leaves. Without the pair the runner builds
     /// without the nudge and runs end where the model leaves them.
+    ///
+    /// The `[runner] todos` switch outranks this registration: a
+    /// config that turned the funnel off declines the arming here —
+    /// no hook, no steering contributor, no gate exists, and a
+    /// resumed history seeds nothing — so this call is a host's
+    /// request, never an override of the config.
     #[must_use]
     pub fn with_todo_nudge(
         mut self,
@@ -505,6 +588,7 @@ impl RunnerBuilder<'_> {
             &fs_session,
             read_windows,
             self.interactive_tools,
+            self.config.runner.todos,
             &self.mcp_providers,
         );
 
@@ -541,6 +625,9 @@ impl RunnerBuilder<'_> {
                 )?),
                 &session_config,
             )));
+        if let Some(session_id) = self.session_id {
+            managers = managers.with_id_gen(Arc::new(ResumedSessionId::new(session_id)));
+        }
         for observer in self.observers {
             managers.register_observer(observer);
         }
@@ -569,8 +656,10 @@ impl RunnerBuilder<'_> {
         )?);
 
         let mut reminder_contributor: Option<crate::todo_nudge::TodoReminderContributor> = None;
-        if let Some((echo, may_extend)) = self.todo_nudge {
+        let mut plan_gate: Option<Arc<crate::todo_nudge::PlanGate>> = None;
+        if let Some((echo, may_extend)) = self.todo_nudge.filter(|_| self.config.runner.todos) {
             let gate = Arc::new(crate::todo_nudge::PlanGate::new());
+            plan_gate = Some(Arc::clone(&gate));
             managers = managers.with_hook_executor(Arc::new(
                 loopctl::hooks::HookExecutor::new().with_hook(Arc::new(
                     crate::todo_nudge::TodoNudgeHook::new(
@@ -588,7 +677,14 @@ impl RunnerBuilder<'_> {
             ));
         }
 
-        seed_standing_plan(&context, &self.history);
+        if self.config.runner.todos {
+            seed_standing_plan(
+                &context,
+                &self.history,
+                plan_gate.as_ref(),
+                self.carried_retirement,
+            );
+        }
 
         let mut inner = BareLoop::<DchClient>::from_machine_with_managers(
             LoopMachine::from_history(self.history),
@@ -610,6 +706,7 @@ impl RunnerBuilder<'_> {
             run_config,
             claimed_once: false,
             claim_retirements: Vec::new(),
+            plan_gate,
             retirement_sink: self.retirement_sink,
         })
     }
@@ -621,7 +718,7 @@ mod tests {
     use crate::runner::test_support::{
         RecordingObserver, SseServer, gemini_sse_text_turn, gemini_wire_config, message_roles,
         offline_config, recorded_requests, sse_batched_tool_calls_turn, sse_text_turn,
-        sse_tool_call_turn, wire_config,
+        sse_tool_call_turn, tool_calls_named, wire_config,
     };
     use loopctl::message::MessagePart;
     use serde_json::Value;
@@ -683,6 +780,93 @@ mod tests {
             recorded_requests(&server).len(),
             1,
             "the one request, untapped"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn todos_off_ignores_the_arming_and_seeds_nothing() {
+        // The `[runner] todos = false` end-pin, at the runner: the
+        // config switch owns the funnel, so a host's `with_todo_nudge`
+        // arming is declined (no gate exists) and a resumed history
+        // whose last plan held undone entries seeds nothing. The model
+        // calling `TodoWrite` anyway — a hallucinated call against a
+        // tool the registry no longer serves — is refused without
+        // dispatch, the refusal rides the next request, and the run
+        // ends where the model leaves it. The opening request carries
+        // no `TodoWrite` anywhere: no schema advertised, no paragraph
+        // taught.
+        let server = SseServer::start(vec![
+            sse_tool_call_turn(
+                "TodoWrite",
+                &serde_json::json!({"todos": [{"id": "only", "subject": "the work",
+                                               "status": "pending"}]}),
+            ),
+            sse_text_turn("done without it"),
+        ])
+        .await;
+        let dir = TempDir::new().expect("tempdir");
+        let undone_render = "# Task List\n\nSummary: 1 pending, 0 in progress, 0 \
+             completed\n\n○ [only] the work\n\n";
+        let history = vec![
+            loopctl::message::Message::user("do it"),
+            loopctl::message::Message::new(
+                loopctl::message::Role::User,
+                vec![loopctl::message::MessagePart::tool_result(
+                    "c1",
+                    "TodoWrite",
+                    undone_render,
+                    false,
+                )],
+            ),
+        ];
+        let mut config = wire_config(server.port, 10);
+        config.runner.todos = false;
+        let mut runner = Runner::builder(&config, dir.path())
+            .with_todo_nudge(|_| {}, || true)
+            .with_history(history)
+            .build()
+            .await
+            .expect("constructs");
+        assert!(
+            runner.plan_gate.is_none(),
+            "the todos-off config declines the arming — no gate exists"
+        );
+        assert_eq!(
+            runner.todo_undone(),
+            0,
+            "the undone plan in the restored history seeds nothing"
+        );
+        let run = tokio::time::timeout(std::time::Duration::from_secs(10), runner.run("do it"))
+            .await
+            .expect("run settles within timeout")
+            .expect("the refused call is a soft error, not a run failure");
+        assert_eq!(run.output.as_deref(), Some("done without it"));
+        assert_eq!(
+            runner.todo_undone(),
+            0,
+            "the refused call wrote no plan: the store stays empty"
+        );
+        let requests = recorded_requests(&server);
+        assert_eq!(
+            requests.len(),
+            2,
+            "the opening request and the refusal's correction — nothing \
+             extends the run: {requests:?}"
+        );
+        assert!(
+            !requests[0].contains("TodoWrite"),
+            "the opening request advertises no todo tool and teaches no \
+             todo paragraph: {:?}",
+            requests[0].chars().take(600).collect::<String>()
+        );
+        assert!(
+            requests[1].contains("TodoWrite") && requests[1].contains("is not available"),
+            "the refusal names the tool the registry no longer serves: \
+             {requests:?}"
+        );
+        assert!(
+            !requests.iter().any(|request| request.contains("reminder:")),
+            "no steering reminder exists to ride any request: {requests:?}"
         );
     }
 
@@ -864,6 +1048,283 @@ mod tests {
             requests[5].contains("then finish"),
             "the end-of-run nudge closed the run as the final backstop: \
              {requests:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answered_frozen_plan_is_not_reminded_again() {
+        // The incident at the engine: a plan with its one entry in
+        // progress stands frozen through the grace window, the reminder
+        // rides request 4, and the model answers with the byte-identical
+        // status re-assertion — the only write the tool contract leaves
+        // it. The answer consumes the reminder: twelve more turns without
+        // a plan write each carry the one committed reminder and never a
+        // second, where the law that only a state change answers
+        // delivered the next edge at request 12. Two `TodoWrite` calls
+        // reach the wire in all.
+        let bash = |step: usize| {
+            sse_tool_call_turn(
+                "Bash",
+                &serde_json::json!({"command": format!("echo step {step}")}),
+            )
+        };
+        let mut script = vec![sse_tool_call_turn(
+            "TodoWrite",
+            &serde_json::json!({
+                "todos": [{"id": "only", "subject": "the work", "status": "in_progress"}]
+            }),
+        )];
+        script.extend((1..=3).map(bash));
+        script.push(sse_tool_call_turn(
+            "TodoWrite",
+            &serde_json::json!({"todos": [{"id": "only", "status": "in_progress"}]}),
+        ));
+        script.extend((5..=16).map(bash));
+        script.push(sse_text_turn("done for now"));
+        script.push(sse_text_turn("noted, but not closing it"));
+        let server = SseServer::start(script).await;
+        let dir = TempDir::new().expect("tempdir");
+        let mut runner = Runner::builder(&wire_config(server.port, 40), dir.path())
+            .with_todo_nudge(|_| {}, || true)
+            .build()
+            .await
+            .expect("constructs");
+        let run = tokio::time::timeout(std::time::Duration::from_secs(20), runner.run("do it"))
+            .await
+            .expect("run settles within timeout")
+            .expect("the run succeeds");
+        assert_eq!(
+            run.output.as_deref(),
+            Some("noted, but not closing it"),
+            "the follow-up's answer is the run's output"
+        );
+        let requests = recorded_requests(&server);
+        assert_eq!(
+            requests.len(),
+            19,
+            "eighteen model calls plus the end-of-run follow-up: {} requests",
+            requests.len()
+        );
+        let stale = |request: &str| request.matches("the plan unchanged").count();
+        for (turn, request) in requests.iter().enumerate().take(4) {
+            assert_eq!(
+                stale(request),
+                0,
+                "turn {turn} is inside the grace window — quiet"
+            );
+        }
+        assert_eq!(
+            stale(&requests[4]),
+            1,
+            "the grace edge's reminder rides request 4's tail"
+        );
+        for (turn, request) in requests.iter().enumerate().skip(5) {
+            assert_eq!(
+                stale(request),
+                1,
+                "turn {turn}: the answered reminder is committed once and never \
+                 joined by a second"
+            );
+        }
+        let last = requests.last().expect("the follow-up's request");
+        let writes = tool_calls_named(last, "TodoWrite");
+        assert_eq!(
+            writes, 2,
+            "the filing and the one re-assertion, and no third write"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_retired_plan_is_announced_once_to_the_run_that_follows() {
+        // The incident at the engine: run 1 files a plan and finishes
+        // it; the claim of run 2 retires the finished plan from the
+        // store — silently, as far as the model's context knew, so a
+        // model still seeing the plan filed it back. The retirement now
+        // rides run 2's first request as one steered user message,
+        // naming the count and telling the model not to re-file; it is
+        // committed once and never twice, and the planless creation
+        // note still follows at its own turn when the run files nothing.
+        let script = vec![
+            sse_tool_call_turn(
+                "TodoWrite",
+                &serde_json::json!({
+                    "todos": [{"id": "only", "subject": "the work", "status": "completed"}]
+                }),
+            ),
+            sse_text_turn("done for now"),
+            sse_tool_call_turn("Bash", &serde_json::json!({"command": "echo first"})),
+            sse_tool_call_turn("Bash", &serde_json::json!({"command": "echo second"})),
+            sse_tool_call_turn("Bash", &serde_json::json!({"command": "echo third"})),
+            sse_text_turn("all set"),
+        ];
+        let server = SseServer::start(script).await;
+        let dir = TempDir::new().expect("tempdir");
+        let mut runner = Runner::builder(&wire_config(server.port, 10), dir.path())
+            .with_todo_nudge(|_| {}, || true)
+            .build()
+            .await
+            .expect("constructs");
+        let first = tokio::time::timeout(std::time::Duration::from_secs(10), runner.run("do it"))
+            .await
+            .expect("run 1 settles within timeout")
+            .expect("run 1 succeeds");
+        assert_eq!(
+            first.output.as_deref(),
+            Some("done for now"),
+            "the first run finishes its plan"
+        );
+        let second =
+            tokio::time::timeout(std::time::Duration::from_secs(10), runner.run("and now"))
+                .await
+                .expect("run 2 settles within timeout")
+                .expect("run 2 succeeds");
+        assert_eq!(
+            second.output.as_deref(),
+            Some("all set"),
+            "the second run ends where the model left it"
+        );
+        let requests = recorded_requests(&server);
+        assert_eq!(
+            requests.len(),
+            6,
+            "two turns for the first run and four for the second, with no \
+             follow-up for an empty plan: {} requests",
+            requests.len()
+        );
+        let retired = |request: &str| request.matches("the plan you last saw").count();
+        assert_eq!(
+            retired(&requests[0]) + retired(&requests[1]),
+            0,
+            "the run that finishes the plan hears nothing — the retirement \
+             is the next claim's"
+        );
+        assert_eq!(
+            retired(&requests[2]),
+            1,
+            "the run that follows carries the note on its very first request"
+        );
+        assert!(
+            requests[2].contains("1 entry, all completed")
+                && requests[2].contains("do not re-file the retired entries"),
+            "the note names what was retired and what not to do"
+        );
+        assert_eq!(
+            message_roles(&requests[2], "the plan you last saw"),
+            vec!["user".to_string()],
+            "steered user guidance at the tail — never a system insertion"
+        );
+        for request in &requests[3..] {
+            assert_eq!(
+                retired(request),
+                1,
+                "committed once, replayed by every later request, and never \
+                 delivered twice"
+            );
+        }
+        let creation = |request: &str| request.matches("file one with TodoWrite now").count();
+        for (turn, request) in requests.iter().enumerate().take(5).skip(2) {
+            assert_eq!(
+                creation(request),
+                0,
+                "turn {turn}: quiet before the planless run's fourth turn"
+            );
+        }
+        assert_eq!(
+            creation(&requests[5]),
+            1,
+            "the creation note still arrives at its own turn, the retirement \
+             note ahead of it"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_warm_rebuild_does_not_re_derive_an_announced_retirement() {
+        // The rebuild's hazard: run 1 files and finishes the plan,
+        // run 2 is told the plan was retired — the note commits into the
+        // history — and a `/mode` or `/model` switch rebuilds the runner
+        // from that same history, whose last `TodoWrite` render is still
+        // the completed list. A rebuild that re-derived the latch from
+        // the render announced the retirement a second time, saying it
+        // "was retired when this prompt was claimed", which is not so.
+        // The rebuild carries the replaced runner's latch — taken, so
+        // nothing is owed — and run 3 replays the committed note exactly
+        // once.
+        let script = vec![
+            sse_tool_call_turn(
+                "TodoWrite",
+                &serde_json::json!({
+                    "todos": [{"id": "only", "subject": "the work", "status": "completed"}]
+                }),
+            ),
+            sse_text_turn("done for now"),
+            sse_text_turn("still holding"),
+            sse_text_turn("all set"),
+        ];
+        let server = SseServer::start(script).await;
+        let dir = TempDir::new().expect("tempdir");
+        let mut runner = Runner::builder(&wire_config(server.port, 10), dir.path())
+            .with_todo_nudge(|_| {}, || true)
+            .build()
+            .await
+            .expect("constructs");
+        let first = tokio::time::timeout(std::time::Duration::from_secs(10), runner.run("do it"))
+            .await
+            .expect("run 1 settles within timeout")
+            .expect("run 1 succeeds");
+        assert_eq!(first.output.as_deref(), Some("done for now"));
+        let second =
+            tokio::time::timeout(std::time::Duration::from_secs(10), runner.run("and now"))
+                .await
+                .expect("run 2 settles within timeout")
+                .expect("run 2 succeeds");
+        assert_eq!(second.output.as_deref(), Some("still holding"));
+        // The warm rebuild: the replaced runner's latch, read without
+        // being spent and carried across.
+        let carried = runner.carried_retirement();
+        assert_eq!(
+            carried,
+            Some(0),
+            "run 2 announced the note; the replaced runner owes nothing"
+        );
+        let history = runner.committed_history();
+        let mut runner = Runner::builder(&wire_config(server.port, 10), dir.path())
+            .with_todo_nudge(|_| {}, || true)
+            .with_history(history)
+            .with_carried_retirement(carried)
+            .build()
+            .await
+            .expect("the rebuilt runner constructs");
+        let third = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            runner.run("and the rest"),
+        )
+        .await
+        .expect("run 3 settles within timeout")
+        .expect("run 3 succeeds");
+        assert_eq!(third.output.as_deref(), Some("all set"));
+        let requests = recorded_requests(&server);
+        assert_eq!(
+            requests.len(),
+            4,
+            "two turns for run 1, one for run 2, one for run 3: {} requests",
+            requests.len()
+        );
+        let retired = |request: &str| request.matches("the plan you last saw").count();
+        assert_eq!(
+            retired(&requests[0]) + retired(&requests[1]),
+            0,
+            "the run that finishes the plan hears nothing"
+        );
+        assert_eq!(
+            retired(&requests[2]),
+            1,
+            "run 2's first request carries the note once"
+        );
+        assert_eq!(
+            retired(&requests[3]),
+            1,
+            "run 3 replays the committed note exactly once — a rebuild that \
+             re-derived the latch would make it two"
         );
     }
 

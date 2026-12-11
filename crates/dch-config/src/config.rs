@@ -398,8 +398,8 @@ impl DchConfig {
         loopctl::config::SessionConfig {
             system_prompt: None,
             context_window: self.api.context_window.unwrap_or(FALLBACK_CONTEXT_WINDOW),
-            compact_threshold: self.runner.compact_threshold.min(100),
-            auto_compact: self.runner.auto_compact,
+            compact_threshold: self.runner.compaction.compact_threshold.min(100),
+            auto_compact: self.runner.compaction.auto_compact,
         }
     }
 
@@ -535,8 +535,8 @@ redact_secrets = false
 
         assert_eq!(c.runner.max_turns, 100);
         assert_eq!(c.runner.turn_timeout_secs, 600);
-        assert!(!c.runner.auto_compact);
-        assert_eq!(c.runner.compact_threshold, 75);
+        assert!(!c.runner.compaction.auto_compact);
+        assert_eq!(c.runner.compaction.compact_threshold, 75);
         // accept_edits migrated to interactive on load (with a warning)
         assert_eq!(c.runner.permission_mode, PermissionMode::Interactive);
         assert_eq!(c.runner.role, Role::Coding);
@@ -674,16 +674,16 @@ redact_secrets = false
         // compact_threshold is u8 on both RunnerConfig and SessionConfig. The
         // struct-literal bypasses SessionConfig's own clamp, so we clamp here.
         let mut c = DchConfig::default();
-        c.runner.compact_threshold = 0;
+        c.runner.compaction.compact_threshold = 0;
         assert_eq!(c.to_session_config().compact_threshold, 0);
-        c.runner.compact_threshold = 100;
+        c.runner.compaction.compact_threshold = 100;
         assert_eq!(c.to_session_config().compact_threshold, 100);
-        c.runner.compact_threshold = 50;
+        c.runner.compaction.compact_threshold = 50;
         assert_eq!(c.to_session_config().compact_threshold, 50);
         // Out-of-range values are clamped to 100.
-        c.runner.compact_threshold = 101;
+        c.runner.compaction.compact_threshold = 101;
         assert_eq!(c.to_session_config().compact_threshold, 100);
-        c.runner.compact_threshold = 255;
+        c.runner.compaction.compact_threshold = 255;
         assert_eq!(c.to_session_config().compact_threshold, 100);
     }
 

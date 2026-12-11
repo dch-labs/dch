@@ -621,6 +621,33 @@ pub(super) fn tool_result_content(request: &str, call_id: &str) -> Option<String
         .map(ToOwned::to_owned)
 }
 
+/// How many tool calls named `tool` a recorded request carries.
+///
+/// Reads the request's JSON body and counts the calls across every
+/// assistant message, so a pin can assert what the model sent over the
+/// run as a whole: the last request replays the lot.
+pub(super) fn tool_calls_named(request: &str, tool: &str) -> usize {
+    let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
+    let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    parsed
+        .get("messages")
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, |messages| {
+            messages
+                .iter()
+                .filter_map(|message| message.get("tool_calls"))
+                .filter_map(serde_json::Value::as_array)
+                .flatten()
+                .filter(|call| {
+                    call.get("function")
+                        .and_then(|function| function.get("name"))
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|name| name == tool)
+                })
+                .count()
+        })
+}
+
 /// The roles of every message in a recorded request whose text
 /// contains `needle`.
 ///

@@ -503,7 +503,7 @@ mod tests {
         assert_eq!(c.display.theme, "dch");
         assert_eq!(c.runner.max_turns, 200);
         assert_eq!(c.runner.turn_timeout_secs, 300);
-        assert_eq!(c.runner.compact_threshold, 80);
+        assert_eq!(c.runner.compaction.compact_threshold, 80);
         assert_eq!(c.runner.compactor, CompactorSelection::Qa);
         assert_eq!(c.runner.permission_mode, PermissionMode::Auto);
         assert_eq!(

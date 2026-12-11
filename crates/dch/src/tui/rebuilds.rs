@@ -84,6 +84,7 @@ pub(crate) async fn move_mode(
     let history = runner.committed_history();
     let read_paths = crate::resume::resumed_read_paths_with_machine(&[], Some(&history));
     let observer = context.state.clone().into_observer().0;
+    let carried = runner.carried_retirement();
     let new_runner = assemble_runner_builder(
         &config,
         &context.workdir,
@@ -91,8 +92,10 @@ pub(crate) async fn move_mode(
         &context.state,
         &context.lanes,
         &context.shutting_down,
+        Some(transcript.current_session_id()),
     )
     .with_history(history)
+    .with_carried_retirement(carried)
     .build()
     .await;
     match new_runner {
@@ -254,6 +257,7 @@ pub(crate) async fn switch_provider(
     let history = runner.committed_history();
     let read_paths = crate::resume::resumed_read_paths_with_machine(&[], Some(&history));
     let observer = context.state.clone().into_observer().0;
+    let carried = runner.carried_retirement();
     let new_runner = assemble_runner_builder(
         &config,
         &context.workdir,
@@ -261,8 +265,10 @@ pub(crate) async fn switch_provider(
         &context.state,
         &context.lanes,
         &context.shutting_down,
+        Some(transcript.current_session_id()),
     )
     .with_history(history)
+    .with_carried_retirement(carried)
     .build()
     .await;
     match new_runner {
@@ -1286,6 +1292,8 @@ mod tests {
             dir.path().to_path_buf(),
         ));
         let (transcript, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
+        // The session stands: a prompt already opened it.
+        transcript.mark_opened();
         let hook_transcript = transcript.clone();
 
         let config = dch_config::DchConfig {
@@ -1417,6 +1425,8 @@ mod tests {
             dir.path().to_path_buf(),
         ));
         let (transcript, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
+        // The session stands: a prompt already opened it.
+        transcript.mark_opened();
         let hook_transcript = transcript.clone();
 
         let config = dch_config::DchConfig {

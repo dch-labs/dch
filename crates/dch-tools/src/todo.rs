@@ -1133,7 +1133,8 @@ impl Tool for TodoTool {
          named in the result — so id and status alone update standing \
          entries. The plan belongs \
          to the session: a run that ends with unfinished entries carries \
-         them into the next run. The rendered list this tool returns is \
+         them into the next run, and a finished plan retires at the next \
+         claim. The rendered list this tool returns is \
          the authoritative state; a finished run leaves every entry \
          completed."
     }
@@ -1205,7 +1206,8 @@ impl Tool for TodoTool {
              status alone update started entries. The rendered list the \
              tool returns is the authoritative state; it survives context \
              compaction and carries into the session's next run when \
-             entries remain unfinished. A finished run leaves every entry \
+             entries remain unfinished; a finished plan retires at the \
+             next claim. A finished run leaves every entry \
              completed."
                 .to_string(),
         )

@@ -7,7 +7,10 @@
 //! registered tool whose [`loopctl::tool::Tool::system_prompt`] returns
 //! `Some`. The role text lives with the role; the tech profiles live in
 //! [`crate::project`]; the per-tool fragments are contributed by the tools
-//! themselves at runtime.
+//! themselves at runtime. The shared discipline's todo paragraph is the one
+//! registry-dependent piece: it is taught only when the registry actually
+//! carries `TodoWrite`, so a `[runner] todos = false` config never instructs
+//! the model toward a tool it was not given.
 //!
 //! The builder is pure and side-effect-free: given the same inputs it yields
 //! the same string. It does not embed working-directory or temp-dir paths;
@@ -18,15 +21,17 @@ use dch_config::Role;
 use dch_config::TechProfile;
 use loopctl::tool::ToolRegistry;
 
-/// Agent discipline shared by every role.
+/// Agent discipline shared by every role, up to the todo paragraph.
 ///
-/// Prepended to each role's body so the cross-cutting conduct rules live in
-/// exactly one place. Deliberately stack-agnostic: it says *how* to work
-/// (understand before acting, read what you change), not *what* stack the
-/// project is — the stack is the tech-profile axis, detected separately, so a
-/// C++ or Haskell or Bash project is not mis-described by hard-coded language
-/// defaults.
-const SHARED_DISCIPLINE: &str = "\
+/// Everything before the todo bullet: prepended to each role's body so the
+/// cross-cutting conduct rules live in exactly one place. Deliberately
+/// stack-agnostic: it says *how* to work (understand before acting, read
+/// what you change), not *what* stack the project is — the stack is the
+/// tech-profile axis, detected separately, so a C++ or Haskell or Bash
+/// project is not mis-described by hard-coded language defaults. The todo
+/// bullet that follows ([`TODO_DISCIPLINE`]) is spliced in only when the
+/// registry carries `TodoWrite` — see [`with_context`].
+const SHARED_DISCIPLINE_HEAD: &str = "\
 You are a proactive agent operating on the user's machine.
 
 CORE CONDUCT
@@ -66,6 +71,15 @@ TOOL USE
   file names, CodeSearch for symbol queries — instead of running grep,
   ls, or find through Bash. Bash is for running commands, not viewing
   or listing files.
+";
+
+/// The discipline paragraph the todo tool earns.
+///
+/// Spliced between [`SHARED_DISCIPLINE_HEAD`] and
+/// [`SHARED_DISCIPLINE_TAIL`] only when the registry carries `TodoWrite`:
+/// teaching the todo contract beside a registry that lacks the tool would
+/// steer the model into calls that cannot dispatch.
+const TODO_DISCIPLINE: &str = "\
 - TodoWrite is the live plan: mark an entry in_progress the moment you
   begin its work and completed the moment its work lands — never batch
   plan updates to the end of the run. Send only the entries that
@@ -73,6 +87,14 @@ TOOL USE
   pending entry completes with the in_progress rung passed implicitly,
   named in the result, and an unfinished plan carries into the next run
   of the session.
+";
+
+/// Agent discipline shared by every role, from the narration rule on.
+///
+/// Everything after the todo bullet — the narration contract, the
+/// compaction-survival rules, and the path guidance. Joined behind the
+/// (conditional) [`TODO_DISCIPLINE`].
+const SHARED_DISCIPLINE_TAIL: &str = "\
 - Narrate the work as you do it: one short sentence before each
   tool call saying what you are about to check and why, and a short
   text response the moment a finding lands. A silent tool-only crawl
@@ -156,7 +178,11 @@ pub fn with_context(
     tools: &ToolRegistry,
 ) -> String {
     let mut out = String::new();
-    out.push_str(SHARED_DISCIPLINE);
+    out.push_str(SHARED_DISCIPLINE_HEAD);
+    if tools.contains("TodoWrite") {
+        out.push_str(TODO_DISCIPLINE);
+    }
+    out.push_str(SHARED_DISCIPLINE_TAIL);
     out.push_str("\n\n");
     let role_body = role_prompt_override.unwrap_or_else(|| role.system_prompt());
     out.push_str(role_body);
@@ -353,6 +379,14 @@ mod tests {
 
     #[test]
     fn shared_discipline_teaches_edit_search_and_todo_contracts() {
+        // The todo paragraph rides on the registry carrying `TodoWrite`,
+        // so the pin registers the named stub the same way the runner's
+        // real composition does.
+        let tools = ToolRegistry::new();
+        tools.register(FragTool {
+            name: "TodoWrite",
+            frag: None,
+        });
         for role in [
             Role::General,
             Role::Coding,
@@ -362,7 +396,7 @@ mod tests {
             Role::Docs,
             Role::Tests,
         ] {
-            let prompt = with_role(role, &ToolRegistry::new());
+            let prompt = with_role(role, &tools);
             assert!(
                 prompt.contains("Read a file before editing it"),
                 "role {role:?} missing the read-before-edit contract"
@@ -412,6 +446,35 @@ mod tests {
                 "role {role:?} missing the compaction-survival rule"
             );
         }
+    }
+
+    #[test]
+    fn a_registry_without_the_todo_tool_earns_no_todo_paragraph() {
+        // The `[runner] todos = false` composition: the registry lacks
+        // `TodoWrite`, so the todo paragraph drops while every other
+        // discipline rule stays — the prompt teaches exactly the tools
+        // the registry serves.
+        let prompt = with_role(Role::General, &ToolRegistry::new());
+        assert!(
+            !prompt.contains("TodoWrite"),
+            "no todo teaching without the tool: {prompt}"
+        );
+        assert!(
+            !prompt.contains("in_progress the moment you"),
+            "the todo moment rule rides the tool, not the discipline"
+        );
+        assert!(
+            prompt.contains("Read a file before editing it"),
+            "the read-before-edit contract stays"
+        );
+        assert!(
+            prompt.contains("Grep for file contents"),
+            "the dedicated-search routing stays"
+        );
+        assert!(
+            prompt.contains("both survive compaction, memory does not"),
+            "the compaction-survival rule stays"
+        );
     }
 
     #[test]

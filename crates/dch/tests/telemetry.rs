@@ -1397,6 +1397,49 @@ fn the_prompt_is_absent_from_exported_turn_spans_unless_captured() {
 
 #[cfg(feature = "telemetry-otel")]
 #[test]
+fn the_configured_otlp_header_rides_every_export_request() {
+    // The hand-off the dch side owns: a header the table resolved from
+    // the environment travels on the exporter's own request — a
+    // collector behind authentication takes the credential it expects.
+    // The options-layer pin proves a resolved header builds the
+    // exporter; this one proves the header is on the wire.
+    let collector = ScriptedServer::start(Vec::new());
+    let sandbox = exporting("a plain answer", &collector, "full", "");
+    sandbox.extend_config(
+        "\n[telemetry.sinks.headers_env]\nX-Test-Credential = \"DCH_TEST_OTLP_TOKEN\"\n",
+    );
+    let out = sandbox.dch_env(
+        &["--telemetry", "do the thing"],
+        &[("DCH_TEST_OTLP_TOKEN", "t0k-e2e-9c4a")],
+    );
+    assert!(
+        out.status.success(),
+        "the run completes: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let served: Vec<_> = collector
+        .requests()
+        .into_iter()
+        .filter(|served| served.path.ends_with("/v1/traces"))
+        .collect();
+    assert!(!served.is_empty(), "a traces request reached the collector");
+    for request in &served {
+        let got = request
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("x-test-credential"))
+            .map(|(_, value)| value.as_str());
+        assert_eq!(
+            got,
+            Some("t0k-e2e-9c4a"),
+            "the credential rides the export request: {:?}",
+            request.headers
+        );
+    }
+}
+
+#[cfg(feature = "telemetry-otel")]
+#[test]
 fn an_unreachable_collector_costs_the_run_nothing() {
     // A collector that refuses the connection: the run completes with the
     // same answer, its file holds the run's records as the same run without
@@ -4149,6 +4192,110 @@ mod langfuse {
             .expect("the run ends within the minute")
     }
 
+    /// The session a `trace-create` envelope files its trace under.
+    fn trace_session(envelope: &serde_json::Value) -> Option<&str> {
+        envelope["body"]["sessionId"].as_str()
+    }
+
+    /// The session a headless run names on its way out.
+    fn session_named(stderr: &[u8]) -> String {
+        String::from_utf8_lossy(stderr)
+            .lines()
+            .rev()
+            .find(|line| line.starts_with("dch: session "))
+            .map(|line| line.trim_start_matches("dch: session ").trim().to_string())
+            .expect("the run names its session")
+    }
+
+    #[test]
+    fn a_resumed_run_files_its_trace_under_the_resumed_session() {
+        // Two runs of one session: the first names it, the second resumes
+        // it from the shell. Langfuse groups a session's runs by the
+        // trace's `sessionId`, and the engine stamps that from its own
+        // session id — a resumed run's engine is a rebuilt one. Both traces
+        // must carry the saved session's id: filed under an id of its own,
+        // the resumed run is invisible to whoever opens the session.
+        let ingest = IngestServer::start();
+        let sandbox = ingesting(
+            vec![sse_text_turn("firstword"), sse_text_turn("secondword")],
+            &ingest,
+            "full",
+        );
+        let first = sandbox.dch_env(&["--telemetry", "seedword prompt"], &KEYS);
+        assert!(
+            first.status.success(),
+            "the first run completes: {}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+        let id = session_named(&first.stderr);
+        let second = sandbox.dch_env(&["--telemetry", "--resume", &id, "followup prompt"], &KEYS);
+        assert!(
+            second.status.success(),
+            "the resumed run completes: {}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        let traces = ingest.envelopes_of("trace-create");
+        assert_eq!(traces.len(), 2, "one trace per run: {traces:#?}");
+        assert_eq!(
+            trace_session(&traces[0]),
+            Some(id.as_str()),
+            "the first run's trace names the session it opened"
+        );
+        assert_eq!(
+            trace_session(&traces[1]),
+            Some(id.as_str()),
+            "the resumed run's trace names the same session: {:?}",
+            traces[1]["body"]
+        );
+    }
+
+    #[test]
+    fn a_run_after_a_live_switch_files_its_trace_under_the_switched_session() {
+        // The same question through the terminal: a `/resume` onto the splash
+        // rebuilds the runner, and the prompt that follows must leave a trace
+        // under the session that was switched to — the file beside it already
+        // does, through the recorder's session override.
+        let ingest = IngestServer::start();
+        let sandbox = ingesting(
+            vec![
+                sse_text_turn("seededword"),
+                sse_text_turn("secondword"),
+                sse_text_turn("secondword"),
+            ],
+            &ingest,
+            "full",
+        );
+        let seed = sandbox.dch_env(&["--telemetry", "seedword prompt"], &KEYS);
+        assert!(
+            seed.status.success(),
+            "the seeding run completes: {}",
+            String::from_utf8_lossy(&seed.stderr)
+        );
+        let id = session_named(&seed.stderr);
+        let mut session = sandbox.dch_pty_in_env(&["--telemetry"], &KEYS);
+        session.expect("test-model", Duration::from_secs(20));
+        session.send(format!("/resume {id}\r").as_bytes());
+        session.expect("seedword prompt", Duration::from_secs(20));
+        session.send(b"followup prompt\r");
+        session.expect("secondword", Duration::from_secs(30));
+        let status = session.quit_and_finish(Duration::from_secs(20));
+        assert!(status.success(), "the TUI exits cleanly: {status:?}");
+        let traces = ingest.envelopes_of("trace-create");
+        assert_eq!(
+            traces.len(),
+            2,
+            "the seed's run and the switched run: {traces:#?}"
+        );
+        for trace in &traces {
+            assert_eq!(
+                trace_session(trace),
+                Some(id.as_str()),
+                "both runs file under the one session: {:?}",
+                trace["body"]
+            );
+        }
+    }
+
     #[test]
     fn the_langfuse_sink_batches_traces_with_basic_auth() {
         // A scripted headless run with both keys set to known values: the
@@ -4401,302 +4548,360 @@ mod langfuse {
             "the ladder's drop is dch's own count: {close:#?}"
         );
     }
-}
+    #[test]
+    fn a_run_after_a_clear_files_its_trace_under_the_fresh_session() {
+        // The same question at a `/clear`: the rotation mints the fresh
+        // id and the runner is rebuilt under it — the engine follows the
+        // transcript at the clear itself, so the prompt the user sends
+        // after the clear leaves a trace naming the session it belongs
+        // to, never the cleared one.
+        let ingest = IngestServer::start();
+        let sandbox = ingesting(
+            vec![sse_text_turn("firstword"), sse_text_turn("secondword")],
+            &ingest,
+            "full",
+        );
+        let mut session = sandbox.dch_pty_in_env(&["--telemetry"], &KEYS);
+        session.expect("test-model", std::time::Duration::from_secs(20));
+        session.send(b"beforeword prompt\r");
+        session.expect("firstword", std::time::Duration::from_secs(30));
+        session.send(b"/clear\r");
+        session.expect("session cleared", std::time::Duration::from_secs(20));
+        session.send(b"afterword prompt\r");
+        session.expect("secondword", std::time::Duration::from_secs(30));
+        let (status, _) = session.quit_and_read(std::time::Duration::from_secs(20));
+        assert!(status.success(), "the TUI exits cleanly: {status:?}");
 
-// The wire tap, end to end: the bytes of a run's provider exchanges in the
-// file, under the `wire` class alone.
-mod wire {
-    use super::*;
-    use common::CannedServer;
+        let cleared = saved_session_named(&sandbox, "beforeword prompt");
+        let fresh = saved_session_named(&sandbox, "afterword prompt");
+        assert_ne!(cleared, fresh, "the clear minted a fresh identity");
+        let traces = ingest.envelopes_of("trace-create");
+        assert_eq!(traces.len(), 2, "one trace per run: {traces:#?}");
+        assert_eq!(
+            trace_session(&traces[0]),
+            Some(cleared.as_str()),
+            "the first run's trace names the session it opened"
+        );
+        assert_eq!(
+            trace_session(&traces[1]),
+            Some(fresh.as_str()),
+            "the run after the clear names the fresh session: {:?}",
+            traces[1]["body"]
+        );
+    }
 
-    /// The `[telemetry]` tables of a run at `full` capturing `classes`,
-    /// beside a file sink; `extra` rides in the section.
-    fn section(classes: &str, extra: &str) -> String {
-        format!(
-            "[telemetry]\ndetail = \"full\"\ncapture = [{classes}]\n{extra}\
+    /// The id of the one saved session whose transcript holds `text`.
+    fn saved_session_named(sandbox: &Sandbox, text: &str) -> String {
+        let mut named = Vec::new();
+        let entries = std::fs::read_dir(sandbox.sessions_dir()).expect("sessions dir");
+        for entry in entries.flatten() {
+            let file = entry.path().join("session.json");
+            if let Ok(body) = std::fs::read_to_string(&file)
+                && body.contains(text)
+            {
+                named.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+        assert_eq!(named.len(), 1, "one session holds {text:?}: {named:?}");
+        named.pop().expect("the one session")
+    }
+
+    // The wire tap, end to end: the bytes of a run's provider exchanges in the
+    // file, under the `wire` class alone.
+    mod wire {
+        use super::*;
+        use common::CannedServer;
+
+        /// The `[telemetry]` tables of a run at `full` capturing `classes`,
+        /// beside a file sink; `extra` rides in the section.
+        fn section(classes: &str, extra: &str) -> String {
+            format!(
+                "[telemetry]\ndetail = \"full\"\ncapture = [{classes}]\n{extra}\
              \n[[telemetry.sinks]]\ntype = \"file\"\n"
-        )
-    }
+            )
+        }
 
-    /// A sandbox over `server`'s script, capturing the wire class alone.
-    fn capturing(bodies: Vec<String>) -> Sandbox {
-        let sandbox = Sandbox::with_server(CannedServer::sse(bodies));
-        sandbox.extend_config(&section("\"wire\"", ""));
-        sandbox
-    }
+        /// A sandbox over `server`'s script, capturing the wire class alone.
+        fn capturing(bodies: Vec<String>) -> Sandbox {
+            let sandbox = Sandbox::with_server(CannedServer::sse(bodies));
+            sandbox.extend_config(&section("\"wire\"", ""));
+            sandbox
+        }
 
-    /// Every record of the sandbox's session, parsed.
-    fn records(sandbox: &Sandbox) -> Vec<serde_json::Value> {
-        all_session_events(&sandbox.telemetry_dir())
-            .iter()
-            .flat_map(|file| records_of(file))
-            .collect()
-    }
-
-    /// The text one exchange's streamed answer carried, read back off the
-    /// wire's frames: that exchange's chunk records in order, concatenated
-    /// as the client saw them, their `data:` lines' deltas' content joined.
-    ///
-    /// Per exchange, since two exchanges interleave in the file — the title
-    /// request's body beside the run's frames — and a record of another
-    /// exchange would corrupt the first frame it preceded.
-    fn answer_from_the_wire(records: &[serde_json::Value], exchange: u64) -> String {
-        let frames: String = of_kind(records, "model.wire_chunk")
-            .iter()
-            .filter(|chunk| chunk["data"]["exchange"] == exchange)
-            .filter_map(|chunk| chunk["data"]["data"].as_str())
-            .collect();
-        frames
-            .lines()
-            .filter_map(|line| line.strip_prefix("data: "))
-            .filter(|data| *data != "[DONE]")
-            .map(|data| {
-                serde_json::from_str::<serde_json::Value>(data)
-                    .unwrap_or_else(|error| panic!("a malformed data frame {data:?}: {error}"))
-            })
-            .filter_map(|frame| {
-                frame["choices"][0]["delta"]["content"]
-                    .as_str()
-                    .map(str::to_owned)
-            })
-            .collect()
-    }
-
-    #[test]
-    fn the_exact_request_body_reaches_the_file() {
-        // With the wire class captured, every request the provider took is
-        // on record byte for byte — the body in the file is the body the
-        // server received — under its method and url, the credential header
-        // a name with a `null` value, and no cut.
-        let sandbox = capturing(vec![sse_text_turn("a wire answer")]);
-        let out = sandbox.dch(&["--telemetry", "say the wire thing"]);
-        assert!(
-            out.status.success(),
-            "the run completes: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let records = records(&sandbox);
-        let requests = of_kind(&records, "model.wire_request");
-        let served = sandbox.requests();
-        assert!(!served.is_empty(), "the run reached the provider");
-        for body in &served {
-            let on_record = requests
+        /// Every record of the sandbox's session, parsed.
+        fn records(sandbox: &Sandbox) -> Vec<serde_json::Value> {
+            all_session_events(&sandbox.telemetry_dir())
                 .iter()
-                .find(|request| request["data"]["body"] == *body)
-                .unwrap_or_else(|| panic!("the body the server received is on record: {body}"));
-            assert_eq!(on_record["data"]["method"], json!("POST"), "{on_record:#?}");
-            assert_eq!(
-                on_record["data"]["body_truncated"],
-                json!(false),
-                "{on_record:#?}"
-            );
-            let headers = on_record["data"]["headers"]
-                .as_object()
-                .expect("the headers object");
+                .flat_map(|file| records_of(file))
+                .collect()
+        }
+
+        /// The text one exchange's streamed answer carried, read back off the
+        /// wire's frames: that exchange's chunk records in order, concatenated
+        /// as the client saw them, their `data:` lines' deltas' content joined.
+        ///
+        /// Per exchange, since two exchanges interleave in the file — the title
+        /// request's body beside the run's frames — and a record of another
+        /// exchange would corrupt the first frame it preceded.
+        fn answer_from_the_wire(records: &[serde_json::Value], exchange: u64) -> String {
+            let frames: String = of_kind(records, "model.wire_chunk")
+                .iter()
+                .filter(|chunk| chunk["data"]["exchange"] == exchange)
+                .filter_map(|chunk| chunk["data"]["data"].as_str())
+                .collect();
+            frames
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter(|data| *data != "[DONE]")
+                .map(|data| {
+                    serde_json::from_str::<serde_json::Value>(data)
+                        .unwrap_or_else(|error| panic!("a malformed data frame {data:?}: {error}"))
+                })
+                .filter_map(|frame| {
+                    frame["choices"][0]["delta"]["content"]
+                        .as_str()
+                        .map(str::to_owned)
+                })
+                .collect()
+        }
+
+        #[test]
+        fn the_exact_request_body_reaches_the_file() {
+            // With the wire class captured, every request the provider took is
+            // on record byte for byte — the body in the file is the body the
+            // server received — under its method and url, the credential header
+            // a name with a `null` value, and no cut.
+            let sandbox = capturing(vec![sse_text_turn("a wire answer")]);
+            let out = sandbox.dch(&["--telemetry", "say the wire thing"]);
             assert!(
-                headers.contains_key("authorization"),
-                "the credential header's name is on record: {on_record:#?}"
+                out.status.success(),
+                "the run completes: {}",
+                String::from_utf8_lossy(&out.stderr)
             );
+            let records = records(&sandbox);
+            let requests = of_kind(&records, "model.wire_request");
+            let served = sandbox.requests();
+            assert!(!served.is_empty(), "the run reached the provider");
+            for body in &served {
+                let on_record = requests
+                    .iter()
+                    .find(|request| request["data"]["body"] == *body)
+                    .unwrap_or_else(|| panic!("the body the server received is on record: {body}"));
+                assert_eq!(on_record["data"]["method"], json!("POST"), "{on_record:#?}");
+                assert_eq!(
+                    on_record["data"]["body_truncated"],
+                    json!(false),
+                    "{on_record:#?}"
+                );
+                let headers = on_record["data"]["headers"]
+                    .as_object()
+                    .expect("the headers object");
+                assert!(
+                    headers.contains_key("authorization"),
+                    "the credential header's name is on record: {on_record:#?}"
+                );
+                assert_eq!(
+                    headers["authorization"],
+                    serde_json::Value::Null,
+                    "and its value alone is withheld: {on_record:#?}"
+                );
+                assert!(
+                    on_record["data"]["url"]
+                        .as_str()
+                        .is_some_and(|url| url.starts_with("http://127.0.0.1")),
+                    "{on_record:#?}"
+                );
+            }
+        }
+
+        #[test]
+        fn the_response_chunks_reconstruct_the_streamed_answer() {
+            // The run's chunk records, concatenated, are the stream the provider
+            // sent: their `data:` lines parse, and the deltas' content joined is
+            // the answer `model.response` carries — a record of the `responses`
+            // class, listed here beside the wire.
+            let sandbox = Sandbox::with_server(CannedServer::sse(vec![sse_text_turn(
+                "the streamed wire answer",
+            )]));
+            sandbox.extend_config(&section("\"wire\", \"responses\"", ""));
+            let out = sandbox.dch(&["--telemetry", "do the thing"]);
+            assert!(out.status.success());
+            let records = records(&sandbox);
+            let response = of_kind(&records, "model.response");
+            let [response] = response.as_slice() else {
+                panic!("one response: {records:#?}")
+            };
+            let served = sandbox.requests();
+            let run_exchange = of_kind(&records, "model.wire_request")
+                .into_iter()
+                .find(|request| {
+                    served.contains(
+                        &request["data"]["body"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                    )
+                })
+                .expect("the run's request is on record")["data"]["exchange"]
+                .as_u64()
+                .expect("the exchange id");
             assert_eq!(
-                headers["authorization"],
-                serde_json::Value::Null,
-                "and its value alone is withheld: {on_record:#?}"
+                answer_from_the_wire(&records, run_exchange),
+                response["data"]["text"],
+                "the answer, read back off the wire"
             );
             assert!(
-                on_record["data"]["url"]
-                    .as_str()
-                    .is_some_and(|url| url.starts_with("http://127.0.0.1")),
-                "{on_record:#?}"
+                of_kind(&records, "model.wire_response")
+                    .iter()
+                    .any(|head| head["data"]["status"] == 200),
+                "the response head is on record: {records:#?}"
             );
         }
-    }
 
-    #[test]
-    fn the_response_chunks_reconstruct_the_streamed_answer() {
-        // The run's chunk records, concatenated, are the stream the provider
-        // sent: their `data:` lines parse, and the deltas' content joined is
-        // the answer `model.response` carries — a record of the `responses`
-        // class, listed here beside the wire.
-        let sandbox = Sandbox::with_server(CannedServer::sse(vec![sse_text_turn(
-            "the streamed wire answer",
-        )]));
-        sandbox.extend_config(&section("\"wire\", \"responses\"", ""));
-        let out = sandbox.dch(&["--telemetry", "do the thing"]);
-        assert!(out.status.success());
-        let records = records(&sandbox);
-        let response = of_kind(&records, "model.response");
-        let [response] = response.as_slice() else {
-            panic!("one response: {records:#?}")
-        };
-        let served = sandbox.requests();
-        let run_exchange = of_kind(&records, "model.wire_request")
-            .into_iter()
-            .find(|request| {
-                served.contains(
-                    &request["data"]["body"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned(),
-                )
-            })
-            .expect("the run's request is on record")["data"]["exchange"]
-            .as_u64()
-            .expect("the exchange id");
-        assert_eq!(
-            answer_from_the_wire(&records, run_exchange),
-            response["data"]["text"],
-            "the answer, read back off the wire"
-        );
-        assert!(
-            of_kind(&records, "model.wire_response")
-                .iter()
-                .any(|head| head["data"]["status"] == 200),
-            "the response head is on record: {records:#?}"
-        );
-    }
-
-    #[test]
-    fn the_error_body_of_a_failed_call_reaches_the_file() {
-        // A provider answering 500 with a JSON error body: the whole body is
-        // on record as one chunk with no event name, the head says 500, and
-        // `model.failure` stands beside it.
-        let error = r#"{"error":{"message":"the provider broke","type":"server_error"}}"#;
-        let sandbox = Sandbox::with_server(CannedServer::failing(500, "application/json", error));
-        sandbox.extend_config(&section("\"wire\"", ""));
-        let out = sandbox.dch(&["--telemetry", "do the thing"]);
-        let records = records(&sandbox);
-        assert!(
-            !of_kind(&records, "model.failure").is_empty(),
-            "the run records its failure: {records:#?}"
-        );
-        let body = of_kind(&records, "model.wire_chunk")
-            .into_iter()
-            .find(|chunk| {
-                chunk["data"]["event"] == "" && chunk["data"]["data"].as_str() == Some(error)
-            })
-            .unwrap_or_else(|| panic!("the error body, whole and unnamed: {records:#?}"));
-        assert_eq!(body["data"]["coalesced"], json!(1), "{body:#?}");
-        assert!(
-            of_kind(&records, "model.wire_response")
-                .iter()
-                .any(|head| head["data"]["status"] == 500),
-            "the failing head: {records:#?}"
-        );
-        let _ = out;
-    }
-
-    #[test]
-    fn without_the_wire_class_no_wire_record_is_written() {
-        // The same run at `full` without the class: none of the three wire
-        // kinds. (The L2 `model.wire` is the relay's lift of loopctl's
-        // forensics events, which a plain successful run does not emit, so
-        // nothing here can speak for it.)
-        let sandbox = Sandbox::with_server(CannedServer::sse(vec![sse_text_turn("unwired")]));
-        sandbox.extend_config(
-            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"file\"\n",
-        );
-        let out = sandbox.dch(&["--telemetry", "do the thing"]);
-        assert!(out.status.success());
-        let records = records(&sandbox);
-        for kind in [
-            "model.wire_request",
-            "model.wire_response",
-            "model.wire_chunk",
-        ] {
+        #[test]
+        fn the_error_body_of_a_failed_call_reaches_the_file() {
+            // A provider answering 500 with a JSON error body: the whole body is
+            // on record as one chunk with no event name, the head says 500, and
+            // `model.failure` stands beside it.
+            let error = r#"{"error":{"message":"the provider broke","type":"server_error"}}"#;
+            let sandbox =
+                Sandbox::with_server(CannedServer::failing(500, "application/json", error));
+            sandbox.extend_config(&section("\"wire\"", ""));
+            let out = sandbox.dch(&["--telemetry", "do the thing"]);
+            let records = records(&sandbox);
             assert!(
-                of_kind(&records, kind).is_empty(),
-                "no {kind} without the class: {records:#?}"
+                !of_kind(&records, "model.failure").is_empty(),
+                "the run records its failure: {records:#?}"
+            );
+            let body = of_kind(&records, "model.wire_chunk")
+                .into_iter()
+                .find(|chunk| {
+                    chunk["data"]["event"] == "" && chunk["data"]["data"].as_str() == Some(error)
+                })
+                .unwrap_or_else(|| panic!("the error body, whole and unnamed: {records:#?}"));
+            assert_eq!(body["data"]["coalesced"], json!(1), "{body:#?}");
+            assert!(
+                of_kind(&records, "model.wire_response")
+                    .iter()
+                    .any(|head| head["data"]["status"] == 500),
+                "the failing head: {records:#?}"
+            );
+            let _ = out;
+        }
+
+        #[test]
+        fn without_the_wire_class_no_wire_record_is_written() {
+            // The same run at `full` without the class: none of the three wire
+            // kinds. (The L2 `model.wire` is the relay's lift of loopctl's
+            // forensics events, which a plain successful run does not emit, so
+            // nothing here can speak for it.)
+            let sandbox = Sandbox::with_server(CannedServer::sse(vec![sse_text_turn("unwired")]));
+            sandbox.extend_config(
+                "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"file\"\n",
+            );
+            let out = sandbox.dch(&["--telemetry", "do the thing"]);
+            assert!(out.status.success());
+            let records = records(&sandbox);
+            for kind in [
+                "model.wire_request",
+                "model.wire_response",
+                "model.wire_chunk",
+            ] {
+                assert!(
+                    of_kind(&records, kind).is_empty(),
+                    "no {kind} without the class: {records:#?}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_title_request_appears_on_the_wire_too() {
+            // The session's naming call is an exchange like the run's: its own
+            // request is on record under its own exchange id, written before
+            // the `model.aux` record that reports the title.
+            let sandbox = capturing(vec![sse_text_turn("a titled answer")]);
+            let out = sandbox.dch(&["--telemetry", "name me"]);
+            assert!(out.status.success());
+            let records = records(&sandbox);
+            let served = sandbox.requests();
+            let run_exchanges: Vec<serde_json::Value> = of_kind(&records, "model.wire_request")
+                .into_iter()
+                .filter(|request| {
+                    served.contains(
+                        &request["data"]["body"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                    )
+                })
+                .map(|request| request["data"]["exchange"].clone())
+                .collect();
+            assert!(
+                !run_exchanges.is_empty(),
+                "a recorded request whose body is the main request the provider took: {records:#?}"
+            );
+            let title = of_kind(&records, "model.wire_request")
+                .into_iter()
+                .find(|request| {
+                    let body = request["data"]["body"].as_str().unwrap_or_default();
+                    body.contains("You name terminal agent sessions")
+                        && !served.contains(&body.to_owned())
+                })
+                .unwrap_or_else(|| panic!("the title request, by its naming prompt: {records:#?}"));
+            assert!(
+                !run_exchanges.contains(&title["data"]["exchange"]),
+                "an exchange of its own: {title:#?} among {run_exchanges:?}"
+            );
+            let aux = of_kind(&records, "model.aux")
+                .into_iter()
+                .find(|aux| aux["data"]["purpose"] == "title")
+                .expect("the title's aux record");
+            assert!(
+                title["seq"].as_u64() < aux["seq"].as_u64(),
+                "the request on record before the aux that reports it: {title:#?} {aux:#?}"
             );
         }
-    }
 
-    #[test]
-    fn a_title_request_appears_on_the_wire_too() {
-        // The session's naming call is an exchange like the run's: its own
-        // request is on record under its own exchange id, written before
-        // the `model.aux` record that reports the title.
-        let sandbox = capturing(vec![sse_text_turn("a titled answer")]);
-        let out = sandbox.dch(&["--telemetry", "name me"]);
-        assert!(out.status.success());
-        let records = records(&sandbox);
-        let served = sandbox.requests();
-        let run_exchanges: Vec<serde_json::Value> = of_kind(&records, "model.wire_request")
-            .into_iter()
-            .filter(|request| {
-                served.contains(
-                    &request["data"]["body"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned(),
-                )
-            })
-            .map(|request| request["data"]["exchange"].clone())
-            .collect();
-        assert!(
-            !run_exchanges.is_empty(),
-            "a recorded request whose body is the main request the provider took: {records:#?}"
-        );
-        let title = of_kind(&records, "model.wire_request")
-            .into_iter()
-            .find(|request| {
-                let body = request["data"]["body"].as_str().unwrap_or_default();
-                body.contains("You name terminal agent sessions")
-                    && !served.contains(&body.to_owned())
-            })
-            .unwrap_or_else(|| panic!("the title request, by its naming prompt: {records:#?}"));
-        assert!(
-            !run_exchanges.contains(&title["data"]["exchange"]),
-            "an exchange of its own: {title:#?} among {run_exchanges:?}"
-        );
-        let aux = of_kind(&records, "model.aux")
-            .into_iter()
-            .find(|aux| aux["data"]["purpose"] == "title")
-            .expect("the title's aux record");
-        assert!(
-            title["seq"].as_u64() < aux["seq"].as_u64(),
-            "the request on record before the aux that reports it: {title:#?} {aux:#?}"
-        );
-    }
+        #[test]
+        fn a_large_body_is_truncated_truthfully() {
+            // A request past the field cap: the body on record is cut at the
+            // cap with the cut said and the true size kept; with the cap raised
+            // past the body, the whole of it.
+            // The prompt goes in over stdin, never the command line: a
+            // hundred KiB of argument is past the Windows command line's limit,
+            // and the child would fail to spawn before either cap were tested.
+            let prompt = "x".repeat(100 * 1024);
+            let sandbox = capturing(vec![sse_text_turn("large")]);
+            let out = sandbox.dch_stdin(&["--telemetry"], &prompt);
+            assert!(out.status.success());
+            let cut = records(&sandbox);
+            let large = of_kind(&cut, "model.wire_request")
+                .into_iter()
+                .find(|request| request["data"]["body_truncated"] == json!(true))
+                .expect("the large request is cut");
+            assert_eq!(
+                large["data"]["body"].as_str().map(str::len),
+                Some(65_536),
+                "cut at the default cap: {large:#?}"
+            );
+            let true_size = large["data"]["body_bytes"].as_u64().expect("the size");
+            assert!(true_size > 65_536, "the true size kept: {true_size}");
 
-    #[test]
-    fn a_large_body_is_truncated_truthfully() {
-        // A request past the field cap: the body on record is cut at the
-        // cap with the cut said and the true size kept; with the cap raised
-        // past the body, the whole of it.
-        // The prompt goes in over stdin, never the command line: a
-        // hundred KiB of argument is past the Windows command line's limit,
-        // and the child would fail to spawn before either cap were tested.
-        let prompt = "x".repeat(100 * 1024);
-        let sandbox = capturing(vec![sse_text_turn("large")]);
-        let out = sandbox.dch_stdin(&["--telemetry"], &prompt);
-        assert!(out.status.success());
-        let cut = records(&sandbox);
-        let large = of_kind(&cut, "model.wire_request")
-            .into_iter()
-            .find(|request| request["data"]["body_truncated"] == json!(true))
-            .expect("the large request is cut");
-        assert_eq!(
-            large["data"]["body"].as_str().map(str::len),
-            Some(65_536),
-            "cut at the default cap: {large:#?}"
-        );
-        let true_size = large["data"]["body_bytes"].as_u64().expect("the size");
-        assert!(true_size > 65_536, "the true size kept: {true_size}");
-
-        let sandbox = Sandbox::with_server(CannedServer::sse(vec![sse_text_turn("large")]));
-        sandbox.extend_config(&section("\"wire\"", "max_field_bytes = 400000\n"));
-        let out = sandbox.dch_stdin(&["--telemetry"], &prompt);
-        assert!(out.status.success());
-        let all = records(&sandbox);
-        let whole = of_kind(&all, "model.wire_request")
-            .into_iter()
-            .find(|request| request["data"]["body_bytes"].as_u64() == Some(true_size))
-            .unwrap_or_else(|| panic!("the same request, whole: {all:#?}"));
-        assert_eq!(whole["data"]["body_truncated"], json!(false), "{whole:#?}");
-        assert_eq!(
-            whole["data"]["body"].as_str().map(str::len),
-            Some(usize::try_from(true_size).unwrap_or(usize::MAX)),
-            "whole at the raised cap"
-        );
+            let sandbox = Sandbox::with_server(CannedServer::sse(vec![sse_text_turn("large")]));
+            sandbox.extend_config(&section("\"wire\"", "max_field_bytes = 400000\n"));
+            let out = sandbox.dch_stdin(&["--telemetry"], &prompt);
+            assert!(out.status.success());
+            let all = records(&sandbox);
+            let whole = of_kind(&all, "model.wire_request")
+                .into_iter()
+                .find(|request| request["data"]["body_bytes"].as_u64() == Some(true_size))
+                .unwrap_or_else(|| panic!("the same request, whole: {all:#?}"));
+            assert_eq!(whole["data"]["body_truncated"], json!(false), "{whole:#?}");
+            assert_eq!(
+                whole["data"]["body"].as_str().map(str::len),
+                Some(usize::try_from(true_size).unwrap_or(usize::MAX)),
+                "whole at the raised cap"
+            );
+        }
     }
 }

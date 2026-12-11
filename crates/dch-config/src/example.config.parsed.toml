@@ -31,6 +31,7 @@ compact_threshold = 80
 compactor = "qa"
 permission_mode = "auto"
 parallel_tool_dispatch = true
+todos = true
 role = "general"
 role_overrides = []
 unsafe_paths = false

@@ -46,7 +46,9 @@ A terminal-based agentic coding assistant written in Rust, built on the
   config without rebuilding.
 - **Named sessions** — every session gets a few-word title coined by
   the model from its first prompt, carried in the session file and
-  shown by `--list-sessions` and the `/sessions` picker.
+  shown by `--list-sessions` and the `/sessions` picker. A session is
+  created when its first prompt is sent: a window closed before then
+  leaves nothing in the store.
 - **Containment** — file tools are confined to the working directory
   unless `--unsafe-paths` is given for the run.
 
@@ -664,7 +666,8 @@ records as NDJSON to its URL, stripped of every class its `capture` line
 does not list; the second exports the run's spans and metrics over OTLP —
 its `capture` list also deciding whether the prompt rides the shared
 events every sink records, the file's among them; the third, the run as a
-Langfuse trace with its scores — metadata only,
+Langfuse trace with its scores, filed under the session's id — a resumed
+session's runs beside the ones before it — metadata only,
 the native route carrying no content by construction); a TUI on a terminal
 whose log file cannot be
 opened logs nothing rather than into the drawing, and says so on start.

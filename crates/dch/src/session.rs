@@ -545,6 +545,16 @@ impl SessionSaver {
         self.session_id
     }
 
+    /// Whether the session's file stands on disk.
+    ///
+    /// The difference between a session and an identity that was only
+    /// assigned: a fresh launch holds an id before any prompt opens its
+    /// session, and until the first save lands no file answers for it.
+    #[must_use]
+    pub fn exists(&self) -> bool {
+        self.session_path().is_file()
+    }
+
     /// The file this saver writes: `<base>/<uuid>/session.json`.
     ///
     /// The layout is the addressing contract — a session is its
@@ -1341,6 +1351,24 @@ mod tests {
 
     fn saver(dir: &std::path::Path, id: Uuid) -> SessionSaver {
         SessionSaver::with_base_dir(id, "test-model".to_string(), dir.to_path_buf())
+    }
+
+    #[test]
+    fn a_saver_exists_once_its_file_stands() {
+        // The exit line's question — whether the session's own file is
+        // on disk: a saver built for an id nothing ever saved answers
+        // false, and the first save turns it true.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let saver = saver(dir.path(), id);
+        assert!(
+            !saver.exists(),
+            "nothing stands for a session nothing saved"
+        );
+        saver
+            .save(&sample_messages(), SessionTokens::default())
+            .expect("the save");
+        assert!(saver.exists(), "the save stands the file");
     }
 
     #[test]

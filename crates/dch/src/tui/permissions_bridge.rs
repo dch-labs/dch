@@ -68,7 +68,10 @@ impl dch_tui::Guidance for LoopGuidance {
 /// nothing to adopt), and every later remember writes through the
 /// live saver cell — a rotation — `/clear`, a live resume — swaps the
 /// target, and the hook reads the cell, so a choice always lands in
-/// the session file that is current when it is made. The restore's
+/// the session file that is current when it is made. Until a prompt opens
+/// the target a remember is withheld — a fresh launch has no session
+/// file to write beside — and the publish that opens the target writes
+/// the standing pair through. The restore's
 /// verdict travels back to the caller: damage is the caller's to
 /// fail closed on, not this wiring's to bury.
 pub(crate) fn wire_permission_memory(
@@ -85,7 +88,11 @@ pub(crate) fn wire_permission_memory(
     let (allow, deny) = restored.clone().into_lists();
     memory.adopt(allow, deny, damaged);
     let persist_cell = Arc::clone(&transcript.saver);
+    let opened = transcript.clone();
     memory.persist_through(Arc::new(move |allow, deny, damaged| {
+        if !opened.is_opened() {
+            return;
+        }
         let saver = persist_cell
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -713,6 +720,8 @@ mod tests {
         );
 
         let (handle, worker) = TranscriptWorker::spawn(saver);
+        // A later process on a session whose file stands: opened.
+        handle.mark_opened();
         handle.send_machine(MachineSnapshot {
             messages: Arc::new(Vec::new()),
             saved_at: chrono::Utc::now(),

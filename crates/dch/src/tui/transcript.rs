@@ -2,6 +2,10 @@
 //! display and machine snapshots into session files, the handle
 //! turns use to feed it, and the naming slot session identity
 //! arms and settles through it.
+//!
+//! A session exists once a prompt has been submitted: the target a
+//! fresh launch names stands closed until the first user row opens it,
+//! and nothing is written under a closed target.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -11,8 +15,8 @@ use dch_tui::TuiMessage;
 
 /// The session-file token totals for the live counters.
 ///
-/// One mapping for both save sites — the turn-end hook and the
-/// pre-first-frame snapshot — so the file always carries the totals
+/// One mapping for the save sites — the turn-end hook and the publish
+/// that opens a session — so the file always carries the totals
 /// the status bar showed at the moment of the save, including the
 /// ones a resume restored; a poisoned lock records zeros rather than
 /// blocking a save.
@@ -87,14 +91,26 @@ pub(crate) struct TranscriptHandle {
     /// than the transcript it still updates. A boundary reaps the task
     /// before the new session stands.
     naming_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+
+    /// Whether the save target's session stands open for writing.
+    ///
+    /// Shared by every clone. A publish reads it under the saver lock
+    /// and pins its saver in the same hold, so its decision to open is
+    /// one step against a rotation or a retarget. A fresh launch and a
+    /// `/clear`'s fresh identity stand closed — no prompt has opened
+    /// them, and nothing is written until one does. The first user row
+    /// opens the target, and a session whose file already stands — a
+    /// resumed one — is opened by the swap that names it.
+    opened: Arc<AtomicBool>,
 }
 
 impl Clone for TranscriptHandle {
     /// Clone the mailbox handle.
     ///
-    /// Both halves are shared arcs, so a clone publishes through the
-    /// same one-slot mailbox the original does — the host keeps one to
-    /// seed the session file before the first frame.
+    /// Every cell is a shared arc, so a clone publishes through the
+    /// same one-slot mailbox the original does — the hook, the driver
+    /// and the host all write through one target, and each sees it
+    /// open and close together.
     fn clone(&self) -> Self {
         Self {
             pending: Arc::clone(&self.pending),
@@ -102,12 +118,14 @@ impl Clone for TranscriptHandle {
             saver: Arc::clone(&self.saver),
             naming_in_flight: Arc::clone(&self.naming_in_flight),
             naming_task: Arc::clone(&self.naming_task),
+            opened: Arc::clone(&self.opened),
         }
     }
 }
 
 impl TranscriptHandle {
-    /// Publish one conversation snapshot for the writer.
+    /// Publish one conversation snapshot for the writer, and say
+    /// whether it was taken.
     ///
     /// Replaces the session's own waiting snapshot — within a session
     /// only the newest transcript is worth writing — while a snapshot
@@ -115,12 +133,32 @@ impl TranscriptHandle {
     /// queued beside it, so a stalled writer cannot drop the ended
     /// session's last turn because the fresh session published behind
     /// it. Never blocks and never fails visibly.
-    pub(crate) fn send(&self, messages: Vec<TuiMessage>, tokens: crate::session::SessionTokens) {
-        let saver = self
+    ///
+    /// A closed target takes only the snapshot that opens it: a session
+    /// exists once a prompt has been submitted, so a conversation with
+    /// no user row — a launch's, a `/model` switch's republish of it, a
+    /// `/clear`'s — is no session's record and is dropped, `false`.
+    /// The first user row opens the target and is written.
+    pub(crate) fn send(
+        &self,
+        messages: Vec<TuiMessage>,
+        tokens: crate::session::SessionTokens,
+    ) -> bool {
+        let saver_cell = self
             .saver
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.opened.load(Ordering::SeqCst) {
+            if !messages
+                .iter()
+                .any(|message| matches!(message, TuiMessage::User { .. }))
+            {
+                return false;
+            }
+            self.opened.store(true, Ordering::SeqCst);
+        }
+        let saver = saver_cell.clone();
+        drop(saver_cell);
         let mut pending = self
             .pending
             .lock()
@@ -133,6 +171,7 @@ impl TranscriptHandle {
         });
         drop(pending);
         self.signal.notify_one();
+        true
     }
 
     /// Publish one machine-history snapshot for the writer.
@@ -140,14 +179,19 @@ impl TranscriptHandle {
     /// Same per-session replacement as [`send`](Self::send), for the
     /// engine's committed history; the writer persists it under its
     /// own sibling file, so the display half in flight beside it is
-    /// never held back by this half or vice versa.
+    /// never held back by this half or vice versa. A closed target
+    /// takes none: with no prompt behind it, the history is no
+    /// session's record either.
     pub(crate) fn send_machine(&self, mut machine: MachineSnapshot) {
-        machine.saver = Some(
-            self.saver
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone(),
-        );
+        let saver_cell = self
+            .saver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.opened.load(Ordering::SeqCst) {
+            return;
+        }
+        machine.saver = Some(saver_cell.clone());
+        drop(saver_cell);
         let mut pending = self
             .pending
             .lock()
@@ -227,6 +271,7 @@ impl TranscriptHandle {
             saver: Arc::new(std::sync::Mutex::new(saver)),
             naming_in_flight: Arc::new(std::sync::Mutex::new(None)),
             naming_task: Arc::new(std::sync::Mutex::new(None)),
+            opened: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -259,7 +304,9 @@ impl TranscriptHandle {
     /// The recorded model is the loop's current one, so the fresh file's
     /// provenance names the loop that writes it, and the fresh identity
     /// drops any permission-mode override — a fresh session runs the
-    /// configuration's default. Returns the new session id
+    /// configuration's default, and stands closed as a launch's does:
+    /// nothing is written under it until its own first prompt opens it
+    /// ([`send`](Self::send)). Returns the new session id
     /// as the status bar renders it, so the driver can publish it to the
     /// display.
     pub(crate) fn rotate(&self, model: &str) -> String {
@@ -273,6 +320,7 @@ impl TranscriptHandle {
             .with_permission_mode(None);
         let id = fresh.session_id().to_string();
         *saver = Arc::new(fresh);
+        self.opened.store(false, Ordering::SeqCst);
         id
     }
 
@@ -286,7 +334,9 @@ impl TranscriptHandle {
     /// recorded is the loop's current one, the same provenance a
     /// launch resume files under, and the adopted session's own
     /// permission-mode override rides along — `None` when it never
-    /// carried one, dropping whatever the ended session had. Returns
+    /// carried one, dropping whatever the ended session had. The
+    /// adopted session's file already stands, so the swap opens the
+    /// target: the writes that follow land from the start. Returns
     /// the id as the status bar renders it, so the driver can publish
     /// it to the display.
     pub(crate) fn retarget(
@@ -306,6 +356,7 @@ impl TranscriptHandle {
                 .with_title(title)
                 .with_permission_mode(permission_mode),
         );
+        self.opened.store(true, Ordering::SeqCst);
         id.to_string()
     }
 
@@ -333,6 +384,26 @@ impl TranscriptHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .session_id()
+    }
+
+    /// Open the target: its session's file already stands.
+    ///
+    /// A launch `--resume` names a session the store holds. The
+    /// snapshot that re-seeds its file is written whatever it holds,
+    /// as every later save is.
+    pub(crate) fn mark_opened(&self) {
+        self.opened.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the target's session stands open for writing.
+    ///
+    /// The host's write-throughs ask this before they touch the session
+    /// directory: a rule remembered while the target is closed is
+    /// withheld — there is no file to write beside — and the publish
+    /// that opens the target replays it.
+    #[must_use]
+    pub(crate) fn is_opened(&self) -> bool {
+        self.opened.load(Ordering::SeqCst)
     }
 
     /// Arm the naming slot for `id` unless its call is in flight.
@@ -888,6 +959,7 @@ impl TranscriptWorker {
                 saver: saver_cell,
                 naming_in_flight: Arc::new(std::sync::Mutex::new(None)),
                 naming_task: Arc::new(std::sync::Mutex::new(None)),
+                opened: Arc::new(AtomicBool::new(false)),
             },
             TranscriptWorker {
                 pending: worker_pending,
@@ -958,28 +1030,152 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::mpsc;
 
+    /// A user row carrying `text`.
+    fn user(text: &str) -> TuiMessage {
+        TuiMessage::User {
+            text: text.to_string(),
+            timestamp: chrono::Utc::now(),
+            steered: false,
+            unsent: false,
+        }
+    }
+
+    /// A machine snapshot of `messages`, taken now.
+    fn machine(messages: Vec<loopctl::message::Message>) -> MachineSnapshot {
+        MachineSnapshot {
+            messages: Arc::new(messages),
+            saved_at: chrono::Utc::now(),
+            compactions: 0,
+            saver: None,
+        }
+    }
+
     #[test]
-    fn an_initial_snapshot_persists_a_loadable_session_file() {
-        // The exit line's promise holds from the first frame: the
-        // initial snapshot writes the session file even when no turn
-        // ever ends, so the printed command resumes something real.
+    fn an_empty_snapshot_writes_no_session_file() {
+        // A launch publishes its conversation before any prompt is sent,
+        // and a `/model` switch republishes it: with no user row behind
+        // it nothing stands for a file to record, so the writer takes
+        // neither half and the store holds no empty session.
         let (saver, dir, id) = worker_saver();
         let (handle, worker) = TranscriptWorker::spawn(saver);
-        handle.send(Vec::new(), crate::session::SessionTokens::default());
-        worker.join();
-        let messages = saved_messages(dir.path(), id);
         assert!(
-            messages.is_empty(),
-            "the pre-first-frame snapshot loads back as the empty session"
+            !handle.send(Vec::new(), crate::session::SessionTokens::default()),
+            "an empty snapshot opens nothing"
+        );
+        assert!(
+            !handle.send(
+                vec![TuiMessage::System {
+                    text: "a notice".to_string(),
+                    timestamp: chrono::Utc::now(),
+                }],
+                crate::session::SessionTokens::default(),
+            ),
+            "a row that is no prompt opens nothing"
+        );
+        handle.send_machine(machine(Vec::new()));
+        worker.join();
+        assert!(
+            !dir.path().join(id.to_string()).exists(),
+            "nothing is written for a session no prompt opened"
         );
     }
 
     #[test]
-    fn an_initial_snapshot_preserves_restored_token_totals() {
-        // A resume seeds all three counters before the first frame; an
-        // exit with no new turn must keep the triple in the file.
+    fn the_first_user_row_opens_the_session_and_a_rotation_closes_it() {
+        // The opening rule and its one move: the first user row opens
+        // the target and its snapshot is written; a `/clear` rotates
+        // onto a fresh identity that is closed again until its own first
+        // prompt, so the cleared conversation's empty republish writes
+        // no successor file.
         let (saver, dir, id) = worker_saver();
         let (handle, worker) = TranscriptWorker::spawn(saver);
+        assert!(handle.send(
+            vec![user("the first question")],
+            crate::session::SessionTokens::default()
+        ));
+        let rotated = handle.rotate("worker-model");
+        assert!(!handle.is_opened(), "a rotation closes the fresh identity");
+        assert!(
+            !handle.send(Vec::new(), crate::session::SessionTokens::default()),
+            "the cleared conversation writes nothing under the fresh id"
+        );
+        assert!(handle.send(
+            vec![user("after the clear")],
+            crate::session::SessionTokens::default()
+        ));
+        worker.join();
+        let first = saved_messages(dir.path(), id);
+        assert!(
+            matches!(first.as_slice(), [TuiMessage::User { text, .. }] if text == "the first question"),
+            "the first prompt's snapshot is the first session's record"
+        );
+        let fresh = uuid::Uuid::parse_str(&rotated).expect("the rotation names its id");
+        let second = saved_messages(dir.path(), fresh);
+        assert!(
+            matches!(second.as_slice(), [TuiMessage::User { text, .. }] if text == "after the clear"),
+            "the fresh identity's own first prompt opens it"
+        );
+        let written: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("the store")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(
+            written.len(),
+            2,
+            "the two sessions alone stand: {written:?}"
+        );
+    }
+
+    #[test]
+    fn a_retarget_opens_the_resumed_session() {
+        // A live resume moves the target onto a session whose file
+        // already stands: the swap opens it, so the machine half it
+        // publishes right after lands in that session.
+        let (saver, dir, _id) = worker_saver();
+        let (handle, worker) = TranscriptWorker::spawn(saver);
+        let resumed = uuid::Uuid::new_v4();
+        handle.retarget(resumed, "worker-model", None, None);
+        assert!(handle.is_opened(), "a retarget opens the resumed session");
+        handle.send_machine(machine(vec![loopctl::message::Message::user("resumed")]));
+        worker.join();
+        assert!(
+            dir.path()
+                .join(resumed.to_string())
+                .join("machine.json")
+                .is_file(),
+            "the machine half lands under the resumed session"
+        );
+    }
+
+    #[test]
+    fn a_marked_target_writes_the_conversation_it_is_given() {
+        // A launch resume marks its target opened — its file stands — and
+        // the snapshot that re-seeds it is written whatever it holds: an
+        // empty conversation is still a resumed file's record.
+        let (saver, dir, id) = worker_saver();
+        let (handle, worker) = TranscriptWorker::spawn(saver);
+        handle.mark_opened();
+        assert!(
+            handle.send(Vec::new(), crate::session::SessionTokens::default()),
+            "a marked target writes what it is given"
+        );
+        worker.join();
+        assert!(
+            saved_messages(dir.path(), id).is_empty(),
+            "the empty conversation is the resumed file's record"
+        );
+    }
+
+    #[test]
+    fn a_resumed_launch_keeps_the_restored_token_totals() {
+        // A launch resume stands opened — its file is the one further
+        // saves append to — and seeds all three counters before the
+        // first frame; an exit with no new turn must keep the triple in
+        // the file.
+        let (saver, dir, id) = worker_saver();
+        let (handle, worker) = TranscriptWorker::spawn(saver);
+        handle.mark_opened();
         let state = TuiObserverState::new();
         {
             let mut tokens = state.tokens.lock().expect("the tokens lock");
@@ -1164,13 +1360,7 @@ mod tests {
             "m".to_string(),
             dir.path().to_path_buf(),
         ));
-        let handle = TranscriptHandle {
-            pending: Arc::new(std::sync::Mutex::new(PendingSaves::default())),
-            signal: Arc::new(std::sync::Condvar::new()),
-            saver: Arc::new(std::sync::Mutex::new(saver)),
-            naming_in_flight: Arc::new(std::sync::Mutex::new(None)),
-            naming_task: Arc::new(std::sync::Mutex::new(None)),
-        };
+        let handle = TranscriptHandle::handle_without_writer(saver);
         handle.send(
             vec![dch_tui::TuiMessage::User {
                 text: "the ended session's last turn".to_string(),
@@ -1211,8 +1401,10 @@ mod tests {
     fn a_rotation_preserves_the_outgoing_sessions_pending_snapshots() {
         // The stall the one-slot mailbox lost: the ended session's
         // last publish is still waiting when the rotation swaps the
-        // identity, and the fresh session's first publish arrives
-        // behind it. Both snapshots wait — each pinned to its own
+        // identity, and the fresh session's opening prompt arrives
+        // behind it, its machine half after — a closed target takes
+        // no machine half, and the first prompt's publish opens it.
+        // Both sessions' snapshots wait — each pinned to its own
         // destination — so the writer drains the ended session's
         // final turn and the fresh session's opening, not only the
         // fresh one.
@@ -1223,13 +1415,7 @@ mod tests {
             "m".to_string(),
             dir.path().to_path_buf(),
         ));
-        let handle = TranscriptHandle {
-            pending: Arc::new(std::sync::Mutex::new(PendingSaves::default())),
-            signal: Arc::new(std::sync::Condvar::new()),
-            saver: Arc::new(std::sync::Mutex::new(saver)),
-            naming_in_flight: Arc::new(std::sync::Mutex::new(None)),
-            naming_task: Arc::new(std::sync::Mutex::new(None)),
-        };
+        let handle = TranscriptHandle::handle_without_writer(saver);
         handle.send(
             vec![dch_tui::TuiMessage::User {
                 text: "the ended session's last turn".to_string(),
@@ -1248,14 +1434,6 @@ mod tests {
             saver: None,
         });
         let rotated = handle.rotate("m");
-        handle.send_machine(MachineSnapshot {
-            messages: Arc::new(vec![loopctl::message::Message::user(
-                "the fresh engine's history",
-            )]),
-            saved_at: chrono::Utc::now(),
-            compactions: 0,
-            saver: None,
-        });
         handle.send(
             vec![dch_tui::TuiMessage::User {
                 text: "the fresh session's opening".to_string(),
@@ -1265,6 +1443,14 @@ mod tests {
             }],
             crate::session::SessionTokens::default(),
         );
+        handle.send_machine(MachineSnapshot {
+            messages: Arc::new(vec![loopctl::message::Message::user(
+                "the fresh engine's history",
+            )]),
+            saved_at: chrono::Utc::now(),
+            compactions: 0,
+            saver: None,
+        });
         let rotated_id = uuid::Uuid::parse_str(&rotated).expect("the rotation mints an id");
         let pending = handle
             .pending
@@ -1317,13 +1503,7 @@ mod tests {
             )
             .with_title(Some("the recorded title".to_string())),
         );
-        let handle = TranscriptHandle {
-            pending: Arc::new(std::sync::Mutex::new(PendingSaves::default())),
-            signal: Arc::new(std::sync::Condvar::new()),
-            saver: Arc::new(std::sync::Mutex::new(saver)),
-            naming_in_flight: Arc::new(std::sync::Mutex::new(None)),
-            naming_task: Arc::new(std::sync::Mutex::new(None)),
-        };
+        let handle = TranscriptHandle::handle_without_writer(saver);
         handle.send(
             vec![dch_tui::TuiMessage::User {
                 text: "the ended session's last turn".to_string(),
@@ -1685,6 +1865,16 @@ mod tests {
             "the clear moves the save target onto a fresh session"
         );
         queue_prompt(&state, &tx, "open the second conversation");
+        // The display's half of the prompt: the publish that opens the fresh session.
+        transcript.send(
+            vec![dch_tui::TuiMessage::User {
+                text: "open the second conversation".to_string(),
+                timestamp: chrono::Utc::now(),
+                steered: false,
+                unsent: false,
+            }],
+            crate::session::SessionTokens::default(),
+        );
         drop(tx);
         let machine_path = root.join(fresh.to_string()).join("machine.json");
         let mut second_done = false;

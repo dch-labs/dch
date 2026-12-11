@@ -2373,6 +2373,150 @@ fn the_plan_posture_stands_across_a_run_s_end_and_a_clear() {
 }
 
 #[test]
+fn the_first_prompt_row_fires_the_save_hook() {
+    // A session exists once a prompt is submitted, so the row that
+    // records the first one is a save point of its own: the drain fires
+    // the hook the moment that row lands — at run start, not at the
+    // turn's end — while a later prompt waits for its turn's end, as
+    // before.
+    let mut subject = TuiApp::new(dch_config::DchConfig::default());
+    let fired = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sink = std::sync::Arc::clone(&fired);
+    subject.set_turn_end_hook(Box::new(move |_, _| {
+        sink.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+    for text in ["the first prompt", "the second prompt"] {
+        subject
+            .state
+            .graduations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(crate::observer::Graduation::Sent {
+                text: text.to_string(),
+                steered: false,
+            });
+        subject.drain_shared_state();
+    }
+    assert_eq!(
+        fired.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the first prompt row fired the hook once, at its landing"
+    );
+    assert_eq!(
+        subject.conversation.len(),
+        2,
+        "and both rows stand in the conversation"
+    );
+    command_output(&mut subject, "/clear");
+    subject
+        .state
+        .graduations
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(crate::observer::Graduation::Sent {
+            text: "after the clear".to_string(),
+            steered: false,
+        });
+    subject.drain_shared_state();
+    assert_eq!(
+        fired.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "a cleared conversation's first prompt is a first prompt again"
+    );
+}
+
+#[test]
+fn a_restored_todo_block_seats_no_plan_when_the_funnel_is_switched_off() {
+    // A session saved while `[runner] todos` was on can carry TodoWrite
+    // blocks in its transcript; resumed under the switch off, the
+    // historical block stays in the transcript but seats no plan — the
+    // lane follows the switch, and a funnel that is off shows no plan
+    // the model cannot touch.
+    let tool_block = || ContentBlock::Tool {
+        name: "TodoWrite".to_string(),
+        call_id: "call_t".to_string(),
+        input_preview: String::new(),
+        output_preview: "# Task List\n\nSummary: 1 pending, 0 in progress, 0 \
+             completed\n\u{25cb} [t5] the work\n"
+            .to_string(),
+        retained_input: r#"{"todos": [{"id": "t5", "subject": "the work", "status": "pending"}]}"#
+            .to_string(),
+        success: true,
+        elapsed_secs: 0.1,
+    };
+    let message_with = |block: ContentBlock| TuiMessage::Assistant {
+        blocks: vec![block],
+        timestamp: chrono::Utc::now(),
+        duration_ms: None,
+    };
+
+    let mut off = TuiApp::new({
+        let mut config = dch_config::DchConfig::default();
+        config.runner.todos = false;
+        config
+    });
+    off.seed_messages(vec![message_with(tool_block())]);
+    assert!(
+        off.plan.latest_todos.is_empty(),
+        "the funnel is off: no plan rows are seated"
+    );
+    let still_shown = off.conversation.iter().any(|message| {
+        matches!(
+            message,
+            TuiMessage::Assistant {
+                blocks,
+                ..
+            } if blocks.iter().any(|block| {
+                matches!(block, ContentBlock::Tool { name, .. } if name == "TodoWrite")
+            })
+        )
+    });
+    assert!(
+        still_shown,
+        "the historical tool block stays in the transcript"
+    );
+
+    let mut on = TuiApp::new(dch_config::DchConfig::default());
+    on.seed_messages(vec![message_with(tool_block())]);
+    assert!(
+        !on.plan.latest_todos.is_empty(),
+        "the funnel is on: the restored rows seat"
+    );
+}
+
+#[test]
+fn the_exit_notice_says_whether_a_session_is_saved() {
+    // A session exists once a prompt is submitted, and `/exit`'s notice
+    // says which exit this is: a conversation that holds no prompt
+    // leaves no session behind, and one that holds a prompt is saved on
+    // the way out.
+    let mut bare = TuiApp::new(dch_config::DchConfig::default());
+    command_output(&mut bare, "/exit");
+    assert_eq!(
+        bare.notice_text().as_deref(),
+        Some("exiting — no prompt was sent; sessions already in the store stand as saved"),
+        "a conversation no prompt opened names the store's standing sessions"
+    );
+    let mut prompted = TuiApp::new(dch_config::DchConfig::default());
+    prompted
+        .state
+        .graduations
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(crate::observer::Graduation::Sent {
+            text: "the one prompt".to_string(),
+            steered: false,
+        });
+    prompted.drain_shared_state();
+    command_output(&mut prompted, "/exit");
+    assert_eq!(
+        prompted.notice_text().as_deref(),
+        Some("exiting — the session is saved"),
+        "a conversation that holds a prompt is saved on the way out"
+    );
+}
+
+#[test]
 fn a_click_in_the_section_s_margins_flips_the_queue_posture() {
     // The section records its full seat — the inset pane it paints and
     // the margins beside it — and the click answers against that seat:
@@ -5070,7 +5214,7 @@ fn an_empty_session_catalog_answers_with_a_notice() {
     subject.open_session_picker(Vec::new());
     assert_eq!(
         subject.notice_text().as_deref(),
-        Some("no saved sessions yet — one is saved on exit"),
+        Some("no saved sessions yet — one is saved when its first prompt is sent"),
         "the empty catalog answers aloud"
     );
     assert!(

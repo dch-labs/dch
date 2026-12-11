@@ -1067,19 +1067,16 @@ fn build_sinks_with(
                     ));
                     continue;
                 }
-                if !otlp.headers.is_empty() || !otlp.unset_headers.is_empty() {
+                if !otlp.unset_headers.is_empty() {
                     let headers: Vec<String> = otlp
-                        .headers
+                        .unset_headers
                         .iter()
-                        .map(|(name, _)| format!("header {name}"))
-                        .chain(otlp.unset_headers.iter().map(|(name, unread)| {
-                            format!("header {name} reads the variable {unread}")
-                        }))
+                        .map(|(name, unread)| format!("header {name} reads the variable {unread}"))
                         .collect();
                     said.push((
                         "otlp",
                         format!(
-                            "the otlp sink is skipped: the exporter carries no header yet, and this table configures {}",
+                            "the otlp sink is skipped: a header the environment did not hold would post without its credential, and this table configures {}",
                             headers.join("; ")
                         ),
                     ));
@@ -2610,7 +2607,7 @@ mod tests {
 
     #[cfg(feature = "telemetry-otel")]
     #[test]
-    fn an_otlp_header_whose_variable_is_unset_skips_the_exporter() {
+    fn an_otlp_header_resolves_onto_the_exporter_and_an_unset_one_skips_it() {
         // The one header resolution serves both export sinks: a variable
         // the environment does not hold skips the exporter, saying the
         // variable and never a value.
@@ -2633,11 +2630,11 @@ mod tests {
             said[0].1
         );
 
-        // A header the environment holds refuses the exporter all the same:
-        // the exporter carries none yet, and one resolved and never sent
-        // would be a credential the collector rejects in silence. The
-        // variable is read from the pin's own table, never written to the
-        // process environment its siblings read.
+        // A header the environment holds rides the exporter now: the
+        // bridge carries configured headers on every export request, so a
+        // collector behind authentication gets the credential it expects.
+        // The variable is read from the pin's own table, never written to
+        // the process environment its siblings read.
         let held = |variable: &str| {
             (variable == "DCH_TEST_OTLP_TOKEN")
                 .then(|| "t0k".to_owned())
@@ -2646,12 +2643,14 @@ mod tests {
         let options = options_from_with(&config, &flags(&[]), &instance, &held);
         let mut said = Vec::new();
         let (sinks, exporter, _) = build_sinks(&options, dir.path(), &mut said);
-        assert!(sinks.is_empty() && exporter.is_none(), "nothing built");
-        assert_eq!(said.len(), 1, "one line said: {said:?}");
+        assert!(sinks.is_empty(), "the exporter is not a sink");
         assert!(
-            said[0].1.contains("carries no header yet") && said[0].1.contains("header X-Test"),
-            "the refusal names the exporter's limit and the header: {}",
-            said[0].1
+            exporter.is_some(),
+            "the resolved header rides the exporter: {said:?}"
+        );
+        assert!(
+            said.iter().all(|(_, line)| !line.contains("X-Test")),
+            "no refusal names the header once it resolves: {said:?}"
         );
     }
 

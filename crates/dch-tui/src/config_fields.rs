@@ -221,8 +221,8 @@ pub fn get(config: &DchConfig, key: &str) -> Option<String> {
         "copy_command" => opt_render(config.display.copy_command.as_ref()),
         "max_turns" => config.runner.max_turns.to_string(),
         "turn_timeout_secs" => config.runner.turn_timeout_secs.to_string(),
-        "auto_compact" => config.runner.auto_compact.to_string(),
-        "compact_threshold" => config.runner.compact_threshold.to_string(),
+        "auto_compact" => config.runner.compaction.auto_compact.to_string(),
+        "compact_threshold" => config.runner.compaction.compact_threshold.to_string(),
         "compactor" => name_of(&config.runner.compactor),
         "permission_mode" => name_of(&config.runner.permission_mode),
         "parallel_tool_dispatch" => config.runner.parallel_tool_dispatch.to_string(),
@@ -334,7 +334,7 @@ pub fn set(config: &mut DchConfig, key: &str, value: &str) -> Result<(), String>
             }
             config.runner.turn_timeout_secs = timeout;
         }
-        "auto_compact" => config.runner.auto_compact = parse::<bool>(key, value)?,
+        "auto_compact" => config.runner.compaction.auto_compact = parse::<bool>(key, value)?,
         "compact_threshold" => {
             let threshold: u8 = parse::<u8>(key, value)?;
             if threshold > 100 {
@@ -342,7 +342,7 @@ pub fn set(config: &mut DchConfig, key: &str, value: &str) -> Result<(), String>
                     "compact_threshold must be 0..=100, not {threshold}"
                 ));
             }
-            config.runner.compact_threshold = threshold;
+            config.runner.compaction.compact_threshold = threshold;
         }
         "compactor" => config.runner.compactor = parse::<CompactorSelection>(key, value)?,
         "permission_mode" => config.runner.permission_mode = parse::<PermissionMode>(key, value)?,
@@ -593,7 +593,7 @@ mod tests {
         set(&mut config, "max_turns", "64").expect("64 parses as max_turns");
         assert_eq!(config.runner.max_turns, 64);
         set(&mut config, "auto_compact", "false").expect("false parses");
-        assert!(!config.runner.auto_compact);
+        assert!(!config.runner.compaction.auto_compact);
         set(&mut config, "caret_display", "static").expect("the static spelling parses");
         assert_eq!(
             config.display.caret_display,

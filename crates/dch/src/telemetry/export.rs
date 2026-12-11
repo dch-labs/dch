@@ -129,6 +129,8 @@ pub(crate) fn build(
         metrics,
         observer: Some(agent),
         registry: Some(registry),
+        headers: otlp.headers.clone(),
+        withheld_fields: Vec::new(),
     };
     let layer = loopctl_otel::otel_layer(&config).map_err(|error| error.to_string())?;
     #[cfg(test)]
