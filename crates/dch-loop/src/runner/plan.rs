@@ -18,31 +18,39 @@ use loopctl::message::MessagePart;
 /// next run's first turn. Fresh sessions pass an empty history and seed
 /// nothing.
 ///
-/// `carried` is the latch a replaced runner handed over. A warm rebuild
-/// — a `/mode` or `/model` switch — walks the same history, whose last
-/// render is still the completed list, and re-deriving the latch from
-/// it would announce the retirement a second time; the carried count is
-/// the previous runner's own, taken when its note was announced, so a
-/// rebuild after the announcement carries `Some(0)` and latches
-/// nothing. `None` is the cold path — a launch or a resume — and
-/// derives the count from the history as it always has.
+/// `carried` is the latch a replaced runner handed over — the count it
+/// still owed when the rebuild took its place. A warm rebuild walks the
+/// same history, and the announcement that counts is one that follows
+/// the selected render: a note from before it belongs to an older plan,
+/// while a note after it — committed when the render's own retirement
+/// was announced — says nothing is owed. `None` is the cold path — a
+/// launch or a resume — and derives the count from the history as it
+/// always has.
 pub(super) fn seed_standing_plan(
     context: &Arc<dch_tools::context::RunnerContext>,
     history: &[Message],
     gate: Option<&Arc<crate::todo_nudge::PlanGate>>,
     carried: Option<usize>,
 ) {
-    let Some(render) = history.iter().rev().find_map(|message| {
-        message.parts.iter().rev().find_map(|part| match part {
-            MessagePart::ToolResult {
-                name,
-                output,
-                is_error,
-                ..
-            } if name == "TodoWrite" && !matches!(is_error, Some(true)) => Some(output.to_string()),
-            _ => None,
-        })
-    }) else {
+    let Some((render_at, render)) =
+        history
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, message)| {
+                message.parts.iter().rev().find_map(|part| match part {
+                    MessagePart::ToolResult {
+                        name,
+                        output,
+                        is_error,
+                        ..
+                    } if name == "TodoWrite" && !matches!(is_error, Some(true)) => {
+                        Some((index, output.to_string()))
+                    }
+                    _ => None,
+                })
+            })
+    else {
         return;
     };
     let Some(entries) = dch_tools::todo::parse_task_list_render(&render) else {
@@ -59,8 +67,9 @@ pub(super) fn seed_standing_plan(
     } else if !entries.is_empty()
         && let Some(gate) = gate
     {
-        let announced = history.iter().any(|message| {
-            message.role == loopctl::message::Role::User
+        let announced = history.iter().enumerate().any(|(index, message)| {
+            index > render_at
+                && message.role == loopctl::message::Role::User
                 && Message::text_content(message).starts_with("note: the plan you last saw — ")
         });
         let owed = carried.filter(|count| *count > 0);
@@ -121,6 +130,20 @@ mod tests {
             gate.take_retirement(),
             0,
             "the committed note says the retirement was announced"
+        );
+        let mut older_announcement = vec![loopctl::message::Message::user(
+            "note: the plan you last saw — 1 entry, all completed — was \
+             retired when this prompt was claimed; the plan is empty. File \
+             a new plan only for new work; do not re-file the retired \
+             entries.",
+        )];
+        older_announcement.extend(completed_history());
+        let gate = Arc::new(crate::todo_nudge::PlanGate::new());
+        seed_standing_plan(&context, &older_announcement, Some(&gate), Some(1));
+        assert_eq!(
+            gate.take_retirement(),
+            1,
+            "a completed plan after an older announcement still owes its own"
         );
     }
 
