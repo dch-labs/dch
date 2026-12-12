@@ -10,7 +10,6 @@ use super::paint::conversation::visible_window;
 use crate::cells::first_retained_offset;
 use crate::cells::{display_width, painted_steps};
 use crossterm::event::KeyCode;
-use dch_config::DchConfig;
 use ratatui::layout::Rect;
 use std::sync::{Mutex, PoisonError};
 
@@ -18,18 +17,6 @@ impl TuiApp {
     /// The base the next selection layers onto, materializing it when no
     /// host installed one.
     ///
-    /// A host that boot-selected before handing the config over installs
-    /// the pre-selection base at wiring; a panel constructed straight
-    /// from a file config — tests, embedded hosts — holds no selection
-    /// yet, so the live config at the first verdict *is* the base and
-    /// capturing it there is exact.
-    pub(crate) fn base_for_selection(&mut self) -> DchConfig {
-        self.config_writes
-            .config_base
-            .get_or_insert_with(|| self.config.clone())
-            .clone()
-    }
-
     /// One wheel notch: up pages into the conversation, down toward the
     /// newest line.
     ///

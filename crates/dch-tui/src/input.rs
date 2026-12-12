@@ -242,6 +242,117 @@ impl Default for InputHistory {
     }
 }
 
+impl InputHistory {
+    /// The recall cap every holder of a history uses.
+    ///
+    /// One number for memory and file: the editor's list and the
+    /// session envelope's array are capped at the same thousand, the
+    /// oldest entry leaving first.
+    #[must_use]
+    pub fn max_entries() -> usize {
+        1000
+    }
+}
+
+/// The saved-session composer history, shared between panel and saver.
+///
+/// The list of prompts the session actually sent, oldest first — the one
+/// cell the panel writes (on every recorded prompt, before the prompt
+/// queues) and the transcript's save lane reads (at publish, so every save
+/// carries the list as of that turn). Cloned freely: every handle sees the
+/// same list. The cap and the duplicate collapse are the editor recall
+/// list's own, so memory and file keep one number.
+#[derive(Clone, Default)]
+pub struct ComposerHistory {
+    /// The shared list, oldest first.
+    ///
+    /// Behind a mutex because the panel's submit path and the driver's
+    /// save lane run on different tasks; the lock is never held across a
+    /// yield.
+    entries: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl ComposerHistory {
+    /// An empty list.
+    ///
+    /// A fresh session's history; a resume replaces it with the
+    /// session's own.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record a sent prompt; a consecutive duplicate collapses.
+    ///
+    /// The cap evicts the oldest entry past it — the same rule the
+    /// editor's recall list applies, so what Up recalls and what the
+    /// file holds never disagree.
+    pub fn push(&self, entry: String) {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.last().is_some_and(|kept| *kept == entry) {
+            return;
+        }
+        let cap = InputHistory::max_entries();
+        if guard.len() >= cap {
+            guard.remove(0);
+        }
+        guard.push(entry);
+    }
+
+    /// Replace the list with a session's saved history, oldest first.
+    ///
+    /// A resume's seed: the adopted session's own prompts replace
+    /// whatever this process recorded so far, because the list belongs
+    /// to one session. Every entry passes through the same push the
+    /// panel uses — the cap evicts the oldest past it and consecutive
+    /// duplicates collapse — so what the file held and what the cell
+    /// holds agree on the same rules.
+    pub fn replace(&self, entries: Vec<String>) {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.clear();
+        for entry in entries {
+            if guard.last().is_some_and(|kept| *kept == entry) {
+                continue;
+            }
+            let cap = InputHistory::max_entries();
+            if guard.len() >= cap {
+                guard.remove(0);
+            }
+            guard.push(entry);
+        }
+    }
+
+    /// Empty the list.
+    ///
+    /// A `/clear`'s half: the ended conversation's prompts are not the
+    /// fresh session's history, any more than its transcript is.
+    pub fn clear(&self) {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.clear();
+    }
+
+    /// The list as it stands, oldest first.
+    ///
+    /// The save lane's read: one copy, taken under the lock, so the
+    /// envelope writes a coherent list however the panel interleaves.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<String> {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
 /// A multi-line text editor for the TUI input area.
 ///
 /// Single editing mode, always insert. The buffer holds `\n`
@@ -661,7 +772,11 @@ impl InputEditor {
     ///
     /// A trailing backslash converts the press into a newline; a
     /// whitespace-only buffer clears without submitting; anything
-    /// else submits and records on history.
+    /// else submits. Nothing is recorded here: a line is a prompt or
+    /// a command only once the app has parsed it, so the app records
+    /// on the arms that actually send a prompt — a `/set`, an unknown
+    /// or misused command, and a refused send never enter the recall
+    /// list.
     fn enter(&mut self) -> InputAction {
         self.touch();
         if self.char_before() == Some('\\') {
@@ -678,8 +793,38 @@ impl InputEditor {
         let text = std::mem::take(&mut self.text);
         self.cursor = 0;
         self.draft = None;
-        self.history.push(text.clone());
         InputAction::Submit(text)
+    }
+
+    /// Record a submitted prompt on the recall list.
+    ///
+    /// The app's recording path — the arms that sent the text as a
+    /// prompt call this, so what Up recalls is the list of prompts
+    /// actually sent. A consecutive duplicate is dropped and the cap
+    /// evicts the oldest, exactly as [`InputHistory::push`] does.
+    pub fn record(&mut self, entry: String) {
+        self.history.push(entry);
+    }
+
+    /// Seed the recall list from a session's saved history.
+    ///
+    /// A resume's seed: the session's own prompts, oldest first, as the
+    /// envelope recorded them — replacing whatever this process recalled
+    /// so far, because the list belongs to one session. Navigation
+    /// returns to the live position.
+    pub fn set_history(&mut self, entries: Vec<String>) {
+        self.history = InputHistory::new(InputHistory::max_entries());
+        for entry in entries {
+            self.history.push(entry);
+        }
+    }
+
+    /// Empty the recall list.
+    ///
+    /// A `/clear`'s half: the ended conversation's prompts are not the
+    /// fresh session's recall, any more than its transcript is.
+    pub fn clear_history(&mut self) {
+        self.history = InputHistory::new(InputHistory::max_entries());
     }
 
     /// Insert one character through the shared insert path.
@@ -1061,4 +1206,85 @@ pub(crate) fn wrap_rows_and_caret(
         )
     });
     (rows, caret)
+}
+
+#[cfg(test)]
+mod composer_history_tests {
+    use super::*;
+
+    #[test]
+    fn a_push_records_and_collapses_consecutive_duplicates() {
+        let cell = ComposerHistory::new();
+        cell.push("one".to_string());
+        cell.push("two".to_string());
+        cell.push("two".to_string());
+        assert_eq!(
+            cell.snapshot(),
+            vec!["one".to_string(), "two".to_string()],
+            "a consecutive duplicate collapses to one entry"
+        );
+    }
+
+    #[test]
+    fn the_cap_evicts_the_oldest_entry() {
+        let cell = ComposerHistory::new();
+        for index in 0..(InputHistory::max_entries() + 5) {
+            cell.push(format!("p{index}"));
+        }
+        let snapshot = cell.snapshot();
+        assert_eq!(
+            snapshot.len(),
+            InputHistory::max_entries(),
+            "the cell holds the cap exactly"
+        );
+        assert_eq!(
+            snapshot.first().map(String::as_str),
+            Some("p5"),
+            "the five oldest entries left first"
+        );
+        assert_eq!(
+            snapshot.last().map(String::as_str),
+            Some(format!("p{}", InputHistory::max_entries() + 4).as_str()),
+            "the newest entry stands last"
+        );
+    }
+
+    #[test]
+    fn a_replace_runs_every_entry_through_the_same_push() {
+        // A resumed history longer than the cap, or carrying consecutive
+        // duplicates, lands in the cell under the same rules the panel
+        // pushes with — memory and file keep one number.
+        let cell = ComposerHistory::new();
+        cell.replace(vec![
+            "one".to_string(),
+            "one".to_string(),
+            "two".to_string(),
+        ]);
+        assert_eq!(
+            cell.snapshot(),
+            vec!["one".to_string(), "two".to_string()],
+            "the duplicates collapsed"
+        );
+        let long: Vec<String> = (0..InputHistory::max_entries() + 3)
+            .map(|index| format!("p{index}"))
+            .collect();
+        cell.replace(long);
+        let snapshot = cell.snapshot();
+        assert_eq!(snapshot.len(), InputHistory::max_entries());
+        assert_eq!(
+            snapshot.first().map(String::as_str),
+            Some("p3"),
+            "the oldest entries left first, past the cap"
+        );
+    }
+
+    #[test]
+    fn a_clear_and_handles_share_one_list() {
+        let cell = ComposerHistory::new();
+        let clone = cell.clone();
+        cell.push("kept".to_string());
+        assert_eq!(clone.snapshot(), vec!["kept".to_string()], "handles share");
+        clone.clear();
+        assert!(cell.snapshot().is_empty(), "the clear is shared too");
+    }
 }

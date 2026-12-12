@@ -275,13 +275,17 @@ fn shift_enter_inserts_a_newline_where_reported() {
 }
 
 #[test]
-fn enter_submits_clears_and_records_history() {
+fn enter_submits_and_clears_without_recording() {
+    // Recording moved to the app: Enter submits, the app decides what the
+    // line was — a prompt records, a command or a refused send does not.
+    // The editor alone can no longer know which, so it keeps neither.
     let mut editor = InputEditor::new();
     assert_eq!(submit(&mut editor, "hello"), "hello");
     assert!(editor.is_empty());
-    assert!(editor.has_history());
+    assert!(!editor.has_history());
+    editor.record("hello".to_string());
     editor.handle_key(plain(KeyCode::Up), WRAP);
-    assert_eq!(editor.text(), "hello", "the submit is recallable");
+    assert_eq!(editor.text(), "hello", "the recorded prompt is recallable");
 }
 
 #[test]
@@ -362,7 +366,7 @@ fn home_and_end_move_within_the_current_line() {
 #[test]
 fn up_navigates_history_when_single_line_and_moves_lines_when_multiline() {
     let mut editor = InputEditor::new();
-    submit(&mut editor, "recorded");
+    editor.record("recorded".to_string());
     editor.handle_key(plain(KeyCode::Up), WRAP);
     assert_eq!(editor.text(), "recorded", "single-line Up recalls history");
 
@@ -384,7 +388,7 @@ fn up_navigates_history_when_single_line_and_moves_lines_when_multiline() {
 #[test]
 fn history_browsing_restores_the_stashed_draft() {
     let mut editor = InputEditor::new();
-    submit(&mut editor, "sent");
+    editor.record("sent".to_string());
     type_str(&mut editor, "draf");
     editor.handle_key(plain(KeyCode::Up), WRAP);
     assert_eq!(editor.text(), "sent");
@@ -551,8 +555,9 @@ fn a_cap_rejected_insert_leaves_the_stashed_draft_recoverable() {
     assert_eq!(
         editor.handle_key(plain(KeyCode::Enter), WRAP),
         InputAction::Submit("x".repeat(2_000_000)),
-        "the full-cap entry submits and records"
+        "the full-cap entry submits"
     );
+    editor.record("x".repeat(2_000_000));
     type_str(&mut editor, "draf");
     editor.handle_key(plain(KeyCode::Up), WRAP);
     assert_eq!(
@@ -756,7 +761,7 @@ fn up_and_down_walk_the_wrapped_rows_of_a_single_line() {
 #[test]
 fn history_recalls_from_the_edges_of_the_wrap_grid() {
     let mut editor = InputEditor::new();
-    assert_eq!(submit(&mut editor, "recorded"), "recorded");
+    editor.record("recorded".to_string());
     type_str(&mut editor, "aaaa bbbb cccc dddd eeee");
     let width = 10;
     editor.handle_key(plain(KeyCode::Up), width);

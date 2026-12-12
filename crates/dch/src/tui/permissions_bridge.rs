@@ -617,7 +617,7 @@ fn overlay_prompt(prompted: dch_loop::PromptedQuestion) -> QuestionPrompt {
 mod tests {
     use super::*;
     use crate::args::Args;
-    use crate::headless::resolve_session_config_pair;
+    use crate::headless::resolve_launch;
     use crate::tui::test_support::*;
     use crate::tui::transcript::MachineSnapshot;
     use crate::tui::transcript::TranscriptWorker;
@@ -666,8 +666,9 @@ mod tests {
             session_id: None,
             warn: None,
         };
-        let (config, _base, _file) =
-            resolve_session_config_pair(&args, &control).expect("the selection resolves");
+        let config = resolve_launch(&args, &control)
+            .expect("the selection resolves")
+            .effective;
         assert_eq!(
             config.permissions.preset.as_deref(),
             Some("rust-dev"),

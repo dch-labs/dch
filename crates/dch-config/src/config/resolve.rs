@@ -1,0 +1,557 @@
+//! Layered configuration resolution: `defaults ⊕ overlay ⊕ flags`.
+//!
+//! [`resolve`] is the pure function every config a session runs on is
+//! recomputed from — the defaults file, the session overlay's own keys, and
+//! the launch flags' layer, merged in that order over the defaults document
+//! and re-validated by the loader's own entry point. The effective config is
+//! never stored as a whole: a session stores what the user chose, and this
+//! is how the running value comes back out of the three layers.
+
+use super::overlay::SessionOverlay;
+use super::{DchConfig, DchConfigError};
+
+/// Recompute the effective config from the three layers.
+///
+/// The defaults stand at the bottom; the session overlay's stated keys merge
+/// over them; the launch flags merge over the overlay. Tables merge key by
+/// key all the way down, so an overlay's one key leaves the rest of its
+/// section as the defaults spell it; scalars and arrays replace. The merged
+/// document passes through the loader's own parse-and-validate entry point,
+/// so a resolution can never land a config a later load would refuse — the
+/// error names the field and the bound, and the caller stores nothing.
+///
+/// The model selection runs before the merges, exactly as a boot selection
+/// does: a model the overlay names selects its `[[models]]` entry (or, when
+/// no entry stands for it, keeps the name bare on the defaults' `[api]` —
+/// a session outliving a renamed entry runs on the default provider
+/// settings, the same grace a resume has always given), and a model the
+/// flags name selects strictly — the flag was validated at launch, and a
+/// name it cannot honor is a resolution error, not a silent fallback. A
+/// value the session or a flag states explicitly wins over whatever the
+/// selected entry implies, because the selection lands first and the merges
+/// land over it.
+///
+/// # Errors
+///
+/// Returns the loader's own refusals — a field below the bound its
+/// consumer enforces, a relation the merged document breaks — and, for a
+/// flag-named model no declared entry matches,
+/// [`DchConfigError::UnknownModel`].
+pub fn resolve(
+    defaults: &DchConfig,
+    overlay: &SessionOverlay,
+    flags: &SessionOverlay,
+) -> Result<DchConfig, DchConfigError> {
+    let mut selected = defaults.clone();
+    match (model_of(flags), model_of(overlay)) {
+        (Some(flag_model), _) => selected.select_model(Some(flag_model))?,
+        (None, Some(overlay_model)) => {
+            if selected.select_model(Some(overlay_model)).is_err() {
+                selected.api.model = overlay_model.to_string();
+            }
+        }
+        (None, None) => selected.select_model(None)?,
+    }
+    let mut document = serde_json::to_value(&selected)
+        .map_err(|error| DchConfigError::Merge(error.to_string()))?;
+    let mut overlay_json = to_json(overlay)?;
+    let mut flags_json = to_json(flags)?;
+    strip_blank_model(&mut overlay_json);
+    strip_blank_model(&mut flags_json);
+    deep_merge(&mut document, overlay_json);
+    deep_merge(&mut document, flags_json);
+    let mut resolved: DchConfig = serde_json::from_value(document)
+        .map_err(|error| DchConfigError::Merge(error.to_string()))?;
+    resolved.trim_model_names();
+    resolved.validate()?;
+    Ok(resolved)
+}
+
+/// Adopt a resumed overlay against today's defaults, dropping what refuses.
+///
+/// A session stores its choices, and the defaults they were chosen against
+/// can change between two launches: a key the moved, renamed, or re-bounded
+/// defaults no longer accept must not be applied half-way. Each entry is
+/// resolved against the defaults alone, in path order; the ones that fail
+/// come back named, and never reach the session. The flags layer rides
+/// beside the check, because it outranks the overlay in the real resolution
+/// — a key it names is shadowed whatever the overlay says.
+///
+/// # Errors
+///
+/// Returns the loader's own refusal when the *defaults* themselves are
+/// broken — an empty adopted set still refusing is a defaults problem,
+/// surfaced rather than silently emptied. An entry pair that breaks a
+/// relation together leaves the set (named) until it resolves.
+pub fn adopt_resumed_overlay(
+    defaults: &DchConfig,
+    flags: &SessionOverlay,
+    resumed: &SessionOverlay,
+) -> Result<(SessionOverlay, Vec<String>), DchConfigError> {
+    let mut adopted = SessionOverlay::new();
+    let mut dropped = Vec::new();
+    for (path, value) in resumed.entries() {
+        let candidate = SessionOverlay::new_with(path.as_str(), value.clone());
+        if resolve(defaults, &candidate, flags).is_ok() {
+            adopted.set(path.as_str(), value);
+        } else {
+            dropped.push(path);
+        }
+    }
+    loop {
+        match resolve(defaults, &adopted, flags) {
+            Ok(_) => break,
+            Err(err) => {
+                let Some((path, _)) = adopted.entries().pop() else {
+                    return Err(err);
+                };
+                adopted.remove(path.as_str());
+                dropped.push(path);
+            }
+        }
+    }
+    dropped.sort();
+    Ok((adopted, dropped))
+}
+
+/// The model name a layer states at `api.model`, when it names a usable one.
+///
+/// A blank name states nothing: an empty `api.model` is the config's own
+/// "no model chosen" spelling, and a blank layer value must not select
+/// against the entries as if it were a word.
+fn model_of(layer: &SessionOverlay) -> Option<&str> {
+    layer
+        .get("api.model")
+        .and_then(toml::Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+}
+
+/// Drop a layer's blank `api.model` statement from its merged view.
+///
+/// The file's own meaning of an empty model name is "no model chosen" —
+/// the default run — so a layer carrying the blank spelling inherits like
+/// an absent one instead of blanking the name a selection had landed.
+fn strip_blank_model(layer: &mut serde_json::Value) {
+    let Some(api) = layer
+        .get_mut("api")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    let blank = api
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|name| name.trim().is_empty());
+    if blank {
+        api.remove("model");
+    }
+}
+
+/// The JSON view of a layer's document, for the merge.
+///
+/// The layers store TOML values and the merged document is a serde shape;
+/// the bridge is one serialization, and it cannot fail for the scalar
+/// tables the layers carry — an error here means the layer itself was
+/// unrepresentable, which is refused rather than silently merged partial.
+///
+/// # Errors
+///
+/// Returns [`DchConfigError::Merge`] when the layer does not serialize —
+/// a should-never for the scalar tables the commands store, refused
+/// rather than silently merged partial.
+fn to_json(layer: &SessionOverlay) -> Result<serde_json::Value, DchConfigError> {
+    serde_json::to_value(layer).map_err(|error| DchConfigError::Merge(error.to_string()))
+}
+
+/// Merge `from` into `document` in place: tables recurse, leaves replace.
+///
+/// The one merge rule the layers share: a table merges key by key all the
+/// way down, so a stated key touches only its own path; a scalar or an
+/// array replaces whatever stood there, whole.
+fn deep_merge(document: &mut serde_json::Value, from: serde_json::Value) {
+    match (document, from) {
+        (serde_json::Value::Object(into_entries), serde_json::Value::Object(from_entries)) => {
+            for (key, value) in from_entries {
+                match into_entries.get_mut(&key) {
+                    Some(slot) => deep_merge(slot, value),
+                    None => {
+                        into_entries.insert(key, value);
+                    }
+                }
+            }
+        }
+        (slot, from) => *slot = from,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ModelProfile;
+    use crate::Verbosity;
+
+    /// Defaults with two declared entries: the top names a high effort
+    /// dial, the second names none, so a selection's implications and a
+    /// stated value have something to disagree about.
+    fn defaults() -> DchConfig {
+        let mut config = DchConfig::default();
+        config.models.push(ModelProfile {
+            model: "top".to_string(),
+            reasoning_effort: Some("high".to_string()),
+            ..ModelProfile::default()
+        });
+        config.models.push(ModelProfile {
+            model: "second".to_string(),
+            ..ModelProfile::default()
+        });
+        config
+    }
+
+    fn overlay(pairs: &[(&str, toml::Value)]) -> SessionOverlay {
+        let mut overlay = SessionOverlay::new();
+        for (path, value) in pairs {
+            overlay.set(path, value.clone());
+        }
+        overlay
+    }
+
+    #[test]
+    fn an_empty_overlay_and_no_flags_run_the_defaults_own_selection() {
+        // With neither layer naming a model, the resolution is the boot
+        // selection: the saved name's entry, else the top of the list —
+        // the entry's implied dial included, because nothing stated over
+        // it.
+        let resolved = resolve(&defaults(), &SessionOverlay::new(), &SessionOverlay::new())
+            .expect("the defaults resolve");
+        assert_eq!(
+            resolved.api.model, "top",
+            "the top entry is the default run"
+        );
+        assert_eq!(
+            resolved.api.reasoning_effort.as_deref(),
+            Some("high"),
+            "the entry's implied dial lands when nothing states over it"
+        );
+    }
+
+    #[test]
+    fn an_overlay_named_model_selects_its_entry() {
+        let overlay = overlay(&[("api.model", toml::Value::String("second".to_string()))]);
+        let resolved = resolve(&defaults(), &overlay, &SessionOverlay::new())
+            .expect("the named entry resolves");
+        assert_eq!(resolved.api.model, "second");
+        assert_eq!(
+            resolved.api.reasoning_effort, None,
+            "the second entry states no dial, and none is implied"
+        );
+    }
+
+    #[test]
+    fn an_overlay_model_that_outlived_its_entry_stands_bare() {
+        // A session's model choice outliving a renamed entry runs on the
+        // defaults' own provider settings under the bare name — the same
+        // grace a resume has always given — never a refusal.
+        let overlay = overlay(&[("api.model", toml::Value::String("gone".to_string()))]);
+        let resolved = resolve(&defaults(), &overlay, &SessionOverlay::new())
+            .expect("a dead entry's name still resolves");
+        assert_eq!(resolved.api.model, "gone", "the name stands");
+        assert_eq!(
+            resolved.api.max_tokens,
+            DchConfig::default().api.max_tokens,
+            "the bare name rides the defaults' provider settings"
+        );
+    }
+
+    #[test]
+    fn an_overlay_value_beats_what_the_entry_implies() {
+        // The resolution's own rule, where it bites: the entry implies a
+        // high dial, the session states low, and the session wins — not
+        // the entry, however it was selected.
+        let overlay = overlay(&[
+            ("api.model", toml::Value::String("top".to_string())),
+            (
+                "api.reasoning_effort",
+                toml::Value::String("low".to_string()),
+            ),
+        ]);
+        let resolved = resolve(&defaults(), &overlay, &SessionOverlay::new())
+            .expect("the stated value resolves");
+        assert_eq!(
+            resolved.api.reasoning_effort.as_deref(),
+            Some("low"),
+            "a value the session states explicitly wins over what an entry implies"
+        );
+    }
+
+    #[test]
+    fn a_flag_value_beats_the_overlay_and_the_entry() {
+        // The launch flags are the run's own words: the flag's dial
+        // outranks the overlay's stated one, which already outranked the
+        // entry's implication.
+        let session = overlay(&[(
+            "api.reasoning_effort",
+            toml::Value::String("low".to_string()),
+        )]);
+        let flags = overlay(&[(
+            "api.reasoning_effort",
+            toml::Value::String("xhigh".to_string()),
+        )]);
+        let resolved = resolve(&defaults(), &session, &flags).expect("the flags resolve");
+        assert_eq!(resolved.api.reasoning_effort.as_deref(), Some("xhigh"));
+    }
+
+    #[test]
+    fn a_flag_named_model_selects_strictly_and_the_flag_still_wins_the_dial() {
+        // The flag names an entry whose own dial is high and the flag's
+        // effort rides over it — the documented precedence the boot
+        // resolution gives the flag, kept for every later rebuild.
+        let mut flag_defaults = defaults();
+        flag_defaults.api.reasoning_effort = None;
+        let flags = overlay(&[
+            ("api.model", toml::Value::String("top".to_string())),
+            (
+                "api.reasoning_effort",
+                toml::Value::String("low".to_string()),
+            ),
+        ]);
+        let resolved = resolve(&flag_defaults, &SessionOverlay::new(), &flags)
+            .expect("the flag's own selection resolves");
+        assert_eq!(resolved.api.model, "top");
+        assert_eq!(
+            resolved.api.reasoning_effort.as_deref(),
+            Some("low"),
+            "the flag's dial lands over the selected entry's"
+        );
+    }
+
+    #[test]
+    fn a_flag_model_that_matches_no_entry_is_a_resolution_error() {
+        // The flag was validated at launch against the defaults of that
+        // moment; against defaults that no longer declare the name, the
+        // resolution refuses rather than running against the wrong
+        // endpoint.
+        let flags = overlay(&[("api.model", toml::Value::String("gone".to_string()))]);
+        let error = resolve(&defaults(), &SessionOverlay::new(), &flags)
+            .expect_err("a flag-named dead model is refused");
+        assert!(
+            error.to_string().contains("gone"),
+            "the refusal names the model: {error}"
+        );
+    }
+
+    #[test]
+    fn an_overlay_merges_one_key_without_disturbing_the_section() {
+        // The sparse document's whole point: an overlay that states one
+        // display key leaves every other display key as the defaults
+        // spell it.
+        let mut defaults_with_theme = DchConfig::default();
+        defaults_with_theme.display.verbosity = Verbosity::Verbose;
+        let overlay = overlay(&[("display.theme", toml::Value::String("nord".to_string()))]);
+        let resolved = resolve(&defaults_with_theme, &overlay, &SessionOverlay::new())
+            .expect("the one-key overlay resolves");
+        assert_eq!(resolved.display.theme, "nord", "the stated key replaced");
+        assert_eq!(
+            resolved.display.verbosity,
+            Verbosity::Verbose,
+            "the section's unstated keys stayed"
+        );
+    }
+
+    #[test]
+    fn recomputing_from_the_defaults_each_time_forgets_nothing() {
+        // A second `/model` equals a restart naming it: the resolution
+        // starts from the defaults every time, so switching to an entry
+        // that states no window cannot inherit the first switch's bundle.
+        let mut windowed = DchConfig::default();
+        windowed.models.push(ModelProfile {
+            model: "wide".to_string(),
+            context_window: Some(400_000),
+            ..ModelProfile::default()
+        });
+        windowed.models.push(ModelProfile {
+            model: "plain".to_string(),
+            ..ModelProfile::default()
+        });
+        let first = overlay(&[("api.model", toml::Value::String("wide".to_string()))]);
+        let resolved = resolve(&windowed, &first, &SessionOverlay::new()).expect("selects");
+        assert_eq!(resolved.api.context_window, Some(400_000));
+        let second = overlay(&[("api.model", toml::Value::String("plain".to_string()))]);
+        let resolved = resolve(&windowed, &second, &SessionOverlay::new()).expect("selects");
+        assert_eq!(
+            resolved.api.context_window,
+            DchConfig::default().api.context_window,
+            "the second selection layers onto the defaults, never the first entry"
+        );
+    }
+
+    #[test]
+    fn a_session_that_never_overrode_a_key_follows_the_defaults() {
+        // The overlay is sparse, so a default the user changed between
+        // launches reaches every session that never stated the key — and
+        // an overriding session keeps its own value.
+        let mut changed = DchConfig::default();
+        changed.runner.max_turns = 90;
+        let silent = resolve(&changed, &SessionOverlay::new(), &SessionOverlay::new())
+            .expect("the silent session resolves");
+        assert_eq!(silent.runner.max_turns, 90, "the new default applies");
+        let pinned = overlay(&[("runner.max_turns", toml::Value::Integer(200))]);
+        let pinned = resolve(&changed, &pinned, &SessionOverlay::new()).expect("the pin resolves");
+        assert_eq!(pinned.runner.max_turns, 200, "an override is the pin");
+    }
+
+    #[test]
+    fn a_merged_document_that_breaks_a_relation_is_refused_naming_the_field() {
+        // The loader's own validation runs over the merged document: an
+        // overlay value that only breaks a relation with the defaults'
+        // other side is refused here, before any layer stores it.
+        let overlay = overlay(&[("runner.read_max_bytes", toml::Value::Integer(9_999_999))]);
+        let error = resolve(&DchConfig::default(), &overlay, &SessionOverlay::new())
+            .expect_err("the relation breaks");
+        assert!(
+            error.to_string().contains("read_max_bytes"),
+            "the refusal names the field: {error}"
+        );
+    }
+
+    #[test]
+    fn a_blank_model_name_states_nothing() {
+        // An empty `api.model` is the config's own no-choice spelling; a
+        // layer carrying it must not select against the entries as if it
+        // were a word.
+        let overlay = overlay(&[("api.model", toml::Value::String(String::new()))]);
+        let resolved = resolve(&defaults(), &overlay, &SessionOverlay::new())
+            .expect("a blank name is no name");
+        assert_eq!(resolved.api.model, "top", "the defaults' own selection ran");
+    }
+
+    #[test]
+    fn an_overlay_key_merges_through_nesting_without_disturbing_its_siblings() {
+        // The overlay's nesting descends whatever the document's own
+        // shape nests: a key that lands three levels down replaces only
+        // its own leaf, and the siblings around it keep the defaults'
+        // values.
+        let rule = toml::Value::Table(
+            [
+                (
+                    "outcome".to_string(),
+                    toml::Value::String("allow".to_string()),
+                ),
+                ("tool".to_string(), toml::Value::String("Bash".to_string())),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let preset = toml::Value::Table(
+            [("rules".to_string(), toml::Value::Array(vec![rule]))]
+                .into_iter()
+                .collect(),
+        );
+        let mut overlay = SessionOverlay::new();
+        overlay.set("permissions.presets.work", preset);
+        let resolved = resolve(&DchConfig::default(), &overlay, &SessionOverlay::new())
+            .expect("the nested key resolves");
+        assert_eq!(
+            resolved
+                .permissions
+                .presets
+                .get("work")
+                .map(|preset| preset.rules.len()),
+            Some(1),
+            "the nested key landed as a rule-bearing preset"
+        );
+        assert_eq!(
+            resolved.runner.max_turns,
+            DchConfig::default().runner.max_turns,
+            "the untouched sections stayed"
+        );
+    }
+
+    #[test]
+    fn a_flattened_section_key_is_named_as_the_file_spells_it() {
+        // `[runner] auto_compact` is the file's own spelling — the
+        // compaction leaves flatten into the section — and an overlay
+        // keyed as the file spells it replaces exactly that leaf.
+        let overlay = overlay(&[("runner.auto_compact", toml::Value::Boolean(false))]);
+        let resolved = resolve(&DchConfig::default(), &overlay, &SessionOverlay::new())
+            .expect("the flattened key resolves");
+        assert!(
+            !resolved.runner.compaction.auto_compact,
+            "the leaf replaced"
+        );
+        assert_eq!(
+            resolved.runner.compaction.compact_threshold,
+            DchConfig::default().runner.compaction.compact_threshold,
+            "the sibling leaf stayed"
+        );
+    }
+
+    #[test]
+    fn an_adopted_overlay_drops_the_entries_the_defaults_no_longer_accept() {
+        // A session that pinned a key the defaults have since re-bounded:
+        // the entry is dropped whole and named, never applied half-way,
+        // and the entries the defaults still accept ride along.
+        let mut resumed = SessionOverlay::new();
+        resumed.set("runner.max_turns", toml::Value::Integer(50));
+        resumed.set("runner.turn_timeout_secs", toml::Value::Integer(30));
+        let (adopted, dropped) =
+            adopt_resumed_overlay(&DchConfig::default(), &SessionOverlay::new(), &resumed)
+                .expect("the adoption resolves");
+        assert_eq!(
+            dropped,
+            vec!["runner.turn_timeout_secs".to_string()],
+            "the below-floor entry is named"
+        );
+        assert!(
+            !adopted.contains("runner.turn_timeout_secs"),
+            "the refused entry never lands"
+        );
+        assert_eq!(
+            adopted.get("runner.max_turns"),
+            Some(&toml::Value::Integer(50)),
+            "the entry the defaults accept rides along"
+        );
+    }
+
+    #[test]
+    fn two_entries_valid_alone_and_invalid_together_dont_both_ride() {
+        // The whole-set refinement: a raised read ceiling and a lowered
+        // dispatch cap each pass the per-entry check, but together they
+        // break the relation. The adopted set is resolved as a whole and
+        // entries leave (last-named first) until it resolves — a
+        // hand-edited pair can never fail the launch.
+        let mut defaults = DchConfig::default();
+        defaults.runner.read_max_bytes = 1_000;
+        defaults.runner.max_tool_output_chars = 5_000;
+        let mut resumed = SessionOverlay::new();
+        resumed.set("runner.read_max_bytes", toml::Value::Integer(4_000));
+        resumed.set("runner.max_tool_output_chars", toml::Value::Integer(3_000));
+        let (adopted, dropped) = adopt_resumed_overlay(&defaults, &SessionOverlay::new(), &resumed)
+            .expect("the adoption resolves");
+        assert_eq!(
+            dropped.len(),
+            1,
+            "one of the pair leaves so the set resolves: {dropped:?}"
+        );
+        let resolved = resolve(&defaults, &adopted, &SessionOverlay::new())
+            .expect("the adopted set resolves — the launch cannot fail on it");
+        assert!(
+            resolved.runner.read_max_bytes <= resolved.runner.max_tool_output_chars,
+            "the relation holds in whatever survived"
+        );
+    }
+
+    #[test]
+    fn an_adoption_with_nothing_to_drop_is_the_overlay_whole() {
+        let mut resumed = SessionOverlay::new();
+        resumed.set("display.theme", toml::Value::String("nord".to_string()));
+        let (adopted, dropped) =
+            adopt_resumed_overlay(&DchConfig::default(), &SessionOverlay::new(), &resumed)
+                .expect("the adoption resolves");
+        assert_eq!(
+            dropped,
+            Vec::<String>::new(),
+            "nothing to drop is nothing dropped"
+        );
+        assert_eq!(adopted, resumed);
+    }
+}

@@ -1945,24 +1945,21 @@ mod tests {
     }
 
     #[test]
-    fn a_set_of_the_api_key_masks_the_value_in_the_notice() {
-        // The set-side twin of the `/config` and `/unset` masks: a
-        // secret's value must never ride the notice lane — the notice is
-        // a persisted message, so the raw key would outlive the moment
-        // the user typed it. The set itself still lands; only its echo
-        // is masked, and the clearing spelling `unset` stays legible.
+    fn a_set_of_the_api_key_refuses_and_never_echoes_the_value() {
+        // A credential is refused in session scope outright — the
+        // notice points at the scopes it belongs in, and the secret
+        // never appears in the transcript at all, masked or otherwise.
         let mut app = TuiApp::new(dch_config::DchConfig::default());
-        let out = command_output(&mut app, "/set api_key sk-live-supersecret");
-        assert!(out.contains("••••"), "the notice masks the secret: {out:?}");
+        let out = command_output(&mut app, "/set api_key sk-live-123");
         assert!(
-            !out.contains("sk-live-supersecret"),
-            "the raw secret never rides the notice: {out:?}"
+            out.contains("not a session setting") && out.contains("/setg api_key"),
+            "the refusal names the scopes a credential belongs in: {out:?}"
         );
-        assert_eq!(
-            app.config.api.api_key.as_deref(),
-            Some("sk-live-supersecret"),
-            "the masked echo still lands the real value"
+        assert!(
+            !out.contains("sk-live-123"),
+            "the secret itself never reaches the transcript: {out:?}"
         );
+        assert!(app.config.api.api_key.is_none(), "nothing stood in");
     }
 
     #[test]

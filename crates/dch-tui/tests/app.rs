@@ -14181,23 +14181,28 @@ fn a_notice_that_fills_the_row_leaves_the_place_no_cell() {
 }
 
 #[test]
-fn a_theme_command_sets_the_palette_and_persists_it() {
+fn a_theme_command_sets_the_palette_for_this_session() {
+    // The palette is this session's own: `/theme <name>` lands on
+    // the session's layer — a resume keeps it — and the defaults file
+    // never hears of it. Your default is `/setg theme <key>`'s act.
     use dch_tui::commands::Command;
     let dir = tempfile::tempdir().expect("tempdir");
     let mut app = app();
-    app.set_config_persist_dir(Some(dir.path().to_path_buf()));
+    app.set_defaults_target(Some(dch_tui::DefaultsTarget {
+        source: None,
+        dir: dir.path().to_path_buf(),
+    }));
     app.run_command(Command::Theme {
         name: Some("nord".to_string()),
     });
     assert_eq!(app.theme().name, "Nord", "the palette changed live");
-    let saved = std::fs::read_to_string(dir.path().join("config.toml")).expect("the save landed");
     assert!(
-        saved.contains("\"nord\""),
-        "the file carries the registry key, not the display name: {saved}"
+        app.session_overlay().contains("display.theme"),
+        "the palette rides the session's own layer"
     );
     assert!(
-        !saved.contains("\"Nord\""),
-        "the display spelling never reaches the file: {saved}"
+        !dir.path().join("config.toml").exists(),
+        "and no defaults file was created"
     );
 }
 
@@ -14358,57 +14363,6 @@ fn an_unset_of_permission_mode_moves_the_gate_back_with_the_display() {
 }
 
 #[test]
-fn an_unset_of_permission_mode_restores_the_live_session_mode_not_the_file_s() {
-    // The override ledger captures `permission_mode`'s original from
-    // the live config — a resumed session's own re-seated mode — never
-    // from the file: the file never hears of a session mode, and
-    // capturing its Auto would have `/unset` restore Auto over a
-    // session that ran read-only, with the live path publishing
-    // writes the session never approved.
-    use dch_tui::commands::Command;
-    let state = dch_tui::TuiObserverState::new();
-    let (observer, kept) = state.into_observer();
-    drop(observer);
-    // The session itself runs read-only — the mode a resume re-seats
-    // into the live config — while the file says auto.
-    let mut config = config_with_theme("dracula");
-    config.runner.permission_mode = dch_config::PermissionMode::ReadOnly;
-    let mut app = TuiApp::from_observer_state(config, kept);
-    app.set_config_file(config_with_theme("dracula"));
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    app.set_submit_tx(tx);
-    let cell = std::sync::Arc::new(std::sync::Mutex::new(dch_config::PermissionMode::ReadOnly));
-    app.set_permission_mode_cell(Some(std::sync::Arc::clone(&cell)));
-    app.run_command(Command::Mode {
-        name: Some("interactive".to_string()),
-    });
-    app.run_command(Command::Unset {
-        key: "permission_mode".to_string(),
-    });
-    assert_eq!(
-        *cell.lock().unwrap(),
-        dch_config::PermissionMode::ReadOnly,
-        "the undo restores the session's own mode, never the file's auto"
-    );
-    let mut modes = Vec::new();
-    while let Ok(submission) = rx.try_recv() {
-        if let dch_tui::Submission::Command { command } = submission
-            && let dch_tui::SessionCommand::Mode { mode } = command
-        {
-            modes.push(mode);
-        }
-    }
-    assert_eq!(
-        modes,
-        vec![
-            dch_config::PermissionMode::Interactive,
-            dch_config::PermissionMode::ReadOnly,
-        ],
-        "the set and the undo each told the driver the mode the session runs"
-    );
-}
-
-#[test]
 fn a_permissions_listing_names_the_standing_damage() {
     // The listing is the damage posture's durable surface: while the
     // verdict stands, every `/permissions` leads with the damage row
@@ -14470,6 +14424,8 @@ fn a_resumed_session_under_damage_writes_no_damage_row() {
             context_tokens: 0,
         },
         permission_mode: dch_config::PermissionMode::Interactive,
+        overlay: dch_config::SessionOverlay::default(),
+        history: Vec::new(),
     });
     assert!(
         app.conversation()
@@ -14636,6 +14592,8 @@ fn a_mode_override_dies_with_the_session_it_was_recorded_in() {
             context_tokens: 0,
         },
         permission_mode: dch_config::PermissionMode::Interactive,
+        overlay: dch_config::SessionOverlay::default(),
+        history: Vec::new(),
     });
     *cell.lock().unwrap() = dch_config::PermissionMode::Interactive;
     app.run_command(Command::Unset {
@@ -14657,11 +14615,23 @@ fn a_mode_override_dies_with_the_session_it_was_recorded_in() {
         "the unset says there is nothing to undo — the override died with session A"
     );
 
-    // The fresh session a `/clear` opens sweeps the entry the same way.
+    // The fresh session a `/clear` opens sweeps the entry the same way —
+    // on the driver's confirmation: the wipe lands when the fresh id is
+    // published, not when the command is sent (a refused rewind leaves
+    // the session standing with its layers intact).
     app.run_command(Command::Mode {
         name: Some("read_only".to_string()),
     });
     app.run_command(Command::Clear);
+    app.run_command(Command::Unset {
+        key: "permission_mode".to_string(),
+    });
+    // Before the confirmation the override still stands in the overlay
+    // (the unset above just removed it — the session still runs), so the
+    // sequence proves only the confirmation drops it for good.
+    app.apply_session_update(dch_tui::queue::SessionUpdate::SessionId {
+        id: "33333333-3333-3333-3333-333333333333".to_string(),
+    });
     app.run_command(Command::Unset {
         key: "permission_mode".to_string(),
     });
@@ -14675,40 +14645,57 @@ fn a_mode_override_dies_with_the_session_it_was_recorded_in() {
 }
 
 #[test]
-fn an_unset_of_permission_mode_never_touches_the_config_file() {
-    // The session-scoped key's unset restores the live value alone: the
-    // file mirrors and the save stay untouched, or the session's mode
-    // would overwrite the file's configured one for every later launch.
-    // Here the file says Interactive and the session runs Auto — the
-    // whole /mode…/unset cycle must leave no trace on disk at all.
+fn an_unset_of_permission_mode_returns_to_the_default_and_touches_no_file() {
+    // The mode is session state end to end: the resumed session's own
+    // mode is seeded into its overlay (the envelope mirror's work), a
+    // `/mode` move replaces it, and `/unset` takes the key off the
+    // session's layer — back to the default — writing nothing anywhere.
     use dch_tui::commands::Command;
     let dir = tempfile::tempdir().expect("tempdir");
     let state = dch_tui::TuiObserverState::new();
     let (observer, kept) = state.into_observer();
     drop(observer);
-    let mut file = config_with_theme("dracula");
-    file.runner.permission_mode = dch_config::PermissionMode::Interactive;
     let mut app = TuiApp::from_observer_state(config_with_theme("dracula"), kept);
-    app.set_config_file(file);
-    app.set_config_persist_dir(Some(dir.path().to_path_buf()));
+    // The default the file spells is auto: what an unset returns to.
+    app.set_config_defaults(config_with_theme("dracula"));
+    app.set_defaults_target(Some(dch_tui::DefaultsTarget {
+        source: None,
+        dir: dir.path().to_path_buf(),
+    }));
+    // A resume seeds the session's own mode into its overlay.
+    let mut resumed = dch_config::SessionOverlay::default();
+    resumed.set(
+        "runner.permission_mode",
+        toml::Value::String("read_only".to_string()),
+    );
+    app.set_session_overlay(resumed);
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     app.set_submit_tx(tx);
-    let cell = std::sync::Arc::new(std::sync::Mutex::new(dch_config::PermissionMode::Auto));
+    let cell = std::sync::Arc::new(std::sync::Mutex::new(dch_config::PermissionMode::ReadOnly));
     app.set_permission_mode_cell(Some(std::sync::Arc::clone(&cell)));
     app.run_command(Command::Mode {
-        name: Some("read_only".to_string()),
+        name: Some("interactive".to_string()),
     });
+    assert_eq!(
+        *cell.lock().unwrap(),
+        dch_config::PermissionMode::Interactive,
+        "the move lands on the cell"
+    );
     app.run_command(Command::Unset {
         key: "permission_mode".to_string(),
     });
     assert_eq!(
         *cell.lock().unwrap(),
         dch_config::PermissionMode::Auto,
-        "the session's own value is restored live"
+        "the undo returns to the default, not the seeded mode the move replaced"
+    );
+    assert!(
+        !app.session_overlay().contains("runner.permission_mode"),
+        "the session no longer states a mode"
     );
     assert!(
         !dir.path().join("config.toml").exists(),
-        "the session-scoped key never reaches the file — not the mirrors, not the save"
+        "the session-scoped key never reaches the file"
     );
 }
 
@@ -14869,46 +14856,6 @@ fn a_forget_press_numbers_the_listing_it_read_not_the_config_at_press_time() {
     assert!(
         !forgot.contains("cargo build"),
         "the re-derived boundary must not shift the press onto a stranger: {forgot}"
-    );
-}
-
-#[test]
-fn a_stand_in_save_keeps_the_pair_the_session_started_under() {
-    // The stand-in a config save writes without a wired file restores
-    // the session-scoped pair to what the session started under — the
-    // flag- or file-stated mode and preset — never compiled defaults:
-    // an unrelated `/theme` save once rewrote an initial
-    // `--permission-mode interactive` and `--permissions-preset`
-    // out of the file it wrote.
-    use dch_tui::commands::Command;
-    let dir = tempfile::tempdir().expect("tempdir");
-    let state = dch_tui::TuiObserverState::new();
-    let (observer, kept) = state.into_observer();
-    drop(observer);
-    let mut config = config_with_theme("dracula");
-    config.runner.permission_mode = dch_config::PermissionMode::Interactive;
-    config.permissions.preset = Some("rust-dev".to_string());
-    config.permissions.presets.insert(
-        "rust-dev".to_string(),
-        dch_permissions::Preset { rules: Vec::new() },
-    );
-    let mut app = TuiApp::from_observer_state(config, kept);
-    app.set_config_persist_dir(Some(dir.path().to_path_buf()));
-    app.run_command(Command::Theme {
-        name: Some("nord".to_string()),
-    });
-    let saved = std::fs::read_to_string(dir.path().join("config.toml")).expect("the save landed");
-    assert!(
-        saved.contains("interactive"),
-        "the stand-in keeps the mode the session started under: {saved}"
-    );
-    assert!(
-        saved.contains("rust-dev"),
-        "the stand-in keeps the preset the session started under: {saved}"
-    );
-    assert!(
-        saved.contains("\"nord\""),
-        "the unrelated theme change did land: {saved}"
     );
 }
 

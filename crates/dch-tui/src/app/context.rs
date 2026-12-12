@@ -249,19 +249,33 @@ mod tests {
         assert_eq!(app.host.session_id.as_deref(), Some("abc-123"));
         app.apply_session_update(crate::queue::SessionUpdate::ModelName {
             name: "gpt-4o".to_string(),
+            overlay: {
+                let mut overlay = dch_config::SessionOverlay::new();
+                overlay.set("api.model", toml::Value::String("gpt-4o".to_string()));
+                overlay
+            },
         });
         assert_eq!(app.config.api.model, "gpt-4o");
         // The window follows the accepted model: once the verdict names the
         // wide profile, the retired engine figure gives way to that
-        // profile's configured window.
-        app.config.models = vec![dch_config::ModelProfile {
-            model: "wide".to_string(),
-            context_window: Some(400_000),
-            ..dch_config::ModelProfile::default()
-        }];
+        // profile's configured window. The profiles live on the defaults
+        // layer, where the verdict's resolution reads them.
+        app.set_config_defaults(dch_config::DchConfig {
+            models: vec![dch_config::ModelProfile {
+                model: "wide".to_string(),
+                context_window: Some(400_000),
+                ..dch_config::ModelProfile::default()
+            }],
+            ..dch_config::DchConfig::default()
+        });
         app.retire_live_context_window();
         app.apply_session_update(crate::queue::SessionUpdate::ModelName {
             name: "wide".to_string(),
+            overlay: {
+                let mut overlay = dch_config::SessionOverlay::new();
+                overlay.set("api.model", toml::Value::String("wide".to_string()));
+                overlay
+            },
         });
         let (_, window) = app.context_snapshot();
         assert_eq!(

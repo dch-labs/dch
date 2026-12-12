@@ -224,8 +224,10 @@ const REGISTRY: &[Spec] = &[
         detail: "Renames the model on the live loop between turns, keeping the \
                  conversation. An entry on another endpoint or protocol rebuilds \
                  the runner there and carries the conversation across; the \
-                 switch lands when the loop accepts it. Refused while a run is \
-                 in flight.",
+                 switch lands when the loop accepts it and rides this session, \
+                 so a resume keeps it — your default is `/setg model <name>`. \
+                 Refused while a run is in flight, and for the whole run \
+                 under a launch `--model`, which it cannot outrank.",
     },
     Spec {
         name: "theme",
@@ -236,10 +238,10 @@ const REGISTRY: &[Spec] = &[
         summary: "Preview themes, or set the palette by name.",
         detail: "Bare steps to the next theme, live, each time you run it; \
                  the one showing when you stop is the one this session \
-                 keeps — the next launch opens the file's theme again, so \
-                 a palette meant to stay is set with `/theme <name>` or \
-                 `/set theme`, which persist. `/theme <name>` applies one \
-                 palette directly, matched case-insensitively.",
+                 keeps. `/theme <name>` applies one palette directly, \
+                 matched case-insensitively — for this session, like every \
+                 value command; a palette meant to be your default is set \
+                 with `/setg theme <key>`.",
     },
     Spec {
         name: "config",
@@ -249,8 +251,11 @@ const REGISTRY: &[Spec] = &[
         usage: "/config",
         summary: "Show the configuration values in effect.",
         detail: "Prints the running configuration's editable values — model, \
-                 verbosity, thresholds, endpoints and the like — as `/set` \
-                 would show them, so a value can be read before it is changed.",
+                 verbosity, thresholds, endpoints and the like — with each \
+                 key's origin marked: `s` set for this session, `f` from a \
+                 launch flag, `*` differing from your default, whose value \
+                 shows beside the row. Read a value before it is changed with \
+                 `/set`, `/unset`, `/setg`, or `/unsetg`.",
     },
     Spec {
         name: "set",
@@ -259,17 +264,30 @@ const REGISTRY: &[Spec] = &[
         arg: ArgShape::One,
         usage: "/set <key> <value>",
         summary: "Override a configuration value for this session.",
-        detail: "Changes a value the running panel applies now — the theme and \
-                 verbosity (`/set verbosity verbose`). `/set model X` switches \
-                 the live model (it is `/model X` in disguise), and \
-                 `/set permission_mode` moves the running loop's mode for \
-                 the next turn (it is `/mode` in short). A value read at \
-                 startup cannot be changed for a session already running; /set \
-                 says so rather than pretend. A change that lands is saved to \
-                 the config file, so the next session opens with it — \
-                 `permission_mode` excepted: it is session state and never \
-                 reaches the file (see `/mode`). \
-                 `/config` lists every value and its value in effect.",
+        detail: "Lays `key = value` on this session's own config layer: the \
+                 value applies to the running session — display values on the \
+                 spot, the permission mode through its shared cell, loop keys \
+                 through a live rebuild, and logging or terminal setup stored \
+                 for the next launch — and rides the session file, so a \
+                 resume keeps it. It does not touch your defaults file; make \
+                 a value the default with `/setg <key> <value>`. `/set model \
+                 X` switches the live model (it is `/model X` in disguise), \
+                 and `/config` lists every value with its origin marked.",
+    },
+    Spec {
+        name: "setg",
+        aliases: &[],
+        category: Category::Config,
+        arg: ArgShape::One,
+        usage: "/setg <key> <value>",
+        summary: "Make a configuration value your default, in your file.",
+        detail: "Edits the defaults file (`~/.dch/config.toml`, a `config.local.toml` \
+                 when one stands, or the `--config` file) one key in place — the \
+                 comments around it survive — and validates the result before \
+                 anything is written, so a value the next start would refuse \
+                 never lands. A session that never overrode the key picks the \
+                 new default up at once; one that did keeps its own value. \
+                 `/unsetg <key>` drops it again.",
     },
     Spec {
         name: "mode",
@@ -282,10 +300,9 @@ const REGISTRY: &[Spec] = &[
                  A value is `/set permission_mode` in short — validated and \
                  applied the same way — and it moves the running loop on the \
                  spot: even mid-run, the very next tool call runs under it. \
-                 It is not saved the way a `/set` value is: the mode is \
-                 session state, it rides the session file, so a resume keeps \
-                 it, and the configuration's global default and the config \
-                 file never hear of it.",
+                 The mode is this session's own layer: it rides the session \
+                 file, so a resume keeps it, and your defaults file never \
+                 hears of it.",
     },
     Spec {
         name: "permissions",
@@ -317,10 +334,11 @@ const REGISTRY: &[Spec] = &[
         detail: "Bare lists the configured presets and marks the live one. \
                  A name selects that bundle: its rules join the config layer \
                  ahead of remembered approvals, so every covered call resolves \
-                 without prompting. The selection is process state — unlike \
-                 /mode it survives neither a restart nor a launch `--resume`; \
-                 start under one with `--permissions-preset`. The \
-                 configuration's own selection governs fresh sessions.",
+                 without prompting. The selection is session state, like \
+                 /mode: it rides the session file, so a resume keeps it, and \
+                 your defaults file never hears of it. Start under one with \
+                 `--permissions-preset`, whose selection governs fresh \
+                 sessions.",
     },
     Spec {
         name: "unset",
@@ -328,11 +346,26 @@ const REGISTRY: &[Spec] = &[
         category: Category::Config,
         arg: ArgShape::One,
         usage: "/unset <key>",
-        summary: "Drop a session override, back to its configured value.",
-        detail: "Reverts one value `/set` changed back to what configuration \
-                 had it, applies the result immediately, and saves the restore \
-                 to the config file. `/config` marks which values are \
-                 currently overridden.",
+        summary: "Drop a session override, back to its default.",
+        detail: "Takes one of this session's `/set` overrides away: the value \
+                 returns to your default (or a launch flag's), applied to the \
+                 running session exactly as the `/set` was — on the spot, \
+                 through the shared cell, through a live rebuild, or stored \
+                 for the next launch. Nothing is written to the config file. \
+                 `/config` marks which values this session overrides.",
+    },
+    Spec {
+        name: "unsetg",
+        aliases: &[],
+        category: Category::Config,
+        arg: ArgShape::One,
+        usage: "/unsetg <key>",
+        summary: "Drop a default from your file, back to the built-in value.",
+        detail: "Removes one key from the defaults file the session loaded, in \
+                 place and atomically — a key the file never carried changes \
+                 nothing and says so. The built-in default takes over at once \
+                 for a session that never overrode the key; a session that \
+                 did keeps its own. `/setg <key> <value>` puts one back.",
     },
     Spec {
         name: "compact",
@@ -394,7 +427,7 @@ const REGISTRY: &[Spec] = &[
         arg: ArgShape::Optional,
         usage: "/verbosity [quiet|normal|verbose]",
         summary: "Set or report the display verbosity.",
-        detail: "With a level, sets how much detail each tool row shows (quiet, normal, verbose), applied to the display at once; without one, reports the current level. Overrides /config's value for the session and saves the change to the config file.",
+        detail: "With a level, sets how much detail each tool row shows (quiet, normal, verbose), applied to the display at once; without one, reports the current level. The level is this session's own — `/set verbosity` in short — and never touches your defaults file.",
     },
     Spec {
         name: "cost",
@@ -517,9 +550,9 @@ pub enum Command {
     /// Select a permission preset, or list the configured ones.
     ///
     /// Bare lists the configured presets and marks the live selection; a
-    /// name selects that bundle for this process, joining its rules into
-    /// the config layer ahead of remembered approvals. The selection is
-    /// process state — it never reaches the configuration file.
+    /// name selects that bundle, joining its rules into the config layer
+    /// ahead of remembered approvals. The selection is session state —
+    /// it rides the session file and never reaches the defaults file.
     Preset {
         /// The preset name to select, or `None` for the listing.
         ///
@@ -552,9 +585,10 @@ pub enum Command {
 
     /// Override config `key` with `value` for this session.
     ///
-    /// The value lands in the session's config and the file; a display
-    /// value applies this frame, anything the loop reads at
-    /// construction applies the next start.
+    /// The value lands on the session's own layer and applies per its
+    /// class — display values this frame, the permission mode through
+    /// the shared cell, construction keys through a rebuild — and rides
+    /// the session file; the defaults file never hears of it.
     Set {
         /// The config key to override.
         ///
@@ -569,15 +603,51 @@ pub enum Command {
         value: String,
     },
 
-    /// Drop the session override on `key`, back to its configured value.
+    /// Drop the session override on `key`, back to its default.
     ///
-    /// Restores what the file gave — including absence, when the key
-    /// had no value at all — and writes the restore through.
+    /// The key leaves the session's own layer: the value returns to what
+    /// the defaults (or a launch flag) spell, applied to the running
+    /// session exactly as the `/set` was. Nothing touches the config
+    /// file.
     Unset {
         /// The config key to restore.
         ///
         /// Only a key with a standing override can be unset; anything
         /// else says so rather than rewriting a value.
+        key: String,
+    },
+
+    /// Make config `key = value` your default, in the defaults file.
+    ///
+    /// The one writer of the defaults file: the key is edited in place —
+    /// comments kept — the edited document is validated before anything
+    /// is written, and the session re-resolves so a key it never
+    /// overrode picks the new default up.
+    SetGlobal {
+        /// The config key to make a default.
+        ///
+        /// One of the keys `/config` lists; anything else is refused
+        /// with the accepted spellings.
+        key: String,
+
+        /// The new default value, kept verbatim to the end of the line.
+        ///
+        /// Parsed exactly as the config file would parse it, and the
+        /// whole edited file is validated before the write lands.
+        value: String,
+    },
+
+    /// Drop the default on `key`, back to the built-in value.
+    ///
+    /// The key is removed from the defaults file in place; a key the
+    /// file never carried changes nothing and says so. The session
+    /// re-resolves, so a key it never overrode follows the built-in
+    /// default at once.
+    UnsetGlobal {
+        /// The config key to drop from the defaults.
+        ///
+        /// Any settable key is accepted; one the file never carried
+        /// answers with a notice rather than a write.
         key: String,
     },
 
@@ -773,11 +843,19 @@ pub struct CompletionSources<'a> {
     /// `/themes` prints.
     pub themes: &'a [String],
 
-    /// The settable configuration keys, for `/set` and `/unset`'s argument.
+    /// The settable configuration keys, for the value commands' argument.
     ///
     /// One list shared with `/config`'s survey and the popup's
     /// descriptions, so every surface offers one vocabulary.
     pub keys: &'a [String],
+
+    /// The configured `[permissions.presets]` names, for `/preset`'s
+    /// argument.
+    ///
+    /// The user's own configuration at completion time — the same names
+    /// a bare `/preset` lists — so what Tab offers is what the command
+    /// accepts, nothing else.
+    pub presets: &'a [String],
 }
 
 /// Parse one submitted line into what it asks for.
@@ -905,13 +983,12 @@ pub fn complete(line: &str, sources: CompletionSources<'_>) -> Vec<String> {
     // any argument is typed, so `/model ` completes values, not the command
     // name again. `split_command` cannot tell the two apart on its own.
     if body.contains(char::is_whitespace) {
-        // `/set` reads its two-token shape off the raw tail — a value
-        // position is a space after the key, and the trimmed argument
-        // would erase exactly that signal for a just-typed space.
-        if let Some(rest) = body.strip_prefix("set")
-            && rest.starts_with(char::is_whitespace)
-        {
-            return set_argument_candidates(rest.trim_start(), sources);
+        for word in ["set", "setg"] {
+            if let Some(rest) = body.strip_prefix(word)
+                && rest.starts_with(char::is_whitespace)
+            {
+                return set_argument_candidates(rest.trim_start(), sources);
+            }
         }
         let (name, argument) = split_command(body);
         argument_candidates(name, argument, sources)
@@ -1027,7 +1104,8 @@ fn argument_candidates(name: &str, argument: &str, sources: CompletionSources<'_
     let pool: &[String] = match name {
         "model" => sources.models,
         "theme" => sources.themes,
-        "unset" => sources.keys,
+        "preset" => sources.presets,
+        "unset" | "unsetg" => sources.keys,
         _ => return Vec::new(),
     };
     ranked_from_pool(pool, argument)
@@ -1154,7 +1232,7 @@ fn build_command(spec: &Spec, argument: &str) -> Parsed {
             usage: spec.usage,
         };
     }
-    let single_word = matches!(spec.name, "help" | "resume" | "unset");
+    let single_word = matches!(spec.name, "help" | "resume" | "unset" | "unsetg");
     if single_word && argument.split_whitespace().nth(1).is_some() {
         return Parsed::Misused {
             name: spec.name.to_string(),
@@ -1186,8 +1264,12 @@ fn build_command(spec: &Spec, argument: &str) -> Parsed {
             name: non_empty(argument),
         },
         "config" => Command::Config,
-        "set" => match argument.split_once(char::is_whitespace) {
-            Some((key, value)) => Command::Set {
+        "set" | "setg" => match argument.split_once(char::is_whitespace) {
+            Some((key, value)) if spec.name == "set" => Command::Set {
+                key: key.to_string(),
+                value: value.trim().to_string(),
+            },
+            Some((key, value)) => Command::SetGlobal {
                 key: key.to_string(),
                 value: value.trim().to_string(),
             },
@@ -1199,6 +1281,9 @@ fn build_command(spec: &Spec, argument: &str) -> Parsed {
             }
         },
         "unset" => Command::Unset {
+            key: first_word(argument).unwrap_or_default(),
+        },
+        "unsetg" => Command::UnsetGlobal {
             key: first_word(argument).unwrap_or_default(),
         },
         "compact" => Command::Compact,
@@ -1294,10 +1379,11 @@ pub struct SpecView {
 mod tests {
     use super::*;
 
+    type SourceLists = (Vec<String>, Vec<String>, Vec<String>, Vec<String>);
+
     fn sources() -> CompletionSources<'static> {
-        static DATA: std::sync::OnceLock<(Vec<String>, Vec<String>, Vec<String>)> =
-            std::sync::OnceLock::new();
-        let (models, themes, keys) = DATA.get_or_init(|| {
+        static DATA: std::sync::OnceLock<SourceLists> = std::sync::OnceLock::new();
+        let (models, themes, keys, presets) = DATA.get_or_init(|| {
             (
                 ["gpt-4o", "gpt-4o-mini", "claude-sonnet"]
                     .iter()
@@ -1311,13 +1397,55 @@ mod tests {
                     .iter()
                     .map(|k| (*k).to_string())
                     .collect(),
+                ["rust-dev", "docs-dev"]
+                    .iter()
+                    .map(|p| (*p).to_string())
+                    .collect(),
             )
         });
         CompletionSources {
             models,
             themes,
             keys,
+            presets,
         }
+    }
+
+    #[test]
+    fn the_setg_completion_matches_the_set_completion_key_for_key() {
+        // `/setg` is `/set`'s sibling: the keys, then the key's own
+        // accepted values, one probe each — a vocabulary the sibling
+        // completes and the global route refuses would teach a word the
+        // user cannot use.
+        assert_eq!(
+            complete("/setg mod", sources()),
+            vec!["model".to_string()],
+            "the keys complete after /setg"
+        );
+        let candidates = complete("/setg verbosity ", sources());
+        assert!(
+            candidates.contains(&"quiet".to_string())
+                && candidates.contains(&"normal".to_string())
+                && candidates.contains(&"verbose".to_string()),
+            "the key's own values complete once a value position begins: {candidates:?}"
+        );
+    }
+
+    #[test]
+    fn the_preset_completion_offers_the_configured_names() {
+        // `/preset`'s argument is the configured presets — the same
+        // names a bare `/preset` lists — so what Tab offers is what the
+        // command accepts.
+        assert_eq!(
+            complete("/preset ", sources()),
+            vec!["rust-dev".to_string(), "docs-dev".to_string(),],
+            "the configured presets complete"
+        );
+        assert_eq!(
+            complete("/preset rus", sources()),
+            vec!["rust-dev".to_string()],
+            "a fragment narrows to its preset"
+        );
     }
 
     #[test]
@@ -1597,6 +1725,31 @@ mod tests {
     }
 
     #[test]
+    fn unsetg_takes_one_key_like_unset() {
+        // `/unsetg` is `/unset`'s defaults-file sibling: one key, refused
+        // with its usage when a second word rides along, and completing
+        // from the same key vocabulary.
+        assert_eq!(
+            parse("/unsetg theme"),
+            Parsed::Command(Command::UnsetGlobal {
+                key: "theme".to_string()
+            })
+        );
+        assert_eq!(
+            parse("/unsetg theme extra"),
+            Parsed::Misused {
+                name: "unsetg".to_string(),
+                usage: "/unsetg <key>"
+            }
+        );
+        let candidates = complete("/unsetg tem", sources());
+        assert!(
+            candidates.contains(&"temperature".to_string()),
+            "the key vocabulary completes the argument: {candidates:?}"
+        );
+    }
+
+    #[test]
     fn help_takes_an_optional_topic() {
         // `/help` on its own lists the palette; with a word it names a topic.
         assert_eq!(
@@ -1664,6 +1817,7 @@ mod tests {
             models: &[],
             themes: &themes,
             keys: &[],
+            presets: &[],
         };
         assert_eq!(
             complete("/theme li", sources),
@@ -1722,6 +1876,7 @@ mod tests {
             models: &[],
             themes: &[],
             keys: &keys,
+            presets: &[],
         };
         let out = complete("/set dif", sources);
         assert!(out.contains(&"diff_layout".to_string()), "{out:?}");

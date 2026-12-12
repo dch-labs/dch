@@ -16,7 +16,8 @@ use super::permissions_bridge::{
     tighten_config_rules_cell,
 };
 use super::rebuilds::{
-    apply_manual_compaction, carry_live_permission_mode, move_mode, switch_provider,
+    OverlaySnapshot, apply_manual_compaction, apply_reconfigure, move_mode, switch_model,
+    switch_provider,
 };
 use super::session::{assemble_runner_builder, resume_into_session};
 use super::transcript::TranscriptHandle;
@@ -98,74 +99,10 @@ pub(crate) async fn apply_session_command(
 ) -> bool {
     match command {
         SessionCommand::Model { name } => {
-            let mut config = context.config_base.as_ref().clone();
-            if let Err(err) = config.select_model(Some(&name)) {
-                post_session_notice(
-                    session_tx,
-                    format!(
-                        "the loop kept {}: the switch was declined ({err})",
-                        context.config.api.model
-                    ),
-                );
-                return false;
-            }
-            crate::headless::reapply_reasoning_effort(
-                &mut config,
-                context.overrides.reasoning_effort.as_deref(),
-            );
-            carry_live_permission_mode(&mut config, &context.lanes.mode_cell);
-            let history = runner.committed_history();
-            let read_paths = crate::resume::resumed_read_paths_with_machine(&[], Some(&history));
-            let observer = context.state.clone().into_observer().0;
-            let carried = runner.carried_retirement();
-            let new_runner = assemble_runner_builder(
-                &config,
-                &context.workdir,
-                observer,
-                &context.state,
-                &context.lanes,
-                &context.shutting_down,
-                Some(transcript.current_session_id()),
-            )
-            .with_history(history)
-            .with_carried_retirement(carried)
-            .build()
-            .await;
-            match new_runner {
-                Ok(built) => {
-                    for path in read_paths {
-                        let _recorded = built.record_resumed_read(&path).await;
-                    }
-                    context.lanes.attach(&built);
-                    let window = built.context_window();
-                    context.state.context_window.store(window, Ordering::SeqCst);
-                    *runner = built;
-                    context.state.adopt_runner_handles(
-                        runner.cancel_signal(),
-                        Some(Arc::new(LoopGuidance {
-                            steering: runner.steering(),
-                        })),
-                    );
-                    context.config = config;
-                    transcript.relabel_model(&name);
-                    post_session_notice(
-                        session_tx,
-                        format!("switched to {name} — context window {window} tokens"),
-                    );
-                    if session_tx.send(SessionUpdate::ModelName { name }).is_err() {
-                        tracing::warn!("model switch landed but the display is gone");
-                    }
-                }
-                Err(err) => post_session_notice(
-                    session_tx,
-                    format!(
-                        "the loop kept {}: the switch could not be built ({err})",
-                        context.config.api.model
-                    ),
-                ),
-            }
+            Box::pin(switch_model(runner, transcript, session_tx, context, name)).await;
             false
         }
+
         SessionCommand::Mode { mode } => {
             Box::pin(move_mode(runner, transcript, session_tx, context, mode)).await;
             false
@@ -181,11 +118,11 @@ pub(crate) async fn apply_session_command(
         }
         SessionCommand::SwitchProvider {
             model,
-            base_url,
+            base_url: _,
             api_type,
         } => {
             Box::pin(switch_provider(
-                runner, transcript, session_tx, context, model, base_url, api_type,
+                runner, transcript, session_tx, context, model, api_type,
             ))
             .await;
             false
@@ -226,6 +163,27 @@ pub(crate) async fn apply_session_command(
         }
         SessionCommand::Compact { compactions } => {
             apply_manual_compaction(runner, transcript, session_tx, context, compactions).await;
+            false
+        }
+        SessionCommand::Reconfigure {
+            overlay,
+            defaults,
+            rebuild,
+            generation,
+        } => {
+            Box::pin(apply_reconfigure(
+                runner,
+                transcript,
+                session_tx,
+                context,
+                OverlaySnapshot {
+                    overlay,
+                    generation,
+                },
+                defaults,
+                rebuild,
+            ))
+            .await;
             false
         }
     }
@@ -353,9 +311,6 @@ async fn land_session_clear<E: std::fmt::Display>(
 ) -> bool {
     let rotated = rewind_earned_fresh_session(&rewind);
     if rotated {
-        // The boundary: a naming call the ended session fired is reaped
-        // before the fresh session stands, so its late answer and wire
-        // records never land under the fresh session's name.
         transcript.reap_naming().await;
         let _adoption = context
             .lanes
@@ -374,14 +329,55 @@ async fn land_session_clear<E: std::fmt::Display>(
                 .telemetry
                 .set_session_override(Some(telemetry_id));
         }
-        let default = context.overrides.permission_default;
-        context.config.runner.permission_mode = default;
+        let live_preset = context.overlay.get("permissions.preset").cloned();
+        context.overlay = dch_config::SessionOverlay::new();
+        if let Some(selection) = live_preset.clone() {
+            context.overlay.set("permissions.preset", selection);
+        }
+        context
+            .state
+            .overlay_generation
+            .fetch_add(1, Ordering::SeqCst);
+        context.overrides.permission_named = false;
+        let fresh = match crate::headless::resolve(
+            &context.defaults,
+            &context.overlay,
+            &context.flags,
+        ) {
+            Ok(fresh) => fresh,
+            Err(err) => {
+                if live_preset.is_some() {
+                    context.overlay = dch_config::SessionOverlay::new();
+                    post_session_notice(
+                        session_tx,
+                        format!(
+                            "the preset selection could not carry into the fresh session ({err}); \
+                             it was dropped"
+                        ),
+                    );
+                }
+                crate::headless::resolve(&context.defaults, &context.overlay, &context.flags)
+                    .unwrap_or_else(|_| {
+                        post_session_notice(
+                            session_tx,
+                            "the fresh session's configuration did not resolve; it keeps the \
+                             ended session's"
+                                .to_string(),
+                        );
+                        let mut kept = context.config.clone();
+                        kept.runner.permission_mode = context.defaults.runner.permission_mode;
+                        kept
+                    })
+            }
+        };
+        context.config = fresh;
+        let default = context.config.runner.permission_mode;
         *context
             .lanes
             .mode_cell
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = default;
-        context.overrides.permission_named = false;
+        transcript.set_overlay(context.overlay.clone());
         context.lanes.memory.adopt(Vec::new(), Vec::new(), false);
         let selection = context
             .lanes
@@ -465,13 +461,17 @@ mod tests {
             submit_rx,
             DriverContext {
                 config: dch_config::DchConfig::default(),
-                config_base: std::sync::Arc::new(dch_config::DchConfig::default()),
+                defaults: Arc::new(dch_config::DchConfig::default()),
+                overlay: dch_config::SessionOverlay::new(),
+                flags: Arc::new(dch_config::SessionOverlay::new()),
                 workdir: std::path::PathBuf::from("."),
                 sessions_root: dir.path().to_path_buf(),
                 state,
                 shutting_down: shutdown_flag(false),
                 lanes: InteractiveLanes::detached(),
-                overrides: RunOverrides::default(),
+                overrides: RunOverrides {
+                    permission_named: false,
+                },
             },
             transcript.clone(),
             session_tx,
@@ -544,13 +544,17 @@ mod tests {
             submit_rx,
             DriverContext {
                 config: dch_config::DchConfig::default(),
-                config_base: std::sync::Arc::new(dch_config::DchConfig::default()),
+                defaults: Arc::new(dch_config::DchConfig::default()),
+                overlay: dch_config::SessionOverlay::new(),
+                flags: Arc::new(dch_config::SessionOverlay::new()),
                 workdir: std::path::PathBuf::from("."),
                 sessions_root: dir.path().to_path_buf(),
                 state,
                 shutting_down: shutdown_flag(false),
                 lanes,
-                overrides: RunOverrides::default(),
+                overrides: RunOverrides {
+                    permission_named: false,
+                },
             },
             transcript.clone(),
             session_tx,
@@ -595,13 +599,17 @@ mod tests {
         let refused = loopctl::error::LoopError::InvalidInput("a turn is in flight".to_string());
         let mut context = DriverContext {
             config: dch_config::DchConfig::default(),
-            config_base: Arc::new(dch_config::DchConfig::default()),
+            defaults: Arc::new(dch_config::DchConfig::default()),
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
             sessions_root: dir.path().to_path_buf(),
             state: TuiObserverState::new().into_observer().1,
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             lanes: InteractiveLanes::detached(),
-            overrides: RunOverrides::default(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
         };
         land_session_clear(Err(refused), &handle, &session_tx, &mut context).await;
         let notice = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
@@ -659,13 +667,17 @@ mod tests {
             dch_config::PermissionMode::Interactive;
         let mut context = DriverContext {
             config: moved,
-            config_base: Arc::new(base),
+            defaults: Arc::new(base),
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
             sessions_root: dir.path().to_path_buf(),
             state: TuiObserverState::new().into_observer().1,
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             lanes,
-            overrides: RunOverrides::default(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
         };
         land_session_clear::<loopctl::error::LoopError>(
             Ok(2_usize),
@@ -737,6 +749,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_snapshot_older_than_the_rotation_is_not_adopted_over_the_fresh_session() {
+        // The display keyed a value command between sending the clear and
+        // taking in the fresh id, so its snapshot still carries the ended
+        // session's layer. The rotation is the driver's own change to the
+        // layer and counts as one: the snapshot is dated behind it and
+        // contributes nothing, so the fresh session never inherits the
+        // ended one's choices through a late command.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            uuid::Uuid::new_v4(),
+            "m".to_string(),
+            dir.path().to_path_buf(),
+        ));
+        let (handle, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        let mut ended = dch_config::SessionOverlay::new();
+        ended.set("display.theme", toml::Value::String("nord".to_string()));
+        let mut context = DriverContext {
+            config: unreachable_config(),
+            defaults: Arc::new(unreachable_config()),
+            overlay: ended,
+            flags: Arc::new(dch_config::SessionOverlay::new()),
+            workdir: std::path::PathBuf::from("."),
+            sessions_root: dir.path().to_path_buf(),
+            state: TuiObserverState::new().into_observer().1,
+            shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            lanes: InteractiveLanes::detached(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
+        };
+        let mut runner = unreachable_runner().await;
+        land_session_clear::<loopctl::error::LoopError>(
+            Ok(1_usize),
+            &handle,
+            &session_tx,
+            &mut context,
+        )
+        .await;
+        assert!(
+            !context.overlay.contains("display.theme"),
+            "fixture premise: the rotation emptied the ended session's layer"
+        );
+        let mut stale = dch_config::SessionOverlay::new();
+        stale.set("display.theme", toml::Value::String("nord".to_string()));
+        apply_session_command(
+            &mut runner,
+            &handle,
+            &session_tx,
+            SessionCommand::Reconfigure {
+                overlay: stale,
+                defaults: None,
+                rebuild: false,
+                generation: 0,
+            },
+            &mut context,
+        )
+        .await;
+        assert!(
+            !context.overlay.contains("display.theme"),
+            "the stale snapshot does not resurrect the ended session's choice: {:?}",
+            context.overlay.entries()
+        );
+        worker.join();
+    }
+
+    #[tokio::test]
     async fn a_cleared_session_retires_the_launch_permission_statement() {
         // The flag named the launch's mode; the rotation adopted the
         // file default, so the statement retires with the session it
@@ -754,17 +833,16 @@ mod tests {
         let (session_tx, _session_rx) = mpsc::unbounded_channel();
         let mut context = DriverContext {
             config: unreachable_config(),
-            config_base: std::sync::Arc::new(unreachable_config()),
+            defaults: Arc::new(unreachable_config()),
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
             sessions_root: dir.path().to_path_buf(),
             state: TuiObserverState::new().into_observer().1,
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             lanes: InteractiveLanes::detached(),
             overrides: RunOverrides {
-                model: None,
-                reasoning_effort: None,
                 permission_named: true,
-                permission_default: dch_config::PermissionMode::Auto,
             },
         };
         context.config.runner.permission_mode = dch_config::PermissionMode::ReadOnly;
@@ -786,17 +864,16 @@ mod tests {
         );
         let mut kept = DriverContext {
             config: unreachable_config(),
-            config_base: std::sync::Arc::new(unreachable_config()),
+            defaults: Arc::new(unreachable_config()),
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
             sessions_root: dir.path().to_path_buf(),
             state: TuiObserverState::new().into_observer().1,
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             lanes: InteractiveLanes::detached(),
             overrides: RunOverrides {
-                model: None,
-                reasoning_effort: None,
                 permission_named: true,
-                permission_default: dch_config::PermissionMode::Auto,
             },
         };
         kept.config.runner.permission_mode = dch_config::PermissionMode::ReadOnly;
@@ -845,13 +922,17 @@ mod tests {
         let (handle, _worker) = TranscriptWorker::spawn(Arc::clone(&saver));
         let mut context = DriverContext {
             config: unreachable_config(),
-            config_base: std::sync::Arc::new(unreachable_config()),
+            defaults: Arc::new(unreachable_config()),
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
             sessions_root: root.clone(),
             state: TuiObserverState::new().into_observer().1,
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             lanes: InteractiveLanes::detached(),
-            overrides: RunOverrides::default(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
         };
         *context
             .lanes
@@ -870,13 +951,17 @@ mod tests {
         );
         let mut fresh = DriverContext {
             config: unreachable_config(),
-            config_base: std::sync::Arc::new(unreachable_config()),
+            defaults: Arc::new(unreachable_config()),
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
             sessions_root: root,
             state: TuiObserverState::new().into_observer().1,
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             lanes: InteractiveLanes::detached(),
-            overrides: RunOverrides::default(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
         };
         let (mode, damaged) =
             adopt_resumed_permissions(&handle, &mut fresh, dch_config::PermissionMode::Auto);
@@ -924,25 +1009,26 @@ mod tests {
         let (transcript, _worker) = TranscriptWorker::spawn(parked_saver);
         let mut context = DriverContext {
             config: unreachable_config(),
-            config_base: std::sync::Arc::new(unreachable_config()),
+            defaults: Arc::new(unreachable_config()),
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
             sessions_root: root.clone(),
             state,
             shutting_down: shutdown_flag(false),
             lanes: InteractiveLanes::detached(),
             overrides: RunOverrides {
-                model: None,
-                reasoning_effort: None,
                 permission_named: false,
-                permission_default: dch_config::PermissionMode::Auto,
             },
         };
-        // The launch-time base names a mode nothing chose after the
-        // clear — the fallback that read it instead of the file
-        // default is exactly what this pin refuses.
-        Arc::make_mut(&mut context.config_base)
-            .runner
-            .permission_mode = dch_config::PermissionMode::ReadOnly;
+        // The launch flag named read_only for the opened session — the
+        // overlay carries it, the file's own default says auto — and a
+        // resume of a session that named no mode must not inherit the
+        // flag's choice for a session it was never typed into.
+        context.overlay.set(
+            "runner.permission_mode",
+            toml::Value::String("read_only".to_string()),
+        );
         context.config.runner.permission_mode = dch_config::PermissionMode::ReadOnly;
         let adopted = apply_session_command(
             &mut runner,
@@ -967,6 +1053,265 @@ mod tests {
             dch_config::PermissionMode::Auto,
             "the loop's own config carries the file default, not the base's launch mode"
         );
+    }
+
+    #[tokio::test]
+    async fn a_resume_whose_pair_breaks_a_relation_drops_one_and_names_both() {
+        // The whole-set refinement on the live path: a raised read
+        // ceiling and a lowered dispatch cap pass the per-entry check
+        // alone but break the relation together. The adoption drops one
+        // of the pair (named on the notice lane), the survivor rides,
+        // and the resolved config holds the relation — a hand-edited
+        // pair can never fail the launch or half-apply.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let root = dir.keep();
+        let b = uuid::Uuid::new_v4();
+        let saver =
+            crate::session::SessionSaver::with_base_dir(b, "test-model".to_string(), root.clone());
+        let mut resumed_overlay = dch_config::SessionOverlay::new();
+        resumed_overlay.set("runner.read_max_bytes", toml::Value::Integer(4_000));
+        resumed_overlay.set("runner.max_tool_output_chars", toml::Value::Integer(3_000));
+        saver
+            .with_overlay(resumed_overlay)
+            .save_at(
+                &[dch_tui::TuiMessage::User {
+                    text: "session b's turn".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    steered: false,
+                    unsent: false,
+                }],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the resumed session lands");
+        let mut runner = unreachable_runner().await;
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (session_tx, mut session_rx) = mpsc::unbounded_channel();
+        // The defaults tightened the dispatch cap under the saved read
+        // ceiling — the relation the resumed overlay breaks.
+        let mut defaults = dch_config::DchConfig::default();
+        defaults.runner.read_max_bytes = 1_000;
+        defaults.runner.max_tool_output_chars = 5_000;
+        let mut context = DriverContext {
+            config: defaults.clone(),
+            defaults: Arc::new(defaults),
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
+            workdir: std::path::PathBuf::from("."),
+            sessions_root: root.clone(),
+            state,
+            shutting_down: shutdown_flag(false),
+            lanes: InteractiveLanes::detached(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
+        };
+        let adopted = apply_session_command(
+            &mut runner,
+            &parked_transcript(),
+            &session_tx,
+            SessionCommand::Resume { id: b.to_string() },
+            &mut context,
+        )
+        .await;
+        assert!(adopted, "the adoption proceeds with the surviving entry");
+        assert!(
+            context.overlay.contains("runner.read_max_bytes")
+                != context.overlay.contains("runner.max_tool_output_chars"),
+            "exactly one of the pair survives: {:?}",
+            context.overlay.entries()
+        );
+        assert!(
+            context.config.runner.read_max_bytes <= context.config.runner.max_tool_output_chars,
+            "the relation holds in the resolved config"
+        );
+        let mut said = String::new();
+        while let Ok(update) = session_rx.try_recv() {
+            if let SessionUpdate::Notice { text } = update {
+                said = text;
+                break;
+            }
+        }
+        assert!(
+            said.contains("the current defaults refuse"),
+            "the notice names what was dropped: {said}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_older_than_a_live_resume_is_not_adopted_over_it() {
+        // The display keyed a value command between sending the resume and
+        // taking in the resumed update, so its snapshot still carries the
+        // previous session's layer. The resume is the driver's own change
+        // to the layer and counts as one: the snapshot is dated behind it
+        // and contributes nothing, and the resumed session's own value
+        // stands. A snapshot dated after the update is adopted.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let root = dir.keep();
+        let b = uuid::Uuid::new_v4();
+        let saver =
+            crate::session::SessionSaver::with_base_dir(b, "test-model".to_string(), root.clone());
+        let mut resumed_overlay = dch_config::SessionOverlay::new();
+        resumed_overlay.set("display.theme", toml::Value::String("nord".to_string()));
+        saver
+            .with_overlay(resumed_overlay)
+            .save_at(
+                &[dch_tui::TuiMessage::User {
+                    text: "session b's turn".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    steered: false,
+                    unsent: false,
+                }],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the resumed session lands");
+        let mut runner = unreachable_runner().await;
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        let mut previous = dch_config::SessionOverlay::new();
+        previous.set("display.theme", toml::Value::String("dracula".to_string()));
+        let mut context = DriverContext {
+            config: dch_config::DchConfig::default(),
+            defaults: Arc::new(dch_config::DchConfig::default()),
+            overlay: previous,
+            flags: Arc::new(dch_config::SessionOverlay::new()),
+            workdir: std::path::PathBuf::from("."),
+            sessions_root: root.clone(),
+            state,
+            shutting_down: shutdown_flag(false),
+            lanes: InteractiveLanes::detached(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
+        };
+        let adopted = apply_session_command(
+            &mut runner,
+            &parked_transcript(),
+            &session_tx,
+            SessionCommand::Resume { id: b.to_string() },
+            &mut context,
+        )
+        .await;
+        assert!(adopted, "fixture premise: the resume lands");
+        let nord = Some(toml::Value::String("nord".to_string()));
+        assert_eq!(
+            context.overlay.get("display.theme"),
+            nord.as_ref(),
+            "fixture premise: the resumed session's own theme is on the layer"
+        );
+
+        let mut predated = dch_config::SessionOverlay::new();
+        predated.set("display.theme", toml::Value::String("dracula".to_string()));
+        apply_session_command(
+            &mut runner,
+            &parked_transcript(),
+            &session_tx,
+            SessionCommand::Reconfigure {
+                overlay: predated,
+                defaults: None,
+                rebuild: false,
+                generation: 0,
+            },
+            &mut context,
+        )
+        .await;
+        assert_eq!(
+            context.overlay.get("display.theme"),
+            nord.as_ref(),
+            "the previous session's theme does not come back through a snapshot that predates \
+             the resume"
+        );
+
+        let mut current = context.overlay.clone();
+        current.set("runner.max_turns", toml::Value::Integer(7));
+        apply_session_command(
+            &mut runner,
+            &parked_transcript(),
+            &session_tx,
+            SessionCommand::Reconfigure {
+                overlay: current,
+                defaults: None,
+                rebuild: true,
+                generation: 1,
+            },
+            &mut context,
+        )
+        .await;
+        assert_eq!(
+            context.overlay.get("runner.max_turns"),
+            Some(&toml::Value::Integer(7)),
+            "a snapshot dated after the resumed update is adopted"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rotation_drops_a_preset_the_fresh_layers_refuse() {
+        // The preset is the one input the ended session still carries into
+        // a rotation. When today's defaults no longer configure it, the
+        // fresh layers refuse with it: it is dropped, said aloud, and the
+        // fresh session resolves on the defaults — it is never left on the
+        // ended session's configuration.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            uuid::Uuid::new_v4(),
+            "m".to_string(),
+            dir.path().to_path_buf(),
+        ));
+        let (handle, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
+        let (session_tx, mut session_rx) = mpsc::unbounded_channel();
+        let mut ended = dch_config::SessionOverlay::new();
+        ended.set(
+            "permissions.preset",
+            toml::Value::String("no-such-preset".to_string()),
+        );
+        let mut ended_config = unreachable_config();
+        ended_config.runner.max_turns = 7;
+        let mut context = DriverContext {
+            config: ended_config,
+            defaults: Arc::new(unreachable_config()),
+            overlay: ended,
+            flags: Arc::new(dch_config::SessionOverlay::new()),
+            workdir: std::path::PathBuf::from("."),
+            sessions_root: dir.path().to_path_buf(),
+            state: TuiObserverState::new().into_observer().1,
+            shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            lanes: InteractiveLanes::detached(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
+        };
+        land_session_clear::<loopctl::error::LoopError>(
+            Ok(1_usize),
+            &handle,
+            &session_tx,
+            &mut context,
+        )
+        .await;
+        assert!(
+            !context.overlay.contains("permissions.preset"),
+            "the preset the fresh layers refuse was dropped"
+        );
+        assert_eq!(
+            context.config.runner.max_turns,
+            unreachable_config().runner.max_turns,
+            "the fresh session resolved on the defaults, not on the ended session's \
+             configuration"
+        );
+        let mut said = Vec::new();
+        while let Ok(update) = session_rx.try_recv() {
+            said.push(update);
+        }
+        assert!(
+            said.iter().any(|update| matches!(
+                update,
+                SessionUpdate::Notice { text }
+                    if text.contains("could not carry into the fresh session")
+                        && text.contains("it was dropped")
+            )),
+            "the drop is said aloud: {said:?}"
+        );
+        worker.join();
     }
 
     #[tokio::test]
@@ -1033,17 +1378,16 @@ mod tests {
         let (session_tx, _session_rx) = mpsc::unbounded_channel();
         let mut context = DriverContext {
             config: unreachable_config(),
-            config_base: std::sync::Arc::new(unreachable_config()),
+            defaults: Arc::new(unreachable_config()),
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
             sessions_root: root.clone(),
             state: state.clone(),
             shutting_down: shutdown_flag(false),
             lanes: InteractiveLanes::detached(),
             overrides: RunOverrides {
-                model: None,
-                reasoning_effort: None,
                 permission_named: false,
-                permission_default: dch_config::PermissionMode::Auto,
             },
         };
         let adopted = apply_session_command(
@@ -1130,13 +1474,17 @@ mod tests {
         let (session_tx, _session_rx) = mpsc::unbounded_channel();
         let mut context = DriverContext {
             config: unreachable_config(),
-            config_base: std::sync::Arc::new(unreachable_config()),
+            defaults: Arc::new(unreachable_config()),
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
             sessions_root: root.clone(),
             state: state.clone(),
             shutting_down: shutdown_flag(false),
             lanes: InteractiveLanes::detached(),
-            overrides: RunOverrides::default(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
         };
         let adopted = apply_session_command(
             &mut runner,
@@ -1190,13 +1538,17 @@ mod tests {
         }];
         let mut context = DriverContext {
             config: config.clone(),
-            config_base: Arc::new(dch_config::DchConfig::default()),
+            defaults: Arc::new(config.clone()),
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
             sessions_root: dir.path().to_path_buf(),
             state: TuiObserverState::new().into_observer().1,
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             lanes: InteractiveLanes::detached(),
-            overrides: RunOverrides::default(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
         };
         // The startup join seeds the cell; a damaged restore projects
         // it onto its tightening half — the posture the rotation must
@@ -1294,13 +1646,17 @@ mod tests {
         );
         let mut context = DriverContext {
             config: config.clone(),
-            config_base: Arc::new(dch_config::DchConfig::default()),
+            defaults: Arc::new(config.clone()),
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
             sessions_root: dir.path().to_path_buf(),
             state: TuiObserverState::new().into_observer().1,
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             lanes: InteractiveLanes::detached(),
-            overrides: RunOverrides::default(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
         };
         *context
             .lanes
@@ -1365,13 +1721,17 @@ mod tests {
         );
         let mut context = DriverContext {
             config: dch_config::DchConfig::default(),
-            config_base: Arc::new(dch_config::DchConfig::default()),
+            defaults: Arc::new(dch_config::DchConfig::default()),
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
             sessions_root: dir.path().to_path_buf(),
             state: TuiObserverState::new().into_observer().1,
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             lanes,
-            overrides: RunOverrides::default(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
         };
         land_session_clear::<loopctl::error::LoopError>(
             Ok(2_usize),
@@ -1422,29 +1782,37 @@ mod tests {
         ));
         let (handle, _worker) = TranscriptWorker::spawn(Arc::clone(&saver));
         let (session_tx, mut session_rx) = mpsc::unbounded_channel();
-        // The base carries the flag's mode — what a clear must not
-        // land on — and the file's own default says otherwise.
-        let mut base = dch_config::DchConfig::default();
-        base.runner.permission_mode = dch_config::PermissionMode::ReadOnly;
+        // The launch flag's mode is the opened session's own choice —
+        // it lives in the overlay — while the file's own default says
+        // otherwise; a clear drops the overlay and returns to it.
+        let base = dch_config::DchConfig::default();
+        let mut session_overlay = dch_config::SessionOverlay::new();
+        session_overlay.set(
+            "runner.permission_mode",
+            toml::Value::String("read_only".to_string()),
+        );
+        let mut flag_layer = dch_config::SessionOverlay::new();
+        flag_layer.set("api.model", toml::Value::String("flag-model".to_string()));
         let lanes = InteractiveLanes::detached();
         *lanes
             .mode_cell
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             dch_config::PermissionMode::ReadOnly;
+        let mut config = base.clone();
+        config.runner.permission_mode = dch_config::PermissionMode::ReadOnly;
         let mut context = DriverContext {
-            config: base.clone(),
-            config_base: Arc::new(base),
+            config,
+            defaults: Arc::new(base),
+            overlay: session_overlay,
+            flags: Arc::new(flag_layer),
             workdir: std::path::PathBuf::from("."),
             sessions_root: dir.path().to_path_buf(),
             state: TuiObserverState::new().into_observer().1,
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             lanes,
             overrides: RunOverrides {
-                model: None,
-                reasoning_effort: None,
                 permission_named: true,
-                permission_default: dch_config::PermissionMode::Auto,
             },
         };
         land_session_clear::<loopctl::error::LoopError>(
@@ -1541,13 +1909,17 @@ mod tests {
             submit_rx,
             DriverContext {
                 config: unreachable_config(),
-                config_base: std::sync::Arc::new(unreachable_config()),
+                defaults: Arc::new(unreachable_config()),
+                overlay: dch_config::SessionOverlay::new(),
+                flags: Arc::new(dch_config::SessionOverlay::new()),
                 workdir: std::path::PathBuf::from("."),
                 sessions_root: dir.path().to_path_buf(),
                 state,
                 shutting_down: shutdown_flag(false),
                 lanes: InteractiveLanes::detached(),
-                overrides: RunOverrides::default(),
+                overrides: RunOverrides {
+                    permission_named: false,
+                },
             },
             TranscriptWorker::spawn(Arc::new(crate::session::SessionSaver::with_base_dir(
                 uuid::Uuid::new_v4(),
@@ -1623,13 +1995,17 @@ mod tests {
             submit_rx,
             DriverContext {
                 config: unreachable_config(),
-                config_base: std::sync::Arc::new(unreachable_config()),
+                defaults: Arc::new(unreachable_config()),
+                overlay: dch_config::SessionOverlay::new(),
+                flags: Arc::new(dch_config::SessionOverlay::new()),
                 workdir: std::path::PathBuf::from("."),
                 sessions_root: dir.path().to_path_buf(),
                 state,
                 shutting_down: shutdown_flag(false),
                 lanes: InteractiveLanes::detached(),
-                overrides: RunOverrides::default(),
+                overrides: RunOverrides {
+                    permission_named: false,
+                },
             },
             handle.clone(),
             session_tx,
@@ -1642,7 +2018,7 @@ mod tests {
             id: resumed_id,
             transcript,
             tokens: resumed_tokens,
-            permission_mode: _,
+            ..
         } = update
         else {
             panic!("a resume publishes the loaded transcript, got {update:?}");
@@ -1726,13 +2102,17 @@ mod tests {
             submit_rx,
             DriverContext {
                 config: unreachable_config(),
-                config_base: std::sync::Arc::new(unreachable_config()),
+                defaults: Arc::new(unreachable_config()),
+                overlay: dch_config::SessionOverlay::new(),
+                flags: Arc::new(dch_config::SessionOverlay::new()),
                 workdir: std::path::PathBuf::from("."),
                 sessions_root: dir.path().to_path_buf(),
                 state,
                 shutting_down: shutdown_flag(false),
                 lanes: InteractiveLanes::detached(),
-                overrides: RunOverrides::default(),
+                overrides: RunOverrides {
+                    permission_named: false,
+                },
             },
             handle.clone(),
             session_tx,
@@ -1786,13 +2166,17 @@ mod tests {
             submit_rx,
             DriverContext {
                 config: dch_config::DchConfig::default(),
-                config_base: std::sync::Arc::new(dch_config::DchConfig::default()),
+                defaults: Arc::new(dch_config::DchConfig::default()),
+                overlay: dch_config::SessionOverlay::new(),
+                flags: Arc::new(dch_config::SessionOverlay::new()),
                 workdir: std::path::PathBuf::from("."),
                 sessions_root: dir.path().to_path_buf(),
                 state,
                 shutting_down: shutdown_flag(false),
                 lanes: InteractiveLanes::detached(),
-                overrides: RunOverrides::default(),
+                overrides: RunOverrides {
+                    permission_named: false,
+                },
             },
             parked_transcript(),
             session_tx,
@@ -1849,19 +2233,23 @@ mod tests {
             ..dch_config::ModelProfile::default()
         }];
         let window_probe = state.clone();
+        let mut flag_layer = dch_config::SessionOverlay::new();
+        flag_layer.set(
+            "api.reasoning_effort",
+            toml::Value::String("low".to_string()),
+        );
         let mut context = DriverContext {
             config: unreachable_config(),
-            config_base: std::sync::Arc::new(base),
+            defaults: Arc::new(base),
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(flag_layer),
             workdir: std::path::PathBuf::from("."),
             sessions_root: dir.path().to_path_buf(),
             state,
             shutting_down: shutdown_flag(false),
             lanes: InteractiveLanes::detached(),
             overrides: RunOverrides {
-                model: None,
-                reasoning_effort: Some("low".to_string()),
                 permission_named: false,
-                ..RunOverrides::default()
             },
         };
         let transcript = parked_transcript();
@@ -1941,13 +2329,17 @@ mod tests {
         let (session_tx, _session_rx) = mpsc::unbounded_channel();
         let mut context = DriverContext {
             config: unreachable_config(),
-            config_base: std::sync::Arc::new(unreachable_config()),
+            defaults: Arc::new(unreachable_config()),
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
             sessions_root: root.clone(),
             state,
             shutting_down: shutdown_flag(false),
             lanes: InteractiveLanes::detached(),
-            overrides: RunOverrides::default(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
         };
         // Session A is live and has remembered its verb — the state the
         // resume must replace, not keep.
@@ -2029,13 +2421,17 @@ mod tests {
         let (session_tx, mut session_rx) = mpsc::unbounded_channel();
         let mut context = DriverContext {
             config: unreachable_config(),
-            config_base: std::sync::Arc::new(unreachable_config()),
+            defaults: Arc::new(unreachable_config()),
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
             sessions_root: root.clone(),
             state,
             shutting_down: shutdown_flag(false),
             lanes: InteractiveLanes::detached(),
-            overrides: RunOverrides::default(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
         };
         // A configured allow would cover the asking posture the
         // fallback moves the cell to; a deny must survive it.
@@ -2206,13 +2602,17 @@ mod tests {
         }];
         let mut context = DriverContext {
             config: config.clone(),
-            config_base: std::sync::Arc::new(unreachable_config()),
+            defaults: Arc::new(config.clone()),
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
             sessions_root: root.clone(),
             state,
             shutting_down: shutdown_flag(false),
             lanes: InteractiveLanes::detached(),
-            overrides: RunOverrides::default(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
         };
         // The startup join seeds the cell before the damaged resume
         // projects it onto its tightening half.
@@ -2339,15 +2739,21 @@ mod tests {
                 }],
             },
         );
+        let mut live_overlay = dch_config::SessionOverlay::new();
+        live_overlay.set("permissions.preset", toml::Value::String("p2".to_string()));
         let mut context = DriverContext {
             config: config.clone(),
-            config_base: std::sync::Arc::new(unreachable_config()),
+            defaults: Arc::new(config.clone()),
+            overlay: live_overlay,
+            flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
             sessions_root: root.clone(),
             state,
             shutting_down: shutdown_flag(false),
             lanes: InteractiveLanes::detached(),
-            overrides: RunOverrides::default(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
         };
         *context
             .lanes
@@ -2429,13 +2835,17 @@ mod tests {
         let (session_tx, _session_rx) = mpsc::unbounded_channel();
         let mut context = DriverContext {
             config: unreachable_config(),
-            config_base: std::sync::Arc::new(unreachable_config()),
+            defaults: Arc::new(unreachable_config()),
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
             sessions_root: root.clone(),
             state,
             shutting_down: shutdown_flag(false),
             lanes: InteractiveLanes::detached(),
-            overrides: RunOverrides::default(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
         };
         *context
             .lanes
@@ -2569,15 +2979,24 @@ mod tests {
         // blank fallback included — the one the rebuild refuses.
         let mut base = unreachable_config();
         base.api.fallback_model = Some(String::new());
+        let mut flag_layer = dch_config::SessionOverlay::new();
+        flag_layer.set(
+            "api.reasoning_effort",
+            toml::Value::String("low".to_string()),
+        );
         let mut context = DriverContext {
             config: unreachable_config(),
-            config_base: std::sync::Arc::new(base),
+            defaults: Arc::new(base),
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(flag_layer),
             workdir: std::path::PathBuf::from("."),
             sessions_root: dir.path().to_path_buf(),
             state,
             shutting_down: shutdown_flag(false),
             lanes: InteractiveLanes::detached(),
-            overrides: RunOverrides::default(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
         };
         let transcript = parked_transcript();
         apply_session_command(
@@ -2638,17 +3057,20 @@ mod tests {
         live.api.model = "flag-model".to_string();
         let mut context = DriverContext {
             config: live,
-            config_base: std::sync::Arc::new(unreachable_config()),
+            defaults: Arc::new(unreachable_config()),
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new({
+                let mut flags = dch_config::SessionOverlay::new();
+                flags.set("api.model", toml::Value::String("flag-model".to_string()));
+                flags
+            }),
             workdir: std::path::PathBuf::from("."),
             sessions_root: dir.path().to_path_buf(),
             state,
             shutting_down: shutdown_flag(false),
             lanes: InteractiveLanes::detached(),
             overrides: RunOverrides {
-                model: Some("flag-model".to_string()),
-                reasoning_effort: None,
                 permission_named: false,
-                ..RunOverrides::default()
             },
         };
         let transcript = parked_transcript();
@@ -2701,13 +3123,17 @@ mod tests {
             submit_rx,
             DriverContext {
                 config: unreachable_config(),
-                config_base: std::sync::Arc::new(unreachable_config()),
+                defaults: Arc::new(unreachable_config()),
+                overlay: dch_config::SessionOverlay::new(),
+                flags: Arc::new(dch_config::SessionOverlay::new()),
                 workdir: std::path::PathBuf::from("."),
                 sessions_root: crate::session::sessions_dir(),
                 state,
                 shutting_down: shutdown_flag(false),
                 lanes: InteractiveLanes::detached(),
-                overrides: RunOverrides::default(),
+                overrides: RunOverrides {
+                    permission_named: false,
+                },
             },
             handle.clone(),
             session_tx,
@@ -2728,7 +3154,15 @@ mod tests {
         assert_eq!(
             first,
             SessionUpdate::ModelName {
-                name: "renamed-model".to_string()
+                name: "renamed-model".to_string(),
+                overlay: {
+                    let mut overlay = dch_config::SessionOverlay::new();
+                    overlay.set(
+                        "api.model",
+                        toml::Value::String("renamed-model".to_string()),
+                    );
+                    overlay
+                },
             }
         );
         let second = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())

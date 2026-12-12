@@ -150,44 +150,18 @@ fn land_run_error(
     }
 }
 
-/// The run-scoped CLI statements a mid-session path must keep honouring.
+/// Whether the launch's `--permission-mode` flag named the run's mode.
 ///
-/// `--model` and `--reasoning-effort` are per-run words: the boot
-/// resolution gives them their documented precedence over the
-/// configuration's own selection steps, and a mid-session rebuild — a
-/// `/model` switch, a provider switch, a live resume — runs those same
-/// steps again. Carried beside the configs so those paths restore the
-/// flags exactly as boot's order did, instead of letting a `[[models]]`
-/// entry's own dial or a saved session's model quietly outrank them.
-#[derive(Debug, Clone, Default)]
+/// A live resume adopts no saved mode over it — the same bow the
+/// startup adoption makes — and the flag's value stays the session's
+/// standing override, written into the overlay at launch.
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct RunOverrides {
-    /// The `--model` flag's name, when the flag was given.
+    /// Whether the flag named the mode.
     ///
-    /// A live resume adopts no saved model over it — the same bow a
-    /// startup resume's adoption makes.
-    pub(crate) model: Option<String>,
-
-    /// The `--reasoning-effort` flag's value, when the flag was given.
-    ///
-    /// Restored over whatever dial a mid-session selection lays on, on
-    /// every path that selects.
-    pub(crate) reasoning_effort: Option<String>,
-
-    /// Whether the `--permission-mode` flag named the run's mode.
-    ///
-    /// A live resume adopts no saved mode over it — the same bow the
-    /// startup adoption makes — and the flag's value stays the
-    /// session's standing override, recorded on the save target.
+    /// A live resume adopts no saved mode over the flag's own, the same
+    /// bow the startup resolution makes.
     pub(crate) permission_named: bool,
-
-    /// The permission mode the configuration file itself states.
-    ///
-    /// A launch `--permission-mode` is the opened session's own
-    /// override, not a property of every fresh session after it: a
-    /// `/clear` returns to this value — exactly what `[runner]
-    /// permission_mode` names in the file — never to the flag-tainted
-    /// base the session carries.
-    pub(crate) permission_default: dch_config::PermissionMode,
 }
 
 /// The pieces a driver command needs beyond the runner it holds.
@@ -212,22 +186,25 @@ pub(crate) struct DriverContext {
     /// settings in effect at that moment, not the launch-time ones.
     pub(crate) config: dch_config::DchConfig,
 
-    /// The user-stated config every selection layers onto.
+    /// The defaults the session resolves against.
     ///
-    /// The boot-time config before any model selection ran — the file
-    /// plus the CLI's non-model overrides — carried beside the live
-    /// copy because `select_model` layers rather than replaces: a
-    /// switch selecting onto the live config would stack the new
-    /// entry over the previous selection's unstated leftovers (the
-    /// boot default's context window surviving a switch to an entry
-    /// that states none). Every switch clones this base and selects
-    /// onto it, so the second switch of a session equals a restart
-    /// naming it. Shared behind an [`Arc`] because the config is large
-    /// and never mutated after construction — a driver future carrying
-    /// the context stays small. Panel-side `/set` overrides never reach
-    /// it — exactly as they never reached the driver's live copy
-    /// mid-session; the file is their road to a rebuild.
-    pub(crate) config_base: Arc<dch_config::DchConfig>,
+    /// The bottom layer: every key the overlay does not state reads from
+    /// here, and a `/setg` or `/unsetg` swaps it wholesale. Shared behind
+    /// an [`Arc`] because the config is large and replaced, not mutated.
+    pub(crate) defaults: Arc<dch_config::DchConfig>,
+
+    /// The session's own choices, above the flags.
+    ///
+    /// The overlay the value commands keep authoritative panel-side and
+    /// the driver resolves from; a `/mode` or `/set` lands here, a
+    /// `/clear` empties it, a resume adopts the target's.
+    pub(crate) overlay: dch_config::SessionOverlay,
+
+    /// The launch flags' layer, above the defaults.
+    ///
+    /// This run's words: `--model`, `--theme`, the dial and the rest.
+    /// Never written session-side; a `/clear` still runs under them.
+    pub(crate) flags: Arc<dch_config::SessionOverlay>,
 
     /// The directory the session's tools dispatch through.
     ///
@@ -265,14 +242,11 @@ pub(crate) struct DriverContext {
     /// own.
     pub(crate) lanes: InteractiveLanes,
 
-    /// The run-scoped CLI statements a rebuild must keep honouring.
+    /// Whether the launch's flag named the mode.
     ///
-    /// `--model` and `--reasoning-effort` as the flags gave them
-    /// (`None` when absent): a switch restores the effort dial over
-    /// whatever the selected entry states, and a live resume adopts no
-    /// saved model over the flag's own — the precedences the boot
-    /// resolution already gave them, kept for the whole session rather
-    /// than the stretch before the first rebuild.
+    /// A live resume adopts no saved mode over the flag's own — the
+    /// precedence the boot resolution gave it, kept for the whole
+    /// session rather than the stretch before the first rebuild.
     pub(crate) overrides: RunOverrides,
 }
 
@@ -641,13 +615,17 @@ pub(crate) async fn drive_submissions(
         receiver,
         DriverContext {
             config: dch_config::DchConfig::default(),
-            config_base: std::sync::Arc::new(dch_config::DchConfig::default()),
+            defaults: std::sync::Arc::new(dch_config::DchConfig::default()),
+            overlay: dch_config::SessionOverlay::new(),
+            flags: std::sync::Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
             sessions_root: crate::session::sessions_dir(),
             state,
             shutting_down,
             lanes: InteractiveLanes::detached(),
-            overrides: RunOverrides::default(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
         },
         transcript,
         session_tx,
@@ -658,6 +636,7 @@ pub(crate) async fn drive_submissions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::headless::LaunchConfig;
     use crate::tui::corrections::pull_pending_correction;
     use crate::tui::permissions_bridge::InteractiveLanes;
     use crate::tui::session::session_driver_context;
@@ -849,13 +828,17 @@ mod tests {
                 rx,
                 DriverContext {
                     config: config.clone(),
-                    config_base: Arc::new(config),
+                    defaults: Arc::new(config.clone()),
+                    overlay: dch_config::SessionOverlay::new(),
+                    flags: Arc::new(dch_config::SessionOverlay::new()),
                     workdir: dir.path().to_path_buf(),
                     sessions_root: crate::session::sessions_dir(),
                     state: state.clone(),
                     shutting_down: shutdown_flag(false),
                     lanes: InteractiveLanes::detached(),
-                    overrides: RunOverrides::default(),
+                    overrides: RunOverrides {
+                        permission_named: false,
+                    },
                 },
                 parked_transcript(),
                 session_tx,
@@ -969,13 +952,17 @@ mod tests {
                 rx,
                 DriverContext {
                     config: unreachable_config(),
-                    config_base: Arc::new(unreachable_config()),
+                    defaults: Arc::new(unreachable_config()),
+                    overlay: dch_config::SessionOverlay::new(),
+                    flags: Arc::new(dch_config::SessionOverlay::new()),
                     workdir,
                     sessions_root: root,
                     state: state.clone(),
                     shutting_down: shutdown_flag(false),
                     lanes: InteractiveLanes::detached(),
-                    overrides: RunOverrides::default(),
+                    overrides: RunOverrides {
+                        permission_named: false,
+                    },
                 },
                 parked_transcript(),
                 session_tx,
@@ -1304,13 +1291,17 @@ mod tests {
         let lanes = InteractiveLanes::detached().with_telemetry(handle.clone());
         let context = DriverContext {
             config: config.clone(),
-            config_base: Arc::new(config.clone()),
+            defaults: Arc::new(config.clone()),
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
             sessions_root: crate::session::sessions_dir(),
             state: TuiObserverState::new().into_observer().1,
             shutting_down: shutdown_flag(false),
             lanes,
-            overrides: RunOverrides::default(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
         };
         let untitled = parked_transcript();
         name_session_if_owed(&untitled, &context, "name this session");
@@ -1406,15 +1397,30 @@ mod tests {
         ]);
         let context = session_driver_context(
             dch_config::DchConfig::default(),
-            std::sync::Arc::new(dch_config::DchConfig::default()),
+            &LaunchConfig {
+                defaults: dch_config::DchConfig::default(),
+                defaults_source: None,
+                defaults_dir: std::path::PathBuf::from("."),
+                defaults_hash: 0,
+                flags: dch_config::SessionOverlay::new(),
+                overlay: dch_config::SessionOverlay::new(),
+                dropped_overlay: Vec::new(),
+                effective: dch_config::DchConfig::default(),
+                permission_named: args.permission_mode.is_some(),
+            },
             std::path::PathBuf::from("."),
             TuiObserverState::new(),
             shutdown_flag(false),
             InteractiveLanes::detached(),
-            &args,
         );
-        assert_eq!(context.overrides.model.as_deref(), Some("flag-model"));
-        assert_eq!(context.overrides.reasoning_effort.as_deref(), Some("low"));
+        assert!(
+            context.overrides.permission_named == args.permission_mode.is_some(),
+            "the named-mode statement is the launch's"
+        );
+        assert!(
+            !context.overrides.permission_named,
+            "no mode flag, no named-mode statement"
+        );
     }
 
     #[tokio::test]
@@ -2121,13 +2127,17 @@ mod tests {
             rx,
             DriverContext {
                 config: config.clone(),
-                config_base: std::sync::Arc::new(config),
+                defaults: Arc::new(config),
+                overlay: dch_config::SessionOverlay::new(),
+                flags: Arc::new(dch_config::SessionOverlay::new()),
                 workdir: workdir.path().to_path_buf(),
                 sessions_root: root.clone(),
                 state: state.clone(),
                 shutting_down: shutdown_flag(false),
                 lanes: InteractiveLanes::detached(),
-                overrides: RunOverrides::default(),
+                overrides: RunOverrides {
+                    permission_named: false,
+                },
             },
             transcript.clone(),
             session_tx,
@@ -2553,13 +2563,17 @@ mod tests {
             rx,
             DriverContext {
                 config: context,
-                config_base: std::sync::Arc::new(dch_config::DchConfig::default()),
+                defaults: Arc::new(dch_config::DchConfig::default()),
+                overlay: dch_config::SessionOverlay::new(),
+                flags: Arc::new(dch_config::SessionOverlay::new()),
                 workdir: std::path::PathBuf::from("."),
                 sessions_root: crate::session::sessions_dir(),
                 state: state.clone(),
                 shutting_down: shutdown_flag(false),
                 lanes: InteractiveLanes::detached(),
-                overrides: RunOverrides::default(),
+                overrides: RunOverrides {
+                    permission_named: false,
+                },
             },
             parked_transcript(),
             session_tx,
@@ -2582,7 +2596,15 @@ mod tests {
         assert_eq!(
             verdict,
             SessionUpdate::ModelName {
-                name: "rebuilt-model".to_string()
+                name: "rebuilt-model".to_string(),
+                overlay: {
+                    let mut overlay = dch_config::SessionOverlay::new();
+                    overlay.set(
+                        "api.model",
+                        toml::Value::String("rebuilt-model".to_string()),
+                    );
+                    overlay
+                },
             },
             "the switch landed on the rebuilt runner before the trip"
         );

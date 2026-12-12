@@ -7,11 +7,15 @@ use std::path::Path;
 use std::path::PathBuf;
 
 pub(crate) mod api;
+pub(crate) mod defaults;
 pub(crate) mod display;
+pub mod fields;
 pub(crate) mod mcp;
 pub(crate) mod models;
+pub(crate) mod overlay;
 pub(crate) mod permissions;
 pub(crate) mod project;
+pub(crate) mod resolve;
 pub(crate) mod runner;
 pub(crate) mod save;
 pub(crate) mod security;
@@ -109,6 +113,18 @@ pub enum DchConfigError {
     /// the field, the rejected value, and the bound it violated.
     #[error("invalid config: {0}")]
     Invalid(String),
+
+    /// A layered resolution built a document the config could not be read
+    /// back from.
+    ///
+    /// Raised by [`resolve`](resolve::resolve) when the merged document —
+    /// defaults, session overlay, and launch flags — fails to deserialize
+    /// into the config, or when one of the layers itself cannot be
+    /// serialized into the merge. The layers' values are validated before
+    /// they are stored, so this is a should-never: refusing names the
+    /// failure rather than running a session on half a document.
+    #[error("failed to parse the merged configuration: {0}")]
+    Merge(String),
 
     /// A requested model names no `[[models]]` entry the config declares.
     ///
@@ -253,6 +269,75 @@ impl DchConfig {
         Ok(Self::default())
     }
 
+    /// Read a config file named by its path.
+    ///
+    /// The `--config` route: the named file is a **complete replacement**
+    /// for the default lookup, exactly as `config.local.toml` is a
+    /// replacement within the directory — the file the user named is the
+    /// one that runs, and the one a later default write targets. Every
+    /// route arrives at [`from_toml_str`](Self::from_toml_str), so a value
+    /// the loader rejects fails here identically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DchConfigError::Io`] when the named file cannot be read
+    /// and the loader's parse and validation errors when its contents are
+    /// refused.
+    pub fn load_path(path: &Path) -> Result<LoadedConfig, DchConfigError> {
+        let content = std::fs::read_to_string(path)?;
+        let config = Self::from_toml_str(&content)?;
+        Ok(LoadedConfig {
+            config,
+            source: Some(path.to_path_buf()),
+            defaults_hash: defaults_hash(&content),
+        })
+    }
+
+    /// Load from the default config dir (`~/.dch`), carrying the source.
+    ///
+    /// [`load`](Self::load) beside the facts a default write needs: which
+    /// file the config came from — the exact path a `set-default` edit
+    /// targets, `None` when the built-in defaults ran because no file
+    /// stood — and the hash of the file's own text, the eight bytes a
+    /// session records so a later resume can say when the defaults
+    /// changed. See [`load_from_dir_with_source`](Self::load_from_dir_with_source).
+    ///
+    /// # Errors
+    ///
+    /// See [`load`](Self::load).
+    pub fn load_with_source() -> Result<LoadedConfig, DchConfigError> {
+        Self::load_from_dir_with_source(&config_dir())
+    }
+
+    /// Load from a specific directory, carrying the source file.
+    ///
+    /// The same precedence [`load_from_dir`](Self::load_from_dir) applies —
+    /// `config.local.toml` as a complete replacement, else `config.toml`,
+    /// else the built-in defaults — with the file the answer actually came
+    /// from carried beside it. The source is what makes a default write
+    /// land in the file the session loaded rather than in whichever file a
+    /// fresh scan would prefer, and the hash is what makes a resumed
+    /// session able to say that its defaults moved.
+    ///
+    /// # Errors
+    ///
+    /// See [`load_from_dir`](Self::load_from_dir).
+    pub fn load_from_dir_with_source(dir: &Path) -> Result<LoadedConfig, DchConfigError> {
+        let local = dir.join("config.local.toml");
+        if local.exists() {
+            return Self::load_path(&local);
+        }
+        let main = dir.join("config.toml");
+        if main.exists() {
+            return Self::load_path(&main);
+        }
+        Ok(LoadedConfig {
+            config: Self::default(),
+            source: None,
+            defaults_hash: defaults_hash(""),
+        })
+    }
+
     /// Serialize the whole configuration to TOML text.
     ///
     /// The mirror of [`from_toml_str`](Self::from_toml_str): every field
@@ -296,7 +381,27 @@ impl DchConfig {
     /// assert_eq!(config.api.model, "m");
     /// ```
     pub fn from_toml_str(text: &str) -> Result<Self, DchConfigError> {
-        let mut config: Self = toml::from_str(text)?;
+        let document: toml::Value = toml::from_str(text)?;
+        Self::from_toml_value(document)
+    }
+
+    /// Build a configuration from an already-parsed TOML document.
+    ///
+    /// The validation half of [`from_toml_str`](Self::from_toml_str) with
+    /// the parse already done: the defaults and every accepted value pass
+    /// through untouched, model names alone excepted — they arrive
+    /// trimmed, the one rewrite the loader makes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DchConfigError::Parse`] when the document does not
+    /// deserialize into the config, [`DchConfigError::Invalid`] for a
+    /// field below the bound its consumer enforces, and the model
+    /// refusals for an entry that names no model or repeats a name.
+    pub fn from_toml_value(document: toml::Value) -> Result<Self, DchConfigError> {
+        let mut config: Self = document
+            .try_into()
+            .map_err(|error: toml::de::Error| DchConfigError::Parse(error))?;
         config.trim_model_names();
         config.validate()?;
         Ok(config)
@@ -436,6 +541,55 @@ impl DchConfig {
         };
         rc
     }
+}
+
+/// The config a load answered with, beside the facts a session needs from it.
+///
+/// The three facts a writer and a resume both need but a bare [`DchConfig`]
+/// cannot carry: which file the config came from — the exact path a default
+/// write targets, `None` when the built-in defaults ran — and the hash of
+/// that file's own text, the eight bytes a session records so a later resume
+/// can say when the defaults changed under it.
+#[derive(Debug, Clone)]
+pub struct LoadedConfig {
+    /// The configuration the file (or the built-in defaults) answered with.
+    ///
+    /// Validated like every load; ready to resolve a session on.
+    pub config: DchConfig,
+
+    /// The file the config was read from, when one stood.
+    ///
+    /// The exact path — `config.local.toml` when the local file replaced,
+    /// the `--config` path when the user named one — a default write edits
+    /// in place. `None` when no file stood and the built-in defaults ran:
+    /// the first default write then targets the canonical `config.toml`,
+    /// computed at write time rather than frozen here.
+    pub source: Option<PathBuf>,
+
+    /// The hash of the defaults file's own text.
+    ///
+    /// FNV-1a over the bytes the load read — eight bytes, no values, no
+    /// secrets — recorded on the session so a resume that finds a different
+    /// hash can say so. The no-file case hashes the empty text, a stable
+    /// value that only differs from a real file's.
+    pub defaults_hash: u64,
+}
+
+/// The FNV-1a hash of a defaults file's text.
+///
+/// The one hash that survives unchanged across compiler versions and
+/// decades, implemented inline rather than borrowed: the value rides in
+/// session files and must mean the same thing to every build that reads
+/// one, so the algorithm is pinned here, not inherited from a dependency
+/// that may rewrite it.
+#[must_use]
+pub fn defaults_hash(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    hash
 }
 
 /// Resolve the config directory (`~/.dch`).

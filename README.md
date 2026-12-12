@@ -544,6 +544,30 @@ config file: what one session chose cannot govern the next.
 
 ## Configuration
 
+Configuration resolves in layers, each winning over the one below:
+
+1. **Built-in defaults** — what an unconfigured `dch` runs.
+2. **Your defaults file** — `~/.dch/config.toml` (a
+   `~/.dch/config.local.toml`, when present, replaces it; `--config PATH`
+   replaces both). Changes only by hand or by `/setg` and `/unsetg`, which
+   edit one key in place, keep your comments, and validate before writing.
+3. **The session's own choices** — every `/set <key> <value>` (and
+   `/preset`, `/model`) lands on the session's overlay, stored beside
+   the transcript. A `/unset` drops one; a `/clear` drops them all but
+   keeps the `/preset` selection; a resume carries them. They never touch
+   your file. A launch `--model` outranks `/model` for the whole run.
+4. **Launch flags** — this run's words: `--model`, `--theme`,
+   `--reasoning-effort`, `--no-redact`, and the rest. Never stored — with
+   one exception: `--permission-mode` becomes the opened session's
+   standing override and is saved with it, until a `/clear`.
+
+A session that never overrode a key follows your file when it changes
+(the model excepted: a resume keeps the model the session last ran);
+`/config` shows every value with its origin — `s` set for this session,
+`f` from a flag, `*` differing from your default. A credential is
+refused in session scope: put it in the defaults file
+(`/setg api_key …`) or the provider's environment variable.
+
 Configuration lives in `~/.dch/config.toml`; a
 `~/.dch/config.local.toml`, when present, is loaded instead of it —
 a complete replacement, not a field-level merge. Every field has a

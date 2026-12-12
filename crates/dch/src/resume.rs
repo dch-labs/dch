@@ -142,6 +142,26 @@ pub(crate) struct ResumeOutcome {
     /// absent override — the field is `None` — means the
     /// configuration governs, as always.
     pub(crate) permission_mode: Option<dch_config::PermissionMode>,
+
+    /// The configuration values the session set for itself.
+    ///
+    /// The session's own layer, from the envelope: the launch resolves
+    /// the effective config through it, so the session's choices ride
+    /// the adoption. Empty on an older file and on a session that never
+    /// chose.
+    pub(crate) overlay: dch_config::SessionOverlay,
+
+    /// The prompts the session sent, oldest first.
+    ///
+    /// The composer recall the resume seeds from; empty on an older
+    /// file.
+    pub(crate) history: Vec<String>,
+
+    /// The defaults file's hash the session last recorded.
+    ///
+    /// Compared against the current file's hash at launch, so the
+    /// changed-defaults notice can say so; `None` on an older file.
+    pub(crate) defaults_hash: Option<u64>,
 }
 
 /// Why a resume could not load a session.
@@ -195,74 +215,6 @@ impl From<SessionError> for ResumeError {
 /// rather than resolving — see [`resolve_resume_in`].
 pub(crate) fn resolve_resume(args: &Args) -> ResumeControl {
     resolve_resume_in(args, &crate::session::sessions_dir())
-}
-
-/// Adopt the resumed session's model into the run's configuration.
-///
-/// The resume default: a session continues on the model it last ran,
-/// resolved through `[[models]]` exactly as an explicit `--model`
-/// would be — the profile's context window above all is what the
-/// engine is built on, and a bare assignment would leave the loop
-/// measuring the base window while running another model's
-/// conversation. The selection layers onto `base` — the user-stated
-/// config before any boot selection ran — never onto the live config,
-/// whose boot-selected bundle the resumed model replaces wholesale: a
-/// resume accreting the boot default's unstated fields would measure
-/// the wrong window for the same reason a mid-session switch would. An
-/// explicit CLI model wins untouched; a model no profile names (the
-/// session outlived a config change) keeps the bare name on the base
-/// settings. A session recorded under a blank model (a default
-/// config's empty `api.model` is what a headless save records) carries
-/// no choice to adopt — the configured bundle stands exactly as the
-/// boot selection left it, rather than a blank envelope value winning
-/// over the user's configuration.
-pub(crate) fn adopt_resumed_model(
-    config: &mut dch_config::DchConfig,
-    base: &dch_config::DchConfig,
-    control: &ResumeControl,
-    cli_model: Option<&str>,
-) {
-    if cli_model.is_some() {
-        return;
-    }
-    if let ResumeControl::Resumed(outcome) = control
-        && !outcome.model.trim().is_empty()
-    {
-        let mut fresh = base.clone();
-        if fresh.select_model(Some(&outcome.model)).is_err() {
-            fresh.api.model.clone_from(&outcome.model);
-        }
-        config.api = fresh.api;
-    }
-}
-
-/// Fold the resumed session's permission-mode override into the boot
-/// config, unless the CLI names a mode outright.
-///
-/// A session that was moved — `/mode` — or launched with a flag keeps
-/// its own mode on resume: the envelope's record outranks the
-/// configuration's global default, the same precedence the model
-/// adoption applies. The CLI flag outranks both — an explicit
-/// `--permission-mode` is a per-run statement — and the launching
-/// saver records whatever it names, so the flag becomes the session's
-/// standing override from this run forward. The live config moves
-/// alone: the base keeps the configuration's own default, so a
-/// `/clear`'s fresh session falls back to exactly what the user
-/// configured, and a session without an override of its own reads the
-/// same default from a resume.
-pub(crate) fn adopt_resumed_permission_mode(
-    config: &mut dch_config::DchConfig,
-    control: &ResumeControl,
-    cli_named: bool,
-) {
-    if cli_named {
-        return;
-    }
-    if let ResumeControl::Resumed(outcome) = control
-        && let Some(mode) = outcome.permission_mode
-    {
-        config.runner.permission_mode = mode;
-    }
 }
 
 /// Resolve the resume intent against `base` instead of the default
@@ -581,6 +533,9 @@ pub(crate) fn load_for_resume_in_with_floor(
         machine_compactions,
         title: loaded.title,
         permission_mode: loaded.permission_mode,
+        overlay: loaded.overlay,
+        history: loaded.history,
+        defaults_hash: loaded.defaults_hash,
     })
 }
 
@@ -1100,13 +1055,22 @@ mod tests {
 
     #[test]
     fn a_resumed_model_selects_its_profile_not_just_its_name() {
-        // The difference between a right and a wrong bar: adopting the
-        // envelope's model must resolve through `[[models]]` — the
-        // profile's context window above all is what the engine is
-        // built on. A bare assignment would name the model while the
-        // loop kept measuring the base window, and the flag path
-        // selects while the default path didn't.
-        let outcome = ResumeOutcome {
+        // The startup rule under the layers: the envelope's model seeds
+        // the session's overlay, the resolution selects the entry — the
+        // profile's window is what the engine is built on — and an
+        // explicit --model outranks the seed. A session whose model no
+        // profile names keeps the bare name on the file's own settings.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[api]\ncontext_window = 200_000\n\n[[models]]\nmodel = \"glm-5.3\"\n\
+             context_window = 400_000\n",
+        )
+        .unwrap();
+        let config_path = path.display().to_string();
+
+        let resumed = crate::resume::ResumeControl::Resumed(crate::resume::ResumeOutcome {
             session_id: Uuid::nil(),
             model: "glm-5.3".to_string(),
             permission_mode: None,
@@ -1115,62 +1079,97 @@ mod tests {
             machine: None,
             machine_compactions: 0,
             title: None,
-        };
-        let control = ResumeControl::Resumed(outcome);
-        let mut config = dch_config::DchConfig {
-            models: vec![dch_config::ModelProfile {
-                model: "glm-5.3".to_string(),
-                context_window: Some(400_000),
-                ..dch_config::ModelProfile::default()
-            }],
-            ..dch_config::DchConfig::default()
-        };
-        config.api.context_window = Some(200_000);
-        let base = config.clone();
-        adopt_resumed_model(&mut config, &base, &control, None);
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            defaults_hash: None,
+        });
+        let bare =
+            crate::args::Args::try_parse_from(["dch", "--config", config_path.as_str()]).unwrap();
+        let effective = crate::headless::resolve_launch(&bare, &resumed)
+            .expect("the adoption resolves")
+            .effective;
         assert_eq!(
-            config.api.model, "glm-5.3",
+            effective.api.model, "glm-5.3",
             "the envelope's model is the resumed default"
         );
         assert_eq!(
-            config.api.context_window,
+            effective.api.context_window,
             Some(400_000),
-            "the profile's window applies — the engine is built on the conversation's own model, not the base"
+            "the profile's window applies — the engine is built on the conversation's own \
+             model, not the file default"
         );
 
-        // The CLI names a model outright: the adoption stands down and
-        // the flag's own selection (already applied by the overrides)
-        // is untouched.
-        let mut flagged = config.clone();
-        flagged.api.model = "m-cli".to_string();
-        adopt_resumed_model(&mut flagged, &base, &control, Some("m-cli"));
+        let flagged = crate::args::Args::try_parse_from([
+            "dch",
+            "--config",
+            config_path.as_str(),
+            "--model",
+            "glm-5.3",
+            "--reasoning-effort",
+            "low",
+        ])
+        .unwrap();
+        let flagged_effective = crate::headless::resolve_launch(&flagged, &resumed)
+            .expect("the flag's selection resolves")
+            .effective;
         assert_eq!(
-            flagged.api.model, "m-cli",
-            "an explicit --model wins untouched"
+            flagged_effective.api.model, "glm-5.3",
+            "the flag's own selection stands over the seed"
+        );
+        assert_eq!(
+            flagged_effective.api.reasoning_effort.as_deref(),
+            Some("low"),
+            "and the run's dial lands over the selected entry's"
+        );
+
+        // A name no entry declares is refused on the flag route — the
+        // closed set, naming what can actually run.
+        let unknown = crate::args::Args::try_parse_from([
+            "dch",
+            "--config",
+            config_path.as_str(),
+            "--model",
+            "m-cli",
+        ])
+        .unwrap();
+        let message = crate::headless::resolve_launch(&unknown, &resumed)
+            .expect_err("the closed set refuses the name");
+        assert!(
+            message.contains("glm-5.3"),
+            "the refusal names the entries that exist: {message}"
         );
 
         // A session whose model no profile names — it outlived a config
-        // change — keeps the bare name on the base settings.
-        let mut orphan = dch_config::DchConfig::default();
-        orphan.api.context_window = Some(100_000);
-        let orphan_base = orphan.clone();
-        adopt_resumed_model(&mut orphan, &orphan_base, &control, None);
-        assert_eq!(orphan.api.model, "glm-5.3");
+        // change — keeps the bare name on the file's own settings.
+        let orphan_path = dir.path().join("orphan.toml");
+        std::fs::write(&orphan_path, "[api]\ncontext_window = 100_000\n").unwrap();
+        let orphan_args = crate::args::Args::try_parse_from([
+            "dch",
+            "--config",
+            orphan_path.display().to_string().as_str(),
+        ])
+        .unwrap();
+        let orphan_effective = crate::headless::resolve_launch(&orphan_args, &resumed)
+            .expect("the bare name resolves");
+        assert_eq!(orphan_effective.effective.api.model, "glm-5.3");
         assert_eq!(
-            orphan.api.context_window,
+            orphan_effective.effective.api.context_window,
             Some(100_000),
-            "no profile means the base settings stand"
+            "no profile means the file's own settings stand"
         );
     }
 
     #[test]
     fn a_resumed_mode_override_adopts_unless_the_flag_named_one() {
-        // The session's own mode outranks the configuration's global
-        // default, the CLI flag outranks the session, and a session
-        // without an override leaves the configuration standing.
-        let mut config = dch_config::DchConfig::default();
-        let base = config.clone();
-        let outcome = ResumeOutcome {
+        // The session's own mode is its overlay's statement; the CLI
+        // flag outranks it by writing last at launch; and a session
+        // without an override runs the file default.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[api]\nmodel = \"qwen\"\n").unwrap();
+        let config_path = path.display().to_string();
+
+        let resumed = crate::resume::ResumeControl::Resumed(crate::resume::ResumeOutcome {
             session_id: Uuid::nil(),
             model: String::new(),
             permission_mode: Some(dch_config::PermissionMode::Interactive),
@@ -1179,40 +1178,61 @@ mod tests {
             machine: None,
             machine_compactions: 0,
             title: None,
-        };
-        let control = ResumeControl::Resumed(outcome);
-
-        adopt_resumed_permission_mode(&mut config, &control, false);
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            defaults_hash: None,
+        });
+        let bare =
+            crate::args::Args::try_parse_from(["dch", "--config", config_path.as_str()]).unwrap();
         assert_eq!(
-            config.runner.permission_mode,
+            crate::headless::resolve_launch(&bare, &resumed)
+                .expect("the adoption resolves")
+                .effective
+                .runner
+                .permission_mode,
             dch_config::PermissionMode::Interactive,
             "the session's own override is what a resume runs under"
         );
-        assert_eq!(
-            base.runner.permission_mode,
-            dch_config::PermissionMode::Auto,
-            "the base keeps the configuration's default for a fresh session"
-        );
 
-        let mut flagged = config.clone();
-        flagged.runner.permission_mode = dch_config::PermissionMode::Interactive;
-        adopt_resumed_permission_mode(&mut flagged, &control, true);
+        let flagged = crate::args::Args::try_parse_from([
+            "dch",
+            "--config",
+            config_path.as_str(),
+            "--permission-mode",
+            "plan",
+        ])
+        .unwrap();
         assert_eq!(
-            flagged.runner.permission_mode,
-            dch_config::PermissionMode::Interactive,
+            crate::headless::resolve_launch(&flagged, &resumed)
+                .expect("the flag resolves")
+                .effective
+                .runner
+                .permission_mode,
+            dch_config::PermissionMode::ReadOnly,
             "the CLI flag outranks the session file's own record"
         );
 
-        let mut plain = dch_config::DchConfig::default();
-        let fresh_start = ResumeControl::Fresh {
-            session_id: None,
-            warn: None,
-        };
-        adopt_resumed_permission_mode(&mut plain, &fresh_start, false);
+        let plain_outcome = crate::resume::ResumeControl::Resumed(crate::resume::ResumeOutcome {
+            session_id: Uuid::nil(),
+            model: String::new(),
+            permission_mode: None,
+            messages: Vec::new(),
+            tokens: crate::session::SessionTokens::default(),
+            machine: None,
+            machine_compactions: 0,
+            title: None,
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            defaults_hash: None,
+        });
         assert_eq!(
-            plain.runner.permission_mode,
+            crate::headless::resolve_launch(&bare, &plain_outcome)
+                .expect("resolves")
+                .effective
+                .runner
+                .permission_mode,
             dch_config::PermissionMode::Auto,
-            "a fresh start runs the configuration's default"
+            "a session without an override runs the configuration's default"
         );
     }
 
@@ -1222,9 +1242,25 @@ mod tests {
         // records when no model was configured. Resuming that session
         // after one is configured must not let the blank envelope value
         // win: the boot-selected bundle stands exactly as it was, blank
-        // meaning "no choice recorded", not "run no model".
+        // meaning "no choice recorded", not "run no model". Under the
+        // layers the blank seed is skipped outright, and the resolution's
+        // own no-name path runs the file's boot selection.
         for blank in ["", "   "] {
-            let outcome = ResumeOutcome {
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir.path().join("config.toml");
+            std::fs::write(
+                &path,
+                "[api]\ncontext_window = 200_000\n\n[[models]]\nmodel = \"glm-5.3\"\n\
+                 context_window = 400_000\n",
+            )
+            .unwrap();
+            let args = crate::args::Args::try_parse_from([
+                "dch",
+                "--config",
+                path.display().to_string().as_str(),
+            ])
+            .unwrap();
+            let control = ResumeControl::Resumed(ResumeOutcome {
                 session_id: Uuid::nil(),
                 model: blank.to_string(),
                 permission_mode: None,
@@ -1233,26 +1269,21 @@ mod tests {
                 machine: None,
                 machine_compactions: 0,
                 title: None,
-            };
-            let control = ResumeControl::Resumed(outcome);
-            let mut config = dch_config::DchConfig {
-                models: vec![dch_config::ModelProfile {
-                    model: "glm-5.3".to_string(),
-                    context_window: Some(400_000),
-                    ..dch_config::ModelProfile::default()
-                }],
-                ..dch_config::DchConfig::default()
-            };
-            config
-                .select_model(None)
-                .expect("the boot selection names the top entry");
-            let base = config.clone();
-            let configured = config.api.clone();
-            adopt_resumed_model(&mut config, &base, &control, None);
+                overlay: dch_config::SessionOverlay::new(),
+                history: Vec::new(),
+                defaults_hash: None,
+            });
+            let effective = crate::headless::resolve_launch(&args, &control)
+                .expect("resolves")
+                .effective;
             assert_eq!(
-                config.api, configured,
-                "a saved model of {blank:?} adopts nothing — the configured \
-                 bundle stands"
+                effective.api.model, "glm-5.3",
+                "a saved model of {blank:?} adopts nothing — the boot selection stands"
+            );
+            assert_eq!(
+                effective.api.context_window,
+                Some(400_000),
+                "and the boot-selected profile's own bundle is what runs"
             );
         }
     }
@@ -2288,29 +2319,26 @@ mod tests {
 
     #[test]
     fn a_resume_adopts_over_the_base_not_the_boot_selection() {
-        // The startup-resume accretion: the boot selection laid the seed
-        // entry's window onto the live config, and adopting the resumed
-        // model on top of that would keep the seed's window for a model
-        // that states none. The adopt selects over the base — the
-        // user-stated config — so the resumed conversation measures the
-        // base's own window, exactly as a restart naming that model
-        // would.
-        let base = dch_config::DchConfig::from_toml_str(
-            r#"
-[api]
-model = "seed"
-context_window = 64_000
-
-[[models]]
-model = "seed"
-context_window = 200_000
-
-[[models]]
-model = "plain"
-"#,
+        // The no-accretion rule under the layers: the envelope's model
+        // seeds the session's overlay and the resolution selects from
+        // the file, so the resumed entry's own window is what runs — the
+        // boot entry's 200_000 never accretes into it.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[api]\ncontext_window = 200_000\n\n[[models]]\nmodel = \"seeded\"\n\
+             context_window = 200_000\n\n[[models]]\nmodel = \"plain\"\n\
+             context_window = 64_000\n",
         )
-        .expect("the fixture parses");
-        let outcome = ResumeOutcome {
+        .unwrap();
+        let args = crate::args::Args::try_parse_from([
+            "dch",
+            "--config",
+            path.display().to_string().as_str(),
+        ])
+        .unwrap();
+        let control = ResumeControl::Resumed(ResumeOutcome {
             session_id: Uuid::nil(),
             model: "plain".to_string(),
             permission_mode: None,
@@ -2319,23 +2347,18 @@ model = "plain"
             machine: None,
             machine_compactions: 0,
             title: None,
-        };
-        let control = ResumeControl::Resumed(outcome);
-        let mut booted = base.clone();
-        booted
-            .select_model(None)
-            .expect("the boot selection lays the seed entry");
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            defaults_hash: None,
+        });
+        let effective = crate::headless::resolve_launch(&args, &control)
+            .expect("resolves")
+            .effective;
+        assert_eq!(effective.api.model, "plain", "the resumed model stands");
         assert_eq!(
-            booted.api.context_window,
-            Some(200_000),
-            "fixture premise: the live config carries the seed's window after boot"
-        );
-        adopt_resumed_model(&mut booted, &base, &control, None);
-        assert_eq!(booted.api.model, "plain", "the resumed model stands");
-        assert_eq!(
-            booted.api.context_window,
+            effective.api.context_window,
             Some(64_000),
-            "the base's own window is what runs — the seed entry's 200_000 did not accrete"
+            "the file's own window is what runs — the seed entry's 200_000 did not accrete"
         );
     }
 
@@ -2376,6 +2399,9 @@ model = "plain"
             tokens: crate::session::SessionTokens::default(),
             machine_compactions: 0,
             title: None,
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            defaults_hash: None,
         };
         let redacted = history_for_resume(&outcome, true);
         let raw = redacted
@@ -2431,6 +2457,9 @@ model = "plain"
             tokens: crate::session::SessionTokens::default(),
             machine_compactions: 0,
             title: None,
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            defaults_hash: None,
         };
         let replayed = serde_json::to_string(&history_for_resume(&outcome, true)).unwrap();
         assert!(
@@ -2479,6 +2508,9 @@ model = "plain"
             tokens: crate::session::SessionTokens::default(),
             machine_compactions: 0,
             title: None,
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            defaults_hash: None,
         };
         let replayed = serde_json::to_string(&history_for_resume(&outcome, true)).unwrap();
         assert!(
