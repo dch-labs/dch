@@ -1444,10 +1444,12 @@ mod tests {
         {
             let mut events = app.state.compactions.lock().expect("the compaction lock");
             events.push(CompactionEvent {
+                seq: 0,
                 pass: 1,
                 record: compacted_row("manual"),
             });
             events.push(CompactionEvent {
+                seq: 0,
                 pass: 2,
                 record: compacted_row("manual"),
             });

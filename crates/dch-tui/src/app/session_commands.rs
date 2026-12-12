@@ -1942,6 +1942,7 @@ mod tests {
             .lock()
             .expect("the compaction lock")
             .push(CompactionEvent {
+                seq: 0,
                 pass: 1,
                 record: compacted_row("threshold exceeded"),
             });
@@ -2009,6 +2010,7 @@ mod tests {
             .lock()
             .expect("the compaction lock")
             .push(CompactionEvent {
+                seq: 0,
                 pass: 1,
                 record: compacted_row("threshold exceeded"),
             });
@@ -3733,6 +3735,7 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(crate::observer::Graduation::Sent {
+                seq: 0,
                 text: "the instant prompt".to_string(),
                 steered: false,
             });

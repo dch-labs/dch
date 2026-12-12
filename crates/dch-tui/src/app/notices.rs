@@ -1687,6 +1687,7 @@ mod tests {
             .lock()
             .expect("the compaction lock")
             .push(CompactionEvent {
+                seq: 0,
                 pass: 1,
                 record: TuiMessage::Compacted {
                     tokens_before: 10,
@@ -1730,6 +1731,7 @@ mod tests {
             .lock()
             .expect("the compaction lock")
             .push(CompactionEvent {
+                seq: 0,
                 pass: 1,
                 record: TuiMessage::Compacted {
                     tokens_before: 10,
@@ -1776,6 +1778,7 @@ mod tests {
             .lock()
             .expect("the compaction lock")
             .push(CompactionEvent {
+                seq: 0,
                 pass: 1,
                 record: TuiMessage::Compacted {
                     tokens_before: 10,
@@ -1830,6 +1833,7 @@ mod tests {
             .lock()
             .expect("the compaction lock")
             .push(CompactionEvent {
+                seq: 0,
                 pass: 1,
                 record: TuiMessage::Compacted {
                     tokens_before: 10,

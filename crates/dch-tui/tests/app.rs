@@ -12160,6 +12160,7 @@ fn a_mid_run_steer_keeps_the_plan_standing() {
         .lock()
         .unwrap()
         .push(dch_tui::observer::Graduation::Sent {
+            seq: 0,
             text: "steered into the run".to_string(),
             steered: true,
         });
@@ -12180,6 +12181,7 @@ fn a_mid_run_steer_keeps_the_plan_standing() {
         .lock()
         .unwrap()
         .push(dch_tui::observer::Graduation::Sent {
+            seq: 0,
             text: "the next prompt".to_string(),
             steered: false,
         });
@@ -12206,6 +12208,7 @@ fn a_mid_run_steer_keeps_the_plan_standing() {
         .lock()
         .unwrap()
         .push(dch_tui::observer::Graduation::Sent {
+            seq: 0,
             text: "the prompt after".to_string(),
             steered: false,
         });
@@ -12257,6 +12260,7 @@ fn an_interrupted_run_s_plan_survives_the_next_claim() {
         .lock()
         .unwrap()
         .push(dch_tui::observer::Graduation::Sent {
+            seq: 0,
             text: "resume".to_string(),
             steered: false,
         });
@@ -12286,6 +12290,7 @@ fn an_interrupted_run_s_plan_survives_the_next_claim() {
         .lock()
         .unwrap()
         .push(dch_tui::observer::Graduation::Sent {
+            seq: 0,
             text: "the prompt after".to_string(),
             steered: false,
         });
@@ -12312,6 +12317,7 @@ fn an_interrupted_run_s_plan_survives_the_next_claim() {
         .lock()
         .unwrap()
         .push(dch_tui::observer::Graduation::Sent {
+            seq: 0,
             text: "the last prompt".to_string(),
             steered: false,
         });
@@ -12369,6 +12375,7 @@ fn a_plan_stands_past_claims_until_its_work_is_finished() {
         .lock()
         .unwrap()
         .push(dch_tui::observer::Graduation::Sent {
+            seq: 0,
             text: "the next prompt".to_string(),
             steered: false,
         });
@@ -12396,6 +12403,7 @@ fn a_plan_stands_past_claims_until_its_work_is_finished() {
         .lock()
         .unwrap()
         .push(dch_tui::observer::Graduation::Sent {
+            seq: 0,
             text: "the prompt after".to_string(),
             steered: false,
         });
@@ -12988,6 +12996,7 @@ fn a_published_history_backfills_the_compaction_rows_summary() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(dch_tui::CompactionEvent {
+            seq: 0,
             pass: 1,
             record: TuiMessage::Compacted {
                 tokens_before: 16_686,

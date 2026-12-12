@@ -102,6 +102,12 @@ pub struct CompactionEvent {
     /// A compacted record carrying the pass's stats, summary-less
     /// until a publication the drain can attribute settles it.
     pub record: crate::message::TuiMessage,
+
+    /// The draw this event took from
+    /// [`event_seq`](TuiObserverState::event_seq) as it was queued —
+    /// the same counter a sent prompt draws from, so the display can
+    /// land the two in the order they happened.
+    pub seq: u64,
 }
 
 /// One turn-end publication of the engine's committed history.
@@ -289,6 +295,13 @@ pub enum Graduation {
         /// [`push_sent`](TuiObserverState::push_sent) — the claim's echo,
         /// the boundary the plan retires at.
         steered: bool,
+
+        /// The draw this prompt took from
+        /// [`event_seq`](TuiObserverState::event_seq) as it was queued:
+        /// the display lands before it every compaction row queued
+        /// under a lower draw, so a prompt claimed right after a
+        /// settled pass lands after that pass's row.
+        seq: u64,
     },
 
     /// A completed tool call.
@@ -733,6 +746,16 @@ pub struct TuiObserverState {
     /// names the pass it was minted for.
     pub compaction_passes: Arc<AtomicU64>,
 
+    /// The order in which conversation-landing events were emitted.
+    ///
+    /// A compaction row and a sent prompt each carry the draw they took
+    /// from here when the observer queued them, though they travel in
+    /// two queues; the display reads the two draws to land them in the
+    /// order they happened — a manual pass settles before the driver
+    /// claims the prompt waiting behind it, and the row must say so.
+    /// Monotone for the session; nothing reads its absolute value.
+    pub event_seq: Arc<AtomicU64>,
+
     /// The context window the engine is actually running against.
     ///
     /// Seeded from the runner's resolved window at startup and
@@ -1057,6 +1080,7 @@ impl TuiObserverState {
             machine_history: Arc::new(Mutex::new(None)),
             compaction_publications: Arc::new(Mutex::new(Vec::new())),
             compaction_passes: Arc::new(AtomicU64::new(0)),
+            event_seq: Arc::new(AtomicU64::new(0)),
             active_tools: Arc::new(Mutex::new(Vec::new())),
             agent_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cancel_signal: Arc::new(std::sync::Mutex::new(Arc::new(
@@ -1151,9 +1175,13 @@ impl TuiObserverState {
     /// [`reset`](TuiObserver::reset) — a prompt sent while a run was
     /// being torn down still has a row owed to it.
     pub fn push_sent(&self, text: String) {
+        let seq = self
+            .event_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         recover(&self.graduations).push(Graduation::Sent {
             text,
             steered: false,
+            seq,
         });
         self.render_notify.notify(1);
     }
@@ -1500,8 +1528,13 @@ impl LoopObserver for TuiObserver {
             .compaction_passes
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             .saturating_add(1);
+        let seq = self
+            .state
+            .event_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         recover(&self.state.compactions).push(CompactionEvent {
             pass,
+            seq,
             record: compaction_notice(
                 ctx.tokens_before,
                 ctx.tokens_after,
@@ -1595,9 +1628,14 @@ impl LoopObserver for TuiObserver {
         }
         let mut graduations = recover(&self.state.graduations);
         for text in steered {
+            let seq = self
+                .state
+                .event_seq
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             graduations.push(Graduation::Sent {
                 text,
                 steered: true,
+                seq,
             });
         }
         self.notify();
@@ -1751,6 +1789,7 @@ mod tests {
             vec![Graduation::Sent {
                 text: "read this at the boundary".to_string(),
                 steered: true,
+                seq: 0,
             }],
             "the boundary that read the words owes the transcript its row"
         );
@@ -1885,5 +1924,31 @@ mod tests {
             }
             other => panic!("still a compacted record: {other:?}"),
         }
+    }
+
+    #[test]
+    fn sent_prompts_draw_the_event_counter_in_their_order() {
+        // The draw is what lets the display land a prompt after a pass
+        // queued before it: each prompt takes the next number off the
+        // shared counter as it is queued, never the same one twice.
+        let (_observer, state) = TuiObserverState::new().into_observer();
+        state.push_sent("first".to_string());
+        state.push_sent("second".to_string());
+        let graduations = state
+            .graduations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let draws: Vec<u64> = graduations
+            .iter()
+            .filter_map(|graduation| match graduation {
+                Graduation::Sent { seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(draws.len(), 2, "both prompts are queued: {graduations:?}");
+        assert!(
+            draws[0] < draws[1],
+            "the later prompt carries the later draw: {draws:?}"
+        );
     }
 }

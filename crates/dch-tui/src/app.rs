@@ -2848,6 +2848,26 @@ impl TuiApp {
         (landed_above, left_above)
     }
 
+    /// Land one settled compaction pass as the conversation's next row.
+    ///
+    /// The row carries the pass's stats; a summary-less one owes its
+    /// summary to a publication and is noted by the pass it awaits, so
+    /// [`settle_compaction_summary`](Self::settle_compaction_summary)
+    /// can fill it in when that publication arrives.
+    fn land_compaction_event(&mut self, event: CompactionEvent) {
+        let CompactionEvent {
+            pass,
+            record,
+            seq: _,
+        } = event;
+        let owed = matches!(&record, TuiMessage::Compacted { summary: None, .. });
+        let index = self.conversation.len();
+        self.push_message(record);
+        if owed {
+            self.compaction_summary_owed.push((pass, index));
+        }
+    }
+
     /// Take what the observer finished since the last frame.
     ///
     /// Finalized replies and completed tool calls alike move into
@@ -2862,8 +2882,17 @@ impl TuiApp {
     /// submitted and that row is what opens it. A poisoned lock is
     /// recovered — the same policy the observer writes with — so
     /// finalized data still graduates.
+    ///
+    /// A compaction row and a sent prompt travel in two queues but land
+    /// in the order they were emitted: each carries its draw from the
+    /// observer's event counter, and before a sent prompt lands, every
+    /// compaction queued under a lower draw lands first — a manual pass
+    /// settles before the driver claims the prompt waiting behind it,
+    /// and the conversation must read that way, not by queue.
     fn drain_shared_state(&mut self) {
         let graduations = take_locked(&self.state.graduations);
+        let mut pending_compactions = take_locked(&self.state.compactions);
+        pending_compactions.sort_by_key(|event| event.seq);
         let retry_lines = take_locked(&self.state.retry_lines);
         let now = chrono::Utc::now();
         for line in retry_lines {
@@ -2899,7 +2928,16 @@ impl TuiApp {
         turn_ended |= machine_history.is_some();
         for graduation in graduations {
             match graduation {
-                Graduation::Sent { text, steered } => {
+                Graduation::Sent { text, steered, seq } => {
+                    // Whatever the pass queued before this claim lands
+                    // first: the prompt was waiting behind it.
+                    let before = pending_compactions
+                        .iter()
+                        .position(|event| event.seq >= seq)
+                        .unwrap_or(pending_compactions.len());
+                    for event in pending_compactions.drain(..before) {
+                        self.land_compaction_event(event);
+                    }
                     first_prompt |= self.land_sent_prompt(text, steered, now);
                 }
                 Graduation::Reply { text, thinking } => {
@@ -2963,7 +3001,6 @@ impl TuiApp {
                 }
             }
         }
-        let compactions = take_locked(&self.state.compactions);
         let errors = take_locked(&self.state.errors);
         turn_ended |= !errors.is_empty();
         for text in errors {
@@ -2972,14 +3009,8 @@ impl TuiApp {
                 timestamp: now,
             });
         }
-        for event in compactions {
-            let CompactionEvent { pass, record } = event;
-            let owed = matches!(&record, TuiMessage::Compacted { summary: None, .. });
-            let index = self.conversation.len();
-            self.push_message(record);
-            if owed {
-                self.compaction_summary_owed.push((pass, index));
-            }
+        for event in pending_compactions.drain(..) {
+            self.land_compaction_event(event);
         }
         self.settle_compaction_summary(&turn_histories);
         if let Some(latest) = self.copy.drain_newest_verdict() {

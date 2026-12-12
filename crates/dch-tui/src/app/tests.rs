@@ -331,6 +331,7 @@ fn a_stale_turn_publication_never_backfills_a_later_manual_pass() {
         .lock()
         .expect("the compaction lock")
         .push(CompactionEvent {
+            seq: 0,
             pass: 2,
             record: TuiMessage::Compacted {
                 tokens_before: 10,
@@ -380,6 +381,7 @@ fn a_late_filing_never_serves_a_later_pass() {
         .lock()
         .expect("the compaction lock")
         .push(CompactionEvent {
+            seq: 0,
             pass: 1,
             record: compacted_row("threshold exceeded"),
         });
@@ -410,6 +412,7 @@ fn a_late_filing_never_serves_a_later_pass() {
         .lock()
         .expect("the compaction lock")
         .push(CompactionEvent {
+            seq: 0,
             pass: 2,
             record: compacted_row("manual"),
         });
@@ -461,6 +464,7 @@ fn an_ordinary_message_addition_keeps_a_standing_debt_standing() {
         .lock()
         .expect("the compaction lock")
         .push(CompactionEvent {
+            seq: 0,
             pass: 1,
             record: compacted_row("threshold exceeded"),
         });
@@ -2354,6 +2358,7 @@ fn the_plan_posture_stands_across_a_run_s_end_and_a_clear() {
             success: true,
         });
         graduations.push(crate::observer::Graduation::Sent {
+            seq: 0,
             text: "the next run's prompt".to_string(),
             steered: false,
         });
@@ -2392,6 +2397,7 @@ fn the_first_prompt_row_fires_the_save_hook() {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(crate::observer::Graduation::Sent {
+                seq: 0,
                 text: text.to_string(),
                 steered: false,
             });
@@ -2414,6 +2420,7 @@ fn the_first_prompt_row_fires_the_save_hook() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(crate::observer::Graduation::Sent {
+            seq: 0,
             text: "after the clear".to_string(),
             steered: false,
         });
@@ -2504,6 +2511,7 @@ fn the_exit_notice_says_whether_a_session_is_saved() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(crate::observer::Graduation::Sent {
+            seq: 0,
             text: "the one prompt".to_string(),
             steered: false,
         });
@@ -6322,6 +6330,100 @@ fn a_summary_attached_to_a_collapsed_notice_adds_no_row() {
         count(&app),
         1,
         "the attached summary adds nothing to a collapsed notice"
+    );
+}
+
+#[test]
+fn a_prompt_claimed_right_after_a_settled_pass_lands_after_the_compaction_row() {
+    // Two queues, one order. The observer queued the pass's row, then
+    // the driver claimed the prompt that had waited behind it — the
+    // draws from the shared counter say so — and the conversation must
+    // read that way: the Compacted row, the prompt under it. The drain
+    // lands sent prompts ahead of compaction events as a rule, so the
+    // draws are what keeps the two in the order they happened.
+    let mut app = app();
+    let pass = app
+        .state
+        .compaction_passes
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        .saturating_add(1);
+    let seq_pass = app
+        .state
+        .event_seq
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let seq_sent = app
+        .state
+        .event_seq
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    assert!(seq_pass < seq_sent, "the pass was queued first");
+    app.state
+        .compactions
+        .lock()
+        .expect("the compaction lock")
+        .push(CompactionEvent {
+            pass,
+            seq: seq_pass,
+            record: compacted_row("manual"),
+        });
+    app.state
+        .graduations
+        .lock()
+        .expect("the graduation lock")
+        .push(crate::observer::Graduation::Sent {
+            text: "claimed behind the pass".to_string(),
+            steered: false,
+            seq: seq_sent,
+        });
+    app.drain_shared_state();
+    let kinds = |app: &TuiApp| -> Vec<&'static str> {
+        app.conversation()
+            .iter()
+            .map(|message| match message {
+                TuiMessage::Compacted { .. } => "compacted",
+                TuiMessage::User { .. } => "user",
+                _ => "other",
+            })
+            .collect()
+    };
+    assert_eq!(
+        kinds(&app),
+        vec!["compacted", "user"],
+        "the row lands first, the prompt under it"
+    );
+
+    // The other way round — a pass queued after a claim lands after it,
+    // as an automatic pass between turns does.
+    let seq_sent = app
+        .state
+        .event_seq
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let seq_pass = app
+        .state
+        .event_seq
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    app.state
+        .graduations
+        .lock()
+        .expect("the graduation lock")
+        .push(crate::observer::Graduation::Sent {
+            text: "claimed before the pass".to_string(),
+            steered: false,
+            seq: seq_sent,
+        });
+    app.state
+        .compactions
+        .lock()
+        .expect("the compaction lock")
+        .push(CompactionEvent {
+            pass: pass.saturating_add(1),
+            seq: seq_pass,
+            record: compacted_row("threshold exceeded"),
+        });
+    app.drain_shared_state();
+    assert_eq!(
+        kinds(&app),
+        vec!["compacted", "user", "user", "compacted"],
+        "a pass queued after the claim lands after it"
     );
 }
 
