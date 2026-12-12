@@ -1607,17 +1607,22 @@ impl TuiApp {
         true
     }
 
-    /// Retire the handoff hide once its prompt left the queue.
+    /// Retire the handoff hide once its reason is gone.
     ///
     /// A claimed or dropped prompt is gone from the shared queue, and
     /// the window its hide justified is over. A prompt still waiting
-    /// keeps its hide — that shape means a driver that stopped
-    /// claiming, and the next submit clears the field before its own
-    /// push, so at most one row hides at a time.
+    /// keeps its hide only while the driver stays a channel hop from
+    /// its claim: the hide is the claim's own shadow. A pass that began
+    /// in the window between the submit and the claim — a `/compact`
+    /// standing ahead of the prompt in the channel — leaves the prompt
+    /// waiting for the pass's whole duration, and the hide lifts so the
+    /// row shows as waiting for as long as it does.
     fn settle_handed(&mut self) {
-        if let Some(id) = self.queue.handed
-            && self.queued_index_of(id).is_none()
-        {
+        let Some(id) = self.queue.handed else {
+            return;
+        };
+        let left_the_queue = self.queued_index_of(id).is_none();
+        if left_the_queue || !self.claim_is_a_channel_hop_away() {
             self.queue.handed = None;
         }
     }

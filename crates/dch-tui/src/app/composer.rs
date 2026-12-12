@@ -68,13 +68,12 @@ impl TuiApp {
         }
         if self.host.submit_tx.is_some() {
             let was_empty = self.queued_len() == 0;
-            let idle = self.state.live_claim.load(Ordering::SeqCst) == u64::MAX
-                && !self.state.agent_running.load(Ordering::SeqCst);
+            let a_hop_away = self.claim_is_a_channel_hop_away();
             self.queue.handed = None;
             let id = self.push_queued(text.clone());
             if self.host.send_queued_id(id) {
                 self.record_prompt(&text);
-                if was_empty && idle {
+                if was_empty && a_hop_away {
                     self.queue.handed = Some(id);
                 }
                 self.scroll.scroll_to_bottom();

@@ -116,6 +116,43 @@ impl TuiApp {
             .len()
     }
 
+    /// Whether the driver is parked on its receive, one channel hop
+    /// from claiming the next prompt.
+    ///
+    /// True only when three things hold at once: no claim stands — the
+    /// previous run returned and released its id — no run is in flight,
+    /// and no compaction pass holds the driver. A manual `/compact` runs
+    /// between turns, so the first two hold for its whole duration while
+    /// the driver stays busy with a summarizer call that can hold for
+    /// minutes; a prompt submitted then waits behind the pass exactly as
+    /// it waits behind a run, and its row shows as waiting for exactly as
+    /// long. Both submit paths ask here before they hide a fresh
+    /// prompt's row, and the frame asks again before keeping that hide.
+    pub(crate) fn claim_is_a_channel_hop_away(&self) -> bool {
+        self.state.live_claim.load(Ordering::SeqCst) == u64::MAX
+            && !self.state.agent_running.load(Ordering::SeqCst)
+            && !self.compaction_pass_in_flight()
+    }
+
+    /// Whether a compaction pass is running.
+    ///
+    /// Read from the health notice the pass-start cue raises and the
+    /// settle cues retire — the same fact the live lane renders its
+    /// running row from, so the waiting section and the live lane cannot
+    /// disagree about whether a pass holds. A poisoned lock is read
+    /// through to the notice it holds, the policy every display read of
+    /// shared state keeps.
+    fn compaction_pass_in_flight(&self) -> bool {
+        matches!(
+            *self
+                .state
+                .health
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            crate::observer::HealthNotice::Compacting { .. }
+        )
+    }
+
     /// The prompt at display position `index`, as `(id, text)`.
     ///
     /// The one conversion from a row on screen to an address, read fresh
@@ -758,12 +795,11 @@ impl TuiApp {
     pub(crate) fn submit_literal(&mut self, text: String) {
         if self.host.submit_tx.is_some() {
             let was_empty = self.queued_len() == 0;
-            let idle = self.state.live_claim.load(Ordering::SeqCst) == u64::MAX
-                && !self.state.agent_running.load(Ordering::SeqCst);
+            let a_hop_away = self.claim_is_a_channel_hop_away();
             self.queue.handed = None;
             let id = self.push_queued(text.clone());
             if self.host.send_queued_id(id) {
-                if was_empty && idle {
+                if was_empty && a_hop_away {
                     self.queue.handed = Some(id);
                 }
                 self.scroll.scroll_to_bottom();
@@ -945,11 +981,15 @@ pub(crate) struct QueueState {
     /// queue and hands its id to the driver; the claim lands a moment
     /// later, and a frame drawn in that window would show the prompt
     /// under the QUEUED title — the flash every fresh session's first
-    /// prompt makes. The recorded id is that window's row: the queue
-    /// was empty when it was pushed, so it is the section's last row,
-    /// and the display simply pays one fewer row until the driver
-    /// takes it. The next submit clears it before pushing (at most one
-    /// row hides at a time), and a claim or drop retires it through
+    /// prompt makes. Idle is
+    /// [`claim_is_a_channel_hop_away`](crate::app::TuiApp::claim_is_a_channel_hop_away)'s
+    /// verdict: a compaction pass holding the driver is not idle, and a
+    /// prompt submitted under one never hides. The recorded id is that
+    /// window's row: the queue was empty when it was pushed, so it is
+    /// the section's last row, and the display simply pays one fewer row
+    /// until the driver takes it. The next submit clears it before
+    /// pushing (at most one row hides at a time); a claim, a drop, or a
+    /// pass that overtakes the claim retires it through
     /// [`settle_handed`](crate::app::TuiApp::settle_handed) at the next frame.
     pub(crate) handed: Option<u64>,
 
@@ -1219,6 +1259,25 @@ mod tests {
     use crate::app::test_support::*;
 
     use crate::message::TuiMessage;
+    use crate::observer::HealthNotice;
+
+    fn set_compacting(subject: &TuiApp) {
+        *subject
+            .state
+            .health
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = HealthNotice::Compacting {
+            began: std::time::Instant::now(),
+        };
+    }
+
+    fn set_idle(subject: &TuiApp) {
+        *subject
+            .state
+            .health
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = HealthNotice::Idle;
+    }
 
     #[test]
     fn a_fresh_session_first_prompt_never_shows_as_queued() {
@@ -1269,6 +1328,102 @@ mod tests {
             subject.queued_display_len(),
             1,
             "genuinely waiting rows show under the title"
+        );
+    }
+
+    #[test]
+    fn a_prompt_submitted_during_a_compaction_pass_shows_as_queued() {
+        // `/compact` runs between turns: no claim stands and no run is
+        // in flight — the two facts that once meant the driver sat a
+        // channel hop from its next claim — while the pass holds it for
+        // its whole duration. A prompt submitted then waits behind the
+        // pass as it would behind a run, and the waiting section shows
+        // it for exactly as long.
+        let mut subject = TuiApp::new(dch_config::DchConfig::default());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        subject.host.submit_tx = Some(tx);
+        set_compacting(&subject);
+        subject.submit_text("asked while the pass runs".to_string());
+        assert_eq!(
+            subject.queued_len(),
+            1,
+            "the driver finds the prompt in the shared queue"
+        );
+        assert!(
+            subject.queue.handed.is_none(),
+            "no handoff hide: the claim is not a hop away while the pass holds"
+        );
+        assert_eq!(
+            subject.queued_display_len(),
+            1,
+            "the row shows as waiting behind the pass"
+        );
+        assert!(
+            subject.queue_section_height(60) > 0,
+            "the waiting section stands, as it does behind a run"
+        );
+        // The pass settles with the prompt still waiting: nothing about
+        // the settle hides it, and the claim is what clears the row.
+        set_idle(&subject);
+        subject.settle_handed();
+        assert_eq!(
+            subject.queued_display_len(),
+            1,
+            "the row keeps its place until the driver claims it"
+        );
+    }
+
+    #[test]
+    fn a_literal_prompt_submitted_during_a_compaction_pass_shows_as_queued() {
+        // The literal path — a refused steer's fallback, a saved prompt's
+        // delivery — hides a fresh row on the same verdict as the
+        // composer's submit, so the two entrances cannot disagree.
+        let mut subject = TuiApp::new(dch_config::DchConfig::default());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        subject.host.submit_tx = Some(tx);
+        set_compacting(&subject);
+        subject.submit_literal("/clear saved as words".to_string());
+        assert_eq!(subject.queued_len(), 1, "the literal prompt is queued");
+        assert_eq!(
+            subject.queued_display_len(),
+            1,
+            "the literal prompt's row shows under the title"
+        );
+    }
+
+    #[test]
+    fn a_handoff_hide_lifts_when_a_pass_overtakes_the_claim() {
+        // A `/compact` standing ahead of the prompt in the channel: the
+        // prompt is submitted while the driver still looks parked, so
+        // its row hides as one hop from its claim — then the driver
+        // takes the command and the pass begins. The prompt now waits
+        // for the pass's whole duration, and the frame that sees the
+        // pass lifts the hide instead of keeping the row dark.
+        let mut subject = TuiApp::new(dch_config::DchConfig::default());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        subject.host.submit_tx = Some(tx);
+        subject.submit_text("behind the compact command".to_string());
+        assert_eq!(
+            subject.queued_display_len(),
+            0,
+            "submitted while the driver looked parked: the hide stands"
+        );
+        subject.settle_handed();
+        assert_eq!(
+            subject.queued_display_len(),
+            0,
+            "the driver still parked: the frame keeps the hide"
+        );
+        set_compacting(&subject);
+        subject.settle_handed();
+        assert!(
+            subject.queue.handed.is_none(),
+            "the pass overtaking the claim lifted the hide"
+        );
+        assert_eq!(
+            subject.queued_display_len(),
+            1,
+            "the row shows as waiting for the pass"
         );
     }
 

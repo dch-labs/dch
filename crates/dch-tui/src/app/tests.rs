@@ -6225,6 +6225,11 @@ fn a_summary_attached_to_a_compaction_notice_above_the_pin_leaves_the_pinned_lin
         timestamp: chrono::Utc::now(),
     });
     push_plain_rows(&mut app, "row below", 30);
+    // The notice stands expanded: a collapsed row takes no summary, so
+    // the growth the pin must survive is the expansion's alone.
+    app.expansion
+        .expanded_compactions
+        .insert(format!("m{notice}"));
     let mut pane =
         ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 22)).expect("terminal");
     pane.draw(|frame| app.render(frame)).expect("first draw");
@@ -6241,8 +6246,12 @@ fn a_summary_attached_to_a_compaction_notice_above_the_pin_leaves_the_pinned_lin
         rows
     };
     let rows = notice_rows(&app);
-    assert_eq!(rows.len(), 1, "a summary-less notice renders one row");
-    let seat = rows[0] + 3;
+    let before = rows.len();
+    assert!(
+        before > 1,
+        "an expanded notice renders the pass's facts without a summary: {rows:?}"
+    );
+    let seat = rows[rows.len().saturating_sub(1)] + 3;
     seat_the_pin_at(&mut app, seat, &mut pane);
     let pinned_line = top_text(&app).expect("the pinned row is baked");
 
@@ -6256,10 +6265,10 @@ fn a_summary_attached_to_a_compaction_notice_above_the_pin_leaves_the_pinned_lin
     );
     pane.draw(|frame| app.render(frame))
         .expect("the attaching draw");
-    assert_eq!(
-        notice_rows(&app).len(),
-        2,
-        "the attached summary adds the notice's preview row"
+    let after = notice_rows(&app);
+    assert!(
+        after.len() > before,
+        "the attached summary adds the expansion's body rows: {before} became {after:?}"
     );
     assert_eq!(
         top_text(&app).as_deref(),
@@ -6268,8 +6277,51 @@ fn a_summary_attached_to_a_compaction_notice_above_the_pin_leaves_the_pinned_lin
     );
     assert_eq!(
         top_row(&app),
-        seat + 1,
-        "lifted by the one row the notice gained above it"
+        seat + after.len().saturating_sub(before),
+        "lifted by the rows the notice gained above it"
+    );
+}
+
+#[test]
+fn a_summary_attached_to_a_collapsed_notice_adds_no_row() {
+    // The collapsed row is one row whether or not the pass left a
+    // summary, so a late-attached summary moves nothing below a
+    // collapsed notice — the growth the pin above guards is the
+    // expansion's alone.
+    let mut app = app();
+    push_plain_rows(&mut app, "row above", 10);
+    let notice = app.conversation.len();
+    app.push_message(TuiMessage::Compacted {
+        tokens_before: 10,
+        tokens_after: 5,
+        reason: "manual".to_string(),
+        evicted: 3,
+        duration_ms: 100,
+        compactor: Some("structured".to_string()),
+        compression_ratio: Some(2.0),
+        summary: None,
+        timestamp: chrono::Utc::now(),
+    });
+    push_plain_rows(&mut app, "row below", 30);
+    let mut pane =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 22)).expect("terminal");
+    pane.draw(|frame| app.render(frame)).expect("first draw");
+    let key = format!("m{notice}");
+    let count = |app: &TuiApp| -> usize {
+        app.bake
+            .compaction_summary_lines
+            .iter()
+            .filter(|(_, id)| id.as_str() == key)
+            .count()
+    };
+    assert_eq!(count(&app), 1, "a summary-less notice renders one row");
+    app.attach_compaction_summary(notice, "the pass kept the decisions".to_string());
+    pane.draw(|frame| app.render(frame))
+        .expect("the attaching draw");
+    assert_eq!(
+        count(&app),
+        1,
+        "the attached summary adds nothing to a collapsed notice"
     );
 }
 

@@ -12980,8 +12980,9 @@ fn a_published_history_backfills_the_compaction_rows_summary() {
     // publishes the compacted context. The row takes the text when the
     // published head carries the ledger mark every marked compactor
     // leaves — an unmarked head is conversation, not the pass's
-    // output, and never backfills — and both the collapsed preview and
-    // the expanded block show it beside the stats the event carried.
+    // output, and never backfills — and the expanded block shows it
+    // beside the stats the event carried; the collapsed row stays the
+    // one row it was, the summary waiting for the expansion.
     let (mut app, kept) = app_with_state();
     kept.compactions
         .lock()
@@ -13024,9 +13025,15 @@ fn a_published_history_backfills_the_compaction_rows_summary() {
     let folded = render_to_buffer(&mut app, 80, 30);
     let rows = row_texts(&folded);
     assert!(
-        rows.iter().any(|row| row.contains("mapped the login flow")),
-        "the collapsed row previews the backfilled summary — no \
-         expansion needed: {rows:?}"
+        rows.iter()
+            .all(|row| !row.contains("mapped the login flow")),
+        "a collapsed row carries no summary — the backfilled text waits for the \
+         expansion: {rows:?}"
+    );
+    assert_eq!(
+        rows.iter().position(|row| row.contains("Compacted")),
+        Some(notice_row),
+        "the backfill moves the collapsed row nowhere: {rows:?}"
     );
     drop(folded);
 
