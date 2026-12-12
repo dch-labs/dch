@@ -40,7 +40,7 @@ fn settle_mode_cell_if_still(
 
 /// Carry the session's live permission mode into a rebuild's config.
 ///
-/// A rebuild selects onto the user-stated base, whose mode is the
+/// A rebuild selects onto the layered base, whose mode is the
 /// boot default — but `/mode` moves the session's mode in the shared
 /// cell, not in the base. Without the carry, an accepted switch
 /// re-seats the loop's config on the base's stale spelling, and the
@@ -205,7 +205,7 @@ pub(crate) async fn switch_model(
     }
     let mut overlay = context.overlay.clone();
     overlay.set("api.model", toml::Value::String(name.clone()));
-    let config = match crate::headless::resolve(&context.defaults, &overlay, &context.flags) {
+    let mut config = match crate::headless::resolve(&context.defaults, &overlay, &context.flags) {
         Ok(config) => config,
         Err(err) => {
             post_session_notice(
@@ -218,6 +218,7 @@ pub(crate) async fn switch_model(
             return;
         }
     };
+    carry_live_permission_mode(&mut config, &context.lanes.mode_cell);
     let history = runner.committed_history();
     let read_paths = crate::resume::resumed_read_paths_with_machine(&[], Some(&history));
     let observer = context.state.clone().into_observer().0;
@@ -313,10 +314,18 @@ pub(crate) struct OverlaySnapshot {
 /// adopts the config and the hash together or neither, so a session's
 /// next save never stamps a hash the running defaults did not come from.
 pub(crate) struct AdoptedDefaults {
-    /// The defaults file as the write left it, resolved against next.
+    /// The defaults file as the write left it.
+    ///
+    /// The context resolves from these from the commit on: every later
+    /// rebuild, resume seed, and `/unset` restore reads the file as
+    /// `/setg` wrote it, not the copy the session launched with.
     pub(crate) config: Box<dch_config::DchConfig>,
 
     /// The hash of the written file's text.
+    ///
+    /// Stamped into the context and the saver together with the
+    /// config, so the session's next save says the defaults it was
+    /// saved against are the file as written.
     pub(crate) hash: u64,
 }
 
@@ -352,10 +361,11 @@ pub(crate) async fn apply_reconfigure(
     } = snapshot;
     let previous_overlay = context.overlay.clone();
     let previous_defaults = std::sync::Arc::clone(&context.defaults);
+    let previous_hash = context.defaults_hash;
     if let Some(adopted) = adopted {
         context.defaults = Arc::new(*adopted.config);
         context.defaults_hash = Some(adopted.hash);
-        transcript.set_defaults_hash(adopted.hash);
+        transcript.set_defaults_hash(Some(adopted.hash));
     }
     let stale = generation < context.state.overlay_generation.load(Ordering::SeqCst);
     let overlay = if stale {
@@ -381,6 +391,8 @@ pub(crate) async fn apply_reconfigure(
         Ok(effective) => effective,
         Err(err) => {
             context.defaults = previous_defaults;
+            context.defaults_hash = previous_hash;
+            transcript.set_defaults_hash(previous_hash);
             context.overlay = previous_overlay.clone();
             if session_tx
                 .send(SessionUpdate::ConfigRestored {
@@ -400,8 +412,17 @@ pub(crate) async fn apply_reconfigure(
     let commit = |context: &mut DriverContext,
                   overlay: &dch_config::SessionOverlay,
                   config: &dch_config::DchConfig| {
+        // The cell outranks the layers: a damaged permissions restore
+        // fails closed into the cell alone, so a commit that re-resolved
+        // past it would drop the enforcement the restore exists for.
+        // A model the layers moved is the saver's model from here on.
+        let mut config = config.clone();
+        carry_live_permission_mode(&mut config, &context.lanes.mode_cell);
+        if config.api.model != context.config.api.model {
+            transcript.relabel_model(&config.api.model);
+        }
         context.overlay = overlay.clone();
-        context.config = config.clone();
+        context.config = config;
         transcript.set_overlay(overlay.clone());
     };
     if !rebuild {
@@ -459,9 +480,10 @@ pub(crate) async fn apply_reconfigure(
             // `context.config` is left as the still-running engine holds it.
             context.defaults = std::sync::Arc::clone(&previous_defaults);
             context.overlay = previous_overlay.clone();
-            if let Ok(restored) =
+            if let Ok(mut restored) =
                 crate::headless::resolve(&context.defaults, &previous_overlay, &context.flags)
             {
+                carry_live_permission_mode(&mut restored, &context.lanes.mode_cell);
                 context.config = restored;
             }
             transcript.set_overlay(previous_overlay.clone());
@@ -583,7 +605,7 @@ pub(crate) async fn switch_provider(
         overlay.remove(wire);
     }
     overlay.set("api.model", toml::Value::String(model.clone()));
-    let config = match crate::headless::resolve(&context.defaults, &overlay, &context.flags) {
+    let mut config = match crate::headless::resolve(&context.defaults, &overlay, &context.flags) {
         Ok(config) => config,
         Err(err) => {
             post_session_notice(
@@ -593,6 +615,7 @@ pub(crate) async fn switch_provider(
             return;
         }
     };
+    carry_live_permission_mode(&mut config, &context.lanes.mode_cell);
     let history = runner.committed_history();
     let read_paths = crate::resume::resumed_read_paths_with_machine(&[], Some(&history));
     let observer = context.state.clone().into_observer().0;
@@ -1150,7 +1173,7 @@ mod tests {
     async fn a_model_command_at_rest_rebuilds_the_loop_and_publishes_the_name() {
         // The session lane's model leg, end to end: a `/model` the app
         // already resolved to a name arrives as a command, the driver
-        // selects it onto the user-stated base, rebuilds the loop on it
+        // selects it onto the layered base, rebuilds the loop on it
         // (conversation carried, no turn), and the applied name is
         // published back so the status bar and the next request agree.
         // An offline runner is enough — the rebuild itself never
@@ -1498,6 +1521,189 @@ mod tests {
         );
         drop(submit_tx);
         let _ = driver.await;
+    }
+
+    #[tokio::test]
+    async fn an_enforced_mode_survives_a_value_command_and_a_later_failed_mode_move() {
+        // The damaged-restore shape: the enforced mode lives in the
+        // retained config and the shared cell alone — the layers resolve
+        // to auto, and the overlay states nothing. A damaged permissions
+        // restore fails closed by writing exactly those two, so an
+        // ordinary value command's commit must carry the cell's mode
+        // like a rebuild's does; otherwise the enforcement is dropped
+        // and the next failed `/mode` rolls the gate back to the layers'
+        // auto — side effects running unasked in the session whose
+        // remembered refusals were dropped.
+        let runner = unreachable_runner().await;
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (submit_tx, submit_rx) = mpsc::unbounded_channel();
+        let (session_tx, mut session_rx) = mpsc::unbounded_channel();
+        let mut base = unreachable_config();
+        // A rebuild that cannot stand: the empty fallback model refuses
+        // client construction, so the failing `/mode` below rolls back.
+        base.api.fallback_model = Some(String::new());
+        let transcript = parked_transcript();
+        base.runner.permission_mode = dch_config::PermissionMode::Auto;
+        let lanes = InteractiveLanes::detached();
+        let mode_cell = Arc::clone(&lanes.mode_cell);
+        *mode_cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            dch_config::PermissionMode::Interactive;
+        let mut context = base.clone();
+        context.runner.permission_mode = dch_config::PermissionMode::Interactive;
+        let driver = tokio::spawn(Box::pin(run_driver_loop(
+            runner,
+            submit_rx,
+            DriverContext {
+                defaults: Arc::new(base),
+                defaults_hash: None,
+                overlay: dch_config::SessionOverlay::new(),
+                flags: Arc::new(dch_config::SessionOverlay::new()),
+                config: context,
+                workdir: std::path::PathBuf::from("."),
+                sessions_root: crate::session::sessions_dir(),
+                state,
+                shutting_down: shutdown_flag(false),
+                lanes,
+                overrides: RunOverrides {
+                    permission_named: false,
+                },
+            },
+            transcript.clone(),
+            session_tx,
+        )));
+        let mut display = dch_config::SessionOverlay::new();
+        display.set(
+            "display.verbosity",
+            toml::Value::String("quiet".to_string()),
+        );
+        submit_tx
+            .send(Submission::Command {
+                command: SessionCommand::Reconfigure {
+                    overlay: display,
+                    defaults: None,
+                    defaults_hash: None,
+                    rebuild: false,
+                    generation: 0,
+                },
+            })
+            .expect("driver channel open");
+
+        // The commit stamps the saver's layer; the cell, unlike the
+        // channel, is shared state the failed move below flips — wait
+        // for the stamp so the flip cannot outrun the value command.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let landed = transcript
+                .saver
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .overlay()
+                .contains("display.verbosity");
+            if landed {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the value command's commit lands on the saver"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        // FIFO: the value command is fully applied before the failed
+        // move below is even dispatched, so the rollback target is
+        // whatever that commit left in the retained config.
+        let (_, told) = drive_one_failed_mode_move(
+            &submit_tx,
+            &mut session_rx,
+            &mode_cell,
+            dch_config::PermissionMode::Auto,
+        )
+        .await;
+        assert_eq!(
+            told,
+            dch_config::PermissionMode::Interactive,
+            "the failed move rolls back to the enforced mode, not the layers' auto"
+        );
+        assert_eq!(
+            *mode_cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            dch_config::PermissionMode::Interactive,
+            "the gate still enforces the mode the restore wrote"
+        );
+        drop(submit_tx);
+        let _ = driver.await;
+    }
+
+    #[tokio::test]
+    async fn a_model_moved_by_a_value_command_is_recorded_on_the_saver() {
+        // `/setg model` moves the loop through the value lane, not the
+        // model lane: the commit relabels the saver, so the envelope says
+        // the model the session now runs and a resume seeds that one —
+        // never the model the file named before the write.
+        let mut runner = unreachable_runner().await;
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        let defaults = dch_config::DchConfig::from_toml_str(
+            "[api]\nmodel = \"a\"\nbase_url = \"https://a.example/v1\"\napi_type = \"anthropic\"\napi_key = \"kA\"\n\n\
+             [[models]]\nmodel = \"a\"\n\n\
+             [[models]]\nmodel = \"b\"\nbase_url = \"https://b.example/v1\"\napi_type = \"openai\"\napi_key = \"kB\"\n",
+        )
+        .expect("the fixture parses");
+        let start = dch_config::resolve(
+            &defaults,
+            &dch_config::SessionOverlay::new(),
+            &dch_config::SessionOverlay::new(),
+        )
+        .expect("the base resolves");
+        let mut context = DriverContext {
+            config: start,
+            defaults: Arc::new(defaults),
+            defaults_hash: None,
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
+            workdir: std::path::PathBuf::from("."),
+            sessions_root: crate::session::sessions_dir(),
+            state,
+            shutting_down: shutdown_flag(false),
+            lanes: InteractiveLanes::detached(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
+        };
+        let transcript = parked_transcript();
+        transcript.relabel_model("a");
+        let mut overlay = dch_config::SessionOverlay::new();
+        overlay.set("api.model", toml::Value::String("b".to_string()));
+        apply_reconfigure(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            &mut context,
+            OverlaySnapshot {
+                overlay: overlay.clone(),
+                generation: 0,
+            },
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(
+            context.config.api.model, "b",
+            "the loop rebuilt on the value the layers moved to"
+        );
+        let pinned = transcript
+            .saver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .model
+            .clone();
+        assert_eq!(
+            pinned, "b",
+            "the saver names the model the session runs — a resume seeds b, not a"
+        );
     }
 
     #[tokio::test]
@@ -1920,8 +2126,10 @@ mod tests {
     async fn a_reconfigure_resolve_failure_restores_the_previous_layers() {
         // The belt under the belt: the panel validated its copy, but the
         // driver's defaults can differ (a /setg race); a resolution that
-        // refuses restores the previous overlay and tells the display,
-        // so the two layers agree again.
+        // refuses restores the previous overlay — and the adopted
+        // defaults with their hash, the pair riding together — and
+        // tells the display, so the two layers agree again and the
+        // saver never names defaults the session did not run.
         let mut runner = unreachable_runner().await;
         let dir = tempfile::tempdir().expect("sessions tempdir");
         let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
@@ -1940,8 +2148,8 @@ mod tests {
         breaking_overlay.set("runner.read_max_bytes", toml::Value::Integer(6_000));
         let mut context = DriverContext {
             config: unreachable_config(),
-            defaults: Arc::new(breaking_defaults),
-            defaults_hash: None,
+            defaults: Arc::new(breaking_defaults.clone()),
+            defaults_hash: Some(0xABCD),
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -1953,6 +2161,12 @@ mod tests {
                 permission_named: false,
             },
         };
+        transcript.set_defaults_hash(Some(0xABCD));
+        // The defaults a /setg race hands the driver: the same refusing
+        // relation, told apart from the previous ones by a key the
+        // overlay never states, so the restore below is observable.
+        let mut adopted_defaults = breaking_defaults.clone();
+        adopted_defaults.display.theme = "nord".to_string();
         apply_reconfigure(
             &mut runner,
             &transcript,
@@ -1962,13 +2176,36 @@ mod tests {
                 overlay: breaking_overlay,
                 generation: 0,
             },
-            None,
+            Some(AdoptedDefaults {
+                config: Box::new(adopted_defaults),
+                hash: 0xBEEF,
+            }),
             false,
         )
         .await;
         assert!(
             !context.overlay.contains("runner.read_max_bytes"),
             "the refused overlay never lands on the session's layer"
+        );
+        assert_eq!(
+            context.defaults.display.theme,
+            dch_config::DchConfig::default().display.theme,
+            "the adopted defaults restore with the layers they refused"
+        );
+        assert_eq!(
+            context.defaults_hash,
+            Some(0xABCD),
+            "the refused write's hash never becomes the session's"
+        );
+        let restored_hash = transcript
+            .saver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .defaults_hash;
+        assert_eq!(
+            restored_hash,
+            Some(0xABCD),
+            "the saver stamps the hash of the defaults the session runs"
         );
         let restored = loop {
             let update = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
@@ -2033,7 +2270,6 @@ mod tests {
             &session_tx,
             SessionCommand::SwitchProvider {
                 model: "b".to_string(),
-                base_url: "https://b.example/v1".to_string(),
                 api_type: "openai".to_string(),
             },
             &mut context,
@@ -2193,7 +2429,6 @@ mod tests {
             &session_tx,
             SessionCommand::SwitchProvider {
                 model: "b".to_string(),
-                base_url: "https://b.example/v1".to_string(),
                 api_type: "openai".to_string(),
             },
             &mut context,
@@ -2430,7 +2665,6 @@ mod tests {
             &session_tx,
             SessionCommand::SwitchProvider {
                 model: "b".to_string(),
-                base_url: "https://b.example/v1".to_string(),
                 api_type: "openai".to_string(),
             },
             &mut context,
@@ -3063,7 +3297,6 @@ mod tests {
             &session_tx,
             SessionCommand::SwitchProvider {
                 model: "elsewhere".to_string(),
-                base_url: "http://127.0.0.1:1".to_string(),
                 api_type: "openai".to_string(),
             },
             &mut context,
@@ -3114,7 +3347,6 @@ mod tests {
             &session_tx,
             SessionCommand::SwitchProvider {
                 model: "elsewhere".to_string(),
-                base_url: String::new(),
                 api_type: "openai".to_string(),
             },
             &mut context,
@@ -3172,7 +3404,6 @@ mod tests {
             &session_tx,
             SessionCommand::SwitchProvider {
                 model: "other".to_string(),
-                base_url: "http://other/v1".to_string(),
                 api_type: "openai".to_string(),
             },
             &mut context,
@@ -3193,7 +3424,6 @@ mod tests {
             &session_tx,
             SessionCommand::SwitchProvider {
                 model: "elsewhere".to_string(),
-                base_url: String::new(),
                 api_type: "anthropic".to_string(),
             },
             &mut context,
@@ -3224,7 +3454,6 @@ mod tests {
             .send(Submission::Command {
                 command: SessionCommand::SwitchProvider {
                     model: "elsewhere-model".to_string(),
-                    base_url: "http://127.0.0.1:1".to_string(),
                     api_type: "not-a-protocol".to_string(),
                 },
             })
@@ -3396,7 +3625,6 @@ mod tests {
             &session_tx,
             SessionCommand::SwitchProvider {
                 model: "elsewhere".to_string(),
-                base_url: String::new(),
                 api_type: "openai".to_string(),
             },
             &mut context,
@@ -3456,7 +3684,6 @@ mod tests {
             &session_tx,
             SessionCommand::SwitchProvider {
                 model: "elsewhere".to_string(),
-                base_url: String::new(),
                 api_type: "openai".to_string(),
             },
             &mut context,

@@ -14663,7 +14663,7 @@ fn an_unset_of_permission_mode_returns_to_the_default_and_touches_no_file() {
     drop(observer);
     let mut app = TuiApp::from_observer_state(config_with_theme("dracula"), kept);
     // The default the file spells is auto: what an unset returns to.
-    app.set_config_defaults(config_with_theme("dracula"), 0);
+    app.set_config_defaults(config_with_theme("dracula"));
     app.set_defaults_target(Some(dch_tui::DefaultsTarget {
         source: None,
         dir: dir.path().to_path_buf(),

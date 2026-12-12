@@ -276,6 +276,9 @@ impl TranscriptHandle {
             permission_mode: display.saver.permission_mode(),
             saved_at: display.saved_at,
             title: display.saver.title().map(str::to_string),
+            overlay: display.saver.overlay.clone(),
+            history: display.saver.history.clone(),
+            defaults_hash: display.saver.defaults_hash,
         })
     }
 
@@ -573,10 +576,12 @@ impl TranscriptHandle {
     /// adopted the result: the session's file then says the defaults it
     /// was saved against are the written file's, so a later resume
     /// compares like with like instead of calling a move this session
-    /// itself made an outside change. The identity and every recorded
-    /// fact ride untouched — the hash belongs to whatever session the
-    /// cell currently targets.
-    pub(crate) fn set_defaults_hash(&self, defaults_hash: u64) {
+    /// itself made an outside change. An adoption the layers refuse
+    /// hands the previous hash back, so the file never names defaults
+    /// the session did not run. The identity and every recorded fact
+    /// ride untouched — the hash belongs to whatever session the cell
+    /// currently targets.
+    pub(crate) fn set_defaults_hash(&self, defaults_hash: Option<u64>) {
         let mut saver = self
             .saver
             .lock()
@@ -586,7 +591,7 @@ impl TranscriptHandle {
         *saver = Arc::new(
             saver
                 .with_identity(id, model)
-                .with_defaults_hash(Some(defaults_hash)),
+                .with_defaults_hash(defaults_hash),
         );
     }
 
@@ -816,6 +821,28 @@ pub(crate) struct QueuedForResume {
     /// disk write and this publish is newer than the file's own
     /// record, and the adoption trusts the newer one.
     pub(crate) model: String,
+    /// The session's own layer as the queued state carried it.
+    ///
+    /// Read from the pinned saver: the `/set` choices the display held
+    /// when the snapshot published are newer than the file's stored
+    /// layer whenever the writer stalled, and a resume that adopts the
+    /// queued conversation must adopt its layer with it — the next
+    /// save would otherwise write the older file's layer over the
+    /// values the session actually ran.
+    pub(crate) overlay: dch_config::SessionOverlay,
+    /// The composer recall the queued state carried.
+    ///
+    /// The session's own prompts as the pinned saver held them — newer
+    /// than the file's whenever the writer stalled, for the same
+    /// reason the layer is.
+    pub(crate) history: Vec<String>,
+    /// The defaults hash the queued state carried.
+    ///
+    /// A `/setg` that landed after the file's last write made the
+    /// running session newer than the file; the adoption takes the
+    /// hash with the rest, so the resumed session's next save says
+    /// what it was saved against.
+    pub(crate) defaults_hash: Option<u64>,
 
     /// The permission-mode override the queued state carried.
     ///

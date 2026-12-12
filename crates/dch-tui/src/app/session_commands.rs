@@ -250,7 +250,7 @@ impl TuiApp {
         self.push_message(TuiMessage::System {
             text:
                 "This session's values ride the session file and a resume keeps them; your defaults \
-                   file only changes by /setg. /set <key> <value> · /setg <key> <value> · \
+                   file only changes by /setg or /unsetg. /set <key> <value> · /setg <key> <value> · \
                    /unset <key> · /unsetg <key>."
                     .to_string(),
             timestamp: now,
@@ -349,32 +349,38 @@ impl TuiApp {
         self.config_state.overlay = candidate;
         self.config = effective;
         self.apply_live_config(key);
+        let flagged = self.config_state.flags.contains(path);
+        let flag_note = if flagged {
+            " — a launch flag states this key and outranks it this run"
+        } else {
+            ""
+        };
         self.send_reconfigure(key, None, None);
         let shown = Self::shown_value(key, &self.config);
         match config_fields::live(key) {
             Some(config_fields::Live::Display) => {
                 self.post_notice(format!(
-                    "{key} = {shown} — applied now, for this session (make it the default: \
-                     /setg {key} {value})"
+                    "{key} = {shown} — applied now, for this session{flag_note} \
+                     (make it the default: /setg {key} {value})"
                 ));
             }
             Some(config_fields::Live::Shared) => {
                 self.post_notice(format!(
                     "{key} = {} — applies live, the next tool call runs under it; \
-                     this session remembers it",
+                     this session remembers it{flag_note}",
                     self.config.runner.permission_mode.as_str()
                 ));
             }
             Some(config_fields::Live::Rebuild) => {
                 self.post_notice(format!(
-                    "{key} = {shown} — applied to the running loop, this session keeps it \
-                     (make it the default: /setg {key} {value})"
+                    "{key} = {shown} — applied to the running loop, this session keeps it\
+                     {flag_note} (make it the default: /setg {key} {value})"
                 ));
             }
             _ => {
                 self.post_notice(format!(
-                    "{key} = {shown} — stored with this session; read when dch starts \
-                     (make it the default: /setg {key} {value})"
+                    "{key} = {shown} — stored with this session; read when dch starts\
+                     {flag_note} (make it the default: /setg {key} {value})"
                 ));
             }
         }
@@ -433,6 +439,18 @@ impl TuiApp {
     /// interleave: a damaged adoption cannot land between the swap's
     /// damage check and its rules write.
     pub(crate) fn preset_command(&mut self, name: Option<&str>) {
+        if let Some(flag_preset) = name.and_then(|_| {
+            self.config_state
+                .flags
+                .get("permissions.preset")
+                .and_then(toml::Value::as_str)
+        }) {
+            self.post_notice(format!(
+                "this run launched with --permissions-preset {flag_preset}, which outranks \
+                 /preset for the whole process — restart with another flag to move"
+            ));
+            return;
+        }
         let Some(selected) = name else {
             let names: Vec<&str> = self
                 .config
@@ -537,9 +555,8 @@ impl TuiApp {
     /// session follows it for every key its overlay does not state,
     /// `/config` reads it for the default column, and `/unset` returns
     /// a key to it.
-    pub fn set_config_defaults(&mut self, defaults: DchConfig, defaults_hash: u64) {
+    pub fn set_config_defaults(&mut self, defaults: DchConfig) {
         self.config_state.defaults = defaults;
-        self.config_state.defaults_hash_in_effect = defaults_hash;
     }
 
     /// Hand the panel the saved-session history cell.
@@ -600,15 +617,19 @@ impl TuiApp {
     /// it from a snapshot that predates one — with a rebuild asked for
     /// exactly when the key's class needs the loop rebuilt. A resolution
     /// that refuses (a relation the layers break) changes nothing and
-    /// says so.
+    /// says so, answering `false` so the caller keeps its success notice
+    /// to itself; defaults a default-changing command landed commit only
+    /// once the resolution against them stands, so the panel never holds
+    /// a file the driver's layers refuse.
     fn send_reconfigure(
         &mut self,
         key: &str,
         defaults: Option<DchConfig>,
         defaults_hash: Option<u64>,
-    ) {
+    ) -> bool {
+        let layer_defaults = defaults.as_ref().unwrap_or(&self.config_state.defaults);
         let effective = match dch_config::resolve(
-            &self.config_state.defaults,
+            layer_defaults,
             &self.config_state.overlay,
             &self.config_state.flags,
         ) {
@@ -617,15 +638,18 @@ impl TuiApp {
                 self.post_notice(format!(
                     "the session keeps its values — the layers no longer resolve ({why})"
                 ));
-                return;
+                return false;
             }
         };
+        if let Some(new_defaults) = &defaults {
+            self.config_state.defaults = new_defaults.clone();
+        }
         self.config = effective;
         self.apply_live_config(key);
         let rebuild = matches!(config_fields::live(key), Some(config_fields::Live::Rebuild));
         if key == "permission_mode" {
             self.move_permission_mode_live();
-            return;
+            return true;
         }
         self.send_command(SessionCommand::Reconfigure {
             overlay: self.config_state.overlay.clone(),
@@ -634,6 +658,7 @@ impl TuiApp {
             rebuild,
             generation: self.config_state.overlay_generation,
         });
+        true
     }
 
     /// Drop the session override on `key`, back to the default.
@@ -741,7 +766,6 @@ impl TuiApp {
         }
         match dch_config::set_default(target.source.as_deref(), &target.dir, path, &parsed) {
             Ok(written) => {
-                self.config_state.defaults = written.config;
                 let shown = Self::shown_value(key, &self.config);
                 let echoed = if config_fields::is_secret(key) {
                     "••••".to_string()
@@ -750,11 +774,11 @@ impl TuiApp {
                 };
                 let kept = self.config_state.overlay.contains(path);
                 let flagged = self.config_state.flags.contains(path);
-                self.send_reconfigure(
-                    key,
-                    Some(self.config_state.defaults.clone()),
-                    Some(written.defaults_hash),
-                );
+                let landed =
+                    self.send_reconfigure(key, Some(written.config), Some(written.defaults_hash));
+                if !landed {
+                    return;
+                }
                 if kept {
                     self.post_notice(format!(
                         "{key} = {echoed} — now your default; this session keeps its own {shown}"
@@ -807,12 +831,11 @@ impl TuiApp {
                     self.post_notice(format!("{key} has no default in your file to drop"));
                     return;
                 }
-                self.config_state.defaults = written.config;
-                self.send_reconfigure(
-                    key,
-                    Some(self.config_state.defaults.clone()),
-                    Some(written.defaults_hash),
-                );
+                let landed =
+                    self.send_reconfigure(key, Some(written.config), Some(written.defaults_hash));
+                if !landed {
+                    return;
+                }
                 let shown = Self::shown_value(key, &self.config);
                 if self.config_state.overlay.contains(path) {
                     self.post_notice(format!(
@@ -1112,8 +1135,8 @@ impl TuiApp {
     /// Set or report the display verbosity.
     ///
     /// With a level, routes through the same value-setting path as
-    /// `/set verbosity` — validating, remembering the original so `/unset` can
-    /// undo it, and applying to the display at once. Without one, it just
+    /// `/set verbosity` — validating, storing the session's own choice
+    /// on the overlay, and applying to the display at once. Without one, it just
     /// reports the current level so the user knows the word to pass.
     fn verbosity_command(&mut self, level: Option<String>) {
         match level {
@@ -1270,15 +1293,36 @@ impl TuiApp {
                     self.post_notice(format!("unknown theme '{name}'"));
                     return;
                 };
+                let mut candidate = self.config_state.overlay.clone();
+                candidate.set("display.theme", toml::Value::String(key.clone()));
+                let effective = match dch_config::resolve(
+                    &self.config_state.defaults,
+                    &candidate,
+                    &self.config_state.flags,
+                ) {
+                    Ok(effective) => effective,
+                    Err(why) => {
+                        self.post_notice(format!("could not set the theme: {why}"));
+                        return;
+                    }
+                };
                 self.land_theme_change(theme);
-                self.config_state
-                    .overlay
-                    .set("display.theme", toml::Value::String(key.clone()));
+                self.config_state.overlay = candidate;
+                self.config = effective;
+                self.apply_live_config("theme");
+                let flagged = self.config_state.flags.contains("display.theme");
                 self.send_reconfigure("theme", None, None);
-                self.post_notice(format!(
-                    "theme {key} — applied now, for this session (make it the default: \
-                     /setg theme {key})"
-                ));
+                if flagged {
+                    self.post_notice(format!(
+                        "theme {key} — stored with this session; a launch flag states the \
+                         theme and outranks it this run (make it the default: /setg theme {key})"
+                    ));
+                } else {
+                    self.post_notice(format!(
+                        "theme {key} — applied now, for this session (make it the default: \
+                         /setg theme {key})"
+                    ));
+                }
             }
             Err(why) => self.post_notice(why),
         }
@@ -1357,9 +1401,8 @@ impl TuiApp {
         if let Some(profile) = profile
             && self.model_is_cross_provider(profile)
         {
-            let (model, base_url, api_type) = (
+            let (model, api_type) = (
                 profile.model.clone(),
-                profile.base_url.clone().unwrap_or_default(),
                 profile
                     .api_type
                     .and_then(|kind| {
@@ -1370,11 +1413,7 @@ impl TuiApp {
                     .unwrap_or_default(),
             );
             self.retire_live_context_window();
-            self.send_command(SessionCommand::SwitchProvider {
-                model,
-                base_url,
-                api_type,
-            });
+            self.send_command(SessionCommand::SwitchProvider { model, api_type });
             return;
         }
         let model = match profile {
@@ -1476,6 +1515,11 @@ impl TuiApp {
         ) {
             self.config = effective;
         }
+        // The fresh session renders its own layers: a display override
+        // the rotation dropped leaves the screen with it, not only the
+        // config — /config may say `dch` while the palette still shows
+        // the ended session's until this re-apply.
+        self.apply_display_state();
         self.composer.input.clear_history();
         if let Some(history) = &self.composer_history {
             history.clear();
@@ -1735,8 +1779,8 @@ pub(crate) struct ThemeBrowse {
 /// The configuration's three layers and where a default write lands.
 ///
 /// What the panel resolves from and resolves against: the defaults the
-/// session follows, the launch flags' layer above them, the session's own
-/// overlay above those, and the file a `/setg`/`/unsetg` edits. The
+/// session follows, the session's own overlay above them, the launch
+/// flags' layer above those, and the file a `/setg`/`/unsetg` edits. The
 /// effective config is never stored — it is recomputed from these at every
 /// change, so a second change always layers onto the same base a restart
 /// would run from.
@@ -1758,7 +1802,7 @@ pub(crate) struct ConfigState {
     /// under them.
     pub(crate) flags: dch_config::SessionOverlay,
 
-    /// The session's own choices, above everything else.
+    /// The session's own choices, above the defaults, under the flags.
     ///
     /// Every `/set` and `/preset` lands here, a `/unset` takes from here,
     /// and a resume seeds it from the adopted session's envelope. This is
@@ -1777,12 +1821,6 @@ pub(crate) struct ConfigState {
     /// panel has not applied yet, which the driver then declines to
     /// adopt over its own.
     pub(crate) overlay_generation: u64,
-
-    /// The defaults hash the session runs from: the launch file's hash,
-    /// replaced by the written file's hash whenever `/setg` or `/unsetg`
-    /// lands. The next save stamps it, so the following resume compares
-    /// against what the session actually ran.
-    pub(crate) defaults_hash_in_effect: u64,
 
     /// The defaults file a `/setg` or `/unsetg` edits, when one is wired.
     ///
@@ -1882,6 +1920,7 @@ mod tests {
     use super::DefaultsTarget;
     use crate::app::TuiApp;
     use crate::app::test_support::*;
+    use crate::theme::Theme;
 
     use crate::commands::{self, Command};
     use crate::message::TuiMessage;
@@ -2519,7 +2558,7 @@ mod tests {
         let mut defaults = dch_config::DchConfig::default();
         defaults.api.api_key = Some("sk-default".to_string());
         let mut app = TuiApp::new(defaults.clone());
-        app.set_config_defaults(defaults, 0);
+        app.set_config_defaults(defaults);
         let out = command_output(&mut app, "/config");
         let row = out
             .lines()
@@ -3136,7 +3175,7 @@ mod tests {
             ..dch_config::DchConfig::default()
         };
         let mut app = TuiApp::new(config.clone());
-        app.set_config_defaults(config, 0);
+        app.set_config_defaults(config);
         app.set_defaults_target(Some(DefaultsTarget {
             source: Some(file.clone()),
             dir: dir.path().to_path_buf(),
@@ -3298,7 +3337,7 @@ mod tests {
         let (_dir, file, target) = file_target(text);
         let loaded = dch_config::DchConfig::from_toml_str(text).expect("the fixture parses");
         let mut app = TuiApp::new(loaded.clone());
-        app.set_config_defaults(loaded, 0);
+        app.set_config_defaults(loaded);
         app.set_defaults_target(Some(target));
         let out = command_output(&mut app, "/unsetg model");
         assert!(
@@ -3733,6 +3772,164 @@ mod tests {
             said.as_deref()
                 .is_some_and(|text| text.contains("the session is saved")),
             "the prompt-shaped exit names the save: {said:?}"
+        );
+    }
+    #[test]
+    fn a_clear_re_applies_the_display_layers_the_rotation_dropped() {
+        // `/set theme nord`, then a landed `/clear`: the overlay empties
+        // and the layers resolve to the file's own spelling, and the
+        // screen follows — the palette leaves the display with the
+        // rotation, not only the /config row.
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_config_command("theme", "nord");
+        let nord = Theme::by_name("nord").expect("nord is in the registry");
+        assert_eq!(
+            app.theme.name, nord.name,
+            "fixture premise: the session's theme renders"
+        );
+        app.land_clear_on_the_panel();
+        let default = Theme::by_name(&dch_config::DchConfig::default().display.theme)
+            .expect("the default theme is in the registry");
+        assert_eq!(
+            app.theme.name, default.name,
+            "the fresh session renders its own layers"
+        );
+    }
+
+    #[test]
+    fn a_preset_named_under_the_launch_flag_is_refused_with_the_flag_named() {
+        // `--permissions-preset` rides the flags layer, which outranks
+        // the overlay: a `/preset p2` under it would be reported as
+        // selected while the gate kept enforcing the flag's — the same
+        // refusal `/model` gets under `--model`, naming the flag.
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.config_state
+            .flags
+            .set("permissions.preset", toml::Value::String("p1".to_string()));
+        app.run_command(Command::Preset {
+            name: Some("p2".to_string()),
+        });
+        let said = app.transient_notice.as_ref().map(|(text, _)| text.clone());
+        assert!(
+            said.as_deref()
+                .is_some_and(|text| text.contains("--permissions-preset p1")),
+            "the refusal names the flag's selection: {said:?}"
+        );
+        assert!(
+            said.as_deref()
+                .is_some_and(|text| text.contains("outranks")),
+            "the refusal says the flag outranks the command: {said:?}"
+        );
+        assert_eq!(
+            app.config.permissions.preset, None,
+            "no selection lands while the flag governs"
+        );
+    }
+
+    #[test]
+    fn a_default_write_whose_layers_refuse_keeps_the_panel_honest() {
+        // Two sessions on one defaults file: the other session's write
+        // landed a relation this session's overlay breaks. The file
+        // write itself stands, but the panel must not adopt the file as
+        // its defaults nor claim success — the refusal notice is the
+        // whole answer, and the panel keeps the defaults it ran.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("config.toml");
+        std::fs::write(
+            &file,
+            "runner.read_max_bytes = 1000\nrunner.max_tool_output_chars = 5000\n",
+        )
+        .expect("the defaults file stands");
+        let mut app = TuiApp::new(
+            dch_config::DchConfig::from_toml_str(
+                "runner.read_max_bytes = 1000\nrunner.max_tool_output_chars = 5000\n",
+            )
+            .expect("the fixture parses"),
+        );
+        app.config_state
+            .overlay
+            .set("runner.read_max_bytes", toml::Value::Integer(6_000));
+        app.set_defaults_target(Some(DefaultsTarget {
+            source: Some(file.clone()),
+            dir: dir.path().to_path_buf(),
+        }));
+        app.run_command(Command::SetGlobal {
+            key: "theme".to_string(),
+            value: "nord".to_string(),
+        });
+        let said = app.transient_notice.as_ref().map(|(text, _)| text.clone());
+        assert!(
+            said.as_deref()
+                .is_some_and(|text| text.contains("no longer resolve")),
+            "the refusal names the broken relation: {said:?}"
+        );
+        assert!(
+            !said
+                .as_deref()
+                .is_some_and(|text| text.contains("now your default")),
+            "no success rides a refused adoption: {said:?}"
+        );
+        assert_ne!(
+            app.config_state.defaults.display.theme, "nord",
+            "the panel keeps the defaults it ran"
+        );
+        let landed = std::fs::read_to_string(&file).expect("the written file stands");
+        assert!(
+            landed.contains("theme = \"nord\""),
+            "the file write itself landed, as /setg's contract says: {landed}"
+        );
+    }
+
+    #[test]
+    fn a_flag_held_key_says_so_when_the_session_sets_it() {
+        // Under `--theme dch`, `/set theme nord` stores the session's
+        // choice while the flag keeps rendering — the notice names both
+        // facts instead of claiming an application the flag shadows.
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.config_state
+            .flags
+            .set("display.theme", toml::Value::String("dch".to_string()));
+        app.run_command(Command::Set {
+            key: "theme".to_string(),
+            value: "nord".to_string(),
+        });
+        let said = app.transient_notice.as_ref().map(|(text, _)| text.clone());
+        assert!(
+            said.as_deref()
+                .is_some_and(|text| text.contains("a launch flag states this key")),
+            "the notice names the flag: {said:?}"
+        );
+        assert_eq!(
+            app.config.display.theme, "dch",
+            "the flag's value is what the session runs"
+        );
+        assert_eq!(
+            app.config_state
+                .overlay
+                .get("display.theme")
+                .and_then(toml::Value::as_str),
+            Some("nord"),
+            "the session's own value is stored for the run without the flag"
+        );
+    }
+
+    #[test]
+    fn a_theme_under_the_launch_flag_resolves_before_the_overlay_write() {
+        // `/theme nord` under `--theme dch`: the overlay write resolves
+        // first, and the notice says the flag keeps the palette — not
+        // that a swap landed that the next frame unwinds.
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.config_state
+            .flags
+            .set("display.theme", toml::Value::String("dch".to_string()));
+        app.run_command(Command::Theme {
+            name: Some("nord".to_string()),
+        });
+        let said = app.transient_notice.as_ref().map(|(text, _)| text.clone());
+        assert!(
+            said.as_deref()
+                .is_some_and(|text| text.contains("a launch flag states the theme")),
+            "the theme notice names the flag: {said:?}"
         );
     }
 }

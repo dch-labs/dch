@@ -2,7 +2,8 @@
 //!
 //! The default-changing commands' writer: it re-reads the file at the
 //! moment of the write, changes one key in place with [`toml_edit`] so
-//! every other byte — comments included — survives, validates the edited
+//! every other byte — comments and the file's own line endings included —
+//! survives, validates the edited
 //! document through the loader's own entry point, and lands it atomically
 //! with the same staging discipline the whole-document save uses. Nothing
 //! session-scoped ever reaches this path: the defaults file changes only
@@ -41,7 +42,7 @@ pub fn set_default(
     key: &str,
     value: &toml::Value,
 ) -> Result<WrittenDefaults, DchConfigError> {
-    edit_default(source, dir, |document| {
+    edit_default(source, dir, key == "api.model", |document| {
         let item = item_for(value, key)?;
         assign(document, key, item)?;
         Ok(true)
@@ -61,12 +62,21 @@ pub fn set_default(
 #[derive(Debug, Clone)]
 pub struct WrittenDefaults {
     /// The edited document as loaded back.
+    ///
+    /// The defaults the session now follows: resolved from the file as
+    /// it stands after the edit, so the caller's re-resolve reads what a
+    /// fresh launch would.
     pub config: DchConfig,
 
     /// The hash of the written file's text.
+    ///
+    /// Eight bytes naming the bytes on disk, stamped into the session
+    /// envelope so a later resume can say when the defaults moved.
     pub defaults_hash: u64,
 }
 
+/// The position a removal's key walk stands at.
+///
 /// The walk descends every parent, standard tables and inline tables
 /// alike — an inline section one level up still holds the leaf, and a
 /// deeper inline section is walked through the same way — so a nested
@@ -74,11 +84,16 @@ pub struct WrittenDefaults {
 /// was spelled. Moving the position by value keeps the mutable borrows
 /// flowing down the path.
 enum Spot<'a> {
+    /// A standard `[section]` table the walk descends into.
     Table(&'a mut toml_edit::Table),
+
+    /// An inline `{ ... }` section the walk descends into.
     Inline(&'a mut toml_edit::InlineTable),
 }
 
 impl Spot<'_> {
+    /// Step one parent deeper, or `None` when the parent is absent or
+    /// is a value the walk cannot descend through.
     fn descend<'b>(spot: Spot<'b>, parent: &str) -> Option<Spot<'b>> {
         match spot {
             Spot::Table(table) => {
@@ -95,6 +110,8 @@ impl Spot<'_> {
         }
     }
 
+    /// Take the leaf key out of whichever section shape holds it,
+    /// answering whether it was there.
     fn take_leaf(&mut self, leaf: &str) -> bool {
         match self {
             Spot::Table(table) => table.remove(leaf).is_some(),
@@ -121,7 +138,7 @@ pub fn remove_default(
     key: &str,
 ) -> Result<(WrittenDefaults, bool), DchConfigError> {
     let removed_cell = std::cell::Cell::new(false);
-    edit_default(source, dir, |document| {
+    edit_default(source, dir, false, |document| {
         let segments: Vec<&str> = path_segments(key).collect();
         let Some((leaf, parents)) = segments.split_last() else {
             return Ok(false);
@@ -153,8 +170,9 @@ pub fn remove_default(
 /// choice, the re-read, the validation gate, and the atomic landing stay
 /// one discipline whichever direction a key moves. `edit` receives the
 /// parsed document and answers whether it changed anything; a no-op skips
-/// the write but still answers the document as it stands, so the caller's
-/// re-resolve reads the same defaults a fresh launch would.
+/// the write but still answers the document as it stands, and a caller
+/// that does not want that reading — the `/unsetg` no-op answers in its
+/// boolean instead — discards it.
 ///
 /// # Errors
 ///
@@ -162,17 +180,29 @@ pub fn remove_default(
 fn edit_default(
     source: Option<&Path>,
     dir: &Path,
+    closed_model_set: bool,
     edit: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<bool, DchConfigError>,
 ) -> Result<(DchConfig, u64, bool), DchConfigError> {
     let target = default_target(source, dir);
-    // One default edit at a time, across processes: the lock is taken
-    // before the file is read and held through validation, editing, and
-    // the rename, so two concurrent `/setg` calls cannot both read the
-    // old text and silently lose each other's key. The lock file sits
-    // beside the target and persists; its contents are never read.
     let _guard = DefaultsLock::acquire(&target);
-    edit_locked(&target, edit)
+    edit_locked(&target, closed_model_set, edit)
 }
+
+/// How long a default edit waits for a holder to finish before it
+/// gives the file back untouched.
+///
+/// A hold is one read-edit-rename, milliseconds by nature; a second is
+/// a hundred of them. Past that the holder is stuck — a process stopped
+/// mid-edit — and blocking the `/setg` caller forever would freeze the
+/// terminal on a file that is not coming back.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The pause between two tries of the lock a holder still holds.
+///
+/// Short by the same reasoning the wait is long: a holder that releases
+/// is answered on the next try, and a stuck holder costs the caller one
+/// small sleep per second, not a spin.
+const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// The defaults file's interprocess edit lock.
 ///
@@ -180,22 +210,35 @@ fn edit_default(
 /// before the file is read and held through validation, editing, and the
 /// rename, so two concurrent `/setg` calls cannot both read the old text
 /// and silently lose each other's key. The lock file sits beside the
-/// target and persists; its contents are never read.
+/// target and persists; its contents are never read. The advisory lock
+/// is [`flock(2)`], taken non-blocking and retried for
+/// [`LOCK_WAIT`], so a holder that never releases costs the caller a
+/// bounded wait and an error naming the file, not a frozen terminal.
+/// On a platform without `flock` the guard locks nothing and the edit
+/// runs unguarded — the lock's promise holds where the kernel can make
+/// it, and the file's own atomic staging is the only safety elsewhere.
+///
+/// [`flock(2)`]: https://man7.org/linux/man-pages/man2/flock.2.html
 struct DefaultsLock<'a> {
     /// The locked file; the advisory lock rides its descriptor and is
     /// released on drop.
     file: std::fs::File,
 
+    /// Ties the guard's lifetime to the borrow of the target path the
+    /// lock file's name derives from; never read.
     _marker: std::marker::PhantomData<&'a ()>,
 }
 
 impl<'a> DefaultsLock<'a> {
-    /// Lock the defaults file's companion lock file, exclusively.
+    /// Lock the defaults file's companion lock file, waiting a bounded
+    /// time for a holder to finish.
     ///
     /// # Errors
     ///
     /// Returns [`DchConfigError::Io`] when the lock file cannot be
-    /// created or the exclusive lock cannot be taken.
+    /// created, when the exclusive lock cannot be taken within
+    /// [`LOCK_WAIT`], or — where the platform has no advisory lock —
+    /// never for the lock itself.
     fn acquire(target: &'a Path) -> Result<Self, DchConfigError> {
         let path = target.with_extension("toml.lock");
         let file = std::fs::OpenOptions::new()
@@ -210,9 +253,25 @@ impl<'a> DefaultsLock<'a> {
             // SAFETY: flock on a file this process opened; the descriptor
             // stays open for the guard's lifetime, and the lock is
             // released by the kernel when the last descriptor closes.
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-            if rc != 0 {
-                return Err(DchConfigError::Io(std::io::Error::last_os_error()));
+            let deadline = std::time::Instant::now()
+                .checked_add(LOCK_WAIT)
+                .unwrap_or_else(std::time::Instant::now);
+            loop {
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                if rc == 0 {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(DchConfigError::Io(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        format!(
+                            "the defaults file is locked by another edit ({}) — \
+                             it was left untouched",
+                            path.display()
+                        ),
+                    )));
+                }
+                std::thread::sleep(LOCK_RETRY);
             }
         }
         Ok(Self {
@@ -243,6 +302,7 @@ impl Drop for DefaultsLock<'_> {
 /// by the caller's drop whatever the outcome.
 fn edit_locked(
     target: &Path,
+    closed_model_set: bool,
     edit: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<bool, DchConfigError>,
 ) -> Result<(DchConfig, u64, bool), DchConfigError> {
     let existing = match std::fs::read_to_string(target) {
@@ -257,8 +317,37 @@ fn edit_locked(
         ))
     })?;
     let changed = edit(&mut document)?;
-    let rendered = document.to_string();
+    let mut rendered = document.to_string();
+    if existing.contains("\r\n") {
+        // toml_edit renders LF; a file edited on Windows — or checked
+        // out with `core.autocrlf=true` — keeps its endings, or the
+        // first one-key edit turns every line of it into a diff.
+        rendered = rendered.replace('\n', "\r\n");
+    }
     let config = DchConfig::from_toml_str(&rendered)?;
+    // The model default answers to the file being written, not to a
+    // copy a session read earlier: with [[models]] declared the write
+    // must name one of the entries as the file now stands, or the next
+    // launch silently runs the first one instead.
+    if closed_model_set
+        && !config.models.is_empty()
+        && !config.models.iter().any(|entry| {
+            entry
+                .model
+                .trim()
+                .eq_ignore_ascii_case(config.api.model.trim())
+        })
+    {
+        let names = config
+            .models
+            .iter()
+            .map(|entry| entry.model.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(DchConfigError::Invalid(format!(
+            "with [[models]] declared the model default must be one of them — {names}"
+        )));
+    }
     if changed {
         write_atomic(target, &rendered)?;
     }
@@ -295,33 +384,25 @@ fn path_segments(key: &str) -> impl Iterator<Item = &str> {
         .filter(|segment| !segment.is_empty())
 }
 
-/// Assign `item` at the dotted `key` inside `document`.
+/// The section shape a write's path stands in as it descends.
 ///
-/// Intermediate segments become sections on the way down, exactly as the
-/// file would spell them; the last receives the item. A middle segment
-/// already holding a section — a standard table or an inline table — is
-/// descended into, so its siblings survive the edit whatever shape the
-/// section was written in; a middle segment holding a scalar is replaced
-/// by the section the deeper path needs — the file's own rule that a
-/// stated path is what stands there; one holding an array of tables
-/// refuses the path instead, because that array is a structured block
-/// the edit must not reshape.
-///
-/// # Errors
-///
-/// Returns [`DchConfigError::Invalid`] naming the key when the path
-/// crosses an array of tables — a structured block the command surface
-/// never edits one key at a time.
-fn assign(
-    document: &mut toml_edit::DocumentMut,
-    key: &str,
-    item: toml_edit::Item,
-) -> Result<(), DchConfigError> {
-    enum Section<'a> {
-        Table(&'a mut toml_edit::Table),
-        Inline(&'a mut toml_edit::InlineTable),
-    }
+/// The mirror of the removal walk's [`Spot`]: a write descends standard
+/// tables and inline sections alike, creating the parents it needs — a
+/// missing standard table becomes a header, an inline section grows
+/// inside its braces — and refuses an array of tables, the one shape
+/// the command surface never reshapes one key at a time.
+enum Section<'a> {
+    /// A standard `[section]` table the write descends into.
+    Table(&'a mut toml_edit::Table),
 
+    /// An inline `{ ... }` section the write descends into.
+    Inline(&'a mut toml_edit::InlineTable),
+}
+
+impl Section<'_> {
+    /// Step one parent deeper, creating the section when it is absent,
+    /// or `None` when the parent is an array of tables the write must
+    /// not reshape.
     fn descend<'a>(section: Section<'a>, parent: &str) -> Option<Section<'a>> {
         match section {
             Section::Table(table) => {
@@ -360,14 +441,37 @@ fn assign(
             }
         }
     }
+}
 
+/// Assign `item` at the dotted `key` inside `document`.
+///
+/// Intermediate segments become sections on the way down, exactly as the
+/// file would spell them; the last receives the item. A middle segment
+/// already holding a section — a standard table or an inline table — is
+/// descended into, so its siblings survive the edit whatever shape the
+/// section was written in; a middle segment holding a scalar is replaced
+/// by the section the deeper path needs — the file's own rule that a
+/// stated path is what stands there; one holding an array of tables
+/// refuses the path instead, because that array is a structured block
+/// the edit must not reshape.
+///
+/// # Errors
+///
+/// Returns [`DchConfigError::Invalid`] naming the key when the path
+/// crosses an array of tables — a structured block the command surface
+/// never edits one key at a time.
+fn assign(
+    document: &mut toml_edit::DocumentMut,
+    key: &str,
+    item: toml_edit::Item,
+) -> Result<(), DchConfigError> {
     let segments: Vec<&str> = path_segments(key).collect();
     let Some((leaf, parents)) = segments.split_last() else {
         return Ok(());
     };
     let mut section = Section::Table(document.as_table_mut());
     for parent in parents {
-        let Some(inner) = descend(section, parent) else {
+        let Some(inner) = Section::descend(section, parent) else {
             return Err(DchConfigError::Invalid(format!(
                 "{key}: the section in the way is a structured block the command \
                  surface never edits — edit it in the file"
@@ -830,6 +934,130 @@ mod tests {
         assert_eq!(
             config.display.theme, "nord",
             "and the second edit's key rides beside it"
+        );
+    }
+
+    #[test]
+    fn a_model_write_answers_to_the_file_being_written_not_a_stale_copy() {
+        // The closed set is the file's own, checked at the moment of the
+        // write: a session whose copy of the defaults predates a
+        // hand edit cannot write a model name its stale copy declared
+        // and the file no longer does — the next launch would silently
+        // run the first entry instead.
+        let dir = tempfile::tempdir().expect("tempdir");
+        set_default(
+            None,
+            dir.path(),
+            "api.model",
+            &toml::Value::String("a".to_string()),
+        )
+        .expect("the first spelling lands");
+        set_default(
+            None,
+            dir.path(),
+            "model",
+            &toml::Value::String("a".to_string()),
+        )
+        .expect("the key's own spelling lands the same way");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[api]\nmodel = \"b\"\n\n[[models]]\nmodel = \"b\"\n",
+        )
+        .expect("the hand edit lands");
+        let refused = set_default(
+            None,
+            dir.path(),
+            "api.model",
+            &toml::Value::String("a".to_string()),
+        )
+        .expect_err("a name the file no longer declares is refused");
+        assert!(
+            refused.to_string().contains('b'),
+            "the refusal names the entries the file declares now: {refused}"
+        );
+        let kept =
+            std::fs::read_to_string(dir.path().join("config.toml")).expect("the file stands");
+        assert!(
+            kept.contains("model = \"b\""),
+            "the refused write left the file untouched: {kept}"
+        );
+        set_default(
+            None,
+            dir.path(),
+            "api.model",
+            &toml::Value::String("b".to_string()),
+        )
+        .expect("a name the file declares lands");
+    }
+
+    #[test]
+    fn a_model_write_without_declared_entries_is_free() {
+        // The closed set closes only around declared entries: a file
+        // with no [[models]] takes any model spelling, exactly as the
+        // lenient boot selection always has.
+        let dir = tempfile::tempdir().expect("tempdir");
+        set_default(
+            None,
+            dir.path(),
+            "api.model",
+            &toml::Value::String("glm-4.6".to_string()),
+        )
+        .expect("an open set takes any spelling");
+    }
+
+    #[test]
+    fn a_crlf_file_keeps_its_line_endings() {
+        // The byte-preservation promise covers the endings too: a file
+        // edited on Windows — or checked out with `core.autocrlf=true`
+        // — must not turn into a whole-file diff the first time one key
+        // is written. The untouched lines come back byte-identical and
+        // the edited line lands in the file's own shape.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("config.toml");
+        std::fs::write(&file, "[runner]\r\nmax_turns = 200\r\n").expect("the file stands");
+        set_default(
+            None,
+            dir.path(),
+            "runner.max_turns",
+            &toml::Value::Integer(50),
+        )
+        .expect("the edit lands");
+        let bytes = std::fs::read(&file).expect("the file reads back");
+        let text = String::from_utf8(bytes).expect("the file is text");
+        assert_eq!(
+            text, "[runner]\r\nmax_turns = 50\r\n",
+            "the endings survive and only the value moved"
+        );
+    }
+
+    #[test]
+    fn a_second_edit_waits_for_a_held_lock_and_reads_its_key() {
+        // The lock's contract against a live holder: a second edit
+        // blocks until the holder releases, then reads the file the
+        // holder wrote — it never races the holder's read with its own.
+        // The two edits run on separate open file descriptions, the
+        // same contention separate processes meet.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir_for_writer = dir.path().to_path_buf();
+        let target = default_target(None, dir.path());
+        let holder = DefaultsLock::acquire(&target).expect("the first lock takes");
+        let writer = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            set_default(
+                None,
+                dir_for_writer.as_path(),
+                "display.theme",
+                &toml::Value::String("nord".to_string()),
+            )
+            .expect("the second edit lands once the holder lets go");
+            started.elapsed()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(holder);
+        let waited = writer.join().expect("the writer finishes");
+        assert!(
+            waited >= std::time::Duration::from_millis(150),
+            "the second edit waited for the holder: {waited:?}"
         );
     }
 

@@ -200,7 +200,7 @@ pub(crate) struct DriverContext {
     /// stamps it into the envelope.
     pub(crate) defaults_hash: Option<u64>,
 
-    /// The session's own choices, above the flags.
+    /// The session's own choices, above the defaults, under the flags.
     ///
     /// The overlay the value commands keep authoritative panel-side and
     /// the driver resolves from; a `/mode` or `/set` lands here, a

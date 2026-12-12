@@ -60,9 +60,11 @@ use super::telemetry::{DetailConfig, LOG_LEVEL_NAMES, is_log_level};
 pub enum Live {
     /// The running panel can adopt it now — applied to its own state.
     ///
-    /// The theme, the verbosity, the caret display, and the diff
-    /// layout: fields the panel re-reads — the first two from caches
-    /// the setters re-bake, the caret and the diff layout straight off
+    /// The nine display keys the panel re-reads: the theme and the
+    /// verbosity from caches
+    /// the setters re-bake, the caret, the strip positions and styles,
+    /// the path style, the diff layout and palette, and the copier
+    /// straight off
     /// the config each render — so the change shows on the next draw
     /// and `/unset`'s restore does too.
     Display,
@@ -174,8 +176,8 @@ pub fn live(key: &str) -> Option<Live> {
 ///
 /// The command vocabulary spells leaf names (`theme`, `compact_threshold`);
 /// the overlay and the merged document are the file's own shape, where the
-/// same value lives at `display.theme` and
-/// `runner.compaction.compact_threshold`. One mapping serves every route a
+/// same value lives at `display.theme` and the flat
+/// `runner.compact_threshold`. One mapping serves every route a
 /// key takes between the two spellings — a session overlay's entries, the
 /// `/config` marks, and the defaults file's single-key edit all walk this
 /// table, so a key cannot move in one place and stand still in another.
@@ -343,9 +345,10 @@ pub fn get(config: &DchConfig, key: &str) -> Option<String> {
 /// the absence stood for; `/unset` and `/unsetg` are the commands that
 /// clear, each in its own scope.
 ///
-/// [`parse_value`] applies what this returns to a config, and the session overlay
-/// stores it verbatim; neither re-parses, so the two can never disagree about
-/// a word one accepts and the other refuses. The relation checks that need a
+/// The overlay stores what this returns verbatim, and the resolution reads
+/// the same value back out of the merged document — neither re-parses, so
+/// the two can never disagree about a word one accepts and the other
+/// refuses. The relation checks that need a
 /// whole document (`read_max_bytes` against `max_tool_output_chars`) read the
 /// config this parse is bound for — the caller hands the config the value
 /// will land on, so the check sees the other side of the relation as it will

@@ -275,6 +275,21 @@ pub(crate) fn capture_marker_mode(
         .map(|metadata| metadata.permissions())
 }
 
+/// Say, on the operator's terminal, which of a resumed session's own
+/// settings today's defaults refused: the run proceeds without them,
+/// and the names are the only record that they did not carry.
+fn say_dropped_overlay(dropped: &[String]) {
+    if dropped.is_empty() {
+        return;
+    }
+    crate::signals::report(&format!(
+        "dch: these settings saved with the session are no longer accepted by your \
+         defaults file and were dropped — {} (state each in your defaults file \
+         to carry it again)",
+        dropped.join(", ")
+    ));
+}
+
 /// Say, on the operator's terminal, that the defaults file moved under
 /// a session being resumed: the display keys and limits the session
 /// never set follow the new defaults, and an override is how one value
@@ -297,36 +312,37 @@ fn say_defaults_moved(control: &crate::resume::ResumeControl, defaults_hash: u64
 ///
 /// The resumed session's own layer and recall ride the saver, so the
 /// headless run round-trips them instead of overwriting them with an
-/// empty overlay and list; a fresh run saves none. The defaults hash
-/// rides beside them, so a later resume can say the defaults moved.
+/// empty overlay and list; a fresh run saves none. The layer is the
+/// adopted one — the entries today's defaults accept — so a refused
+/// entry the run just reported is not written straight back behind
+/// the report. The defaults hash rides beside them, so a later resume
+/// can say the defaults moved.
 fn headless_saver(
-    (session_id, model): (uuid::Uuid, String),
+    constructed: &ConstructedRun,
+    session_id: uuid::Uuid,
     saver_root: Option<&std::path::Path>,
-    workdir: &std::path::Path,
     title: Option<String>,
     permission_mode: Option<dch_config::PermissionMode>,
     control: &crate::resume::ResumeControl,
     defaults_hash: u64,
 ) -> crate::session::SessionSaver {
-    let (resumed_overlay, resumed_history) = match control {
-        crate::resume::ResumeControl::Resumed(outcome) => {
-            (outcome.overlay.clone(), outcome.history.clone())
-        }
-        crate::resume::ResumeControl::Fresh { .. } => {
-            (dch_config::SessionOverlay::new(), Vec::new())
-        }
+    let resumed_history = match control {
+        crate::resume::ResumeControl::Resumed(outcome) => outcome.history.clone(),
+        crate::resume::ResumeControl::Fresh { .. } => Vec::new(),
     };
     let saver = match saver_root {
-        Some(root) => {
-            crate::session::SessionSaver::with_base_dir(session_id, model, root.to_path_buf())
-        }
-        None => crate::session::SessionSaver::with_model(session_id, model),
+        Some(root) => crate::session::SessionSaver::with_base_dir(
+            session_id,
+            constructed.model.clone(),
+            root.to_path_buf(),
+        ),
+        None => crate::session::SessionSaver::with_model(session_id, constructed.model.clone()),
     };
     saver
-        .with_workdir(workdir)
+        .with_workdir(&constructed.workdir)
         .with_title(title)
         .with_permission_mode(permission_mode)
-        .with_overlay(resumed_overlay)
+        .with_overlay(constructed.resumed_overlay.clone())
         .with_history(resumed_history)
         .with_defaults_hash(Some(defaults_hash))
 }
@@ -408,33 +424,7 @@ async fn run_headless_inner(
             return Err(outcome);
         }
     };
-    let ConstructedRun {
-        prompt,
-        mut runner,
-        workdir,
-        model,
-        api,
-        streams_answer,
-        resumed_compactions,
-        compaction_counter,
-        telemetry,
-        defaults_hash,
-    } = built;
-
-    let session_id = resolve_session_id(&control, &runner);
-    let flags = OutcomeFlags::default();
-    let telemetry = telemetry.decided_by(Arc::clone(&flags.forced));
-    telemetry.handle.set_session_override(Some(session_id));
-    telemetry.handle.adopt_session(session_id);
-    let (flags, bridge) = install_force_bridge(
-        &runner,
-        &telemetry,
-        flags,
-        args,
-        session_id,
-        inherited_mode.clone(),
-    );
-    startup_bridge.stop().await;
+    let session_id = resolve_session_id(&control, &built.runner);
     let resumed_title = match &control {
         crate::resume::ResumeControl::Resumed(outcome) => outcome.title.clone(),
         crate::resume::ResumeControl::Fresh { .. } => None,
@@ -448,15 +438,39 @@ async fn run_headless_inner(
         }
     };
     let saver = headless_saver(
-        (session_id, model),
+        &built,
+        session_id,
         saver_root.as_deref(),
-        &workdir,
         resumed_title,
         permission_override,
         &control,
-        defaults_hash,
+        built.defaults_hash,
     );
-    say_defaults_moved(&control, defaults_hash);
+    say_defaults_moved(&control, built.defaults_hash);
+    say_dropped_overlay(&built.dropped_overlay);
+    let ConstructedRun {
+        prompt,
+        mut runner,
+        api,
+        streams_answer,
+        resumed_compactions,
+        compaction_counter,
+        telemetry,
+        ..
+    } = built;
+    let flags = OutcomeFlags::default();
+    let telemetry = telemetry.decided_by(Arc::clone(&flags.forced));
+    telemetry.handle.set_session_override(Some(session_id));
+    telemetry.handle.adopt_session(session_id);
+    let (flags, bridge) = install_force_bridge(
+        &runner,
+        &telemetry,
+        flags,
+        args,
+        session_id,
+        inherited_mode.clone(),
+    );
+    startup_bridge.stop().await;
     let mut transcript = match &control {
         crate::resume::ResumeControl::Resumed(outcome) => outcome.messages.clone(),
         crate::resume::ResumeControl::Fresh { .. } => Vec::new(),
@@ -908,6 +922,21 @@ struct ConstructedRun {
     /// Disabled for a run at `off`, which costs the run one branch per
     /// call site.
     telemetry: crate::telemetry::Recorder,
+
+    /// The adopted session layer the run was built from.
+    ///
+    /// Carried out of construction so the saver records the layer after
+    /// adoption — the entries today's defaults accept — rather than the
+    /// file as stored, which may still hold entries the defaults refuse.
+    /// Empty for a fresh run, which saves no layer of its own.
+    resumed_overlay: dch_config::SessionOverlay,
+
+    /// The resumed session's overlay entries the defaults refused.
+    ///
+    /// Reported on the operator's terminal before the run starts: the
+    /// run proceeds without them, and silence would read as if they
+    /// were honored. Empty for a fresh run.
+    dropped_overlay: Vec<String>,
 }
 
 /// Resolve the prompt, load the config, and build the runner.
@@ -1049,6 +1078,8 @@ async fn construct_run(
         model,
         api: config.api.clone(),
         defaults_hash: launch.defaults_hash,
+        resumed_overlay: launch.overlay.clone(),
+        dropped_overlay: launch.dropped_overlay.clone(),
         streams_answer,
         resumed_compactions,
         compaction_counter: observer.compaction_counter(),
@@ -1304,10 +1335,10 @@ pub(crate) struct LaunchConfig {
 
 /// The launch flags' layer: the per-run statements, spelled as the file does.
 ///
-/// Every flag but two lands here: `--permission-mode` is the session's
-/// own standing override and is written into the overlay instead, and the
-/// boot model selection runs inside [`resolve_launch`] so the entry's
-/// fields are implied the way a restart implies them.
+/// Every flag but one lands here: `--permission-mode` is the session's
+/// own standing override and is written into the overlay instead —
+/// `--model` included, strict in the resolution the way a restart's
+/// is.
 fn flags_layer(args: &Args) -> dch_config::SessionOverlay {
     let mut flags = dch_config::SessionOverlay::new();
     if let Some(model) = &args.model {

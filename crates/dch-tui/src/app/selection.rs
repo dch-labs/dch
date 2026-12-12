@@ -14,9 +14,6 @@ use ratatui::layout::Rect;
 use std::sync::{Mutex, PoisonError};
 
 impl TuiApp {
-    /// The base the next selection layers onto, materializing it when no
-    /// host installed one.
-    ///
     /// One wheel notch: up pages into the conversation, down toward the
     /// newest line.
     ///

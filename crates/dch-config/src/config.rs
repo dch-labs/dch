@@ -381,8 +381,15 @@ impl DchConfig {
     /// assert_eq!(config.api.model, "m");
     /// ```
     pub fn from_toml_str(text: &str) -> Result<Self, DchConfigError> {
-        let document: toml::Value = toml::from_str(text)?;
-        Self::from_toml_value(document)
+        // The file route deserializes straight from the text, so a
+        // mistyped value reports its line and column with the source
+        // line — a key path alone is no way to find a typo in a large
+        // file. The parsed-document route keeps the conversion for the
+        // callers that already hold a `toml::Value`.
+        let mut config: Self = toml::from_str(text).map_err(DchConfigError::Parse)?;
+        config.trim_model_names();
+        config.validate()?;
+        Ok(config)
     }
 
     /// Build a configuration from an already-parsed TOML document.
@@ -606,6 +613,25 @@ pub fn config_dir() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_mistyped_value_reports_its_line_and_column() {
+        // The file route deserializes straight from the text, so a
+        // schema error carries its position with the source line — the
+        // way to find a typo in a large file.
+        let why = DchConfig::from_toml_str("[runner]\nmax_turns = \"x\"\n")
+            .expect_err("a string where a count belongs is refused");
+        let said = why.to_string();
+        assert!(said.contains("line 2"), "the error names the line: {said}");
+        assert!(
+            said.contains("column"),
+            "the error names the column: {said}"
+        );
+        assert!(
+            said.contains("max_turns"),
+            "the error shows the source line: {said}"
+        );
+    }
+
     use super::*;
     use crate::config::test_support::write_config;
     use crate::{ApiType, PermissionMode, Role, Verbosity};

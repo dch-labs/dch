@@ -283,10 +283,12 @@ const REGISTRY: &[Spec] = &[
         summary: "Make a configuration value your default, in your file.",
         detail: "Edits the defaults file (`~/.dch/config.toml`, a `config.local.toml` \
                  when one stands, or the `--config` file) one key in place — the \
-                 comments around it survive — and validates the result before \
+                 comments around it survive — under a companion lock file, and \
+                 validates the result before \
                  anything is written, so a value the next start would refuse \
                  never lands. A session that never overrode the key picks the \
                  new default up at once; one that did keeps its own value. \
+                 A launch flag that states the key still outranks both this run. \
                  `/unsetg <key>` drops it again.",
     },
     Spec {
@@ -360,12 +362,13 @@ const REGISTRY: &[Spec] = &[
         category: Category::Config,
         arg: ArgShape::One,
         usage: "/unsetg <key>",
-        summary: "Drop a default from your file, back to the built-in value.",
+        summary: "Drop a default from your file, back to the value that stands without it.",
         detail: "Removes one key from the defaults file the session loaded, in \
                  place and atomically — a key the file never carried changes \
-                 nothing and says so. The built-in default takes over at once \
-                 for a session that never overrode the key; a session that \
-                 did keeps its own. `/setg <key> <value>` puts one back.",
+                 nothing and says so. Whatever the remaining layers name takes \
+                 over at once for a session that never overrode the key — your \
+                 file's next spelling, a launch flag's, or the built-in default; \
+                 a session that did keeps its own. `/setg <key> <value>` puts one back.",
     },
     Spec {
         name: "compact",
@@ -1213,7 +1216,7 @@ fn find_pair(name: &str) -> Option<(&'static Spec, &'static str)> {
 /// Enforces arity from [`ArgShape`]: `None` rejects a non-empty remainder,
 /// `One` rejects an empty one, `Optional` accepts either. A command needing
 /// two parts (`/set`) checks for its second inside the builder. The
-/// single-word commands (`/help`, `/resume`, `/unset`) refuse a surplus
+/// single-word commands (`/help`, `/resume`, `/unset`, `/unsetg`) refuse a surplus
 /// second word the same way — a `/resume <id> new` is as much a mistake as
 /// an argument to `/clear`, not a command whose trailing word deserves to
 /// vanish. Either shape mistake comes back [`Parsed::Misused`] carrying

@@ -218,14 +218,12 @@ pub(crate) fn launch_identity(
     let mut resumed_machine: Option<Vec<loopctl::message::Message>> = None;
     let mut resumed_title: Option<String> = None;
     let mut resumed_permission_mode: Option<dch_config::PermissionMode> = None;
-    let mut resumed_overlay = dch_config::SessionOverlay::new();
     let mut resumed_history: Vec<String> = Vec::new();
     let session_id = match control {
         ResumeControl::Resumed(outcome) => {
             resumed_machine = outcome.machine;
             resumed_title = outcome.title;
             resumed_permission_mode = outcome.permission_mode;
-            resumed_overlay = outcome.overlay;
             resumed_history = outcome.history;
             app.seed_messages(outcome.messages);
             outcome.session_id
@@ -249,8 +247,11 @@ pub(crate) fn launch_identity(
             workdir,
             resumed_title,
             permission_override,
+            // The adopted layer, not the file as stored: entries the
+            // defaults refused were named in the launch notice, and the
+            // saver must not write them straight back behind it.
             ResumedFacts {
-                overlay: resumed_overlay,
+                overlay: launch.overlay.clone(),
                 history: resumed_history,
                 defaults_hash: launch.defaults_hash,
             },
@@ -398,7 +399,7 @@ fn forced_exit_hook(
 /// Wire the display whole, and open the run's channels.
 ///
 /// Both halves of the app's wiring in one place — the persisting half
-/// (both config halves, the submit and save channels, the directory,
+/// (the resolved config, the save target, the submit and save channels, the directory,
 /// persist target, and branch the place row shows) and the
 /// interactive half (the permission lane's receiver and memory beside
 /// it, the lane cells the display mirrors and steers through, and the
@@ -421,7 +422,7 @@ fn wire_display_app(
 ) {
     let (submit_tx, submit_rx) = mpsc::unbounded_channel();
     let (session_tx, session_rx) = mpsc::unbounded_channel();
-    app.set_config_defaults(launch.defaults.clone(), launch.defaults_hash);
+    app.set_config_defaults(launch.defaults.clone());
     app.set_config_flags(launch.flags.clone());
     app.set_session_overlay(launch.overlay.clone());
     app.set_defaults_target(Some(dch_tui::DefaultsTarget {
@@ -809,7 +810,8 @@ async fn session_under_recorder(
 
 /// Assemble the driver's context from the session's resolved pieces.
 ///
-/// The session builder hands over its live and base configs, its
+/// The session builder hands over the resolved config and the launch's
+/// layers (defaults, overlay, flags, and the hash the file carries), its
 /// shared state, and the run's CLI statements, and the sessions root
 /// and flag overrides land here — the one place that knows where the
 /// driver loads resumes from and which flags it owes precedence for
@@ -1277,7 +1279,9 @@ fn git_branch(workdir: &Path) -> Option<String> {
 /// state's own model, permission mode, and recorded name ride with
 /// it — each is newer than the file's record whenever the queued
 /// snapshot exists — and a launch-flag-named mode still outranks the
-/// queued one.
+/// queued one. The session's own layer, recall, and defaults hash
+/// ride the same way: values the running session held when the
+/// snapshot published are newer than what a stalled writer flushed.
 fn adopt_queued_snapshots(
     outcome: &mut crate::resume::ResumeOutcome,
     queued: crate::tui::transcript::QueuedForResume,
@@ -1286,6 +1290,9 @@ fn adopt_queued_snapshots(
     outcome.tokens = queued.tokens;
     outcome.model = queued.model;
     outcome.permission_mode = queued.permission_mode;
+    outcome.overlay = queued.overlay;
+    outcome.history = queued.history;
+    outcome.defaults_hash = queued.defaults_hash;
     if queued.title.is_some() {
         outcome.title = queued.title;
     }
@@ -1588,10 +1595,20 @@ pub(crate) async fn resume_into_session(
     let mut config = config;
     config.runner.permission_mode = standing_mode;
     let mut adopted_overlay = adopted_overlay;
-    adopted_overlay.set(
-        "runner.permission_mode",
-        toml::Value::String(standing_mode.as_str().to_string()),
-    );
+    // The mode the resumed session stated rides its layer — an entry
+    // already there is its own `/set` and stays; one it never chose
+    // does not become its own. The standing mode runs from the retained
+    // config and the verdict update alone, exactly as a launch seeds the
+    // overlay only when the file recorded a mode or a flag named one.
+    if !adopted_overlay.contains("runner.permission_mode")
+        && let Some(mode) =
+            recorded_mode.or_else(|| context.overrides.permission_named.then_some(standing_mode))
+    {
+        adopted_overlay.set(
+            "runner.permission_mode",
+            toml::Value::String(mode.as_str().to_string()),
+        );
+    }
     let previous = context.lanes.telemetry.session();
     let restore = SessionRestore::armed(&context.lanes.telemetry, previous);
     quiesce_naming_then_adopt(transcript, &context.lanes.telemetry, outcome.session_id).await;
@@ -1736,6 +1753,132 @@ async fn quiesce_naming_then_adopt(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_queued_snapshot_adopts_its_layer_recall_and_hash_with_the_conversation() {
+        // The stalled-writer case: the queued conversation is the
+        // freshest the save lane settled, and its layer, recall, and
+        // defaults hash are newer than the file's whenever the writer
+        // stalled — the adoption takes them beside the messages, so
+        // the next save writes what the session actually ran.
+        let mut outcome = crate::resume::ResumeOutcome {
+            session_id: uuid::Uuid::new_v4(),
+            model: "stale".to_string(),
+            messages: Vec::new(),
+            machine: None,
+            tokens: crate::session::SessionTokens::default(),
+            machine_compactions: 0,
+            title: Some("the file's title".to_string()),
+            permission_mode: None,
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            defaults_hash: Some(1),
+        };
+        let mut queued_overlay = dch_config::SessionOverlay::new();
+        queued_overlay.set("display.theme", toml::Value::String("nord".to_string()));
+        let queued = crate::tui::transcript::QueuedForResume {
+            messages: Vec::new(),
+            tokens: crate::session::SessionTokens::default(),
+            machine: None,
+            model: "fresh".to_string(),
+            permission_mode: None,
+            saved_at: chrono::Utc::now(),
+            title: None,
+            overlay: queued_overlay,
+            history: vec!["the queued prompt".to_string()],
+            defaults_hash: Some(2),
+        };
+        adopt_queued_snapshots(&mut outcome, queued);
+        assert_eq!(
+            outcome
+                .overlay
+                .get("display.theme")
+                .and_then(toml::Value::as_str),
+            Some("nord"),
+            "the queued layer rides the adoption"
+        );
+        assert_eq!(
+            outcome.history,
+            vec!["the queued prompt".to_string()],
+            "the queued recall rides the adoption"
+        );
+        assert_eq!(
+            outcome.defaults_hash,
+            Some(2),
+            "the queued defaults hash rides the adoption"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_launch_saver_records_the_adopted_layer_not_the_file_as_stored() {
+        // The resume adoption drops the entries today's defaults refuse,
+        // and the launch notice names them; the saver must carry the
+        // adopted layer, so the first save does not write the refused
+        // entries straight back behind the notice.
+        let runner = crate::tui::test_support::unreachable_runner().await;
+        let (_, state) = TuiObserverState::new().into_observer();
+        let mut app =
+            TuiApp::from_observer_state(crate::tui::test_support::unreachable_config(), state);
+        let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (telemetry, join) = recorder_over(&kept);
+
+        let session_id = uuid::Uuid::new_v4();
+        let mut stored = dch_config::SessionOverlay::new();
+        stored.set("display.theme", toml::Value::String("nord".to_string()));
+        stored.set(
+            "runner.max_turns",
+            toml::Value::String("not-a-number".to_string()),
+        );
+        let mut adopted = dch_config::SessionOverlay::new();
+        adopted.set("display.theme", toml::Value::String("nord".to_string()));
+        let outcome = crate::resume::ResumeOutcome {
+            session_id,
+            model: "m".to_string(),
+            messages: Vec::new(),
+            machine: None,
+            tokens: crate::session::SessionTokens::default(),
+            machine_compactions: 0,
+            title: None,
+            permission_mode: None,
+            overlay: stored,
+            history: Vec::new(),
+            defaults_hash: Some(7),
+        };
+        let launch = LaunchConfig {
+            defaults: crate::tui::test_support::unreachable_config(),
+            defaults_source: None,
+            defaults_dir: std::path::PathBuf::from("."),
+            defaults_hash: 7,
+            flags: dch_config::SessionOverlay::new(),
+            overlay: adopted,
+            dropped_overlay: vec!["runner.max_turns".to_string()],
+            effective: crate::tui::test_support::unreachable_config(),
+            permission_named: false,
+        };
+        let (saver, id, _machine) = launch_identity(
+            &mut app,
+            ResumeControl::Resumed(outcome),
+            (&runner, &telemetry),
+            &launch,
+            dch_config::PermissionMode::Interactive,
+            "m".to_string(),
+            std::path::Path::new("."),
+        );
+        assert_eq!(id, session_id, "the resumed identity stands");
+        let carried = saver.overlay().clone();
+        assert_eq!(
+            carried.get("display.theme").and_then(toml::Value::as_str),
+            Some("nord"),
+            "the adopted entry rides the saver"
+        );
+        assert!(
+            carried.get("runner.max_turns").is_none(),
+            "the refused entry is not written back behind the notice"
+        );
+        let _report = telemetry.shutdown(std::time::Duration::from_secs(5));
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+    }
     /// A recorder over a sink that keeps every record, for the pins below.
     fn recorder_over(
         kept: &Arc<std::sync::Mutex<Vec<dch_telemetry::Record>>>,

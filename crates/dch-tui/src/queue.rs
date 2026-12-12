@@ -336,7 +336,7 @@ pub enum SessionCommand {
     /// Switch the live loop's model to `name`, rebuilding on its entry.
     ///
     /// Carries the name the user resolved, so the driver selects its
-    /// `[[models]]` entry onto the user-stated base — every field the
+    /// `[[models]]` entry onto the layered base — every field the
     /// entry states, the context window above all, belongs to the
     /// engine a rebuild installs — and rebuilds the runner on it with
     /// the conversation carried; a cross-provider entry rides
@@ -382,17 +382,11 @@ pub enum SessionCommand {
         /// The model name on the new provider.
         ///
         /// Carried whole because the rebuild names the model it builds
-        /// the new client around.
+        /// the new client around — the endpoint and protocol the client
+        /// speaks come from the profile the resolution selects, never
+        /// from this command: a stated wire field must not travel to
+        /// another profile's endpoint.
         model: String,
-
-        /// The base URL the new provider listens on.
-        ///
-        /// The endpoint the rebuilt runner's client sends every request
-        /// to; an empty spelling inherits the endpoint the user stated in
-        /// `[api]` — never the live one, which may be a previous entry's
-        /// layer — so the stated credential never travels to another
-        /// profile's endpoint.
-        base_url: String,
 
         /// The API type the new provider speaks, spelled as the
         /// config's `snake_case` name.
@@ -601,9 +595,10 @@ pub enum SessionUpdate {
     ///
     /// Posted after a `/model` switch lands, so the bar and the next
     /// request's body agree on the model without the panel having to guess
-    /// whether the driver's apply succeeded. The display carries the name
-    /// into the running configuration and saves it, so the file describes
-    /// the loop that accepted the switch.
+    /// whether the driver's apply succeeded. The panel keys on the
+    /// committed overlay — the name itself is the loop's own report of
+    /// the switch it accepted, carried for the log and the tests that
+    /// pin the verdict.
     ModelName {
         /// The model name now carried by the live loop.
         ///
@@ -624,11 +619,13 @@ pub enum SessionUpdate {
     /// A cross-provider switch landed: the loop now runs `model` on a new
     /// endpoint.
     ///
-    /// Posted after the rebuilt runner takes over, carrying the
-    /// connection settings that rebuild installed: the display lands
-    /// the wire fields on the session's own layer and re-resolves, so
-    /// its configuration mirrors what the engine runs, field for
-    /// field, and a resume keeps the switch.
+    /// Posted after the rebuilt runner takes over. The switch rides the
+    /// same overlay commit `ModelName` uses — the panel replaces its
+    /// copy with the driver's and re-resolves, so its configuration
+    /// mirrors what the engine runs field for field, and a resume keeps
+    /// the switch. The model and wire fields are the rebuild's own
+    /// report of what it built, carried for the log and the tests that
+    /// pin the verdict.
     Provider {
         /// The model name now carried by the live loop.
         ///

@@ -84,7 +84,7 @@ async fn rebuild_engine_under_the_fresh_id(
 /// runner on new settings or a restored history, carrying the
 /// conversation. The context's config is the session's live truth — an
 /// accepted switch updates it here, always by selecting onto the
-/// user-stated base so no switch accretes the previous one's leftovers,
+/// layered base so no switch accretes the previous one's leftovers,
 /// and every later rebuild builds on what the loop actually runs — and
 /// an outcome the display cannot see for itself travels back over the
 /// session channel: the applied model, the fresh or adopted id, the
@@ -116,11 +116,7 @@ pub(crate) async fn apply_session_command(
             }
             rotated
         }
-        SessionCommand::SwitchProvider {
-            model,
-            base_url: _,
-            api_type,
-        } => {
+        SessionCommand::SwitchProvider { model, api_type } => {
             Box::pin(switch_provider(
                 runner, transcript, session_tx, context, model, api_type,
             ))
@@ -1069,6 +1065,75 @@ mod tests {
             context.config.runner.permission_mode,
             dch_config::PermissionMode::Auto,
             "the loop's own config carries the file default, not the base's launch mode"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_resume_pins_no_mode_the_session_never_stated() {
+        // The launch rule mirrored on the live path: a session that
+        // recorded no mode and carries none in its layer must not find
+        // the standing mode written into its layer by the adoption —
+        // the mode rides the retained config and the verdict update,
+        // and a later `/setg permission_mode` would otherwise answer
+        // that the session keeps its own when it never had one.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let root = dir.keep();
+        let b = uuid::Uuid::new_v4();
+        let saver =
+            crate::session::SessionSaver::with_base_dir(b, "test-model".to_string(), root.clone());
+        saver
+            .save_at(
+                &[dch_tui::TuiMessage::User {
+                    text: "the resumed turn".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    steered: false,
+                    unsent: false,
+                }],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the resumed session lands");
+        let mut runner = unreachable_runner().await;
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        let parked_saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            uuid::Uuid::new_v4(),
+            "m".to_string(),
+            root.clone(),
+        ));
+        let (transcript, _worker) = TranscriptWorker::spawn(parked_saver);
+        let mut context = DriverContext {
+            config: unreachable_config(),
+            defaults: Arc::new(unreachable_config()),
+            defaults_hash: None,
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
+            workdir: std::path::PathBuf::from("."),
+            sessions_root: root.clone(),
+            state,
+            shutting_down: shutdown_flag(false),
+            lanes: InteractiveLanes::detached(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
+        };
+        let adopted = apply_session_command(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            SessionCommand::Resume { id: b.to_string() },
+            &mut context,
+        )
+        .await;
+        assert!(adopted, "the saved session adopts");
+        assert!(
+            !context.overlay.contains("runner.permission_mode"),
+            "the standing mode never becomes the resumed session's own layer entry"
+        );
+        assert_eq!(
+            context.config.runner.permission_mode,
+            dch_config::PermissionMode::Auto,
+            "the mode still governs the loop from the retained config"
         );
     }
 
