@@ -476,9 +476,13 @@ pub(crate) async fn apply_reconfigure(
         Err(err) => {
             // The written defaults stay saved (the file landed), but the
             // running session keeps the defaults from the last successful
-            // build: `context.defaults` is restored here, and
-            // `context.config` is left as the still-running engine holds it.
+            // build: `context.defaults` is restored here with the hash it
+            // ran under — on the context and the saver alike, as the
+            // resolution refusal above restores them — and `context.config`
+            // is left as the still-running engine holds it.
             context.defaults = std::sync::Arc::clone(&previous_defaults);
+            context.defaults_hash = previous_hash;
+            transcript.set_defaults_hash(previous_hash);
             context.overlay = previous_overlay.clone();
             if let Ok(mut restored) =
                 crate::headless::resolve(&context.defaults, &previous_overlay, &context.flags)
@@ -2008,10 +2012,14 @@ mod tests {
         // empty fallback model fails client construction when the
         // rebuilt runner assembles (the resolve succeeds — it is the
         // build that refuses), so the overlay the panel sent is rolled
-        // back and ConfigRestored says so.
+        // back and ConfigRestored says so. The defaults the same command
+        // wrote ride the rollback with their hash: the file keeps them,
+        // the session does not, and its saver must not name defaults it
+        // never ran.
         let mut defaults = dch_config::DchConfig::default();
         defaults.api.fallback_model = Some(String::new());
-        context.defaults = Arc::new(defaults);
+        context.defaults_hash = Some(0xABCD);
+        transcript.set_defaults_hash(Some(0xABCD));
         let mut breaking = context.overlay.clone();
         breaking.set("runner.max_turns", toml::Value::Integer(7));
         apply_reconfigure(
@@ -2023,7 +2031,10 @@ mod tests {
                 overlay: breaking,
                 generation: 0,
             },
-            None,
+            Some(AdoptedDefaults {
+                config: Box::new(defaults),
+                hash: 0xBEEF,
+            }),
             true,
         )
         .await;
@@ -2031,6 +2042,25 @@ mod tests {
             context.overlay.get("runner.max_turns"),
             None,
             "the failed rebuild's key never lands on the session's layer"
+        );
+        assert_eq!(
+            context.defaults_hash,
+            Some(0xABCD),
+            "the written defaults' hash restores with the defaults"
+        );
+        assert_eq!(
+            context.defaults.api.fallback_model,
+            dch_config::DchConfig::default().api.fallback_model,
+            "and the session resolves from the defaults it ran"
+        );
+        assert_eq!(
+            transcript
+                .saver
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .defaults_hash,
+            Some(0xABCD),
+            "the saver stamps the hash of the defaults the session runs"
         );
         assert_eq!(
             context.overlay.get("display.theme"),
