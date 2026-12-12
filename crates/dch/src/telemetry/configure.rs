@@ -21,12 +21,14 @@ use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 use dch_config::{
-    CaptureConfig, DchConfig, DetailConfig, MetricsModeConfig, ProtocolConfig, SinkConfig,
+    CaptureConfig, DchConfig, DetailConfig, LangfuseTracesConfig, MetricsModeConfig,
+    ProtocolConfig, SinkConfig,
 };
 #[cfg(feature = "telemetry-http")]
 use dch_telemetry::HttpSink;
 use dch_telemetry::config::{
-    FileSinkOptions, HttpSinkOptions, LangfuseSinkOptions, MetricsMode, OtlpSinkOptions, Protocol,
+    FileSinkOptions, HttpSinkOptions, LangfuseSinkOptions, LangfuseTraces, MetricsMode,
+    OtlpSinkOptions, Protocol,
 };
 use dch_telemetry::{
     Capture, Detail, FileSink, Hooks, Recorder, Redaction, RelayLayer, Sink, SinkOptions,
@@ -36,7 +38,9 @@ use dch_telemetry::{
 use super::export;
 use loopctl::metrics::{MetricsLayer, MetricsObserver, MetricsRegistry};
 #[cfg(feature = "telemetry-langfuse")]
-use loopctl_langfuse::{LangfuseConfig, LangfuseGuard, LangfuseInstallError, LangfuseLayer};
+use loopctl_langfuse::{
+    LangfuseConfig, LangfuseGuard, LangfuseInstallError, LangfuseLayer, TraceRoute,
+};
 
 use super::install::{ExportLayers, TracingInstall};
 use super::session::{self, Mode};
@@ -239,7 +243,7 @@ fn sinks_from(
 /// carries its table across through `http_options`, which reads each
 /// header's variable now; the otlp sink carries its table across as the
 /// exporter's options, for the binary to build or refuse; the langfuse sink
-/// carries its host alone, its keys being the environment's.
+/// carries its host and its trace route, its keys being the environment's.
 fn sink_of(sink: &SinkConfig, instance: &Instance, lookup: EnvLookup<'_>) -> SinkOptions {
     match sink {
         SinkConfig::File {
@@ -286,9 +290,13 @@ fn sink_of(sink: &SinkConfig, instance: &Instance, lookup: EnvLookup<'_>) -> Sin
             capture,
             lookup,
         )),
-        SinkConfig::Langfuse { host } => {
-            SinkOptions::Langfuse(LangfuseSinkOptions { host: host.clone() })
-        }
+        SinkConfig::Langfuse { host, traces } => SinkOptions::Langfuse(LangfuseSinkOptions {
+            host: host.clone(),
+            traces: match traces {
+                LangfuseTracesConfig::Ingest => LangfuseTraces::Ingest,
+                LangfuseTracesConfig::Otel => LangfuseTraces::Otel,
+            },
+        }),
     }
 }
 
@@ -716,6 +724,22 @@ fn langfuse_config_of(host: Option<&str>, lookup: EnvLookup<'_>) -> Result<Langf
     Ok(config)
 }
 
+/// The exporter's route for the sink's `traces` knob.
+///
+/// `otel` hands the run's trace to the OTLP exporter and leaves the sink
+/// the scores, posted one request each under the trace's `OpenTelemetry` id;
+/// `ingest` is the batched envelopes as they always went. The mapping is
+/// total — the table's loader refuses any other spelling — and a run whose
+/// span carries no `OpenTelemetry` context falls back to the ingest route
+/// inside the exporter.
+#[cfg(feature = "telemetry-langfuse")]
+fn langfuse_trace_route(traces: LangfuseTraces) -> TraceRoute {
+    match traces {
+        LangfuseTraces::Ingest => TraceRoute::Ingest,
+        LangfuseTraces::Otel => TraceRoute::OpenTelemetry,
+    }
+}
+
 /// Set the process-wide prompt switch from the session's own policy.
 ///
 /// The switch is read by every emitter that shares a `tracing` event with
@@ -1120,7 +1144,8 @@ fn build_sinks_with(
                 #[cfg(feature = "telemetry-langfuse")]
                 {
                     match langfuse_config_of(langfuse.host.as_deref(), lookup) {
-                        Ok(config) => {
+                        Ok(mut config) => {
+                            config.trace_route = langfuse_trace_route(langfuse.traces);
                             langfuse_table = Some(LangfuseOptions::Built(Box::new(config)));
                         }
                         Err(text) => {
@@ -2936,6 +2961,48 @@ mod tests {
         );
         export::flush_exporters(&handle, std::time::Duration::from_secs(2)).await;
         let _report = handle.shutdown(std::time::Duration::from_secs(5));
+    }
+
+    #[cfg(feature = "telemetry-langfuse")]
+    #[test]
+    fn the_langfuse_route_follows_the_table_s_traces_knob() {
+        // `traces = "otel"` resolves to the exporter's `OpenTelemetry`
+        // route and a table without the knob to its ingest route. The knob
+        // is read once, where the table becomes options, and moves nothing
+        // else about the sink.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let route_of = |config: &DchConfig| {
+            let options = options_from(config, &flags(&[]), &instance);
+            match options.sinks.first() {
+                Some(SinkOptions::Langfuse(options)) => {
+                    (options.host.clone(), langfuse_trace_route(options.traces))
+                }
+                other => panic!("the langfuse sink stands first: {other:?}"),
+            }
+        };
+        let (host, route) = route_of(&a_langfuse_table());
+        assert_eq!(host.as_deref(), Some("http://127.0.0.1:1"));
+        assert_eq!(
+            route,
+            TraceRoute::Ingest,
+            "a table without `traces` takes the ingest route"
+        );
+        let carrying = config_with(
+            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"langfuse\"\n\
+             host = \"http://127.0.0.1:1\"\ntraces = \"otel\"\n",
+        );
+        let (host, route) = route_of(&carrying);
+        assert_eq!(
+            host.as_deref(),
+            Some("http://127.0.0.1:1"),
+            "the knob moves nothing else"
+        );
+        assert_eq!(
+            route,
+            TraceRoute::OpenTelemetry,
+            "traces = \"otel\" is the OpenTelemetry route"
+        );
     }
 
     #[cfg(feature = "telemetry-langfuse")]

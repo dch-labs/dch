@@ -695,7 +695,9 @@ its `capture` list also deciding whether the prompt rides the shared
 events every sink records, the file's among them; the third, the run as a
 Langfuse trace with its scores, filed under the session's id — a resumed
 session's runs beside the ones before it — metadata only,
-the native route carrying no content by construction); a TUI on a terminal
+the native route carrying no content by construction, or at `traces =
+"otel"` the trace carried by the `otlp` sink and this one posting the
+scores); a TUI on a terminal
 whose log file cannot be
 opened logs nothing rather than into the drawing, and says so on start.
 The reader reads it back without a run: `--telemetry-list`,

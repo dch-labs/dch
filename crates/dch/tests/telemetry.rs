@@ -1251,7 +1251,9 @@ fn traces_at(collector: &ScriptedServer) -> Vec<(String, Vec<u8>)> {
                 .iter()
                 .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
                 .map_or_else(String::new, |(_, value)| value.clone());
-            (content_type, served.body.into_bytes())
+            // The bytes as they came: a trace id is 16 raw bytes, and
+            // the text form would have replaced every one outside ASCII.
+            (content_type, served.raw_body)
         })
         .collect()
 }
@@ -4119,18 +4121,52 @@ mod langfuse {
             .collect()
     }
 
-    /// One run's trace as the server holds it: exactly one `trace-create`,
-    /// every span and every score hung off its id.
+    /// The runs' traces as the server holds them: every run's two
+    /// `trace-create` envelopes — the one when it opened and the one when
+    /// it closed, under one id and one session — folded to `(id, the
+    /// close)` per run, in first-seen order. The legacy endpoint has no
+    /// trace update event, so a second create is how a run's close lands.
+    fn traces_per_run(ingest: &IngestServer) -> Vec<(String, serde_json::Value)> {
+        let mut order: Vec<String> = Vec::new();
+        let mut by_id: std::collections::BTreeMap<String, Vec<serde_json::Value>> =
+            std::collections::BTreeMap::new();
+        for create in ingest.envelopes_of("trace-create") {
+            let id = create["body"]["id"]
+                .as_str()
+                .expect("a trace-create names its trace")
+                .to_string();
+            if !by_id.contains_key(&id) {
+                order.push(id.clone());
+            }
+            by_id.entry(id).or_default().push(create);
+        }
+        let mut runs = Vec::new();
+        for id in order {
+            let mut pair = by_id.remove(&id).expect("the id was seen");
+            assert_eq!(
+                pair.len(),
+                2,
+                "a run's trace is created when it opens and again when it closes, \
+                 one id: {id}: {pair:#?}"
+            );
+            let close = pair.swap_remove(1);
+            assert_eq!(
+                pair[0]["body"]["sessionId"], close["body"]["sessionId"],
+                "the open and the close name the same session: {close:#?}"
+            );
+            runs.push((id, close));
+        }
+        runs
+    }
+
+    /// One run's trace as the server holds it: its open and close
+    /// `trace-create` under one id, every span and every score hung off
+    /// that id.
     fn one_trace_with_scores(ingest: &IngestServer) -> serde_json::Value {
         let envelopes = ingest.envelopes();
-        let traces = envelopes
-            .iter()
-            .filter(|envelope| envelope["type"] == "trace-create")
-            .collect::<Vec<_>>();
-        assert_eq!(traces.len(), 1, "one trace for the run: {envelopes:#?}");
-        let trace = traces[0];
-        let id = &trace["body"]["id"];
-        assert!(id.is_string(), "the trace's id: {trace:#?}");
+        let mut runs = traces_per_run(ingest);
+        assert_eq!(runs.len(), 1, "one trace for the run: {envelopes:#?}");
+        let (id, trace) = runs.swap_remove(0);
         let spans: Vec<_> = envelopes
             .iter()
             .filter(|envelope| {
@@ -4146,7 +4182,7 @@ mod langfuse {
         );
         for span in &spans {
             assert_eq!(
-                span["body"]["traceId"], *id,
+                span["body"]["traceId"], id,
                 "every span on the one trace: {span:#?}"
             );
         }
@@ -4157,7 +4193,7 @@ mod langfuse {
         );
         for score in &scores {
             assert_eq!(
-                score["body"]["traceId"], *id,
+                score["body"]["traceId"], id,
                 "every score on the one trace: {score:#?}"
             );
         }
@@ -4169,7 +4205,7 @@ mod langfuse {
             total["body"]["value"].is_number(),
             "a numeric score: {total:#?}"
         );
-        trace.clone()
+        trace
     }
 
     /// The run: the headless one prompt, the keys in the child's
@@ -4234,18 +4270,18 @@ mod langfuse {
             "the resumed run completes: {}",
             String::from_utf8_lossy(&second.stderr)
         );
-        let traces = ingest.envelopes_of("trace-create");
-        assert_eq!(traces.len(), 2, "one trace per run: {traces:#?}");
+        let runs = traces_per_run(&ingest);
+        assert_eq!(runs.len(), 2, "one trace per run: {runs:#?}");
         assert_eq!(
-            trace_session(&traces[0]),
+            trace_session(&runs[0].1),
             Some(id.as_str()),
             "the first run's trace names the session it opened"
         );
         assert_eq!(
-            trace_session(&traces[1]),
+            trace_session(&runs[1].1),
             Some(id.as_str()),
             "the resumed run's trace names the same session: {:?}",
-            traces[1]["body"]
+            runs[1].1
         );
     }
 
@@ -4280,18 +4316,18 @@ mod langfuse {
         session.expect("secondword", Duration::from_secs(30));
         let status = session.quit_and_finish(Duration::from_secs(20));
         assert!(status.success(), "the TUI exits cleanly: {status:?}");
-        let traces = ingest.envelopes_of("trace-create");
+        let runs = traces_per_run(&ingest);
         assert_eq!(
-            traces.len(),
+            runs.len(),
             2,
-            "the seed's run and the switched run: {traces:#?}"
+            "the seed's run and the switched run: {runs:#?}"
         );
-        for trace in &traces {
+        for (_, close) in &runs {
             assert_eq!(
-                trace_session(trace),
+                trace_session(close),
                 Some(id.as_str()),
                 "both runs file under the one session: {:?}",
-                trace["body"]
+                close["body"]
             );
         }
     }
@@ -4301,8 +4337,8 @@ mod langfuse {
         // A scripted headless run with both keys set to known values: the
         // server took at least one ingest request, every one of them a POST
         // to the API's path carrying `Basic base64(pk:sk)` over exactly those
-        // values, and the run is one trace — one `trace-create`, its `id`
-        // the `traceId` of every span exported.
+        // values, and the run is one trace — one id across its open and
+        // close `trace-create`, the `traceId` of every span exported.
         let ingest = IngestServer::start();
         let sandbox = ingesting(vec![sse_text_turn("a traced answer")], &ingest, "full");
         let out = run(&sandbox);
@@ -4333,6 +4369,124 @@ mod langfuse {
             );
         }
         let _trace = one_trace_with_scores(&ingest);
+    }
+
+    #[cfg(feature = "telemetry-otel")]
+    #[test]
+    fn an_otel_carried_run_leaves_only_scores_and_they_name_the_exported_trace() {
+        // A scripted headless run with an `otlp` sink beside a `langfuse`
+        // sink at `traces = "otel"`: the collector took the run span, the
+        // ingest server took no trace, span or batched score envelope —
+        // the exporter carries those — and every score left as one request
+        // to the scores API, naming the trace id that was on the wire to
+        // the collector, spelled as the server stores it.
+        let collector = ScriptedServer::start(Vec::new());
+        let ingest = IngestServer::start();
+        let sandbox =
+            Sandbox::with_server(CannedServer::sse(vec![sse_text_turn("a carried answer")]));
+        sandbox.extend_config(&format!(
+            "[telemetry]\ndetail = \"full\"\n\
+             [[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"{}\"\n\
+             \n[[telemetry.sinks]]\ntype = \"langfuse\"\nhost = \"{}\"\ntraces = \"otel\"\n",
+            collector.url().trim_end_matches('/'),
+            ingest.url()
+        ));
+        let out = run(&sandbox);
+        assert!(
+            out.status.success(),
+            "the run completes: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let traces = traces_at(&collector);
+        assert!(
+            traces.iter().any(|(_, body)| holds(body, "invoke_agent")),
+            "the exporter carried the run span: {} requests",
+            traces.len()
+        );
+
+        let served = ingest.requests();
+        let envelope_types: Vec<String> = served
+            .iter()
+            .filter(|served| served.path.ends_with("/api/public/ingestion"))
+            .filter_map(|served| serde_json::from_str::<serde_json::Value>(&served.body).ok())
+            .flat_map(|body| {
+                body.get("batch")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .filter_map(|envelope| envelope["type"].as_str().map(str::to_owned))
+            .collect();
+        assert!(
+            envelope_types.is_empty(),
+            "no trace, span or batched score leaves on this route: {envelope_types:?}"
+        );
+        let score_doors: Vec<&common::Served> = served
+            .iter()
+            .filter(|served| served.path.ends_with("/api/public/scores"))
+            .collect();
+        assert!(
+            !score_doors.is_empty(),
+            "the run's scores leave, each a request of its own"
+        );
+        for served in &score_doors {
+            assert_eq!(served.method, "POST", "{served:#?}");
+            assert!(
+                served.headers.iter().any(|(name, value)| {
+                    name.eq_ignore_ascii_case("authorization") && value.starts_with("Basic ")
+                }),
+                "the scores door takes the keys: {served:#?}"
+            );
+        }
+        let scores: Vec<serde_json::Value> = score_doors
+            .iter()
+            .map(|served| serde_json::from_str(&served.body).expect("a scores API body"))
+            .collect();
+        let ids: Vec<&str> = scores
+            .iter()
+            .filter_map(|score| score["traceId"].as_str())
+            .collect();
+        let first = ids.first().copied().expect("a score names its trace");
+        assert!(
+            ids.iter().all(|id| *id == first),
+            "every score names the one run's trace: {ids:?}"
+        );
+        assert_eq!(
+            first.len(),
+            32,
+            "the OpenTelemetry trace id as the server stores it: {first}"
+        );
+        let bytes: Vec<u8> = first
+            .as_bytes()
+            .chunks(2)
+            .map(|pair| {
+                u8::from_str_radix(std::str::from_utf8(pair).expect("hex digits"), 16)
+                    .expect("two hex digits a byte")
+            })
+            .collect();
+        assert!(
+            traces
+                .iter()
+                .any(|(_, body)| body.windows(bytes.len()).any(|window| window == bytes)),
+            "the trace id the scores name is the one on the wire to the collector: {first}"
+        );
+        for name in ["outcome", "total_turns", "input_tokens"] {
+            assert!(
+                scores.iter().any(|score| score["name"] == name),
+                "the standard set rides; missing {name}"
+            );
+        }
+        let outcome = scores
+            .iter()
+            .find(|score| score["name"] == "outcome")
+            .expect("outcome");
+        assert_eq!(
+            outcome["value"], "success",
+            "a categorical score carries its label in `value`, the shape the \
+             scores API stores: {outcome}"
+        );
+        assert_eq!(outcome["dataType"], "CATEGORICAL");
     }
 
     #[test]
@@ -4386,8 +4540,8 @@ mod langfuse {
 
     #[test]
     fn each_run_becomes_one_trace_with_scores() {
-        // One run: exactly one `trace-create`, and after it — in the same or
-        // a later batch — `score-create` envelopes on that trace id, among
+        // One run: one trace id, created when the run opens and again
+        // when it closes, and `score-create` envelopes on that id, among
         // them `token_total` with a numeric value: the metrics source rode
         // the layer, and the `agent.run` close stamped the run's scores.
         let ingest = IngestServer::start();
@@ -4575,18 +4729,18 @@ mod langfuse {
         let cleared = saved_session_named(&sandbox, "beforeword prompt");
         let fresh = saved_session_named(&sandbox, "afterword prompt");
         assert_ne!(cleared, fresh, "the clear minted a fresh identity");
-        let traces = ingest.envelopes_of("trace-create");
-        assert_eq!(traces.len(), 2, "one trace per run: {traces:#?}");
+        let runs = traces_per_run(&ingest);
+        assert_eq!(runs.len(), 2, "one trace per run: {runs:#?}");
         assert_eq!(
-            trace_session(&traces[0]),
+            trace_session(&runs[0].1),
             Some(cleared.as_str()),
             "the first run's trace names the session it opened"
         );
         assert_eq!(
-            trace_session(&traces[1]),
+            trace_session(&runs[1].1),
             Some(fresh.as_str()),
             "the run after the clear names the fresh session: {:?}",
-            traces[1]["body"]
+            runs[1].1
         );
     }
 
