@@ -666,7 +666,10 @@ impl TuiApp {
             scroll: ScrollPosture::default(),
             pointer: SelectionState::default(),
             browse: ThemeBrowse::default(),
-            config_state: ConfigState::default(),
+            config_state: ConfigState {
+                defaults: config.clone(),
+                ..ConfigState::default()
+            },
             composer_history: None,
             pending_clear: false,
             queue: QueueState::default(),
@@ -792,9 +795,13 @@ impl TuiApp {
     /// is the loop's verdict, never the send.
     pub fn apply_session_update(&mut self, update: SessionUpdate) {
         match update {
-            SessionUpdate::SessionId { id } => {
+            SessionUpdate::SessionId { id, cleared } => {
                 self.host.session_id = Some(id);
-                if self.pending_clear {
+                // The driver's verdict is authoritative: a rotation that
+                // landed applies the wipe even if an earlier verdict
+                // already cleared the local flag, and one that was
+                // refused never does.
+                if cleared {
                     self.pending_clear = false;
                     self.land_clear_on_the_panel();
                 }
@@ -806,13 +813,15 @@ impl TuiApp {
                 self.publish_transcript_now();
             }
             SessionUpdate::Provider {
-                model,
+                model: _,
+                overlay,
                 base_url: _,
                 api_type: _,
             } => {
-                self.config_state
-                    .overlay
-                    .set("api.model", toml::Value::String(model));
+                // The driver's committed overlay replaces the panel's, the
+                // same replacement the `ModelName` verdict makes — the
+                // wire fields imply from the entry, they never pin.
+                self.set_session_overlay(overlay);
                 self.count_driver_overlay_change();
                 let _adopted = self.adopt_effective_config("model");
                 self.publish_transcript_now();

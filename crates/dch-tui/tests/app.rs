@@ -14623,14 +14623,20 @@ fn a_mode_override_dies_with_the_session_it_was_recorded_in() {
         name: Some("read_only".to_string()),
     });
     app.run_command(Command::Clear);
-    app.run_command(Command::Unset {
-        key: "permission_mode".to_string(),
-    });
-    // Before the confirmation the override still stands in the overlay
-    // (the unset above just removed it — the session still runs), so the
-    // sequence proves only the confirmation drops it for good.
+    // Before the rotation verdict the override still stands in the
+    // overlay — the wipe waits for the driver's confirmation, so a
+    // refused rewind leaves the session standing with its layers.
+    let pending_rows = row_texts(&render_to_buffer(&mut app, 80, 24));
+    assert!(
+        pending_rows
+            .iter()
+            .any(|row| row.contains("mode: read_only")),
+        "the override stands until the rotation lands: {pending_rows:?}"
+    );
+    // The rotation verdict carries the authoritative wipe.
     app.apply_session_update(dch_tui::queue::SessionUpdate::SessionId {
         id: "33333333-3333-3333-3333-333333333333".to_string(),
+        cleared: true,
     });
     app.run_command(Command::Unset {
         key: "permission_mode".to_string(),
@@ -14657,7 +14663,7 @@ fn an_unset_of_permission_mode_returns_to_the_default_and_touches_no_file() {
     drop(observer);
     let mut app = TuiApp::from_observer_state(config_with_theme("dracula"), kept);
     // The default the file spells is auto: what an unset returns to.
-    app.set_config_defaults(config_with_theme("dracula"));
+    app.set_config_defaults(config_with_theme("dracula"), 0);
     app.set_defaults_target(Some(dch_tui::DefaultsTarget {
         source: None,
         dir: dir.path().to_path_buf(),

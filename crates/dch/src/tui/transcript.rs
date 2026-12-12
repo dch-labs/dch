@@ -567,6 +567,29 @@ impl TranscriptHandle {
         *saver = Arc::new(saver.with_identity(id, model).with_overlay(overlay));
     }
 
+    /// Record the defaults file's hash on the save target.
+    ///
+    /// A `/setg` or `/unsetg` rewrote the defaults file and the driver
+    /// adopted the result: the session's file then says the defaults it
+    /// was saved against are the written file's, so a later resume
+    /// compares like with like instead of calling a move this session
+    /// itself made an outside change. The identity and every recorded
+    /// fact ride untouched — the hash belongs to whatever session the
+    /// cell currently targets.
+    pub(crate) fn set_defaults_hash(&self, defaults_hash: u64) {
+        let mut saver = self
+            .saver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = saver.session_id();
+        let model = saver.model.clone();
+        *saver = Arc::new(
+            saver
+                .with_identity(id, model)
+                .with_defaults_hash(Some(defaults_hash)),
+        );
+    }
+
     /// Hand the save lane the composer-history cell to read at publish.
     ///
     /// The host's wiring: one cell shared with the panel's submit path.
@@ -1874,6 +1897,7 @@ mod tests {
             DriverContext {
                 config: config.clone(),
                 defaults: Arc::new(config),
+                defaults_hash: None,
                 overlay: dch_config::SessionOverlay::new(),
                 flags: Arc::new(dch_config::SessionOverlay::new()),
                 workdir: dir.path().to_path_buf(),

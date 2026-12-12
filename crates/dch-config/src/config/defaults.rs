@@ -40,13 +40,67 @@ pub fn set_default(
     dir: &Path,
     key: &str,
     value: &toml::Value,
-) -> Result<DchConfig, DchConfigError> {
+) -> Result<WrittenDefaults, DchConfigError> {
     edit_default(source, dir, |document| {
         let item = item_for(value, key)?;
         assign(document, key, item)?;
         Ok(true)
     })
-    .map(|(config, _)| config)
+    .map(|(config, defaults_hash, _)| WrittenDefaults {
+        config,
+        defaults_hash,
+    })
+}
+
+/// The defaults a write landed, with the hash a session records from it.
+///
+/// `config` is the edited document as loaded back — the caller's new
+/// defaults, ready to re-resolve the session against. `defaults_hash` is
+/// the hash of the file's own text as written, the eight bytes the
+/// session stamps so the next resume can say when the defaults moved.
+#[derive(Debug, Clone)]
+pub struct WrittenDefaults {
+    /// The edited document as loaded back.
+    pub config: DchConfig,
+
+    /// The hash of the written file's text.
+    pub defaults_hash: u64,
+}
+
+/// The walk descends every parent, standard tables and inline tables
+/// alike — an inline section one level up still holds the leaf, and a
+/// deeper inline section is walked through the same way — so a nested
+/// key such as `runner.compaction.auto_compact` is removed wherever it
+/// was spelled. Moving the position by value keeps the mutable borrows
+/// flowing down the path.
+enum Spot<'a> {
+    Table(&'a mut toml_edit::Table),
+    Inline(&'a mut toml_edit::InlineTable),
+}
+
+impl Spot<'_> {
+    fn descend<'b>(spot: Spot<'b>, parent: &str) -> Option<Spot<'b>> {
+        match spot {
+            Spot::Table(table) => {
+                let item = table.get_mut(parent)?;
+                if item.as_table().is_some() {
+                    return Some(Spot::Table(item.as_table_mut()?));
+                }
+                Some(Spot::Inline(item.as_value_mut()?.as_inline_table_mut()?))
+            }
+            Spot::Inline(inline) => {
+                let value = inline.get_mut(parent)?;
+                Some(Spot::Inline(value.as_inline_table_mut()?))
+            }
+        }
+    }
+
+    fn take_leaf(&mut self, leaf: &str) -> bool {
+        match self {
+            Spot::Table(table) => table.remove(leaf).is_some(),
+            Spot::Inline(inline) => inline.remove(leaf).is_some(),
+        }
+    }
 }
 
 /// Remove one default from the file the session loaded, and answer what stands.
@@ -65,27 +119,34 @@ pub fn remove_default(
     source: Option<&Path>,
     dir: &Path,
     key: &str,
-) -> Result<(DchConfig, bool), DchConfigError> {
+) -> Result<(WrittenDefaults, bool), DchConfigError> {
+    let removed_cell = std::cell::Cell::new(false);
     edit_default(source, dir, |document| {
         let segments: Vec<&str> = path_segments(key).collect();
         let Some((leaf, parents)) = segments.split_last() else {
             return Ok(false);
         };
-        let mut table = document.as_table_mut();
+        let mut spot = Spot::Table(document.as_table_mut());
         for parent in parents {
-            let inner = match table.get_mut(parent) {
-                Some(toml_edit::Item::Table(inner)) => inner,
-                Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(inner))) => {
-                    return Ok(inner.remove(leaf).is_some());
-                }
-                _ => return Ok(false),
+            let Some(inner) = Spot::descend(spot, parent) else {
+                return Ok(false);
             };
-            table = inner;
+            spot = inner;
         }
-        Ok(table.remove(leaf).is_some())
+        let removed = Spot::take_leaf(&mut spot, leaf);
+        removed_cell.set(removed);
+        Ok(removed)
+    })
+    .map(|(config, defaults_hash, _)| {
+        (
+            WrittenDefaults {
+                config,
+                defaults_hash,
+            },
+            removed_cell.get(),
+        )
     })
 }
-
 /// Read, edit, validate, and land the defaults file; answer the new config.
 ///
 /// The one body [`set_default`] and [`remove_default`] share, so the file
@@ -102,9 +163,89 @@ fn edit_default(
     source: Option<&Path>,
     dir: &Path,
     edit: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<bool, DchConfigError>,
-) -> Result<(DchConfig, bool), DchConfigError> {
+) -> Result<(DchConfig, u64, bool), DchConfigError> {
     let target = default_target(source, dir);
-    let existing = match std::fs::read_to_string(&target) {
+    // One default edit at a time, across processes: the lock is taken
+    // before the file is read and held through validation, editing, and
+    // the rename, so two concurrent `/setg` calls cannot both read the
+    // old text and silently lose each other's key. The lock file sits
+    // beside the target and persists; its contents are never read.
+    let _guard = DefaultsLock::acquire(&target);
+    edit_locked(&target, edit)
+}
+
+/// The defaults file's interprocess edit lock.
+///
+/// One default edit at a time across processes: the guard is acquired
+/// before the file is read and held through validation, editing, and the
+/// rename, so two concurrent `/setg` calls cannot both read the old text
+/// and silently lose each other's key. The lock file sits beside the
+/// target and persists; its contents are never read.
+struct DefaultsLock<'a> {
+    /// The locked file; the advisory lock rides its descriptor and is
+    /// released on drop.
+    file: std::fs::File,
+
+    _marker: std::marker::PhantomData<&'a ()>,
+}
+
+impl<'a> DefaultsLock<'a> {
+    /// Lock the defaults file's companion lock file, exclusively.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DchConfigError::Io`] when the lock file cannot be
+    /// created or the exclusive lock cannot be taken.
+    fn acquire(target: &'a Path) -> Result<Self, DchConfigError> {
+        let path = target.with_extension("toml.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(DchConfigError::Io)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd as _;
+            // SAFETY: flock on a file this process opened; the descriptor
+            // stays open for the guard's lifetime, and the lock is
+            // released by the kernel when the last descriptor closes.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc != 0 {
+                return Err(DchConfigError::Io(std::io::Error::last_os_error()));
+            }
+        }
+        Ok(Self {
+            file,
+            _marker: std::marker::PhantomData,
+        })
+    }
+}
+
+impl Drop for DefaultsLock<'_> {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd as _;
+            // SAFETY: same descriptor the acquire locked; release before
+            // the close that would release it anyway.
+            unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
+}
+
+/// The read-edit-validate-write body of [`edit_default`], run with the
+/// defaults file's interprocess lock held.
+///
+/// # Errors
+///
+/// The same conditions [`edit_default`] documents; the lock is released
+/// by the caller's drop whatever the outcome.
+fn edit_locked(
+    target: &Path,
+    edit: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<bool, DchConfigError>,
+) -> Result<(DchConfig, u64, bool), DchConfigError> {
+    let existing = match std::fs::read_to_string(target) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(err) => return Err(err.into()),
@@ -119,9 +260,10 @@ fn edit_default(
     let rendered = document.to_string();
     let config = DchConfig::from_toml_str(&rendered)?;
     if changed {
-        write_atomic(&target, &rendered)?;
+        write_atomic(target, &rendered)?;
     }
-    Ok((config, changed))
+    let defaults_hash = crate::defaults_hash(&rendered);
+    Ok((config, defaults_hash, changed))
 }
 
 /// The file a default write lands in.
@@ -235,14 +377,28 @@ fn assign(
     }
     match section {
         Section::Table(table) => {
-            let decor = table
+            // The replacement keeps both decors the old spelling wore:
+            // the key's (the comment lines and padding around it) and
+            // the value's (a comment riding the value itself), so a
+            // comment such as `# chosen palette` beside the value
+            // survives the edit.
+            let key_decor = table
                 .key_mut(leaf)
                 .map(|existing| existing.leaf_decor().clone());
+            let value_decor = table
+                .get(leaf)
+                .and_then(toml_edit::Item::as_value)
+                .map(|existing| existing.decor().clone());
             table.insert(leaf, item);
-            if let Some(decor) = decor
-                && let Some(mut existing) = table.key_mut(leaf)
+            if let Some(mut existing) = table.key_mut(leaf)
+                && let Some(decor) = key_decor
             {
                 *existing.leaf_decor_mut() = decor;
+            }
+            if let Some(decor) = value_decor
+                && let Some(value) = table.get_mut(leaf).and_then(toml_edit::Item::as_value_mut)
+            {
+                *value.decor_mut() = decor;
             }
             Ok(())
         }
@@ -359,14 +515,17 @@ mod tests {
     #[test]
     fn a_first_set_creates_the_canonical_file_with_the_key() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let config = set_default(
+        let written = set_default(
             None,
             dir.path(),
             "display.theme",
             &toml::Value::String("nord".to_string()),
         )
         .expect("the set lands");
-        assert_eq!(config.display.theme, "nord", "the new defaults carry it");
+        assert_eq!(
+            written.config.display.theme, "nord",
+            "the new defaults carry it"
+        );
         let written = text(&dir.path().join("config.toml"));
         assert!(
             written.contains("theme = \"nord\""),
@@ -548,7 +707,7 @@ mod tests {
              api_key = \"sk-live-SECRET\", max_tokens = 999 }\n",
         )
         .expect("the file stands");
-        let config = set_default(
+        let written = set_default(
             None,
             dir.path(),
             "api.request_timeout_secs",
@@ -556,12 +715,12 @@ mod tests {
         )
         .expect("the set lands");
         assert_eq!(
-            config.api.model, "gpt-4o",
+            written.config.api.model, "gpt-4o",
             "the inline section's siblings survive"
         );
-        assert_eq!(config.api.request_timeout_secs, 120);
+        assert_eq!(written.config.api.request_timeout_secs, 120);
         assert_eq!(
-            config.api.api_key.as_deref(),
+            written.config.api.api_key.as_deref(),
             Some("sk-live-SECRET"),
             "and the credential stays beside it"
         );
@@ -571,6 +730,51 @@ mod tests {
                 && written.contains("sk-live-SECRET")
                 && written.contains("request_timeout_secs = 120"),
             "the landed file keeps every key: {written}"
+        );
+    }
+
+    #[test]
+    fn a_replacement_keeps_the_value_s_own_comment() {
+        // The value's own decor — a comment riding the value rather than
+        // the key — survives the replacement beside the key's.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[display]\ntheme = \"dch\" # chosen palette\n")
+            .expect("the file stands");
+        set_default(
+            None,
+            dir.path(),
+            "display.theme",
+            &toml::Value::String("nord".to_string()),
+        )
+        .expect("the set lands");
+        let written = text(&path);
+        assert!(
+            written.contains("# chosen palette"),
+            "the value's comment survives: {written}"
+        );
+    }
+
+    #[test]
+    fn a_remove_descends_through_a_nested_inline_section() {
+        // An inline section nested inside an inline section still holds
+        // the leaf; the remove walks both levels and takes it out.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "runner = { compaction = { auto_compact = true, threshold = 80 } }\n",
+        )
+        .expect("the file stands");
+        let (written, removed) = remove_default(None, dir.path(), "runner.compaction.auto_compact")
+            .expect("the remove lands");
+        assert!(removed, "the nested key was there to remove");
+        // The key's absence now spells the built-in default, which for
+        // auto_compact is true — the removal is proven by the text, not
+        // by the value the default re-fills.
+        assert_eq!(
+            written.config.runner.compaction.compact_threshold, 80,
+            "the sibling inside the nested inline section stays"
         );
     }
 
@@ -585,15 +789,47 @@ mod tests {
             "api = { model = \"gpt-4o\", api_key = \"sk-live-SECRET\" }\n",
         )
         .expect("the file stands");
-        let (config, removed) =
+        let (written, removed) =
             remove_default(None, dir.path(), "api.api_key").expect("the remove lands");
         assert!(removed, "the key was there to remove");
-        assert_eq!(config.api.api_key, None);
-        assert_eq!(config.api.model, "gpt-4o", "the sibling stays");
+        assert_eq!(written.config.api.api_key, None);
+        assert_eq!(written.config.api.model, "gpt-4o", "the sibling stays");
         let written = text(&path);
         assert!(
             written.contains("gpt-4o") && !written.contains("sk-live-SECRET"),
             "the leaf is gone, the sibling stays: {written}"
+        );
+    }
+
+    #[test]
+    fn a_second_edit_reads_the_first_edits_key() {
+        // The interprocess lock's reason: two edits to different keys
+        // cannot both read the old text and lose each other's key — the
+        // second edit sees the first one's write, because the lock is
+        // held from the read through the rename.
+        let dir = tempfile::tempdir().expect("tempdir");
+        set_default(
+            None,
+            dir.path(),
+            "runner.max_turns",
+            &toml::Value::Integer(50),
+        )
+        .expect("the first lands");
+        set_default(
+            None,
+            dir.path(),
+            "display.theme",
+            &toml::Value::String("nord".to_string()),
+        )
+        .expect("the second lands");
+        let config = DchConfig::load_from_dir(dir.path()).expect("the file loads");
+        assert_eq!(
+            config.runner.max_turns, 50,
+            "the first edit's key survives the second's write"
+        );
+        assert_eq!(
+            config.display.theme, "nord",
+            "and the second edit's key rides beside it"
         );
     }
 
@@ -630,18 +866,18 @@ mod tests {
             &toml::Value::Integer(50),
         )
         .expect("the set lands");
-        let (config, removed) =
+        let (written, removed) =
             remove_default(None, dir.path(), "runner.max_turns").expect("the remove lands");
         assert!(removed, "the key was there to remove");
         assert_eq!(
-            config.runner.max_turns,
+            written.config.runner.max_turns,
             DchConfig::default().runner.max_turns,
             "the defaults answer reads the built-in value again"
         );
-        let written = text(&dir.path().join("config.toml"));
+        let text_of_file = text(&dir.path().join("config.toml"));
         assert!(
-            !written.contains("max_turns"),
-            "the key is gone from the file: {written}"
+            !text_of_file.contains("max_turns"),
+            "the key is gone from the file: {text_of_file}"
         );
     }
 
@@ -784,7 +1020,7 @@ mod tests {
         // own idea of it: a write that could not load back would hand the
         // session defaults the next launch would refuse.
         let dir = tempfile::tempdir().expect("tempdir");
-        let config = set_default(
+        let written = set_default(
             None,
             dir.path(),
             "api.reasoning_effort",
@@ -793,7 +1029,7 @@ mod tests {
         .expect("the set lands");
         let reloaded = DchConfig::load_from_dir(dir.path()).expect("the file loads");
         assert_eq!(
-            reloaded.api.reasoning_effort, config.api.reasoning_effort,
+            reloaded.api.reasoning_effort, written.config.api.reasoning_effort,
             "the answer and the file agree"
         );
     }

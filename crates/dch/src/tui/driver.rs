@@ -193,6 +193,13 @@ pub(crate) struct DriverContext {
     /// an [`Arc`] because the config is large and replaced, not mutated.
     pub(crate) defaults: Arc<dch_config::DchConfig>,
 
+    /// The defaults hash the session runs from.
+    ///
+    /// The launch file's hash, replaced by the written file's hash
+    /// whenever an adopted `/setg`/`/unsetg` lands; the transcript save
+    /// stamps it into the envelope.
+    pub(crate) defaults_hash: Option<u64>,
+
     /// The session's own choices, above the flags.
     ///
     /// The overlay the value commands keep authoritative panel-side and
@@ -616,6 +623,7 @@ pub(crate) async fn drive_submissions(
         DriverContext {
             config: dch_config::DchConfig::default(),
             defaults: std::sync::Arc::new(dch_config::DchConfig::default()),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: std::sync::Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -829,6 +837,7 @@ mod tests {
                 DriverContext {
                     config: config.clone(),
                     defaults: Arc::new(config.clone()),
+                    defaults_hash: None,
                     overlay: dch_config::SessionOverlay::new(),
                     flags: Arc::new(dch_config::SessionOverlay::new()),
                     workdir: dir.path().to_path_buf(),
@@ -953,6 +962,7 @@ mod tests {
                 DriverContext {
                     config: unreachable_config(),
                     defaults: Arc::new(unreachable_config()),
+                    defaults_hash: None,
                     overlay: dch_config::SessionOverlay::new(),
                     flags: Arc::new(dch_config::SessionOverlay::new()),
                     workdir,
@@ -1292,6 +1302,7 @@ mod tests {
         let context = DriverContext {
             config: config.clone(),
             defaults: Arc::new(config.clone()),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -2128,6 +2139,7 @@ mod tests {
             DriverContext {
                 config: config.clone(),
                 defaults: Arc::new(config),
+                defaults_hash: None,
                 overlay: dch_config::SessionOverlay::new(),
                 flags: Arc::new(dch_config::SessionOverlay::new()),
                 workdir: workdir.path().to_path_buf(),
@@ -2564,6 +2576,7 @@ mod tests {
             DriverContext {
                 config: context,
                 defaults: Arc::new(dch_config::DchConfig::default()),
+                defaults_hash: None,
                 overlay: dch_config::SessionOverlay::new(),
                 flags: Arc::new(dch_config::SessionOverlay::new()),
                 workdir: std::path::PathBuf::from("."),

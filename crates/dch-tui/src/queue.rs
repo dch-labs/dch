@@ -472,6 +472,13 @@ pub enum SessionCommand {
         /// file as it now stands. `None` leaves the defaults alone.
         defaults: Option<Box<dch_config::DchConfig>>,
 
+        /// The hash of the written defaults file, when defaults ride.
+        ///
+        /// `Some` with the same rule as `defaults`: the session adopts
+        /// the hash only with the defaults, so the next save stamps the
+        /// written file's hash rather than the launch one.
+        defaults_hash: Option<u64>,
+
         /// Whether the resolved config needs a runner rebuild.
         ///
         /// True for the construction-key class — the loop, the client,
@@ -580,6 +587,14 @@ pub enum SessionUpdate {
         ///
         /// Names the conversation every later save writes.
         id: String,
+
+        /// Whether this id is a rotation's own verdict.
+        ///
+        /// True when the fresh identity came from a landed `/clear`: the
+        /// display applies the panel-side wipe on this update, so the
+        /// ended session's overlay and recall drop only once the
+        /// rotation actually happened.
+        cleared: bool,
     },
 
     /// The live loop's model is now `name`; the status bar shows it.
@@ -620,6 +635,13 @@ pub enum SessionUpdate {
         /// The rebuild's own report of the model its client was built
         /// around.
         model: String,
+
+        /// The session's own layer as the driver committed it.
+        ///
+        /// The switch rides the same overlay commit `ModelName` uses, so
+        /// the display replaces its copy with the driver's and the wire
+        /// fields never pin in it.
+        overlay: dch_config::SessionOverlay,
 
         /// The base URL the new provider listens on.
         ///

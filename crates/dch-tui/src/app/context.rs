@@ -245,6 +245,7 @@ mod tests {
         let mut app = TuiApp::new(dch_config::DchConfig::default());
         app.apply_session_update(crate::queue::SessionUpdate::SessionId {
             id: "abc-123".to_string(),
+            cleared: false,
         });
         assert_eq!(app.host.session_id.as_deref(), Some("abc-123"));
         app.apply_session_update(crate::queue::SessionUpdate::ModelName {
@@ -260,14 +261,17 @@ mod tests {
         // wide profile, the retired engine figure gives way to that
         // profile's configured window. The profiles live on the defaults
         // layer, where the verdict's resolution reads them.
-        app.set_config_defaults(dch_config::DchConfig {
-            models: vec![dch_config::ModelProfile {
-                model: "wide".to_string(),
-                context_window: Some(400_000),
-                ..dch_config::ModelProfile::default()
-            }],
-            ..dch_config::DchConfig::default()
-        });
+        app.set_config_defaults(
+            dch_config::DchConfig {
+                models: vec![dch_config::ModelProfile {
+                    model: "wide".to_string(),
+                    context_window: Some(400_000),
+                    ..dch_config::ModelProfile::default()
+                }],
+                ..dch_config::DchConfig::default()
+            },
+            0,
+        );
         app.retire_live_context_window();
         app.apply_session_update(crate::queue::SessionUpdate::ModelName {
             name: "wide".to_string(),

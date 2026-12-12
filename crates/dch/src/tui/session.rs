@@ -421,7 +421,7 @@ fn wire_display_app(
 ) {
     let (submit_tx, submit_rx) = mpsc::unbounded_channel();
     let (session_tx, session_rx) = mpsc::unbounded_channel();
-    app.set_config_defaults(launch.defaults.clone());
+    app.set_config_defaults(launch.defaults.clone(), launch.defaults_hash);
     app.set_config_flags(launch.flags.clone());
     app.set_session_overlay(launch.overlay.clone());
     app.set_defaults_target(Some(dch_tui::DefaultsTarget {
@@ -825,6 +825,7 @@ pub(crate) fn session_driver_context(
     DriverContext {
         config,
         defaults: Arc::new(layers.defaults.clone()),
+        defaults_hash: Some(layers.defaults_hash),
         flags: Arc::new(layers.flags.clone()),
         overlay: layers.overlay.clone(),
         workdir,

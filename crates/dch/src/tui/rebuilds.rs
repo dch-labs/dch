@@ -308,6 +308,18 @@ pub(crate) struct OverlaySnapshot {
     pub(crate) generation: u64,
 }
 
+/// The defaults a landed `/setg` or `/unsetg` hands the driver, with the
+/// hash of the file that write produced. One value, not two: the driver
+/// adopts the config and the hash together or neither, so a session's
+/// next save never stamps a hash the running defaults did not come from.
+pub(crate) struct AdoptedDefaults {
+    /// The defaults file as the write left it, resolved against next.
+    pub(crate) config: Box<dch_config::DchConfig>,
+
+    /// The hash of the written file's text.
+    pub(crate) hash: u64,
+}
+
 /// The value commands' driver half: adopt the session's layers, and
 /// rebuild the loop when the key's class needs it.
 ///
@@ -331,7 +343,7 @@ pub(crate) async fn apply_reconfigure(
     session_tx: &mpsc::UnboundedSender<SessionUpdate>,
     context: &mut DriverContext,
     snapshot: OverlaySnapshot,
-    defaults: Option<Box<dch_config::DchConfig>>,
+    adopted: Option<AdoptedDefaults>,
     rebuild: bool,
 ) {
     let OverlaySnapshot {
@@ -339,8 +351,11 @@ pub(crate) async fn apply_reconfigure(
         generation,
     } = snapshot;
     let previous_overlay = context.overlay.clone();
-    if let Some(defaults) = defaults {
-        context.defaults = Arc::new(*defaults);
+    let previous_defaults = std::sync::Arc::clone(&context.defaults);
+    if let Some(adopted) = adopted {
+        context.defaults = Arc::new(*adopted.config);
+        context.defaults_hash = Some(adopted.hash);
+        transcript.set_defaults_hash(adopted.hash);
     }
     let stale = generation < context.state.overlay_generation.load(Ordering::SeqCst);
     let overlay = if stale {
@@ -365,6 +380,7 @@ pub(crate) async fn apply_reconfigure(
     let effective = match crate::headless::resolve(&context.defaults, &overlay, &context.flags) {
         Ok(effective) => effective,
         Err(err) => {
+            context.defaults = previous_defaults;
             context.overlay = previous_overlay.clone();
             if session_tx
                 .send(SessionUpdate::ConfigRestored {
@@ -426,13 +442,22 @@ pub(crate) async fn apply_reconfigure(
                     steering: runner.steering(),
                 })),
             );
-            commit(context, &overlay, &effective);
+            // The commit carries the settled mode the rebuild built on —
+            // `effective` names the layered preference, but the gate may
+            // have moved it before the build; the loop runs what the
+            // config above carries.
+            commit(context, &overlay, &config);
             post_session_notice(
                 session_tx,
                 "the loop rebuilt on the session's value — the conversation carried".to_string(),
             );
         }
         Err(err) => {
+            // The written defaults stay saved (the file landed), but the
+            // running session keeps the defaults from the last successful
+            // build: `context.defaults` is restored here, and
+            // `context.config` is left as the still-running engine holds it.
+            context.defaults = std::sync::Arc::clone(&previous_defaults);
             context.overlay = previous_overlay.clone();
             if let Ok(restored) =
                 crate::headless::resolve(&context.defaults, &previous_overlay, &context.flags)
@@ -626,6 +651,7 @@ pub(crate) async fn switch_provider(
             );
             let update = SessionUpdate::Provider {
                 model: config.api.model.clone(),
+                overlay: context.overlay.clone(),
                 base_url: config.api.base_url.clone(),
                 api_type: serde_json::to_value(config.api.api_type)
                     .ok()
@@ -757,6 +783,7 @@ mod tests {
         let mut context = DriverContext {
             config: config.clone(),
             defaults: Arc::new(config),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: workdir.path().to_path_buf(),
@@ -844,6 +871,7 @@ mod tests {
         let mut context = DriverContext {
             config: config.clone(),
             defaults: Arc::new(config),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: workdir.path().to_path_buf(),
@@ -953,6 +981,7 @@ mod tests {
         let mut context = DriverContext {
             config: config.clone(),
             defaults: Arc::new(config),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: workdir.path().to_path_buf(),
@@ -1074,6 +1103,7 @@ mod tests {
         let mut context = DriverContext {
             config: unreachable_config(),
             defaults: Arc::new(unreachable_config()),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: workdir.path().to_path_buf(),
@@ -1146,6 +1176,7 @@ mod tests {
             DriverContext {
                 config: dch_config::DchConfig::default(),
                 defaults: Arc::new(dch_config::DchConfig::default()),
+                defaults_hash: None,
                 overlay: dch_config::SessionOverlay::new(),
                 flags: Arc::new(dch_config::SessionOverlay::new()),
                 workdir: std::path::PathBuf::from("."),
@@ -1222,6 +1253,7 @@ mod tests {
             submit_rx,
             DriverContext {
                 defaults: Arc::new(context.clone()),
+                defaults_hash: None,
                 overlay: dch_config::SessionOverlay::new(),
                 flags: Arc::new(dch_config::SessionOverlay::new()),
                 config: context,
@@ -1291,6 +1323,7 @@ mod tests {
             submit_rx,
             DriverContext {
                 defaults: Arc::new(context.clone()),
+                defaults_hash: None,
                 overlay: dch_config::SessionOverlay::new(),
                 flags: Arc::new(dch_config::SessionOverlay::new()),
                 config: context,
@@ -1403,6 +1436,7 @@ mod tests {
             submit_rx,
             DriverContext {
                 defaults: Arc::new(base),
+                defaults_hash: None,
                 overlay: overlay.clone(),
                 flags: Arc::new(dch_config::SessionOverlay::new()),
                 config: context,
@@ -1500,6 +1534,7 @@ mod tests {
             submit_rx,
             DriverContext {
                 defaults: Arc::new(context.clone()),
+                defaults_hash: None,
                 overlay: dch_config::SessionOverlay::new(),
                 flags: Arc::new(dch_config::SessionOverlay::new()),
                 config: context,
@@ -1646,6 +1681,7 @@ mod tests {
             submit_rx,
             DriverContext {
                 defaults: Arc::new(context.clone()),
+                defaults_hash: None,
                 overlay: dch_config::SessionOverlay::new(),
                 flags: Arc::new(dch_config::SessionOverlay::new()),
                 config: context,
@@ -1711,6 +1747,7 @@ mod tests {
         let mut context = DriverContext {
             config: unreachable_config(),
             defaults: Arc::new(dch_config::DchConfig::default()),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -1810,6 +1847,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_default_adopt_stamps_the_written_hash_on_the_saver() {
+        // The `/setg` half of the adopt: the written defaults land on the
+        // context and the file's hash lands on the save target, so the
+        // session's file says the defaults it was saved against are the
+        // file as `/setg` wrote it — a later resume compares like with
+        // like and never calls this session's own write an outside move.
+        let mut runner = unreachable_runner().await;
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            uuid::Uuid::new_v4(),
+            "m".to_string(),
+            dir.path().to_path_buf(),
+        ));
+        let transcript = TranscriptWorker::spawn(Arc::clone(&saver)).0;
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        let mut context = DriverContext {
+            config: unreachable_config(),
+            defaults: Arc::new(dch_config::DchConfig::default()),
+            defaults_hash: Some(0xABCD),
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
+            workdir: std::path::PathBuf::from("."),
+            sessions_root: crate::session::sessions_dir(),
+            state: TuiObserverState::new().into_observer().1,
+            shutting_down: shutdown_flag(false),
+            lanes: InteractiveLanes::detached(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
+        };
+        let mut written = dch_config::DchConfig::default();
+        written.runner.max_turns = 9;
+        apply_reconfigure(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            &mut context,
+            OverlaySnapshot {
+                overlay: dch_config::SessionOverlay::new(),
+                generation: 0,
+            },
+            Some(AdoptedDefaults {
+                config: Box::new(written),
+                hash: 0x1234,
+            }),
+            false,
+        )
+        .await;
+        assert_eq!(
+            context.defaults.runner.max_turns, 9,
+            "the written defaults are what the session resolves from"
+        );
+        assert_eq!(
+            context.defaults_hash,
+            Some(0x1234),
+            "the context runs the written hash, not the launch one"
+        );
+        let pinned = transcript
+            .saver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .defaults_hash;
+        assert_eq!(
+            pinned,
+            Some(0x1234),
+            "the next save stamps the written file's hash"
+        );
+    }
+
+    #[tokio::test]
     async fn a_reconfigure_resolve_failure_restores_the_previous_layers() {
         // The belt under the belt: the panel validated its copy, but the
         // driver's defaults can differ (a /setg race); a resolution that
@@ -1834,6 +1941,7 @@ mod tests {
         let mut context = DriverContext {
             config: unreachable_config(),
             defaults: Arc::new(breaking_defaults),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -1904,6 +2012,7 @@ mod tests {
                 });
                 defaults
             }),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -1943,6 +2052,7 @@ mod tests {
             SessionCommand::Reconfigure {
                 overlay: context.overlay.clone(),
                 defaults: None,
+                defaults_hash: None,
                 rebuild: false,
                 generation: 0,
             },
@@ -2004,6 +2114,7 @@ mod tests {
                 config
             },
             defaults: Arc::new(base),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(flag_layer),
             workdir: std::path::PathBuf::from("."),
@@ -2064,6 +2175,7 @@ mod tests {
         let mut context = DriverContext {
             config: base.clone(),
             defaults: Arc::new(base),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(flag_layer),
             workdir: std::path::PathBuf::from("."),
@@ -2130,6 +2242,7 @@ mod tests {
         let mut context = DriverContext {
             config: base.clone(),
             defaults: Arc::new(base),
+            defaults_hash: None,
             overlay: own,
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -2183,6 +2296,7 @@ mod tests {
         let mut context = DriverContext {
             config: unreachable_config(),
             defaults: Arc::new(base),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -2298,6 +2412,7 @@ mod tests {
         let mut context = DriverContext {
             config: base.clone(),
             defaults: Arc::new(base),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -2368,6 +2483,7 @@ mod tests {
         let mut context = DriverContext {
             config: unreachable_config(),
             defaults: Arc::new(base),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -2443,6 +2559,7 @@ mod tests {
             submit_rx,
             DriverContext {
                 defaults: Arc::new(base),
+                defaults_hash: None,
                 overlay: dch_config::SessionOverlay::new(),
                 flags: Arc::new(dch_config::SessionOverlay::new()),
                 config: live,
@@ -2526,6 +2643,7 @@ mod tests {
             submit_rx,
             DriverContext {
                 defaults: Arc::new(config.clone()),
+                defaults_hash: None,
                 overlay: dch_config::SessionOverlay::new(),
                 flags: Arc::new(dch_config::SessionOverlay::new()),
                 config,
@@ -2686,6 +2804,7 @@ mod tests {
             submit_rx,
             DriverContext {
                 defaults: Arc::new(switch_config.clone()),
+                defaults_hash: None,
                 overlay: dch_config::SessionOverlay::new(),
                 flags: Arc::new(dch_config::SessionOverlay::new()),
                 config: switch_config,
@@ -2772,6 +2891,7 @@ mod tests {
             DriverContext {
                 config: dch_config::DchConfig::default(),
                 defaults: Arc::new(dch_config::DchConfig::default()),
+                defaults_hash: None,
                 overlay: dch_config::SessionOverlay::new(),
                 flags: Arc::new(dch_config::SessionOverlay::new()),
                 workdir: std::path::PathBuf::from("."),
@@ -2871,6 +2991,7 @@ mod tests {
         let mut context = DriverContext {
             config: live,
             defaults: Arc::new(base),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(flag_layer),
             workdir: std::path::PathBuf::from("."),
@@ -2923,6 +3044,7 @@ mod tests {
         let mut context = DriverContext {
             config: unreachable_config(),
             defaults: Arc::new(base),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(flag_layer),
             workdir: std::path::PathBuf::from("."),
@@ -2972,6 +3094,7 @@ mod tests {
         let mut context = DriverContext {
             config: unreachable_config(),
             defaults: Arc::new(base),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -3030,6 +3153,7 @@ mod tests {
         let mut context = DriverContext {
             config: unreachable_config(),
             defaults: Arc::new(base),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -3112,6 +3236,7 @@ mod tests {
             DriverContext {
                 config: dch_config::DchConfig::default(),
                 defaults: Arc::new(dch_config::DchConfig::default()),
+                defaults_hash: None,
                 overlay: dch_config::SessionOverlay::new(),
                 flags: Arc::new(dch_config::SessionOverlay::new()),
                 workdir: std::path::PathBuf::from("."),
@@ -3171,6 +3296,7 @@ mod tests {
         let mut context = DriverContext {
             config: config.clone(),
             defaults: Arc::new(config),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: workdir.path().to_path_buf(),
@@ -3250,6 +3376,7 @@ mod tests {
         let mut context = DriverContext {
             config: unreachable_config(),
             defaults: Arc::new(base),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -3309,6 +3436,7 @@ mod tests {
         let mut context = DriverContext {
             config: unreachable_config(),
             defaults: Arc::new(base),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),

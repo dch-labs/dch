@@ -28,7 +28,7 @@ mod config;
 pub use self::config::api::{
     ApiConfig, ApiType, FALLBACK_CONTEXT_WINDOW, REASONING_EFFORT_WIRE_NAMES, is_reasoning_effort,
 };
-pub use self::config::defaults::{remove_default, set_default};
+pub use self::config::defaults::{WrittenDefaults, remove_default, set_default};
 pub use self::config::display::{
     CaretDisplay, DiffLayout, DiffPalette, DisplayConfig, PathStyle, SplashColors, StripPosition,
     StripStyle, Verbosity,

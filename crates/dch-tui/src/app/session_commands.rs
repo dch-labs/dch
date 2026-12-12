@@ -349,7 +349,7 @@ impl TuiApp {
         self.config_state.overlay = candidate;
         self.config = effective;
         self.apply_live_config(key);
-        self.send_reconfigure(key, None);
+        self.send_reconfigure(key, None, None);
         let shown = Self::shown_value(key, &self.config);
         match config_fields::live(key) {
             Some(config_fields::Live::Display) => {
@@ -502,7 +502,7 @@ impl TuiApp {
         } else {
             self.post_notice("the loop adopts the selection on its next rebuild".to_string());
         }
-        self.send_reconfigure("preset", None);
+        self.send_reconfigure("preset", None, None);
         self.post_notice(format!(
             "preset {selected:?} selected — its rules join the config layer, and this \
              session keeps it"
@@ -537,8 +537,9 @@ impl TuiApp {
     /// session follows it for every key its overlay does not state,
     /// `/config` reads it for the default column, and `/unset` returns
     /// a key to it.
-    pub fn set_config_defaults(&mut self, defaults: DchConfig) {
+    pub fn set_config_defaults(&mut self, defaults: DchConfig, defaults_hash: u64) {
         self.config_state.defaults = defaults;
+        self.config_state.defaults_hash_in_effect = defaults_hash;
     }
 
     /// Hand the panel the saved-session history cell.
@@ -600,7 +601,12 @@ impl TuiApp {
     /// exactly when the key's class needs the loop rebuilt. A resolution
     /// that refuses (a relation the layers break) changes nothing and
     /// says so.
-    fn send_reconfigure(&mut self, key: &str, defaults: Option<DchConfig>) {
+    fn send_reconfigure(
+        &mut self,
+        key: &str,
+        defaults: Option<DchConfig>,
+        defaults_hash: Option<u64>,
+    ) {
         let effective = match dch_config::resolve(
             &self.config_state.defaults,
             &self.config_state.overlay,
@@ -624,6 +630,7 @@ impl TuiApp {
         self.send_command(SessionCommand::Reconfigure {
             overlay: self.config_state.overlay.clone(),
             defaults: defaults.map(Box::new),
+            defaults_hash,
             rebuild,
             generation: self.config_state.overlay_generation,
         });
@@ -666,7 +673,7 @@ impl TuiApp {
         self.config_state.overlay = candidate;
         self.config = effective;
         self.apply_live_config(key);
-        self.send_reconfigure(key, None);
+        self.send_reconfigure(key, None, None);
         let shown = Self::shown_value(key, &self.config);
         let scope = if self.config_state.flags.contains(path) {
             "the launch flag's value"
@@ -733,8 +740,8 @@ impl TuiApp {
             return;
         }
         match dch_config::set_default(target.source.as_deref(), &target.dir, path, &parsed) {
-            Ok(new_defaults) => {
-                self.config_state.defaults = new_defaults;
+            Ok(written) => {
+                self.config_state.defaults = written.config;
                 let shown = Self::shown_value(key, &self.config);
                 let echoed = if config_fields::is_secret(key) {
                     "••••".to_string()
@@ -743,7 +750,11 @@ impl TuiApp {
                 };
                 let kept = self.config_state.overlay.contains(path);
                 let flagged = self.config_state.flags.contains(path);
-                self.send_reconfigure(key, Some(self.config_state.defaults.clone()));
+                self.send_reconfigure(
+                    key,
+                    Some(self.config_state.defaults.clone()),
+                    Some(written.defaults_hash),
+                );
                 if kept {
                     self.post_notice(format!(
                         "{key} = {echoed} — now your default; this session keeps its own {shown}"
@@ -791,13 +802,17 @@ impl TuiApp {
             return;
         };
         match dch_config::remove_default(target.source.as_deref(), &target.dir, path) {
-            Ok((new_defaults, removed)) => {
+            Ok((written, removed)) => {
                 if !removed {
                     self.post_notice(format!("{key} has no default in your file to drop"));
                     return;
                 }
-                self.config_state.defaults = new_defaults;
-                self.send_reconfigure(key, Some(self.config_state.defaults.clone()));
+                self.config_state.defaults = written.config;
+                self.send_reconfigure(
+                    key,
+                    Some(self.config_state.defaults.clone()),
+                    Some(written.defaults_hash),
+                );
                 let shown = Self::shown_value(key, &self.config);
                 if self.config_state.overlay.contains(path) {
                     self.post_notice(format!(
@@ -1259,7 +1274,7 @@ impl TuiApp {
                 self.config_state
                     .overlay
                     .set("display.theme", toml::Value::String(key.clone()));
-                self.send_reconfigure("theme", None);
+                self.send_reconfigure("theme", None, None);
                 self.post_notice(format!(
                     "theme {key} — applied now, for this session (make it the default: \
                      /setg theme {key})"
@@ -1762,6 +1777,12 @@ pub(crate) struct ConfigState {
     /// panel has not applied yet, which the driver then declines to
     /// adopt over its own.
     pub(crate) overlay_generation: u64,
+
+    /// The defaults hash the session runs from: the launch file's hash,
+    /// replaced by the written file's hash whenever `/setg` or `/unsetg`
+    /// lands. The next save stamps it, so the following resume compares
+    /// against what the session actually ran.
+    pub(crate) defaults_hash_in_effect: u64,
 
     /// The defaults file a `/setg` or `/unsetg` edits, when one is wired.
     ///
@@ -2498,7 +2519,7 @@ mod tests {
         let mut defaults = dch_config::DchConfig::default();
         defaults.api.api_key = Some("sk-default".to_string());
         let mut app = TuiApp::new(defaults.clone());
-        app.set_config_defaults(defaults);
+        app.set_config_defaults(defaults, 0);
         let out = command_output(&mut app, "/config");
         let row = out
             .lines()
@@ -3115,7 +3136,7 @@ mod tests {
             ..dch_config::DchConfig::default()
         };
         let mut app = TuiApp::new(config.clone());
-        app.set_config_defaults(config);
+        app.set_config_defaults(config, 0);
         app.set_defaults_target(Some(DefaultsTarget {
             source: Some(file.clone()),
             dir: dir.path().to_path_buf(),
@@ -3277,7 +3298,7 @@ mod tests {
         let (_dir, file, target) = file_target(text);
         let loaded = dch_config::DchConfig::from_toml_str(text).expect("the fixture parses");
         let mut app = TuiApp::new(loaded.clone());
-        app.set_config_defaults(loaded);
+        app.set_config_defaults(loaded, 0);
         app.set_defaults_target(Some(target));
         let out = command_output(&mut app, "/unsetg model");
         assert!(
@@ -3454,6 +3475,7 @@ mod tests {
         );
         app.apply_session_update(SessionUpdate::SessionId {
             id: "22222222-2222-2222-2222-222222222222".to_string(),
+            cleared: true,
         });
         command_output(&mut app, "/set max_turns 8");
         assert_eq!(

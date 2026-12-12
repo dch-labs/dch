@@ -1292,7 +1292,7 @@ mod tests {
             ..dch_config::DchConfig::default()
         };
         let mut app = TuiApp::new(defaults.clone());
-        app.set_config_defaults(defaults);
+        app.set_config_defaults(defaults, 0);
         // A display value the session set, on the layer the resolution
         // never overwrites: the model lands beside it, not over it.
         app.config_state
@@ -1307,6 +1307,14 @@ mod tests {
             model: "elsewhere".to_string(),
             base_url: "http://wire/v1".to_string(),
             api_type: "openai".to_string(),
+            overlay: {
+                // The driver commits the session's whole layer: the theme
+                // the session set rides beside the model, and no wire
+                // field is pinned into it.
+                let mut overlay = app.session_overlay().clone();
+                overlay.set("api.model", toml::Value::String("elsewhere".to_string()));
+                overlay
+            },
         });
         assert_eq!(
             app.config.api.model, "elsewhere",
@@ -1418,7 +1426,7 @@ mod tests {
         live.api.model = "glm".to_string();
         live.api.base_url = "https://profile.example".to_string();
         let mut app = TuiApp::new(live);
-        app.set_config_defaults(file);
+        app.set_config_defaults(file, 0);
         app.set_defaults_target(Some(crate::app::session_commands::DefaultsTarget {
             source: None,
             dir: dir.path().to_path_buf(),
@@ -1499,7 +1507,7 @@ mod tests {
             toml::from_str("[[models]]\nmodel = \"seeded\"\ncontext_window = 200000\n\n                            [[models]]\nmodel = \"plain\"\ncontext_window = 64000\n")
                 .expect("the fixture parses");
         let mut app = TuiApp::new(file_config.clone());
-        app.set_config_defaults(file_config);
+        app.set_config_defaults(file_config, 0);
         app.apply_session_update(crate::queue::SessionUpdate::ModelName {
             name: "plain".to_string(),
             overlay: {

@@ -52,6 +52,16 @@ pub fn resolve(
         }
         (None, None) => selected.select_model(None)?,
     }
+    // The selection's own spelling — the entry's, as the file declares
+    // it. The layer merges below carry the raw words the user typed, and
+    // a differently-cased `--model GLM` must not replace the entry's
+    // configured spelling once the selection matched it.
+    let chosen_spelling = selected.api.model.clone();
+    let declared: Vec<String> = selected
+        .models
+        .iter()
+        .map(|entry| entry.model.trim().to_string())
+        .collect();
     let mut document = serde_json::to_value(&selected)
         .map_err(|error| DchConfigError::Merge(error.to_string()))?;
     let mut overlay_json = to_json(overlay)?;
@@ -62,6 +72,26 @@ pub fn resolve(
     deep_merge(&mut document, flags_json);
     let mut resolved: DchConfig = serde_json::from_value(document)
         .map_err(|error| DchConfigError::Merge(error.to_string()))?;
+    if resolved.models.iter().any(|entry| {
+        entry
+            .model
+            .trim()
+            .eq_ignore_ascii_case(resolved.api.model.trim())
+    }) && declared
+        .iter()
+        .any(|spelling| spelling.eq_ignore_ascii_case(resolved.api.model.trim()))
+    {
+        if let Some(entry) = resolved.models.iter().find(|entry| {
+            entry
+                .model
+                .trim()
+                .eq_ignore_ascii_case(resolved.api.model.trim())
+        }) {
+            resolved.api.model = entry.model.trim().to_string();
+        }
+    } else if !chosen_spelling.is_empty() {
+        resolved.api.model = chosen_spelling;
+    }
     resolved.trim_model_names();
     resolved.validate()?;
     Ok(resolved)
@@ -88,6 +118,14 @@ pub fn adopt_resumed_overlay(
     flags: &SessionOverlay,
     resumed: &SessionOverlay,
 ) -> Result<(SessionOverlay, Vec<String>), DchConfigError> {
+    // The whole set first: entries that are only valid together — a
+    // raised dispatch cap and a raised read ceiling, say — are retained
+    // untouched when the complete overlay resolves. Only a whole-set
+    // failure falls to the per-entry pass, which drops the refused
+    // entries one by one.
+    if resolve(defaults, resumed, flags).is_ok() {
+        return Ok((resumed.clone(), Vec::new()));
+    }
     let mut adopted = SessionOverlay::new();
     let mut dropped = Vec::new();
     for (path, value) in resumed.entries() {
@@ -322,6 +360,44 @@ mod tests {
             Some("low"),
             "the flag's dial lands over the selected entry's"
         );
+    }
+
+    #[test]
+    fn the_selected_model_keeps_its_configured_spelling_through_the_merges() {
+        // The file declares `GLM-5.3`; the flag says `--model glm-5.3`.
+        // The selection matches the entry, and the merges must not
+        // replace its configured spelling with the raw flag word — the
+        // file's own spelling is what /config, the transcript, and the
+        // saved session carry.
+        let mut defaults = DchConfig::default();
+        defaults.models.push(ModelProfile {
+            model: "GLM-5.3".to_string(),
+            ..ModelProfile::default()
+        });
+        let flags = overlay(&[("api.model", toml::Value::String("glm-5.3".to_string()))]);
+        let resolved = resolve(&defaults, &SessionOverlay::new(), &flags)
+            .expect("the flag's selection resolves");
+        assert_eq!(
+            resolved.api.model, "GLM-5.3",
+            "the entry's configured spelling wins over the raw flag word"
+        );
+    }
+
+    #[test]
+    fn the_whole_overlay_valid_together_is_retained_without_per_entry_filtering() {
+        // Raising the dispatch cap and the read ceiling together passes
+        // as a set even though raising either alone against the old cap
+        // would refuse — the whole-set check comes first, so valid
+        // combined settings are never filtered.
+        let mut defaults = DchConfig::default();
+        defaults.runner.read_max_bytes = 1_000;
+        let mut resumed = SessionOverlay::new();
+        resumed.set("runner.max_tool_output_chars", toml::Value::Integer(10_000));
+        resumed.set("runner.read_max_bytes", toml::Value::Integer(6_000));
+        let (adopted, dropped) = adopt_resumed_overlay(&defaults, &SessionOverlay::new(), &resumed)
+            .expect("the whole set resolves");
+        assert!(dropped.is_empty(), "nothing drops: {dropped:?}");
+        assert_eq!(adopted.entries().len(), 2, "both entries ride");
     }
 
     #[test]

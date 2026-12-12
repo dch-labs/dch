@@ -16,8 +16,8 @@ use super::permissions_bridge::{
     tighten_config_rules_cell,
 };
 use super::rebuilds::{
-    OverlaySnapshot, apply_manual_compaction, apply_reconfigure, move_mode, switch_model,
-    switch_provider,
+    AdoptedDefaults, OverlaySnapshot, apply_manual_compaction, apply_reconfigure, move_mode,
+    switch_model, switch_provider,
 };
 use super::session::{assemble_runner_builder, resume_into_session};
 use super::transcript::TranscriptHandle;
@@ -168,6 +168,7 @@ pub(crate) async fn apply_session_command(
         SessionCommand::Reconfigure {
             overlay,
             defaults,
+            defaults_hash,
             rebuild,
             generation,
         } => {
@@ -180,7 +181,9 @@ pub(crate) async fn apply_session_command(
                     overlay,
                     generation,
                 },
-                defaults,
+                defaults
+                    .zip(defaults_hash)
+                    .map(|(config, hash)| AdoptedDefaults { config, hash }),
                 rebuild,
             ))
             .await;
@@ -389,7 +392,10 @@ async fn land_session_clear<E: std::fmt::Display>(
             &context.config,
             selection.as_deref(),
         );
-        if session_tx.send(SessionUpdate::SessionId { id }).is_err() {
+        if session_tx
+            .send(SessionUpdate::SessionId { id, cleared: true })
+            .is_err()
+        {
             tracing::warn!("session cleared but the display is gone");
         }
         if session_tx
@@ -462,6 +468,7 @@ mod tests {
             DriverContext {
                 config: dch_config::DchConfig::default(),
                 defaults: Arc::new(dch_config::DchConfig::default()),
+                defaults_hash: None,
                 overlay: dch_config::SessionOverlay::new(),
                 flags: Arc::new(dch_config::SessionOverlay::new()),
                 workdir: std::path::PathBuf::from("."),
@@ -480,7 +487,7 @@ mod tests {
             .await
             .expect("a session id is published")
             .expect("the session channel is open when the command lands");
-        let SessionUpdate::SessionId { id: published } = update else {
+        let SessionUpdate::SessionId { id: published, .. } = update else {
             panic!("a clear publishes a fresh session id, got {update:?}");
         };
         assert_ne!(
@@ -545,6 +552,7 @@ mod tests {
             DriverContext {
                 config: dch_config::DchConfig::default(),
                 defaults: Arc::new(dch_config::DchConfig::default()),
+                defaults_hash: None,
                 overlay: dch_config::SessionOverlay::new(),
                 flags: Arc::new(dch_config::SessionOverlay::new()),
                 workdir: std::path::PathBuf::from("."),
@@ -563,7 +571,7 @@ mod tests {
             .await
             .expect("a session id is published")
             .expect("the session channel is open");
-        let SessionUpdate::SessionId { id: published } = update else {
+        let SessionUpdate::SessionId { id: published, .. } = update else {
             panic!("a clear publishes a fresh session id, got {update:?}");
         };
         let published = uuid::Uuid::parse_str(&published).expect("an id");
@@ -600,6 +608,7 @@ mod tests {
         let mut context = DriverContext {
             config: dch_config::DchConfig::default(),
             defaults: Arc::new(dch_config::DchConfig::default()),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -668,6 +677,7 @@ mod tests {
         let mut context = DriverContext {
             config: moved,
             defaults: Arc::new(base),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -686,7 +696,7 @@ mod tests {
             &mut context,
         )
         .await;
-        let SessionUpdate::SessionId { id: fresh } =
+        let SessionUpdate::SessionId { id: fresh, .. } =
             tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
                 .await
                 .expect("the rotation publishes its fresh id")
@@ -769,6 +779,7 @@ mod tests {
         let mut context = DriverContext {
             config: unreachable_config(),
             defaults: Arc::new(unreachable_config()),
+            defaults_hash: None,
             overlay: ended,
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -801,6 +812,7 @@ mod tests {
             SessionCommand::Reconfigure {
                 overlay: stale,
                 defaults: None,
+                defaults_hash: None,
                 rebuild: false,
                 generation: 0,
             },
@@ -834,6 +846,7 @@ mod tests {
         let mut context = DriverContext {
             config: unreachable_config(),
             defaults: Arc::new(unreachable_config()),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -865,6 +878,7 @@ mod tests {
         let mut kept = DriverContext {
             config: unreachable_config(),
             defaults: Arc::new(unreachable_config()),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -923,6 +937,7 @@ mod tests {
         let mut context = DriverContext {
             config: unreachable_config(),
             defaults: Arc::new(unreachable_config()),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -952,6 +967,7 @@ mod tests {
         let mut fresh = DriverContext {
             config: unreachable_config(),
             defaults: Arc::new(unreachable_config()),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -1010,6 +1026,7 @@ mod tests {
         let mut context = DriverContext {
             config: unreachable_config(),
             defaults: Arc::new(unreachable_config()),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -1095,6 +1112,7 @@ mod tests {
         let mut context = DriverContext {
             config: defaults.clone(),
             defaults: Arc::new(defaults),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -1174,6 +1192,7 @@ mod tests {
         let mut context = DriverContext {
             config: dch_config::DchConfig::default(),
             defaults: Arc::new(dch_config::DchConfig::default()),
+            defaults_hash: None,
             overlay: previous,
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -1210,6 +1229,7 @@ mod tests {
             SessionCommand::Reconfigure {
                 overlay: predated,
                 defaults: None,
+                defaults_hash: None,
                 rebuild: false,
                 generation: 0,
             },
@@ -1232,6 +1252,7 @@ mod tests {
             SessionCommand::Reconfigure {
                 overlay: current,
                 defaults: None,
+                defaults_hash: None,
                 rebuild: true,
                 generation: 1,
             },
@@ -1270,6 +1291,7 @@ mod tests {
         let mut context = DriverContext {
             config: ended_config,
             defaults: Arc::new(unreachable_config()),
+            defaults_hash: None,
             overlay: ended,
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -1379,6 +1401,7 @@ mod tests {
         let mut context = DriverContext {
             config: unreachable_config(),
             defaults: Arc::new(unreachable_config()),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -1475,6 +1498,7 @@ mod tests {
         let mut context = DriverContext {
             config: unreachable_config(),
             defaults: Arc::new(unreachable_config()),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -1539,6 +1563,7 @@ mod tests {
         let mut context = DriverContext {
             config: config.clone(),
             defaults: Arc::new(config.clone()),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -1647,6 +1672,7 @@ mod tests {
         let mut context = DriverContext {
             config: config.clone(),
             defaults: Arc::new(config.clone()),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -1722,6 +1748,7 @@ mod tests {
         let mut context = DriverContext {
             config: dch_config::DchConfig::default(),
             defaults: Arc::new(dch_config::DchConfig::default()),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -1740,7 +1767,7 @@ mod tests {
             &mut context,
         )
         .await;
-        let SessionUpdate::SessionId { id: fresh } =
+        let SessionUpdate::SessionId { id: fresh, .. } =
             tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
                 .await
                 .expect("the rotation publishes its fresh id")
@@ -1804,6 +1831,7 @@ mod tests {
         let mut context = DriverContext {
             config,
             defaults: Arc::new(base),
+            defaults_hash: None,
             overlay: session_overlay,
             flags: Arc::new(flag_layer),
             workdir: std::path::PathBuf::from("."),
@@ -1910,6 +1938,7 @@ mod tests {
             DriverContext {
                 config: unreachable_config(),
                 defaults: Arc::new(unreachable_config()),
+                defaults_hash: None,
                 overlay: dch_config::SessionOverlay::new(),
                 flags: Arc::new(dch_config::SessionOverlay::new()),
                 workdir: std::path::PathBuf::from("."),
@@ -1996,6 +2025,7 @@ mod tests {
             DriverContext {
                 config: unreachable_config(),
                 defaults: Arc::new(unreachable_config()),
+                defaults_hash: None,
                 overlay: dch_config::SessionOverlay::new(),
                 flags: Arc::new(dch_config::SessionOverlay::new()),
                 workdir: std::path::PathBuf::from("."),
@@ -2103,6 +2133,7 @@ mod tests {
             DriverContext {
                 config: unreachable_config(),
                 defaults: Arc::new(unreachable_config()),
+                defaults_hash: None,
                 overlay: dch_config::SessionOverlay::new(),
                 flags: Arc::new(dch_config::SessionOverlay::new()),
                 workdir: std::path::PathBuf::from("."),
@@ -2167,6 +2198,7 @@ mod tests {
             DriverContext {
                 config: dch_config::DchConfig::default(),
                 defaults: Arc::new(dch_config::DchConfig::default()),
+                defaults_hash: None,
                 overlay: dch_config::SessionOverlay::new(),
                 flags: Arc::new(dch_config::SessionOverlay::new()),
                 workdir: std::path::PathBuf::from("."),
@@ -2241,6 +2273,7 @@ mod tests {
         let mut context = DriverContext {
             config: unreachable_config(),
             defaults: Arc::new(base),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(flag_layer),
             workdir: std::path::PathBuf::from("."),
@@ -2330,6 +2363,7 @@ mod tests {
         let mut context = DriverContext {
             config: unreachable_config(),
             defaults: Arc::new(unreachable_config()),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -2422,6 +2456,7 @@ mod tests {
         let mut context = DriverContext {
             config: unreachable_config(),
             defaults: Arc::new(unreachable_config()),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -2603,6 +2638,7 @@ mod tests {
         let mut context = DriverContext {
             config: config.clone(),
             defaults: Arc::new(config.clone()),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -2744,6 +2780,7 @@ mod tests {
         let mut context = DriverContext {
             config: config.clone(),
             defaults: Arc::new(config.clone()),
+            defaults_hash: None,
             overlay: live_overlay,
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -2836,6 +2873,7 @@ mod tests {
         let mut context = DriverContext {
             config: unreachable_config(),
             defaults: Arc::new(unreachable_config()),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -2987,6 +3025,7 @@ mod tests {
         let mut context = DriverContext {
             config: unreachable_config(),
             defaults: Arc::new(base),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(flag_layer),
             workdir: std::path::PathBuf::from("."),
@@ -3058,6 +3097,7 @@ mod tests {
         let mut context = DriverContext {
             config: live,
             defaults: Arc::new(unreachable_config()),
+            defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new({
                 let mut flags = dch_config::SessionOverlay::new();
@@ -3124,6 +3164,7 @@ mod tests {
             DriverContext {
                 config: unreachable_config(),
                 defaults: Arc::new(unreachable_config()),
+                defaults_hash: None,
                 overlay: dch_config::SessionOverlay::new(),
                 flags: Arc::new(dch_config::SessionOverlay::new()),
                 workdir: std::path::PathBuf::from("."),
@@ -3169,7 +3210,7 @@ mod tests {
             .await
             .expect("the fresh id is published")
             .expect("the session channel is open");
-        let SessionUpdate::SessionId { id } = second else {
+        let SessionUpdate::SessionId { id, .. } = second else {
             panic!("a clear publishes a fresh session id, got {second:?}");
         };
         assert_ne!(id, saver.session_id().to_string());
