@@ -970,6 +970,7 @@ impl TuiApp {
         self.scroll.reshaped_blocks.clear();
         self.scroll.pin_identity = None;
         self.scroll.settled_layout = None;
+        self.scroll.rows_remapped = false;
     }
 
     /// How long a theme switch waits for the event reader to
@@ -1391,12 +1392,16 @@ impl TuiApp {
     /// hides or restores every thinking section, a change in height
     /// like a fold's, so a detached view takes the sections' notes
     /// first and the settle keeps its top row where it was; a view
-    /// following the tail notes nothing and keeps following.
+    /// following the tail notes nothing and keeps following. The way back
+    /// has nothing to note — a Quiet frame paints no thinking line — so
+    /// the switch also carries the pin's identity across the restored
+    /// rows, as a rewrap does ([`ScrollPosture::rows_remapped`]).
     pub fn set_verbosity(&mut self, verbosity: Verbosity) {
         if matches!(verbosity, Verbosity::Quiet)
             != matches!(self.display.verbosity, Verbosity::Quiet)
         {
             self.note_thinking_reshapes();
+            self.scroll.rows_remapped = true;
         }
         self.display.verbosity = verbosity;
         self.invalidate_conversation_renders(BakeCause::Verbosity);
@@ -2493,9 +2498,14 @@ impl TuiApp {
     /// pane that changes *width* rewraps every message, so the pin is also
     /// kept as a place in the transcript — message, unit, offset
     /// ([`PinIdentity`]) — and mapped onto the rebaked rows, where its row
-    /// index alone would name a different line.
+    /// index alone would name a different line. A switch across Quiet moves
+    /// the thinking sections' rows the same way at an unchanged width, and
+    /// is mapped the same way ([`ScrollPosture::rows_remapped`]).
     fn settle_scroll_offset(&mut self, total_lines: usize, viewport: usize) {
         let width = usize::from(self.bake.conversation_cache_width);
+        // Read whatever the posture: a view following the tail now and
+        // detaching later does not remap against a switch it never showed.
+        let switched = std::mem::take(&mut self.scroll.rows_remapped);
         if self.scroll.stick.follows() {
             self.scroll.scroll_offset = 0;
             self.scroll.anchored_row = None;
@@ -2513,7 +2523,7 @@ impl TuiApp {
                 .saturating_add(landed_above)
                 .saturating_sub(left_above);
             let mut retained = None;
-            let pin = if width == self.scroll.settled_width {
+            let pin = if width == self.scroll.settled_width && !switched {
                 pin
             } else if reader_moved {
                 let layout = self.scroll.settled_layout.as_deref();

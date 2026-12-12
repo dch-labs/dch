@@ -510,6 +510,19 @@ pub(crate) struct ScrollPosture {
     /// the origin width's offset inside it maps back to the very row on
     /// a round trip.
     pub(crate) settled_width: usize,
+
+    /// Whether rows moved since the last settle at the same width, as far
+    /// as the pin is concerned: a switch across Quiet hid or restored
+    /// every thinking section.
+    ///
+    /// A rewrap has the width to say it moved every row; a visibility
+    /// switch has only this. The way out of Quiet in particular leaves
+    /// no block to note — a Quiet frame paints no thinking line — so the
+    /// settle maps the pin's identity onto the rebaked rows as it maps
+    /// it across a rewrap, instead of keeping a row that now names an
+    /// earlier line. Read — and cleared — by the next settle, whatever
+    /// the posture.
+    pub(crate) rows_remapped: bool,
 }
 
 impl ScrollPosture {

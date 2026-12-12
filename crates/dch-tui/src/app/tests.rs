@@ -6147,9 +6147,12 @@ fn a_detached_view_keeps_its_top_row_when_quiet_removes_the_thinking_above_it() 
         !app.scroll.stick.follows(),
         "and the way back leaves it detached too"
     );
-    assert!(
-        top_text(&app).is_some(),
-        "the view still holds a row of the transcript at its top"
+    assert_eq!(
+        top_text(&app).as_deref(),
+        Some(answer_line.as_str()),
+        "the way back has no thinking line to note, so the switch carries the \
+         pin's identity down past the restored rows: {:?}",
+        top_text(&app)
     );
 }
 
