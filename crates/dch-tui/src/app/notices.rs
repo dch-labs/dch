@@ -4,6 +4,7 @@
 
 use super::TuiApp;
 use super::caches::BakeCause;
+use super::note_paragraph_units;
 use super::todos::ToolDetail;
 use std::collections::HashMap;
 use unicode_segmentation::UnicodeSegmentation as _;
@@ -14,6 +15,7 @@ use crate::cells::{char_cells, display_width};
 use crate::message::{ContentBlock, TuiMessage};
 use crate::observer::{HealthNotice, ToolResultDisplay, TurnPublication};
 use crate::todo_view;
+use dch_config::Verbosity;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use std::sync::PoisonError;
@@ -23,17 +25,23 @@ use std::time::Instant;
 impl TuiApp {
     /// The live thinking section's rows, and where its row sits.
     ///
-    /// Renders while a reasoning stream is living and the turn's
-    /// reply text has not begun: one row carrying the marker, label,
-    /// and running duration, with the capped italic body below it under
-    /// Follow and nothing under Suppressed — and every returned row a
-    /// click target for the Follow/Suppressed mode, as tool rows are.
-    /// The reply's first text delta folds the lane for the rest of
-    /// the turn; reasoning deltas keep accumulating out of sight. The
-    /// breathing bar itself lives in the pinned strip above the
-    /// composer, not here. The second slot is the block's first row
-    /// within the returned lines, for click registration.
+    /// Under Quiet nothing renders — no row and no click target —
+    /// while the stream keeps accumulating, so the level leaving Quiet
+    /// shows it again. Otherwise renders while a reasoning stream is
+    /// living and the turn's reply text has not begun: one row carrying
+    /// the marker, label, and running duration, with the capped italic
+    /// body below it under Follow and nothing under Suppressed — and
+    /// every returned row a click target for the Follow/Suppressed
+    /// mode, as tool rows are. The reply's first text delta folds the
+    /// lane for the rest of the turn; reasoning deltas keep
+    /// accumulating out of sight. The breathing bar itself lives in
+    /// the pinned strip above the composer, not here. The second slot
+    /// is the block's first row within the returned lines, for click
+    /// registration.
     pub(crate) fn live_thinking_lines(&self, width: u16) -> (Vec<Line<'static>>, Option<usize>) {
+        if !thinking_renders(self.display.verbosity) {
+            return (Vec::new(), None);
+        }
         if !self
             .state
             .agent_running
@@ -139,6 +147,49 @@ impl TuiApp {
                 Style::default().fg(dim),
             ),
         ])]
+    }
+
+    /// Render one thinking block into the conversation rows, or nothing at all.
+    ///
+    /// Under Quiet nothing is laid down and nothing is registered; the
+    /// caller's unit bookkeeping still gives the block its slot, so a
+    /// message's block count holds in every level. Otherwise the section
+    /// lays its fold row and, when opened, its body, registers every row
+    /// under the key the press handlers toggle it by, and notes its
+    /// paragraph units for the scroll pin.
+    pub(crate) fn push_thinking_block_lines(
+        &self,
+        block: &ContentBlock,
+        key: &str,
+        width: u16,
+        lines: &mut Vec<Line<'static>>,
+        thinking_lines: &mut HashMap<usize, String>,
+        units: &mut Vec<usize>,
+    ) {
+        let ContentBlock::Thinking {
+            text,
+            redacted,
+            duration_ms,
+            ..
+        } = block
+        else {
+            return;
+        };
+        if !thinking_renders(self.display.verbosity) {
+            return;
+        }
+        let first = lines.len();
+        let expanded = self.expansion.expanded_thinking.contains(key);
+        lines.extend(thinking_section_lines(
+            text,
+            *redacted,
+            *duration_ms,
+            expanded,
+            usize::from(width),
+            self.theme.ui.dim,
+        ));
+        index_summary_rows(thinking_lines, first, lines.len(), key);
+        note_paragraph_units(lines, first, units);
     }
 
     /// Render one completed tool block into the conversation rows.
@@ -793,6 +844,19 @@ pub(crate) fn thinking_section_lines(
     }
     lines
 }
+/// Whether a thinking block renders any row at this level.
+///
+/// Quiet is the glanceable level: a tool call is one dim line and
+/// reasoning renders nothing — neither the live section nor a graduated
+/// one, body, fold row or redaction placeholder. The two thinking
+/// renderers read the level through this one predicate, so they cannot
+/// disagree about what Quiet hides; Normal and Verbose render thinking
+/// identically.
+#[must_use]
+pub(crate) fn thinking_renders(verbosity: Verbosity) -> bool {
+    !matches!(verbosity, Verbosity::Quiet)
+}
+
 /// The largest elapsed span a persisted tool block may carry.
 ///
 /// `Duration::from_secs_f64` panics past its own representable

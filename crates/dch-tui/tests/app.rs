@@ -9367,6 +9367,207 @@ fn completed_thinking_clicks_toggle_only_that_section() {
 }
 
 #[test]
+fn quiet_renders_no_live_thinking_row_or_body() {
+    let (observer, mut app) = live_thinking_app();
+    app.set_verbosity(dch_config::Verbosity::Quiet);
+    observer.on_thinking_delta(&thinking_delta(0, "the quiet fixture reasons unseen"));
+    let rows = rendered_rows(&mut app, 80, 24);
+    assert!(
+        !rows.iter().any(|row| row.contains("Thinking ·")),
+        "Quiet renders no live thinking row: {rows:?}"
+    );
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.contains("the quiet fixture reasons unseen")),
+        "the live body stays off the screen: {rows:?}"
+    );
+    observer.on_text_delta(&loopctl::observer::TextDeltaContext {
+        turn: 0,
+        delta: "the reply still streams".to_string(),
+    });
+    let rows = rendered_rows(&mut app, 80, 24);
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("the reply still streams")),
+        "the reply streams as in any turn: {rows:?}"
+    );
+    assert!(
+        !rows.iter().any(|row| row.contains("Thinking ·")),
+        "the folded row a reply's phase would carry stays hidden too: {rows:?}"
+    );
+}
+
+#[test]
+fn quiet_hides_the_redaction_placeholder_too() {
+    let (observer, mut app) = live_thinking_app();
+    app.set_verbosity(dch_config::Verbosity::Quiet);
+    observer.on_thinking_delta(&thinking_delta(0, ""));
+    let rows = rendered_rows(&mut app, 80, 24);
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.contains("reasoning withheld by the provider")),
+        "withheld reasoning leaves no placeholder under Quiet: {rows:?}"
+    );
+    assert!(
+        !rows.iter().any(|row| row.contains("Thinking ·")),
+        "and no row names it: {rows:?}"
+    );
+}
+
+#[test]
+fn quiet_renders_no_graduated_thinking_section() {
+    let mut app = app();
+    app.push_message(TuiMessage::Assistant {
+        blocks: vec![
+            ContentBlock::Thinking {
+                text: "the graduated section's words".to_string(),
+                redacted: false,
+                duration_ms: 1_500,
+            },
+            ContentBlock::Text {
+                text: "the answer beside it".to_string(),
+            },
+        ],
+        timestamp: chrono::Utc::now(),
+        duration_ms: None,
+    });
+    app.set_verbosity(dch_config::Verbosity::Quiet);
+    let rows = rendered_rows(&mut app, 80, 24);
+    assert!(
+        rows.iter().any(|row| row.contains("the answer beside it")),
+        "the reply renders: {rows:?}"
+    );
+    assert!(
+        !rows.iter().any(|row| row.contains("Thinking ·")),
+        "no fold row survives into Quiet: {rows:?}"
+    );
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.contains("the graduated section's words")),
+        "and no body: {rows:?}"
+    );
+}
+
+#[test]
+fn an_expanded_section_hides_in_quiet_and_returns_open() {
+    let (observer, mut app) = live_thinking_app();
+    observer.on_thinking_delta(&thinking_delta(0, "first thoughts"));
+    observer.on_response(&responded(0, "answer one"));
+    let terminal = render_to_buffer(&mut app, 80, 24);
+    let rows = row_texts(&terminal);
+    let row = rows
+        .iter()
+        .position(|row| row.contains("▸ Thinking ·"))
+        .expect("the graduated section renders collapsed");
+    let column = cell_col(&rows[row], "Thinking");
+    drop(terminal);
+    click(
+        &mut app,
+        u16::try_from(column).unwrap_or(0),
+        u16::try_from(row).unwrap_or(0),
+    );
+    let rows = rendered_rows(&mut app, 80, 24);
+    assert!(
+        rows.iter().any(|row| row.contains("first thoughts")),
+        "the click opened the section in Normal: {rows:?}"
+    );
+    app.set_verbosity(dch_config::Verbosity::Quiet);
+    let rows = rendered_rows(&mut app, 80, 24);
+    assert!(
+        !rows.iter().any(|row| row.contains("Thinking ·"))
+            && !rows.iter().any(|row| row.contains("first thoughts")),
+        "Quiet hides the open section whole: {rows:?}"
+    );
+    app.set_verbosity(dch_config::Verbosity::Normal);
+    let rows = rendered_rows(&mut app, 80, 24);
+    assert!(
+        rows.iter().any(|row| row.contains("first thoughts")),
+        "leaving Quiet finds the section still open, with no second click: {rows:?}"
+    );
+}
+
+#[test]
+fn f2_reaching_quiet_hides_the_live_row_and_leaving_restores_it() {
+    let (observer, mut app) = live_thinking_app();
+    observer.on_thinking_delta(&thinking_delta(0, "mulling over it"));
+    let rows = rendered_rows(&mut app, 80, 24);
+    assert!(
+        rows.iter().any(|row| row.contains("Thinking ·")),
+        "Normal shows the live row: {rows:?}"
+    );
+    app.handle_event(&key(KeyCode::F(2), KeyModifiers::NONE));
+    let rows = rendered_rows(&mut app, 80, 24);
+    assert!(
+        rows.iter().any(|row| row.contains("Thinking ·")),
+        "Verbose shapes no thinking — the live row stands: {rows:?}"
+    );
+    app.handle_event(&key(KeyCode::F(2), KeyModifiers::NONE));
+    let rows = rendered_rows(&mut app, 80, 24);
+    assert!(
+        !rows.iter().any(|row| row.contains("Thinking ·"))
+            && !rows.iter().any(|row| row.contains("mulling over it")),
+        "Quiet, reached by the second press, hides the live row and its body: {rows:?}"
+    );
+    app.handle_event(&key(KeyCode::F(2), KeyModifiers::NONE));
+    let rows = rendered_rows(&mut app, 80, 24);
+    assert!(
+        rows.iter().any(|row| row.contains("mulling over it")),
+        "the third press returns to Normal and the live body is back: {rows:?}"
+    );
+}
+
+#[test]
+fn a_click_where_a_thinking_row_stood_changes_nothing_in_quiet() {
+    let (observer, mut app) = live_thinking_app();
+    observer.on_thinking_delta(&thinking_delta(0, "first thoughts"));
+    observer.on_response(&responded(0, "answer one"));
+    observer.on_thinking_delta(&thinking_delta(1, "live thoughts"));
+    let terminal = render_to_buffer(&mut app, 80, 24);
+    let rows = row_texts(&terminal);
+    let graduated = rows
+        .iter()
+        .position(|row| row.contains("Thinking ·"))
+        .expect("the graduated section renders above the reply");
+    let live = rows
+        .iter()
+        .rposition(|row| row.contains("Thinking ·"))
+        .expect("the live row renders below it");
+    let column = cell_col(&rows[live], "Thinking");
+    drop(terminal);
+    app.set_verbosity(dch_config::Verbosity::Quiet);
+    // A press lands on the frame the reader is looking at, so the Quiet
+    // frame draws first; the press then lands where the rows used to be.
+    let quiet = rendered_rows(&mut app, 80, 24);
+    assert!(
+        !quiet.iter().any(|row| row.contains("Thinking ·")),
+        "the Quiet frame carries no thinking row for the press to find: {quiet:?}"
+    );
+    click(
+        &mut app,
+        u16::try_from(column).unwrap_or(0),
+        u16::try_from(live).unwrap_or(0),
+    );
+    click(
+        &mut app,
+        u16::try_from(column).unwrap_or(0),
+        u16::try_from(graduated).unwrap_or(0),
+    );
+    app.set_verbosity(dch_config::Verbosity::Normal);
+    let rows = rendered_rows(&mut app, 80, 24);
+    assert!(
+        rows.iter().any(|row| row.contains("live thoughts")),
+        "the mode never left Follow — the live body is still open: {rows:?}"
+    );
+    assert!(
+        !rows.iter().any(|row| row.contains("first thoughts")),
+        "the graduated section never expanded: {rows:?}"
+    );
+}
+
+#[test]
 fn the_pulse_strip_sits_above_the_composer_in_the_border_color() {
     let (observer, mut app) = live_thinking_app();
     observer.on_thinking_delta(&thinking_delta(0, "mulling"));

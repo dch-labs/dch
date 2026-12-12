@@ -430,7 +430,7 @@ const REGISTRY: &[Spec] = &[
         arg: ArgShape::Optional,
         usage: "/verbosity [quiet|normal|verbose]",
         summary: "Set or report the display verbosity.",
-        detail: "With a level, sets how much detail each tool row shows (quiet, normal, verbose), applied to the display at once; without one, reports the current level. The level is this session's own — `/set verbosity` in short — and never touches your defaults file.",
+        detail: "With a level, sets how much detail the conversation shows (quiet, normal, verbose), applied to the display at once: each tool row's shape, and whether thinking sections render at all — quiet hides them. Without one, reports the current level. The level is this session's own — `/set verbosity` in short — and never touches your defaults file.",
     },
     Spec {
         name: "cost",

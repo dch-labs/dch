@@ -38,9 +38,7 @@ use self::context::{STATUS_BAR_AIR, STATUS_BAR_ROWS};
 use self::copies::copy_answer_notice;
 use self::copies::copy_verdict_notice;
 use self::exit::ExitState;
-use self::notices::{
-    ToolLane, compaction_notice_lines, index_summary_rows, thinking_section_lines,
-};
+use self::notices::{ToolLane, compaction_notice_lines, index_summary_rows};
 use self::permissions::PermissionState;
 use self::questions::QuestionState;
 use self::queue::QueueState;
@@ -1389,10 +1387,54 @@ impl TuiApp {
     /// Invalidates the conversation and live caches so every
     /// completed tool body re-renders in the new mode on the next
     /// frame — the shapes differ across modes, so stale lines must
-    /// not linger until the next real event.
+    /// not linger until the next real event. A switch across Quiet
+    /// hides or restores every thinking section, a change in height
+    /// like a fold's, so a detached view takes the sections' notes
+    /// first and the settle keeps its top row where it was; a view
+    /// following the tail notes nothing and keeps following.
     pub fn set_verbosity(&mut self, verbosity: Verbosity) {
+        if matches!(verbosity, Verbosity::Quiet)
+            != matches!(self.display.verbosity, Verbosity::Quiet)
+        {
+            self.note_thinking_reshapes();
+        }
         self.display.verbosity = verbosity;
         self.invalidate_conversation_renders(BakeCause::Verbosity);
+    }
+
+    /// Note every painted thinking section's shape ahead of a level change.
+    ///
+    /// Quiet renders no thinking section, so returning to it removes
+    /// each painted section's rows and leaving it restores them — the
+    /// change in height a fold is, measured the fold's way: each section
+    /// takes a [`note_block_reshape_in`](Self::note_block_reshape_in)
+    /// against the map the last frame showed, and the next settle moves
+    /// a detached view's pin by what changed above it. A view following
+    /// the tail has no pin to move and notes nothing.
+    fn note_thinking_reshapes(&mut self) {
+        if self.scroll.stick.follows() {
+            return;
+        }
+        let mut first_rows: std::collections::BTreeMap<&String, usize> =
+            std::collections::BTreeMap::new();
+        for (row, key) in &self.bake.thinking_summary_lines {
+            let first = first_rows.entry(key).or_insert(*row);
+            *first = (*first).min(*row);
+        }
+        let notes: Vec<(String, Option<usize>)> = first_rows
+            .into_iter()
+            .map(|(key, row)| {
+                let message = self
+                    .bake
+                    .message_ranges
+                    .iter()
+                    .position(|range| range.contains(&row));
+                (key.clone(), message)
+            })
+            .collect();
+        for (key, message) in notes {
+            self.note_block_reshape_in(&key, message);
+        }
     }
 
     /// Advance to the next verbosity mode, wrapping around.
@@ -2999,9 +3041,11 @@ impl TuiApp {
     /// styled plaintext at the pane width, so a long failure body
     /// stays readable instead of clipping at the right edge; a
     /// completed tool block renders its verbosity-shaped summary
-    /// line(s) between the text blocks around it. A blank line
-    /// separates a user message from the agent material beside it,
-    /// and each user turn opens and closes with a padding row the
+    /// line(s) between the text blocks around it; a thinking block
+    /// renders its section, or nothing under Quiet — its slot in
+    /// the indexes kept, with no rows. A blank line separates a
+    /// user message from the agent material beside it, and each
+    /// user turn opens and closes with a padding row the
     /// caller tints as part of its box — pad and blank together are
     /// the boundary's breathing room. The live region
     /// (streaming text, in-flight tools) is assembled by the caller.
@@ -3074,23 +3118,15 @@ impl TuiApp {
                         units.push(lines.len());
                         let first = lines.len();
                         match block {
-                            ContentBlock::Thinking {
-                                text,
-                                redacted,
-                                duration_ms,
-                            } => {
-                                let key = format!("m{message_index}b{block_index}");
-                                let expanded = self.expansion.expanded_thinking.contains(&key);
-                                lines.extend(thinking_section_lines(
-                                    text,
-                                    *redacted,
-                                    *duration_ms,
-                                    expanded,
-                                    usize::from(width),
-                                    self.theme.ui.dim,
-                                ));
-                                index_summary_rows(thinking_lines, first, lines.len(), &key);
-                                note_paragraph_units(lines, first, &mut units);
+                            ContentBlock::Thinking { .. } => {
+                                self.push_thinking_block_lines(
+                                    block,
+                                    &format!("m{message_index}b{block_index}"),
+                                    width,
+                                    lines,
+                                    thinking_lines,
+                                    &mut units,
+                                );
                             }
                             ContentBlock::Text { text } => {
                                 lines.extend(markdown::render_markdown(
@@ -3248,8 +3284,13 @@ type SelectableShape = (usize, usize, usize, usize, usize, usize, usize);
 /// and a rewrap maps the scroll pin's offset across its unit in proportion
 /// to the unit's rows — within one paragraph that lands on the same line,
 /// where across a whole block the blank rows between paragraphs would skew
-/// the proportion onto a neighbour.
-fn note_paragraph_units(lines: &[Line<'static>], first: usize, units: &mut Vec<usize>) {
+/// the proportion onto a neighbour. Reached from the thinking block builder
+/// in `notices` as well as from the layout here.
+pub(in crate::app) fn note_paragraph_units(
+    lines: &[Line<'static>],
+    first: usize,
+    units: &mut Vec<usize>,
+) {
     let Some(rows) = lines.get(first..) else {
         return;
     };
