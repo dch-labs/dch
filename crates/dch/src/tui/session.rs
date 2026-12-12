@@ -1332,6 +1332,29 @@ fn resumed_modes(
     (standing_mode, recorded_mode)
 }
 
+/// Write the mode a launch flag named onto the resumed session's adopted
+/// layer, or leave the layer as it was adopted.
+///
+/// The launch's rule ([`resolve_launch`](crate::headless::resolve_launch)
+/// writes the flag last, over the adopted record), mid-session: a flag
+/// named at launch is the process's own standing override, so it
+/// replaces whatever entry the resumed file carried — the loop runs that
+/// mode, and the layer and the file must say so rather than record a
+/// mode nothing enforces. Without a flag the adopted layer is already
+/// right: the file's own entry stands, and one the defaults refused
+/// stays dropped instead of being written back.
+fn adopt_resumed_permission_mode(
+    overlay: &mut dch_config::SessionOverlay,
+    named: Option<dch_config::PermissionMode>,
+) {
+    if let Some(mode) = named {
+        overlay.set(
+            "runner.permission_mode",
+            toml::Value::String(mode.as_str().to_string()),
+        );
+    }
+}
+
 /// Load the session a `/resume` asks for, or say why it cannot.
 ///
 /// The reading half of the mid-session resume: an id that is not one,
@@ -1595,20 +1618,16 @@ pub(crate) async fn resume_into_session(
     let mut config = config;
     config.runner.permission_mode = standing_mode;
     let mut adopted_overlay = adopted_overlay;
-    // The mode the resumed session stated rides its layer — an entry
-    // already there is its own `/set` and stays; one it never chose
-    // does not become its own. The standing mode runs from the retained
-    // config and the verdict update alone, exactly as a launch seeds the
-    // overlay only when the file recorded a mode or a flag named one.
-    if !adopted_overlay.contains("runner.permission_mode")
-        && let Some(mode) =
-            recorded_mode.or_else(|| context.overrides.permission_named.then_some(standing_mode))
-    {
-        adopted_overlay.set(
-            "runner.permission_mode",
-            toml::Value::String(mode.as_str().to_string()),
-        );
-    }
+    // The adopted layer stands as `resumed_run_config` adopted it — the
+    // mode the file stated rides its own entry, and one the defaults
+    // refused stays dropped — unless a launch flag named a mode: the
+    // flag is the process's own standing override and writes over the
+    // file's entry, the launch's rule. The standing mode runs from the
+    // retained config and the verdict update either way.
+    adopt_resumed_permission_mode(
+        &mut adopted_overlay,
+        context.overrides.permission_named.then_some(standing_mode),
+    );
     let previous = context.lanes.telemetry.session();
     let restore = SessionRestore::armed(&context.lanes.telemetry, previous);
     quiesce_naming_then_adopt(transcript, &context.lanes.telemetry, outcome.session_id).await;
@@ -2510,6 +2529,52 @@ mod tests {
         assert!(
             history.is_some_and(|history| history.is_empty()),
             "a resumed control mounts its own machine record, whatever it holds"
+        );
+    }
+
+    #[test]
+    fn a_flag_named_mode_writes_over_the_resumed_file_s_own_entry() {
+        // The launch's rule, mid-session: a flag named at launch is the
+        // process's standing override, so the adopted layer says the
+        // mode the loop runs rather than the entry the file carried.
+        let mut overlay = dch_config::SessionOverlay::new();
+        overlay.set(
+            "runner.permission_mode",
+            toml::Value::String(dch_config::PermissionMode::Interactive.as_str().to_string()),
+        );
+        adopt_resumed_permission_mode(&mut overlay, Some(dch_config::PermissionMode::ReadOnly));
+        assert_eq!(
+            overlay
+                .get("runner.permission_mode")
+                .and_then(toml::Value::as_str),
+            Some(dch_config::PermissionMode::ReadOnly.as_str()),
+            "the flag's mode replaces the file's entry"
+        );
+    }
+
+    #[test]
+    fn without_a_flag_the_adopted_layer_stands_as_it_was_adopted() {
+        // No flag: the layer is `resumed_run_config`'s. One that
+        // inherits stays absent, and one the defaults refused stays
+        // dropped — the recorded mode rides the saver's own field, not
+        // a layer entry written back over the refusal.
+        let mut inherited = dch_config::SessionOverlay::new();
+        adopt_resumed_permission_mode(&mut inherited, None);
+        assert!(
+            !inherited.contains("runner.permission_mode"),
+            "an inherited layer gains no entry"
+        );
+        let mut own = dch_config::SessionOverlay::new();
+        own.set(
+            "runner.permission_mode",
+            toml::Value::String(dch_config::PermissionMode::Auto.as_str().to_string()),
+        );
+        adopt_resumed_permission_mode(&mut own, None);
+        assert_eq!(
+            own.get("runner.permission_mode")
+                .and_then(toml::Value::as_str),
+            Some(dch_config::PermissionMode::Auto.as_str()),
+            "the file's own entry stands"
         );
     }
 
