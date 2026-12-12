@@ -30,8 +30,10 @@ use super::{DchConfig, DchConfigError};
 ///
 /// # Errors
 ///
-/// Returns [`DchConfigError::Io`] when the file cannot be read or the
-/// staged write fails, [`DchConfigError::Invalid`] when the file no longer
+/// Returns [`DchConfigError::Io`] when the file cannot be read, the staged
+/// write fails, or another edit holds the file's lock past its wait — in
+/// the last case nothing is read or written — [`DchConfigError::Invalid`]
+/// when the file no longer
 /// parses as TOML or the edited document fails the loader's validation —
 /// in either case nothing is written — and the link refusals the atomic
 /// save raises when the target (or its directory) is a dangling or
@@ -176,7 +178,8 @@ pub fn remove_default(
 ///
 /// # Errors
 ///
-/// The conditions of [`set_default`].
+/// The conditions of [`set_default`], the lock's refusal among them: an
+/// edit that cannot take the lock never reads or writes the file.
 fn edit_default(
     source: Option<&Path>,
     dir: &Path,
@@ -184,8 +187,24 @@ fn edit_default(
     edit: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<bool, DchConfigError>,
 ) -> Result<(DchConfig, u64, bool), DchConfigError> {
     let target = default_target(source, dir);
-    let _guard = DefaultsLock::acquire(&target);
+    let target = resolved_target(&target);
+    let _guard = DefaultsLock::acquire(&target)?;
     edit_locked(&target, closed_model_set, edit)
+}
+
+/// The file a default edit locks, reads, and writes: `target` itself, or
+/// the file it names when it stands as a link to one.
+///
+/// Every name of one file takes one lock. A `config.toml` symlinked into
+/// a dotfiles directory and the target it names are one file to the
+/// write — [`write_atomic`] resolves the link and replaces the target
+/// through itself — so they must be one file to the lock too, or two
+/// sessions reaching it by different names take two locks and each
+/// lands over the other's key. A target that does not resolve — it does
+/// not stand yet, or its link dangles — keeps its name, and the write's
+/// own link checks refuse it by that name.
+fn resolved_target(target: &Path) -> PathBuf {
+    std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf())
 }
 
 /// How long a default edit waits for a holder to finish before it
@@ -210,7 +229,9 @@ const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(20);
 /// before the file is read and held through validation, editing, and the
 /// rename, so two concurrent `/setg` calls cannot both read the old text
 /// and silently lose each other's key. The lock file sits beside the
-/// target and persists; its contents are never read. The advisory lock
+/// target as [`resolved_target`] names it — one file, one lock, whatever
+/// name it is reached by — and persists; its contents are never read. The
+/// advisory lock
 /// is [`flock(2)`], taken non-blocking and retried for
 /// [`LOCK_WAIT`], so a holder that never releases costs the caller a
 /// bounded wait and an error naming the file, not a frozen terminal.
@@ -241,6 +262,17 @@ impl<'a> DefaultsLock<'a> {
     /// never for the lock itself.
     fn acquire(target: &'a Path) -> Result<Self, DchConfigError> {
         let path = target.with_extension("toml.lock");
+        // The lock sits in the target's own directory, so a first edit
+        // into a directory that does not stand yet makes it — the write
+        // would — and one whose directory is a dangling link is refused
+        // by that name, as the write would refuse it.
+        let dir = path
+            .parent()
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        if is_dangling_symlink(&dir) {
+            return Err(dangling_link(&dir));
+        }
+        std::fs::create_dir_all(&dir)?;
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -351,7 +383,11 @@ fn edit_locked(
     if changed {
         write_atomic(target, &rendered)?;
     }
-    let defaults_hash = crate::defaults_hash(&rendered);
+    // The hash answers to the bytes on disk: a written file carries
+    // `rendered`, and an unchanged one still carries `existing`, which
+    // the loader hashes as it reads — a session's file must record the
+    // same figure for the same bytes, or its own no-op reads as a move.
+    let defaults_hash = crate::defaults_hash(if changed { &rendered } else { &existing });
     Ok((config, defaults_hash, changed))
 }
 
@@ -1260,5 +1296,129 @@ mod tests {
             reloaded.api.reasoning_effort, written.config.api.reasoning_effort,
             "the answer and the file agree"
         );
+    }
+
+    /// Whether an edit came back as the lock's own timed-out refusal.
+    fn refused_by_the_lock(outcome: &Result<impl std::fmt::Debug, DchConfigError>) -> bool {
+        matches!(
+            outcome,
+            Err(DchConfigError::Io(err)) if err.kind() == std::io::ErrorKind::WouldBlock
+        )
+    }
+
+    #[test]
+    fn a_held_lock_refuses_the_edit_instead_of_running_past_it() {
+        // The lock's refusal is the edit's: a holder that never lets go
+        // costs the caller the bounded wait and an error, and the file
+        // stands as the holder left it. An edit that could not take the
+        // lock never reads or writes — the one discipline that keeps two
+        // sessions from landing over each other's key.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = default_target(None, dir.path());
+        let standing = "display.theme = \"dch\"\n";
+        std::fs::write(&target, standing).expect("the file stands");
+        let holder = DefaultsLock::acquire(&target).expect("the first lock takes");
+        let refused = set_default(
+            None,
+            dir.path(),
+            "display.theme",
+            &toml::Value::String("nord".to_string()),
+        );
+        assert!(
+            refused_by_the_lock(&refused),
+            "a lock another edit holds refuses this one: {refused:?}"
+        );
+        drop(holder);
+        assert_eq!(text(&target), standing, "the refused edit wrote nothing");
+    }
+
+    #[test]
+    fn a_symlink_and_its_target_take_one_lock() {
+        // A config.toml linked into a dotfiles directory is one file
+        // with two names: the write resolves the link and replaces the
+        // target through itself, so the lock derives from the same
+        // resolved path — a session holding the real name's lock stands
+        // in the way of one reaching the file through the link, and the
+        // lock file stands beside the target, never beside the link.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("real.toml");
+        std::fs::write(&real, "").expect("the target stands");
+        let link = dir.path().join("config.toml");
+        std::os::unix::fs::symlink(&real, &link).expect("a symlink");
+        let holder = DefaultsLock::acquire(&real).expect("the target's own lock takes");
+        let refused = set_default(
+            None,
+            dir.path(),
+            "display.theme",
+            &toml::Value::String("nord".to_string()),
+        );
+        assert!(
+            refused_by_the_lock(&refused),
+            "the link's edit waits on the target's lock: {refused:?}"
+        );
+        drop(holder);
+        assert_eq!(text(&real), "", "the refused edit wrote nothing");
+        set_default(
+            None,
+            dir.path(),
+            "display.theme",
+            &toml::Value::String("nord".to_string()),
+        )
+        .expect("the edit lands once the target's lock is free");
+        assert!(
+            text(&real).contains("nord"),
+            "the edit lands on the target, through the link"
+        );
+        assert!(
+            real.with_extension("toml.lock").is_file(),
+            "the lock stands beside the resolved target"
+        );
+        assert!(
+            !link.with_extension("toml.lock").exists(),
+            "and no second lock stands beside the link"
+        );
+    }
+
+    #[test]
+    fn a_first_set_into_a_missing_directory_makes_it_before_the_lock() {
+        // The lock file sits in the target's directory, and a first edit
+        // into a directory that does not stand yet must not be refused
+        // for the lock's sake: the directory is made before the lock is
+        // taken, as the write itself would make it.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nested = dir.path().join("missing").join("defaults");
+        set_default(
+            None,
+            &nested,
+            "display.theme",
+            &toml::Value::String("nord".to_string()),
+        )
+        .expect("the first edit into a missing directory lands");
+        assert!(
+            nested.join("config.toml").is_file(),
+            "the file stands where the edit put it"
+        );
+    }
+
+    #[test]
+    fn an_unchanged_file_answers_the_hash_of_its_own_bytes() {
+        // The loader hashes the bytes it reads, and a no-op owes the same
+        // figure: a file toml_edit would re-render — mixed line endings
+        // here — keeps the hash of what stands on disk, or the session's
+        // file records bytes that were never written and a later launch
+        // calls the session's own non-edit a move of the defaults.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = default_target(None, dir.path());
+        let mixed = "[api]\r\nmodel = \"m\"\n";
+        std::fs::write(&target, mixed).expect("the file stands");
+        let (written, removed) =
+            remove_default(None, dir.path(), "display.theme").expect("the no-op reads back");
+        assert!(!removed, "nothing stood to remove");
+        assert_eq!(
+            written.defaults_hash,
+            crate::defaults_hash(mixed),
+            "the hash names the bytes on disk, not a re-rendering of them"
+        );
+        assert_eq!(text(&target), mixed, "and a no-op writes nothing");
     }
 }
