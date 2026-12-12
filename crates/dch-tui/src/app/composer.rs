@@ -73,6 +73,7 @@ impl TuiApp {
             self.queue.handed = None;
             let id = self.push_queued(text.clone());
             if self.host.send_queued_id(id) {
+                self.record_prompt(&text);
                 if was_empty && idle {
                     self.queue.handed = Some(id);
                 }
@@ -88,6 +89,7 @@ impl TuiApp {
             self.post_notice("the driver has gone — nothing more can be sent".to_string());
             self.composer.input.set_text(text);
         } else {
+            self.record_prompt(&text);
             self.push_message(TuiMessage::User {
                 text,
                 timestamp: chrono::Utc::now(),
@@ -96,6 +98,20 @@ impl TuiApp {
             });
         }
         self.scroll.scroll_to_bottom();
+    }
+
+    /// Record one sent prompt on the recall list and the shared cell.
+    ///
+    /// The app's recording path: the editor recalls from its own list,
+    /// and the session file carries the shared cell's — one prompt, both
+    /// holders, recorded at the moment the prompt left. Commands, refused
+    /// sends, and queue corrections never reach here, which is what
+    /// keeps the recall list "the prompts actually sent".
+    fn record_prompt(&mut self, text: &str) {
+        self.composer.input.record(text.to_string());
+        if let Some(history) = &self.composer_history {
+            history.push(text.to_string());
+        }
     }
 
     /// Tell the driver that the prompt `id` was corrected after it went out.
@@ -681,6 +697,54 @@ mod tests {
         assert!(
             !app.composer_caret_visible(),
             "mouse traffic leaves the dark phase alone"
+        );
+    }
+
+    #[test]
+    fn submit_records_prompts_and_never_commands_or_refused_sends() {
+        // The recording rule, end to end through the app: a prompt the
+        // driver takes records on both holders; a prompt nothing takes
+        // (the driver gone) records nothing; a command line records
+        // nothing, whatever it spells.
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_composer_history(crate::input::ComposerHistory::new());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
+        app.submit_text("the prompt that left".to_string());
+        assert!(
+            app.composer.input.has_history(),
+            "a prompt the driver took is recallable"
+        );
+        assert_eq!(
+            app.composer_history
+                .as_ref()
+                .map(crate::input::ComposerHistory::snapshot),
+            Some(vec!["the prompt that left".to_string()]),
+            "and the shared cell carries it for the saver"
+        );
+
+        // A command line, known or not, is never a prompt.
+        app.submit_text("/set theme nord".to_string());
+        app.submit_text("/not-a-command".to_string());
+        assert_eq!(
+            app.composer_history.as_ref().map(|h| h.snapshot().len()),
+            Some(1),
+            "commands record nothing"
+        );
+
+        // A send the channel refuses returns the words to the composer
+        // and records nothing — they were never sent.
+        drop(rx);
+        app.submit_text("the refused prompt".to_string());
+        assert_eq!(
+            app.composer_history.as_ref().map(|h| h.snapshot().len()),
+            Some(1),
+            "a refused send records nothing"
+        );
+        assert_eq!(
+            app.composer.input.text(),
+            "the refused prompt",
+            "the refused words are back in the composer"
         );
     }
 

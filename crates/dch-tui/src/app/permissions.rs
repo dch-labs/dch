@@ -557,16 +557,6 @@ pub(crate) struct PermissionState {
     /// which would hand the press a stranger to remove.
     pub(crate) permission_listing_configured: usize,
 
-    /// The permission mode and preset selection this session started
-    /// under.
-    ///
-    /// The stand-in a config save writes without a wired file
-    /// restores these — the boot-time pair, flag- or file-stated — so
-    /// a `/mode` or `/preset` swap rides no save into a file it
-    /// promised never to touch, while an initial `--permission-mode`
-    /// or `--permissions-preset` also rides no save *out* of one.
-    pub(crate) permission_session_start: (dch_config::PermissionMode, Option<String>),
-
     /// The permission state the last `/permissions` listing rendered.
     ///
     /// The review record the repair binds to: the remembered rules

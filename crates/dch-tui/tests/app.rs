@@ -9367,6 +9367,207 @@ fn completed_thinking_clicks_toggle_only_that_section() {
 }
 
 #[test]
+fn quiet_renders_no_live_thinking_row_or_body() {
+    let (observer, mut app) = live_thinking_app();
+    app.set_verbosity(dch_config::Verbosity::Quiet);
+    observer.on_thinking_delta(&thinking_delta(0, "the quiet fixture reasons unseen"));
+    let rows = rendered_rows(&mut app, 80, 24);
+    assert!(
+        !rows.iter().any(|row| row.contains("Thinking ·")),
+        "Quiet renders no live thinking row: {rows:?}"
+    );
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.contains("the quiet fixture reasons unseen")),
+        "the live body stays off the screen: {rows:?}"
+    );
+    observer.on_text_delta(&loopctl::observer::TextDeltaContext {
+        turn: 0,
+        delta: "the reply still streams".to_string(),
+    });
+    let rows = rendered_rows(&mut app, 80, 24);
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("the reply still streams")),
+        "the reply streams as in any turn: {rows:?}"
+    );
+    assert!(
+        !rows.iter().any(|row| row.contains("Thinking ·")),
+        "the folded row a reply's phase would carry stays hidden too: {rows:?}"
+    );
+}
+
+#[test]
+fn quiet_hides_the_redaction_placeholder_too() {
+    let (observer, mut app) = live_thinking_app();
+    app.set_verbosity(dch_config::Verbosity::Quiet);
+    observer.on_thinking_delta(&thinking_delta(0, ""));
+    let rows = rendered_rows(&mut app, 80, 24);
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.contains("reasoning withheld by the provider")),
+        "withheld reasoning leaves no placeholder under Quiet: {rows:?}"
+    );
+    assert!(
+        !rows.iter().any(|row| row.contains("Thinking ·")),
+        "and no row names it: {rows:?}"
+    );
+}
+
+#[test]
+fn quiet_renders_no_graduated_thinking_section() {
+    let mut app = app();
+    app.push_message(TuiMessage::Assistant {
+        blocks: vec![
+            ContentBlock::Thinking {
+                text: "the graduated section's words".to_string(),
+                redacted: false,
+                duration_ms: 1_500,
+            },
+            ContentBlock::Text {
+                text: "the answer beside it".to_string(),
+            },
+        ],
+        timestamp: chrono::Utc::now(),
+        duration_ms: None,
+    });
+    app.set_verbosity(dch_config::Verbosity::Quiet);
+    let rows = rendered_rows(&mut app, 80, 24);
+    assert!(
+        rows.iter().any(|row| row.contains("the answer beside it")),
+        "the reply renders: {rows:?}"
+    );
+    assert!(
+        !rows.iter().any(|row| row.contains("Thinking ·")),
+        "no fold row survives into Quiet: {rows:?}"
+    );
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.contains("the graduated section's words")),
+        "and no body: {rows:?}"
+    );
+}
+
+#[test]
+fn an_expanded_section_hides_in_quiet_and_returns_open() {
+    let (observer, mut app) = live_thinking_app();
+    observer.on_thinking_delta(&thinking_delta(0, "first thoughts"));
+    observer.on_response(&responded(0, "answer one"));
+    let terminal = render_to_buffer(&mut app, 80, 24);
+    let rows = row_texts(&terminal);
+    let row = rows
+        .iter()
+        .position(|row| row.contains("▸ Thinking ·"))
+        .expect("the graduated section renders collapsed");
+    let column = cell_col(&rows[row], "Thinking");
+    drop(terminal);
+    click(
+        &mut app,
+        u16::try_from(column).unwrap_or(0),
+        u16::try_from(row).unwrap_or(0),
+    );
+    let rows = rendered_rows(&mut app, 80, 24);
+    assert!(
+        rows.iter().any(|row| row.contains("first thoughts")),
+        "the click opened the section in Normal: {rows:?}"
+    );
+    app.set_verbosity(dch_config::Verbosity::Quiet);
+    let rows = rendered_rows(&mut app, 80, 24);
+    assert!(
+        !rows.iter().any(|row| row.contains("Thinking ·"))
+            && !rows.iter().any(|row| row.contains("first thoughts")),
+        "Quiet hides the open section whole: {rows:?}"
+    );
+    app.set_verbosity(dch_config::Verbosity::Normal);
+    let rows = rendered_rows(&mut app, 80, 24);
+    assert!(
+        rows.iter().any(|row| row.contains("first thoughts")),
+        "leaving Quiet finds the section still open, with no second click: {rows:?}"
+    );
+}
+
+#[test]
+fn f2_reaching_quiet_hides_the_live_row_and_leaving_restores_it() {
+    let (observer, mut app) = live_thinking_app();
+    observer.on_thinking_delta(&thinking_delta(0, "mulling over it"));
+    let rows = rendered_rows(&mut app, 80, 24);
+    assert!(
+        rows.iter().any(|row| row.contains("Thinking ·")),
+        "Normal shows the live row: {rows:?}"
+    );
+    app.handle_event(&key(KeyCode::F(2), KeyModifiers::NONE));
+    let rows = rendered_rows(&mut app, 80, 24);
+    assert!(
+        rows.iter().any(|row| row.contains("Thinking ·")),
+        "Verbose shapes no thinking — the live row stands: {rows:?}"
+    );
+    app.handle_event(&key(KeyCode::F(2), KeyModifiers::NONE));
+    let rows = rendered_rows(&mut app, 80, 24);
+    assert!(
+        !rows.iter().any(|row| row.contains("Thinking ·"))
+            && !rows.iter().any(|row| row.contains("mulling over it")),
+        "Quiet, reached by the second press, hides the live row and its body: {rows:?}"
+    );
+    app.handle_event(&key(KeyCode::F(2), KeyModifiers::NONE));
+    let rows = rendered_rows(&mut app, 80, 24);
+    assert!(
+        rows.iter().any(|row| row.contains("mulling over it")),
+        "the third press returns to Normal and the live body is back: {rows:?}"
+    );
+}
+
+#[test]
+fn a_click_where_a_thinking_row_stood_changes_nothing_in_quiet() {
+    let (observer, mut app) = live_thinking_app();
+    observer.on_thinking_delta(&thinking_delta(0, "first thoughts"));
+    observer.on_response(&responded(0, "answer one"));
+    observer.on_thinking_delta(&thinking_delta(1, "live thoughts"));
+    let terminal = render_to_buffer(&mut app, 80, 24);
+    let rows = row_texts(&terminal);
+    let graduated = rows
+        .iter()
+        .position(|row| row.contains("Thinking ·"))
+        .expect("the graduated section renders above the reply");
+    let live = rows
+        .iter()
+        .rposition(|row| row.contains("Thinking ·"))
+        .expect("the live row renders below it");
+    let column = cell_col(&rows[live], "Thinking");
+    drop(terminal);
+    app.set_verbosity(dch_config::Verbosity::Quiet);
+    // A press lands on the frame the reader is looking at, so the Quiet
+    // frame draws first; the press then lands where the rows used to be.
+    let quiet = rendered_rows(&mut app, 80, 24);
+    assert!(
+        !quiet.iter().any(|row| row.contains("Thinking ·")),
+        "the Quiet frame carries no thinking row for the press to find: {quiet:?}"
+    );
+    click(
+        &mut app,
+        u16::try_from(column).unwrap_or(0),
+        u16::try_from(live).unwrap_or(0),
+    );
+    click(
+        &mut app,
+        u16::try_from(column).unwrap_or(0),
+        u16::try_from(graduated).unwrap_or(0),
+    );
+    app.set_verbosity(dch_config::Verbosity::Normal);
+    let rows = rendered_rows(&mut app, 80, 24);
+    assert!(
+        rows.iter().any(|row| row.contains("live thoughts")),
+        "the mode never left Follow — the live body is still open: {rows:?}"
+    );
+    assert!(
+        !rows.iter().any(|row| row.contains("first thoughts")),
+        "the graduated section never expanded: {rows:?}"
+    );
+}
+
+#[test]
 fn the_pulse_strip_sits_above_the_composer_in_the_border_color() {
     let (observer, mut app) = live_thinking_app();
     observer.on_thinking_delta(&thinking_delta(0, "mulling"));
@@ -14181,23 +14382,28 @@ fn a_notice_that_fills_the_row_leaves_the_place_no_cell() {
 }
 
 #[test]
-fn a_theme_command_sets_the_palette_and_persists_it() {
+fn a_theme_command_sets_the_palette_for_this_session() {
+    // The palette is this session's own: `/theme <name>` lands on
+    // the session's layer — a resume keeps it — and the defaults file
+    // never hears of it. Your default is `/setg theme <key>`'s act.
     use dch_tui::commands::Command;
     let dir = tempfile::tempdir().expect("tempdir");
     let mut app = app();
-    app.set_config_persist_dir(Some(dir.path().to_path_buf()));
+    app.set_defaults_target(Some(dch_tui::DefaultsTarget {
+        source: None,
+        dir: dir.path().to_path_buf(),
+    }));
     app.run_command(Command::Theme {
         name: Some("nord".to_string()),
     });
     assert_eq!(app.theme().name, "Nord", "the palette changed live");
-    let saved = std::fs::read_to_string(dir.path().join("config.toml")).expect("the save landed");
     assert!(
-        saved.contains("\"nord\""),
-        "the file carries the registry key, not the display name: {saved}"
+        app.session_overlay().contains("display.theme"),
+        "the palette rides the session's own layer"
     );
     assert!(
-        !saved.contains("\"Nord\""),
-        "the display spelling never reaches the file: {saved}"
+        !dir.path().join("config.toml").exists(),
+        "and no defaults file was created"
     );
 }
 
@@ -14358,57 +14564,6 @@ fn an_unset_of_permission_mode_moves_the_gate_back_with_the_display() {
 }
 
 #[test]
-fn an_unset_of_permission_mode_restores_the_live_session_mode_not_the_file_s() {
-    // The override ledger captures `permission_mode`'s original from
-    // the live config — a resumed session's own re-seated mode — never
-    // from the file: the file never hears of a session mode, and
-    // capturing its Auto would have `/unset` restore Auto over a
-    // session that ran read-only, with the live path publishing
-    // writes the session never approved.
-    use dch_tui::commands::Command;
-    let state = dch_tui::TuiObserverState::new();
-    let (observer, kept) = state.into_observer();
-    drop(observer);
-    // The session itself runs read-only — the mode a resume re-seats
-    // into the live config — while the file says auto.
-    let mut config = config_with_theme("dracula");
-    config.runner.permission_mode = dch_config::PermissionMode::ReadOnly;
-    let mut app = TuiApp::from_observer_state(config, kept);
-    app.set_config_file(config_with_theme("dracula"));
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    app.set_submit_tx(tx);
-    let cell = std::sync::Arc::new(std::sync::Mutex::new(dch_config::PermissionMode::ReadOnly));
-    app.set_permission_mode_cell(Some(std::sync::Arc::clone(&cell)));
-    app.run_command(Command::Mode {
-        name: Some("interactive".to_string()),
-    });
-    app.run_command(Command::Unset {
-        key: "permission_mode".to_string(),
-    });
-    assert_eq!(
-        *cell.lock().unwrap(),
-        dch_config::PermissionMode::ReadOnly,
-        "the undo restores the session's own mode, never the file's auto"
-    );
-    let mut modes = Vec::new();
-    while let Ok(submission) = rx.try_recv() {
-        if let dch_tui::Submission::Command { command } = submission
-            && let dch_tui::SessionCommand::Mode { mode } = command
-        {
-            modes.push(mode);
-        }
-    }
-    assert_eq!(
-        modes,
-        vec![
-            dch_config::PermissionMode::Interactive,
-            dch_config::PermissionMode::ReadOnly,
-        ],
-        "the set and the undo each told the driver the mode the session runs"
-    );
-}
-
-#[test]
 fn a_permissions_listing_names_the_standing_damage() {
     // The listing is the damage posture's durable surface: while the
     // verdict stands, every `/permissions` leads with the damage row
@@ -14470,6 +14625,8 @@ fn a_resumed_session_under_damage_writes_no_damage_row() {
             context_tokens: 0,
         },
         permission_mode: dch_config::PermissionMode::Interactive,
+        overlay: dch_config::SessionOverlay::default(),
+        history: Vec::new(),
     });
     assert!(
         app.conversation()
@@ -14636,6 +14793,8 @@ fn a_mode_override_dies_with_the_session_it_was_recorded_in() {
             context_tokens: 0,
         },
         permission_mode: dch_config::PermissionMode::Interactive,
+        overlay: dch_config::SessionOverlay::default(),
+        history: Vec::new(),
     });
     *cell.lock().unwrap() = dch_config::PermissionMode::Interactive;
     app.run_command(Command::Unset {
@@ -14657,11 +14816,29 @@ fn a_mode_override_dies_with_the_session_it_was_recorded_in() {
         "the unset says there is nothing to undo — the override died with session A"
     );
 
-    // The fresh session a `/clear` opens sweeps the entry the same way.
+    // The fresh session a `/clear` opens sweeps the entry the same way —
+    // on the driver's confirmation: the wipe lands when the fresh id is
+    // published, not when the command is sent (a refused rewind leaves
+    // the session standing with its layers intact).
     app.run_command(Command::Mode {
         name: Some("read_only".to_string()),
     });
     app.run_command(Command::Clear);
+    // Before the rotation verdict the override still stands in the
+    // overlay — the wipe waits for the driver's confirmation, so a
+    // refused rewind leaves the session standing with its layers.
+    let pending_rows = row_texts(&render_to_buffer(&mut app, 80, 24));
+    assert!(
+        pending_rows
+            .iter()
+            .any(|row| row.contains("mode: read_only")),
+        "the override stands until the rotation lands: {pending_rows:?}"
+    );
+    // The rotation verdict carries the authoritative wipe.
+    app.apply_session_update(dch_tui::queue::SessionUpdate::SessionId {
+        id: "33333333-3333-3333-3333-333333333333".to_string(),
+        cleared: true,
+    });
     app.run_command(Command::Unset {
         key: "permission_mode".to_string(),
     });
@@ -14675,40 +14852,57 @@ fn a_mode_override_dies_with_the_session_it_was_recorded_in() {
 }
 
 #[test]
-fn an_unset_of_permission_mode_never_touches_the_config_file() {
-    // The session-scoped key's unset restores the live value alone: the
-    // file mirrors and the save stay untouched, or the session's mode
-    // would overwrite the file's configured one for every later launch.
-    // Here the file says Interactive and the session runs Auto — the
-    // whole /mode…/unset cycle must leave no trace on disk at all.
+fn an_unset_of_permission_mode_returns_to_the_default_and_touches_no_file() {
+    // The mode is session state end to end: the resumed session's own
+    // mode is seeded into its overlay (the envelope mirror's work), a
+    // `/mode` move replaces it, and `/unset` takes the key off the
+    // session's layer — back to the default — writing nothing anywhere.
     use dch_tui::commands::Command;
     let dir = tempfile::tempdir().expect("tempdir");
     let state = dch_tui::TuiObserverState::new();
     let (observer, kept) = state.into_observer();
     drop(observer);
-    let mut file = config_with_theme("dracula");
-    file.runner.permission_mode = dch_config::PermissionMode::Interactive;
     let mut app = TuiApp::from_observer_state(config_with_theme("dracula"), kept);
-    app.set_config_file(file);
-    app.set_config_persist_dir(Some(dir.path().to_path_buf()));
+    // The default the file spells is auto: what an unset returns to.
+    app.set_config_defaults(config_with_theme("dracula"));
+    app.set_defaults_target(Some(dch_tui::DefaultsTarget {
+        source: None,
+        dir: dir.path().to_path_buf(),
+    }));
+    // A resume seeds the session's own mode into its overlay.
+    let mut resumed = dch_config::SessionOverlay::default();
+    resumed.set(
+        "runner.permission_mode",
+        toml::Value::String("read_only".to_string()),
+    );
+    app.set_session_overlay(resumed);
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     app.set_submit_tx(tx);
-    let cell = std::sync::Arc::new(std::sync::Mutex::new(dch_config::PermissionMode::Auto));
+    let cell = std::sync::Arc::new(std::sync::Mutex::new(dch_config::PermissionMode::ReadOnly));
     app.set_permission_mode_cell(Some(std::sync::Arc::clone(&cell)));
     app.run_command(Command::Mode {
-        name: Some("read_only".to_string()),
+        name: Some("interactive".to_string()),
     });
+    assert_eq!(
+        *cell.lock().unwrap(),
+        dch_config::PermissionMode::Interactive,
+        "the move lands on the cell"
+    );
     app.run_command(Command::Unset {
         key: "permission_mode".to_string(),
     });
     assert_eq!(
         *cell.lock().unwrap(),
         dch_config::PermissionMode::Auto,
-        "the session's own value is restored live"
+        "the undo returns to the default, not the seeded mode the move replaced"
+    );
+    assert!(
+        !app.session_overlay().contains("runner.permission_mode"),
+        "the session no longer states a mode"
     );
     assert!(
         !dir.path().join("config.toml").exists(),
-        "the session-scoped key never reaches the file — not the mirrors, not the save"
+        "the session-scoped key never reaches the file"
     );
 }
 
@@ -14869,46 +15063,6 @@ fn a_forget_press_numbers_the_listing_it_read_not_the_config_at_press_time() {
     assert!(
         !forgot.contains("cargo build"),
         "the re-derived boundary must not shift the press onto a stranger: {forgot}"
-    );
-}
-
-#[test]
-fn a_stand_in_save_keeps_the_pair_the_session_started_under() {
-    // The stand-in a config save writes without a wired file restores
-    // the session-scoped pair to what the session started under — the
-    // flag- or file-stated mode and preset — never compiled defaults:
-    // an unrelated `/theme` save once rewrote an initial
-    // `--permission-mode interactive` and `--permissions-preset`
-    // out of the file it wrote.
-    use dch_tui::commands::Command;
-    let dir = tempfile::tempdir().expect("tempdir");
-    let state = dch_tui::TuiObserverState::new();
-    let (observer, kept) = state.into_observer();
-    drop(observer);
-    let mut config = config_with_theme("dracula");
-    config.runner.permission_mode = dch_config::PermissionMode::Interactive;
-    config.permissions.preset = Some("rust-dev".to_string());
-    config.permissions.presets.insert(
-        "rust-dev".to_string(),
-        dch_permissions::Preset { rules: Vec::new() },
-    );
-    let mut app = TuiApp::from_observer_state(config, kept);
-    app.set_config_persist_dir(Some(dir.path().to_path_buf()));
-    app.run_command(Command::Theme {
-        name: Some("nord".to_string()),
-    });
-    let saved = std::fs::read_to_string(dir.path().join("config.toml")).expect("the save landed");
-    assert!(
-        saved.contains("interactive"),
-        "the stand-in keeps the mode the session started under: {saved}"
-    );
-    assert!(
-        saved.contains("rust-dev"),
-        "the stand-in keeps the preset the session started under: {saved}"
-    );
-    assert!(
-        saved.contains("\"nord\""),
-        "the unrelated theme change did land: {saved}"
     );
 }
 

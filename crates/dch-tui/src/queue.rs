@@ -234,7 +234,7 @@ impl PromptQueue {
 /// shared queue at the moment the turn starts, so an edit saved or a
 /// prompt dropped after this message was sent is what takes effect, and
 /// the display never has to retract a message already in flight.
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub enum Submission {
     /// Run the waiting prompt `id` when its turn comes.
     ///
@@ -319,7 +319,7 @@ pub enum Submission {
 /// boundary, so this type names just the acts the driver has to perform on
 /// the runner it holds — and takes up only at rest, since a command is not
 /// a turn.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum SessionCommand {
     /// Rewind the committed history to empty and rotate the save target.
     ///
@@ -336,7 +336,7 @@ pub enum SessionCommand {
     /// Switch the live loop's model to `name`, rebuilding on its entry.
     ///
     /// Carries the name the user resolved, so the driver selects its
-    /// `[[models]]` entry onto the user-stated base — every field the
+    /// `[[models]]` entry onto the layered base — every field the
     /// entry states, the context window above all, belongs to the
     /// engine a rebuild installs — and rebuilds the runner on it with
     /// the conversation carried; a cross-provider entry rides
@@ -382,17 +382,11 @@ pub enum SessionCommand {
         /// The model name on the new provider.
         ///
         /// Carried whole because the rebuild names the model it builds
-        /// the new client around.
+        /// the new client around — the endpoint and protocol the client
+        /// speaks come from the profile the resolution selects, never
+        /// from this command: a stated wire field must not travel to
+        /// another profile's endpoint.
         model: String,
-
-        /// The base URL the new provider listens on.
-        ///
-        /// The endpoint the rebuilt runner's client sends every request
-        /// to; an empty spelling inherits the endpoint the user stated in
-        /// `[api]` — never the live one, which may be a previous entry's
-        /// layer — so the stated credential never travels to another
-        /// profile's endpoint.
-        base_url: String,
 
         /// The API type the new provider speaks, spelled as the
         /// config's `snake_case` name.
@@ -435,6 +429,67 @@ pub enum SessionCommand {
         /// How many Compacted rows the display carries, for the
         /// machine snapshot this pass publishes.
         compactions: u32,
+    },
+
+    /// Apply the session's authoritative config overlay, or replace the
+    /// defaults under it.
+    ///
+    /// The value commands' driver half: the display has already resolved
+    /// and adopted the layers panel-side, and this carries the overlay it
+    /// now holds — plus the new defaults a `/setg` or `/unsetg` landed —
+    /// so the driver's rebuilds resolve from the same layers. `rebuild`
+    /// asks for the loop to be rebuilt on the resolved config (the
+    /// construction keys' live class); a `false` only adopts, the way a
+    /// display key needs no rebuild. A failed rebuild is the driver's to
+    /// undo: the previous layers are restored and the display hears of
+    /// it, the `/mode` pattern.
+    ///
+    /// The overlay is authoritative only while it is current. The driver
+    /// also changes the overlay on its own — a model or provider switch,
+    /// a live resume, a `/clear` rotation — and a snapshot the display
+    /// built before one of those changes would write it back out of the
+    /// session's layer. `generation` dates the snapshot: for one older
+    /// than its last change the driver keeps its own overlay and tells
+    /// the display, which re-syncs from the driver's copy.
+    Reconfigure {
+        /// The session's own choices, as the panel now holds them.
+        ///
+        /// Authoritative, not incremental: the driver keeps this as its
+        /// copy and resolves from it, so every later rebuild runs on
+        /// what the panel shows.
+        overlay: dch_config::SessionOverlay,
+
+        /// The defaults a default-changing command landed, when one did.
+        ///
+        /// `Some` only from `/setg` or `/unsetg`: the driver swaps its
+        /// own defaults copy, so a later rebuild resolves against the
+        /// file as it now stands. `None` leaves the defaults alone.
+        defaults: Option<Box<dch_config::DchConfig>>,
+
+        /// The hash of the written defaults file, when defaults ride.
+        ///
+        /// `Some` with the same rule as `defaults`: the session adopts
+        /// the hash only with the defaults, so the next save stamps the
+        /// written file's hash rather than the launch one.
+        defaults_hash: Option<u64>,
+
+        /// Whether the resolved config needs a runner rebuild.
+        ///
+        /// True for the construction-key class — the loop, the client,
+        /// a spawned process read the value at build — false for
+        /// display keys and shared cells the loop already honors live.
+        rebuild: bool,
+
+        /// How many driver-side overlay changes the display had applied
+        /// when it built this snapshot.
+        ///
+        /// The display's own count of the verdicts, resumes, and
+        /// rotations it has taken in, each of which the driver counts
+        /// once in
+        /// [`overlay_generation`](crate::observer::TuiObserverState::overlay_generation).
+        /// A number below the driver's names a snapshot that predates a
+        /// change the display has not applied yet.
+        generation: u64,
     },
 
     /// List the saved sessions under the session root, for a picker.
@@ -526,39 +581,64 @@ pub enum SessionUpdate {
         ///
         /// Names the conversation every later save writes.
         id: String,
+
+        /// Whether this id is a rotation's own verdict.
+        ///
+        /// True when the fresh identity came from a landed `/clear`: the
+        /// display applies the panel-side wipe on this update, so the
+        /// ended session's overlay and recall drop only once the
+        /// rotation actually happened.
+        cleared: bool,
     },
 
     /// The live loop's model is now `name`; the status bar shows it.
     ///
     /// Posted after a `/model` switch lands, so the bar and the next
     /// request's body agree on the model without the panel having to guess
-    /// whether the driver's apply succeeded. The display carries the name
-    /// into the running configuration and saves it, so the file describes
-    /// the loop that accepted the switch.
+    /// whether the driver's apply succeeded. The panel keys on the
+    /// committed overlay — the name itself is the loop's own report of
+    /// the switch it accepted, carried for the log and the tests that
+    /// pin the verdict.
     ModelName {
         /// The model name now carried by the live loop.
         ///
         /// The loop's own report of the switch it accepted — the display
         /// records and saves it, never assumes it.
         name: String,
+
+        /// The session's own layer as the driver committed it.
+        ///
+        /// The display replaces its copy with the driver's, so the two
+        /// agree once the verdict lands. A snapshot the display sent
+        /// before the verdict carries an older
+        /// [`generation`](SessionCommand::Reconfigure) and is not
+        /// adopted over this commit.
+        overlay: dch_config::SessionOverlay,
     },
 
     /// A cross-provider switch landed: the loop now runs `model` on a new
     /// endpoint.
     ///
-    /// Posted after the rebuilt runner takes over, carrying the
-    /// connection settings that rebuild installed — and behind them
-    /// the whole entry the rebuild selected: the display applies the
-    /// wire fields and re-resolves the entry over the user-stated base,
-    /// so its configuration mirrors what the engine runs, field for
-    /// field, and saves the same write-through a same-provider switch
-    /// performs.
+    /// Posted after the rebuilt runner takes over. The switch rides the
+    /// same overlay commit `ModelName` uses — the panel replaces its
+    /// copy with the driver's and re-resolves, so its configuration
+    /// mirrors what the engine runs field for field, and a resume keeps
+    /// the switch. The model and wire fields are the rebuild's own
+    /// report of what it built, carried for the log and the tests that
+    /// pin the verdict.
     Provider {
         /// The model name now carried by the live loop.
         ///
         /// The rebuild's own report of the model its client was built
         /// around.
         model: String,
+
+        /// The session's own layer as the driver committed it.
+        ///
+        /// The switch rides the same overlay commit `ModelName` uses, so
+        /// the display replaces its copy with the driver's and the wire
+        /// fields never pin in it.
+        overlay: dch_config::SessionOverlay,
 
         /// The base URL the new provider listens on.
         ///
@@ -609,6 +689,32 @@ pub enum SessionUpdate {
         /// answers for the session actually running, not the config
         /// file's stale guess.
         permission_mode: dch_config::PermissionMode,
+
+        /// The adopted session's own choices, as its envelope recorded.
+        ///
+        /// The panel seeds its layers from it, so the values this
+        /// session set ride the resume exactly as the transcript does.
+        overlay: dch_config::SessionOverlay,
+
+        /// The adopted session's composer prompts, oldest first.
+        ///
+        /// The editor's recall seeds from it: the list belongs to one
+        /// session, and a resume carries it as the transcript does.
+        history: Vec<String>,
+    },
+
+    /// The layers a failed rebuild restored, back to what the loop runs.
+    ///
+    /// The `/mode` rollback's config-layer shape: the driver could not
+    /// rebuild on the session's value, so it restored the previous
+    /// overlay and the display re-resolves from it — what the panel
+    /// shows matches the loop again.
+    ConfigRestored {
+        /// The overlay the loop actually runs under now.
+        ///
+        /// The panel re-resolves from it, so its copy and the driver's
+        /// agree again after the rollback.
+        overlay: dch_config::SessionOverlay,
     },
 
     /// The permission mode now in force, moved without a `/mode` of

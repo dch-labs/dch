@@ -5187,25 +5187,6 @@ fn the_cost_command_agrees_with_the_bar_at_an_odd_window() {
 }
 
 #[test]
-fn a_live_model_switch_that_fails_its_save_says_it_stands_live() {
-    // A model switch is live the moment the loop takes it, so a failed
-    // config save must not claim the value "was never applied" — the
-    // restart-class phrasing every other key's failure carries. The
-    // save is made to fail against a path a file already occupies, and
-    // the notice names the truth: the switch is live, the save is what
-    // failed.
-    let mut subject = app();
-    let occupied = tempfile::NamedTempFile::new().expect("a file where the dir should be");
-    subject.config_writes.config_persist_dir = Some(occupied.path().to_path_buf());
-    subject.persist_config("model");
-    let notice = subject.notice_text().unwrap_or_default();
-    assert!(
-        notice.starts_with("the switch is live but not saved — the config save failed: "),
-        "the failure names the live switch, not a value never applied: {notice}"
-    );
-}
-
-#[test]
 fn an_empty_session_catalog_answers_with_a_notice() {
     // `/sessions` against a catalog with nothing in it says so on the
     // notice row — the user asked and deserves an answer, not a blank
@@ -5995,6 +5976,172 @@ fn the_answer_keeps_its_identity_when_the_thinking_above_it_folds_in_a_rewrappin
         top_text(&app).as_deref(),
         Some(answer_line.as_str()),
         "the view lands on the answer, not on the row its old flat index names"
+    );
+}
+
+#[test]
+fn a_hidden_thinking_block_keeps_its_slot_and_indexes_no_rows() {
+    let mut app = app();
+    app.push_message(TuiMessage::Assistant {
+        blocks: vec![
+            ContentBlock::Thinking {
+                text: "first thought\n\nsecond thought".to_string(),
+                redacted: false,
+                duration_ms: 1_200,
+            },
+            ContentBlock::Text {
+                text: "answer line one".to_string(),
+            },
+        ],
+        timestamp: chrono::Utc::now(),
+        duration_ms: None,
+    });
+    app.expansion.expanded_thinking.insert("m0b0".to_string());
+    app.set_verbosity(dch_config::Verbosity::Quiet);
+    let mut pane =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 22)).expect("terminal");
+    pane.draw(|frame| app.render(frame))
+        .expect("the quiet draw");
+    let blocks = &app.bake.message_units[0];
+    assert_eq!(
+        blocks.len(),
+        2,
+        "the hidden block keeps its slot beside the answer: {blocks:?}"
+    );
+    let range = app
+        .bake
+        .message_ranges
+        .first()
+        .cloned()
+        .expect("the message ranges over rows");
+    assert_eq!(
+        blocks[0],
+        vec![range.start],
+        "the hidden block is one unit at the message's start, with no rows"
+    );
+    assert!(
+        app.bake.thinking_summary_lines.is_empty(),
+        "no row is indexed under a thinking key: {:?}",
+        app.bake.thinking_summary_lines
+    );
+    assert!(
+        app.bake.block_rows("m0b0", None).is_empty(),
+        "the key names no row while hidden"
+    );
+    let rows = texts_of(&app.bake.conversation_cache);
+    assert_eq!(rows.len(), 1, "the answer alone is baked: {rows:?}");
+    app.set_verbosity(dch_config::Verbosity::Normal);
+    pane.draw(|frame| app.render(frame))
+        .expect("the normal draw");
+    let restored = app.bake.block_rows("m0b0", None);
+    assert!(
+        restored.len() > 1,
+        "back in Normal the section stands as it was opened — its fold row and body: {restored:?}"
+    );
+    assert_eq!(
+        app.bake.message_units[0][0].len(),
+        2,
+        "and opens its two paragraph units again"
+    );
+}
+
+#[test]
+fn a_reasoning_only_reply_renders_nothing_and_leaves_no_gap() {
+    let mut app = app();
+    app.push_message(TuiMessage::Assistant {
+        blocks: vec![ContentBlock::Thinking {
+            text: "only reasoning here".to_string(),
+            redacted: false,
+            duration_ms: 900,
+        }],
+        timestamp: chrono::Utc::now(),
+        duration_ms: None,
+    });
+    app.push_message(TuiMessage::Assistant {
+        blocks: vec![ContentBlock::Text {
+            text: "the reply that follows".to_string(),
+        }],
+        timestamp: chrono::Utc::now(),
+        duration_ms: None,
+    });
+    app.set_verbosity(dch_config::Verbosity::Quiet);
+    let mut pane =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 22)).expect("terminal");
+    pane.draw(|frame| app.render(frame))
+        .expect("the quiet draw");
+    let ranges = &app.bake.message_ranges;
+    assert_eq!(
+        ranges.len(),
+        2,
+        "both messages keep their range: {ranges:?}"
+    );
+    assert!(
+        ranges[0].is_empty(),
+        "the reasoning-only message ranges over no row: {ranges:?}"
+    );
+    let rows = texts_of(&app.bake.conversation_cache);
+    assert_eq!(
+        rows.len(),
+        1,
+        "no row and no separator stands where the reasoning was: {rows:?}"
+    );
+    assert!(
+        rows[0].contains("the reply that follows"),
+        "the next reply is the only row: {rows:?}"
+    );
+}
+
+#[test]
+fn a_detached_view_keeps_its_top_row_when_quiet_removes_the_thinking_above_it() {
+    let mut app = app();
+    app.push_message(TuiMessage::Assistant {
+        blocks: vec![
+            ContentBlock::Thinking {
+                text: "first thought\n\nsecond thought".to_string(),
+                redacted: false,
+                duration_ms: 1_200,
+            },
+            ContentBlock::Text {
+                text: "the pinned answer line".to_string(),
+            },
+        ],
+        timestamp: chrono::Utc::now(),
+        duration_ms: None,
+    });
+    push_plain_rows(&mut app, "trailing row", 40);
+    app.expansion.expanded_thinking.insert("m0b0".to_string());
+    let mut pane =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 22)).expect("terminal");
+    pane.draw(|frame| app.render(frame)).expect("first draw");
+    let answer_start = app.bake.message_units[0][1][0];
+    let answer_line = app.bake.conversation_cache[answer_start].to_string();
+    assert!(
+        answer_line.contains("the pinned answer line"),
+        "the answer's row is where the indexes say: {answer_line:?}"
+    );
+    seat_the_pin_at(&mut app, answer_start, &mut pane);
+    app.set_verbosity(dch_config::Verbosity::Quiet);
+    pane.draw(|frame| app.render(frame))
+        .expect("the quiet draw");
+    assert!(
+        !app.scroll.stick.follows(),
+        "the switch leaves a detached view detached"
+    );
+    assert_eq!(
+        top_text(&app).as_deref(),
+        Some(answer_line.as_str()),
+        "the thinking rows that left above the pin took the pin with them"
+    );
+    app.set_verbosity(dch_config::Verbosity::Normal);
+    pane.draw(|frame| app.render(frame))
+        .expect("the normal draw");
+    assert!(
+        !app.scroll.stick.follows(),
+        "and the way back leaves it detached too"
+    );
+    assert!(
+        top_text(&app).is_some(),
+        "the view still holds a row of the transcript at its top"
     );
 }
 

@@ -20,7 +20,7 @@ mod questions;
 mod queue;
 mod run;
 mod selection;
-mod session_commands;
+pub mod session_commands;
 mod stream;
 mod test_support;
 mod todos;
@@ -38,9 +38,7 @@ use self::context::{STATUS_BAR_AIR, STATUS_BAR_ROWS};
 use self::copies::copy_answer_notice;
 use self::copies::copy_verdict_notice;
 use self::exit::ExitState;
-use self::notices::{
-    ToolLane, compaction_notice_lines, index_summary_rows, thinking_section_lines,
-};
+use self::notices::{ToolLane, compaction_notice_lines, index_summary_rows};
 use self::permissions::PermissionState;
 use self::questions::QuestionState;
 use self::queue::QueueState;
@@ -48,7 +46,7 @@ use self::run::FramePacing;
 use self::selection::{
     BakeLayout, PinIdentity, ReshapeNote, ScrollPosture, SelectionState, Stick, take_locked,
 };
-use self::session_commands::{ConfigWrites, Pickers, ThemeBrowse};
+use self::session_commands::{ConfigState, Pickers, ThemeBrowse};
 use self::stream::FreezeCache;
 use self::todos::{ExpansionState, PlanState};
 use run::{Drain, repaint_cause};
@@ -488,10 +486,30 @@ pub struct TuiApp {
     /// See [`ThemeBrowse`].
     browse: ThemeBrowse,
 
-    /// The configuration's write-through state.
+    /// The configuration's layers: defaults, flags, and the session's
+    /// own overlay, with the defaults file a `/setg` edits.
     ///
-    /// See [`ConfigWrites`].
-    config_writes: ConfigWrites,
+    /// The panel resolves the effective config from these at every
+    /// change and keeps `config` as the result; see
+    /// [`ConfigState`] for the
+    /// layers' contracts.
+    pub(crate) config_state: ConfigState,
+
+    /// The saved-session composer history, when a host wired one.
+    ///
+    /// The panel records every sent prompt into it before the prompt
+    /// queues, so the turn-end save that follows already holds the
+    /// entry; a resume's seed and a `/clear`'s drop move it with the
+    /// conversation. `None` (a bare test app) keeps the recall list
+    /// editor-local only.
+    pub(crate) composer_history: Option<crate::input::ComposerHistory>,
+
+    /// Whether a `/clear` is waiting for the driver's confirmation.
+    ///
+    /// Set when the command is sent; consumed when the fresh session id
+    /// arrives, dropping the ended session's overlay and recall only
+    /// after the rotation actually landed.
+    pub(crate) pending_clear: bool,
 
     /// The composer's state: the editor, wrap geometry, and cache.
     ///
@@ -646,14 +664,18 @@ impl TuiApp {
             scroll: ScrollPosture::default(),
             pointer: SelectionState::default(),
             browse: ThemeBrowse::default(),
-            config_writes: ConfigWrites::default(),
+            config_state: ConfigState {
+                defaults: config.clone(),
+                ..ConfigState::default()
+            },
+            composer_history: None,
+            pending_clear: false,
             queue: QueueState::default(),
             questions: QuestionState::default(),
             completion: CompletionState::default(),
             plan: PlanState::default(),
             expansion: ExpansionState::default(),
             permission: PermissionState {
-                permission_session_start: boot_permission_pair(&config),
                 ..PermissionState::default()
             },
             freeze: FreezeCache::default(),
@@ -767,88 +789,106 @@ impl TuiApp {
     /// The status bar's two facts land here, and so does everything else
     /// the channel carries: a provider switch's settings, a resumed
     /// session's transcript, and the driver's notices. A model or provider
-    /// fact is saved to the config file as it lands — the write-through's
-    /// moment is the loop's verdict, never the send.
+    /// fact lands on the session's own layer as it arrives — the moment
+    /// is the loop's verdict, never the send.
     pub fn apply_session_update(&mut self, update: SessionUpdate) {
         match update {
-            SessionUpdate::SessionId { id } => self.host.session_id = Some(id),
-            SessionUpdate::ModelName { name } => {
-                if let Some(file) = self.config_writes.config_file.as_mut() {
-                    file.api.model.clone_from(&name);
+            SessionUpdate::SessionId { id, cleared } => {
+                self.host.session_id = Some(id);
+                // The driver's verdict is authoritative: a rotation that
+                // landed applies the wipe even if an earlier verdict
+                // already cleared the local flag, and one that was
+                // refused never does.
+                if cleared {
+                    self.pending_clear = false;
+                    self.land_clear_on_the_panel();
                 }
-                self.reselect_model(Some(&name));
+            }
+            SessionUpdate::ModelName { name: _, overlay } => {
+                self.set_session_overlay(overlay);
+                self.count_driver_overlay_change();
+                let _adopted = self.adopt_effective_config("model");
                 self.publish_transcript_now();
-                self.persist_config("model");
             }
             SessionUpdate::Provider {
-                model,
-                base_url,
-                api_type,
+                model: _,
+                overlay,
+                base_url: _,
+                api_type: _,
             } => {
-                if let Some(file) = self.config_writes.config_file.as_mut() {
-                    file.api.model.clone_from(&model);
-                }
-                self.reselect_provider(model, base_url, &api_type);
+                // The driver's committed overlay replaces the panel's, the
+                // same replacement the `ModelName` verdict makes — the
+                // wire fields imply from the entry, they never pin.
+                self.set_session_overlay(overlay);
+                self.count_driver_overlay_change();
+                let _adopted = self.adopt_effective_config("model");
                 self.publish_transcript_now();
-                self.persist_config("model");
             }
             SessionUpdate::Resumed {
                 id,
                 transcript,
                 tokens,
                 permission_mode,
+                overlay,
+                history,
             } => {
                 self.config.runner.permission_mode = permission_mode;
+                self.set_session_overlay(overlay);
+                let _adopted = self.adopt_effective_config("resume");
+                self.apply_display_state();
+                self.config.runner.permission_mode = permission_mode;
+                self.count_driver_overlay_change();
+                self.composer.input.set_history(history.clone());
+                if let Some(cell) = &self.composer_history {
+                    cell.replace(history);
+                }
                 self.adopt_resumed_session(id, transcript, tokens);
             }
             SessionUpdate::PermissionMode { mode } => {
                 self.config.runner.permission_mode = mode;
+            }
+            SessionUpdate::ConfigRestored { overlay } => {
+                self.set_session_overlay(overlay);
+                let _adopted = self.adopt_effective_config("config");
+                self.apply_display_state();
             }
             SessionUpdate::Notice { text } => self.post_notice(text),
             SessionUpdate::SessionCatalog { rows } => self.open_session_picker(rows),
         }
     }
 
-    /// Re-select `requested` over the user-stated base, replacing the
-    /// live `[api]`.
+    /// The session's own overlay, as the value commands hold it.
     ///
-    /// The panel's half of the no-accretion rule: a selection layers
-    /// onto the base, never onto the live config's already-selected
-    /// bundle, so the second switch of a session equals a restart naming
-    /// it rather than a stack of every selection so far. Only `[api]` is
-    /// replaced — the live config's display-side state (a `/theme`
-    /// change, the settled caches) is not the selection's to touch. A
-    /// name no entry declares keeps the base bundle under the bare name,
-    /// exactly as `select_model` treats the base's own model.
-    fn reselect_model(&mut self, requested: Option<&str>) {
-        let mut fresh = self.base_for_selection();
-        if fresh.select_model(requested).is_err()
-            && let Some(name) = requested
-        {
-            fresh.api.model = name.to_string();
-        }
-        self.config.api = fresh.api;
+    /// A read-only view for hosts and tests: the choices this session
+    /// stated, as the sparse document the saver writes and the driver
+    /// resolves from.
+    #[must_use]
+    pub fn session_overlay(&self) -> &dch_config::SessionOverlay {
+        &self.config_state.overlay
     }
 
-    /// Mirror a cross-provider verdict over the base the same way the
-    /// driver resolved it.
+    /// Recompute the effective config from the three layers.
     ///
-    /// The wire fields the update carries land first — they are the
-    /// rebuild's own report — and then the entry's layer resolves over
-    /// the base, so an entry's unstated fields inherit the user-stated
-    /// `[api]` rather than whichever provider ran before. Only `[api]`
-    /// is replaced, for the same reason [`reselect_model`](Self::reselect_model)
-    /// replaces only `[api]`.
-    fn reselect_provider(&mut self, model: String, base_url: String, api_type: &str) {
-        let mut fresh = self.base_for_selection();
-        fresh.api.model = model;
-        fresh.api.base_url = base_url;
-        if let Ok(kind) = serde_json::from_str::<dch_config::ApiType>(&format!("\"{api_type}\"")) {
-            fresh.api.api_type = kind;
+    /// The one resolution the panel's verdict arms share: the layers
+    /// resolve, the result becomes the config the panel reads and
+    /// renders, and display keys whose value moved are applied to the
+    /// panel state. A resolution that refuses — the layers together
+    /// break a bound — leaves the previous config standing and reports
+    /// `false`, which a verdict arm reads as "the driver's word outranks
+    /// our layers; the layers are stale" without inventing a value.
+    pub(crate) fn adopt_effective_config(&mut self, key: &str) -> bool {
+        match dch_config::resolve(
+            &self.config_state.defaults,
+            &self.config_state.overlay,
+            &self.config_state.flags,
+        ) {
+            Ok(effective) => {
+                self.config = effective;
+                self.apply_live_config(key);
+                true
+            }
+            Err(_why) => false,
         }
-        let selected = fresh.api.model.clone();
-        let _selection = fresh.select_model(Some(&selected));
-        self.config.api = fresh.api;
     }
 
     /// Adopt a session the driver loaded: transcript, queue, and counters.
@@ -874,9 +914,6 @@ impl TuiApp {
         transcript: Vec<TuiMessage>,
         tokens: ResumedTokens,
     ) {
-        self.config_writes
-            .config_overrides
-            .remove("permission_mode");
         self.compaction_summary_owed.clear();
         self.plan.latest_todos.clear();
         self.plan.todo_section_changes.clear();
@@ -1350,10 +1387,54 @@ impl TuiApp {
     /// Invalidates the conversation and live caches so every
     /// completed tool body re-renders in the new mode on the next
     /// frame — the shapes differ across modes, so stale lines must
-    /// not linger until the next real event.
+    /// not linger until the next real event. A switch across Quiet
+    /// hides or restores every thinking section, a change in height
+    /// like a fold's, so a detached view takes the sections' notes
+    /// first and the settle keeps its top row where it was; a view
+    /// following the tail notes nothing and keeps following.
     pub fn set_verbosity(&mut self, verbosity: Verbosity) {
+        if matches!(verbosity, Verbosity::Quiet)
+            != matches!(self.display.verbosity, Verbosity::Quiet)
+        {
+            self.note_thinking_reshapes();
+        }
         self.display.verbosity = verbosity;
         self.invalidate_conversation_renders(BakeCause::Verbosity);
+    }
+
+    /// Note every painted thinking section's shape ahead of a level change.
+    ///
+    /// Quiet renders no thinking section, so returning to it removes
+    /// each painted section's rows and leaving it restores them — the
+    /// change in height a fold is, measured the fold's way: each section
+    /// takes a [`note_block_reshape_in`](Self::note_block_reshape_in)
+    /// against the map the last frame showed, and the next settle moves
+    /// a detached view's pin by what changed above it. A view following
+    /// the tail has no pin to move and notes nothing.
+    fn note_thinking_reshapes(&mut self) {
+        if self.scroll.stick.follows() {
+            return;
+        }
+        let mut first_rows: std::collections::BTreeMap<&String, usize> =
+            std::collections::BTreeMap::new();
+        for (row, key) in &self.bake.thinking_summary_lines {
+            let first = first_rows.entry(key).or_insert(*row);
+            *first = (*first).min(*row);
+        }
+        let notes: Vec<(String, Option<usize>)> = first_rows
+            .into_iter()
+            .map(|(key, row)| {
+                let message = self
+                    .bake
+                    .message_ranges
+                    .iter()
+                    .position(|range| range.contains(&row));
+                (key.clone(), message)
+            })
+            .collect();
+        for (key, message) in notes {
+            self.note_block_reshape_in(&key, message);
+        }
     }
 
     /// Advance to the next verbosity mode, wrapping around.
@@ -2960,9 +3041,11 @@ impl TuiApp {
     /// styled plaintext at the pane width, so a long failure body
     /// stays readable instead of clipping at the right edge; a
     /// completed tool block renders its verbosity-shaped summary
-    /// line(s) between the text blocks around it. A blank line
-    /// separates a user message from the agent material beside it,
-    /// and each user turn opens and closes with a padding row the
+    /// line(s) between the text blocks around it; a thinking block
+    /// renders its section, or nothing under Quiet — its slot in
+    /// the indexes kept, with no rows. A blank line separates a
+    /// user message from the agent material beside it, and each
+    /// user turn opens and closes with a padding row the
     /// caller tints as part of its box — pad and blank together are
     /// the boundary's breathing room. The live region
     /// (streaming text, in-flight tools) is assembled by the caller.
@@ -3035,23 +3118,15 @@ impl TuiApp {
                         units.push(lines.len());
                         let first = lines.len();
                         match block {
-                            ContentBlock::Thinking {
-                                text,
-                                redacted,
-                                duration_ms,
-                            } => {
-                                let key = format!("m{message_index}b{block_index}");
-                                let expanded = self.expansion.expanded_thinking.contains(&key);
-                                lines.extend(thinking_section_lines(
-                                    text,
-                                    *redacted,
-                                    *duration_ms,
-                                    expanded,
-                                    usize::from(width),
-                                    self.theme.ui.dim,
-                                ));
-                                index_summary_rows(thinking_lines, first, lines.len(), &key);
-                                note_paragraph_units(lines, first, &mut units);
+                            ContentBlock::Thinking { .. } => {
+                                self.push_thinking_block_lines(
+                                    block,
+                                    &format!("m{message_index}b{block_index}"),
+                                    width,
+                                    lines,
+                                    thinking_lines,
+                                    &mut units,
+                                );
                             }
                             ContentBlock::Text { text } => {
                                 lines.extend(markdown::render_markdown(
@@ -3209,8 +3284,13 @@ type SelectableShape = (usize, usize, usize, usize, usize, usize, usize);
 /// and a rewrap maps the scroll pin's offset across its unit in proportion
 /// to the unit's rows — within one paragraph that lands on the same line,
 /// where across a whole block the blank rows between paragraphs would skew
-/// the proportion onto a neighbour.
-fn note_paragraph_units(lines: &[Line<'static>], first: usize, units: &mut Vec<usize>) {
+/// the proportion onto a neighbour. Reached from the thinking block builder
+/// in `notices` as well as from the layout here.
+pub(in crate::app) fn note_paragraph_units(
+    lines: &[Line<'static>],
+    first: usize,
+    units: &mut Vec<usize>,
+) {
     let Some(rows) = lines.get(first..) else {
         return;
     };
@@ -3254,18 +3334,4 @@ fn ground_default_cells(buffer: &mut ratatui::buffer::Buffer, canvas: Color) {
             cell.bg = canvas;
         }
     }
-}
-
-/// The boot-time permission pair a stand-in config save restores.
-///
-/// What the session started under — the mode and preset selection as
-/// the constructor's config stated them, flag- or file-named —
-/// captured once so no later `/mode` or `/preset` swap rides a
-/// stand-in save into a file it promised never to touch, and no
-/// initial flag-stated pair rides one out.
-fn boot_permission_pair(config: &DchConfig) -> (dch_config::PermissionMode, Option<String>) {
-    (
-        config.runner.permission_mode,
-        config.permissions.preset.clone(),
-    )
 }

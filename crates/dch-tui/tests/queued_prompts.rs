@@ -1303,12 +1303,14 @@ fn a_commit_on_a_prompt_the_run_already_took_goes_out_as_a_correction() {
     let _rendered = rows(&mut app, 80, 24);
     press(&mut app, &plain(KeyCode::Enter));
 
+    let dch_tui::Submission::Correct { id, text } =
+        rx.try_recv().expect("the fix reaches the driver")
+    else {
+        panic!("the fix travels as a correction");
+    };
     assert_eq!(
-        rx.try_recv().expect("the fix reaches the driver"),
-        dch_tui::Submission::Correct {
-            id: edited_from,
-            text: "the prompt under edit — fixed after the fact".to_string(),
-        },
+        (id, text.as_str()),
+        (edited_from, "the prompt under edit — fixed after the fact"),
         "the fix cannot be written back into a prompt already sent, so it goes \
          out as a correction naming the entry it came from: the driver is the \
          one holding the conversation the superseded wording sits in, so only \

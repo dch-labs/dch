@@ -275,6 +275,78 @@ pub(crate) fn capture_marker_mode(
         .map(|metadata| metadata.permissions())
 }
 
+/// Say, on the operator's terminal, which of a resumed session's own
+/// settings today's defaults refused: the run proceeds without them,
+/// and the names are the only record that they did not carry.
+fn say_dropped_overlay(dropped: &[String]) {
+    if dropped.is_empty() {
+        return;
+    }
+    crate::signals::report(&format!(
+        "dch: these settings saved with the session are no longer accepted by your \
+         defaults file and were dropped — {} (state each in your defaults file \
+         to carry it again)",
+        dropped.join(", ")
+    ));
+}
+
+/// Say, on the operator's terminal, that the defaults file moved under
+/// a session being resumed: the display keys and limits the session
+/// never set follow the new defaults, and an override is how one value
+/// is pinned.
+fn say_defaults_moved(control: &crate::resume::ResumeControl, defaults_hash: u64) {
+    if let crate::resume::ResumeControl::Resumed(outcome) = control
+        && outcome
+            .defaults_hash
+            .is_some_and(|stored| stored != defaults_hash)
+    {
+        crate::signals::report(
+            "dch: your defaults changed since this session last ran — display keys \
+             and limits this session never set follow the new defaults; pin one \
+             with /set",
+        );
+    }
+}
+
+/// Build the headless run's save target.
+///
+/// The resumed session's own layer and recall ride the saver, so the
+/// headless run round-trips them instead of overwriting them with an
+/// empty overlay and list; a fresh run saves none. The layer is the
+/// adopted one — the entries today's defaults accept — so a refused
+/// entry the run just reported is not written straight back behind
+/// the report. The defaults hash rides beside them, so a later resume
+/// can say the defaults moved.
+fn headless_saver(
+    constructed: &ConstructedRun,
+    session_id: uuid::Uuid,
+    saver_root: Option<&std::path::Path>,
+    title: Option<String>,
+    permission_mode: Option<dch_config::PermissionMode>,
+    control: &crate::resume::ResumeControl,
+    defaults_hash: u64,
+) -> crate::session::SessionSaver {
+    let resumed_history = match control {
+        crate::resume::ResumeControl::Resumed(outcome) => outcome.history.clone(),
+        crate::resume::ResumeControl::Fresh { .. } => Vec::new(),
+    };
+    let saver = match saver_root {
+        Some(root) => crate::session::SessionSaver::with_base_dir(
+            session_id,
+            constructed.model.clone(),
+            root.to_path_buf(),
+        ),
+        None => crate::session::SessionSaver::with_model(session_id, constructed.model.clone()),
+    };
+    saver
+        .with_workdir(&constructed.workdir)
+        .with_title(title)
+        .with_permission_mode(permission_mode)
+        .with_overlay(constructed.resumed_overlay.clone())
+        .with_history(resumed_history)
+        .with_defaults_hash(Some(defaults_hash))
+}
+
 /// Run the headless pipeline and produce a structured outcome.
 ///
 /// Returns `Ok(HeadlessOutcome)` on any terminal outcome (success or
@@ -352,19 +424,40 @@ async fn run_headless_inner(
             return Err(outcome);
         }
     };
+    let session_id = resolve_session_id(&control, &built.runner);
+    let resumed_title = match &control {
+        crate::resume::ResumeControl::Resumed(outcome) => outcome.title.clone(),
+        crate::resume::ResumeControl::Fresh { .. } => None,
+    };
+    let permission_override = if let Some(mode) = args.permission_mode {
+        Some(mode.into())
+    } else {
+        match &control {
+            crate::resume::ResumeControl::Resumed(outcome) => outcome.permission_mode,
+            crate::resume::ResumeControl::Fresh { .. } => None,
+        }
+    };
+    let saver = headless_saver(
+        &built,
+        session_id,
+        saver_root.as_deref(),
+        resumed_title,
+        permission_override,
+        &control,
+        built.defaults_hash,
+    );
+    say_defaults_moved(&control, built.defaults_hash);
+    say_dropped_overlay(&built.dropped_overlay);
     let ConstructedRun {
         prompt,
         mut runner,
-        workdir,
-        model,
         api,
         streams_answer,
         resumed_compactions,
         compaction_counter,
         telemetry,
+        ..
     } = built;
-
-    let session_id = resolve_session_id(&control, &runner);
     let flags = OutcomeFlags::default();
     let telemetry = telemetry.decided_by(Arc::clone(&flags.forced));
     telemetry.handle.set_session_override(Some(session_id));
@@ -378,25 +471,6 @@ async fn run_headless_inner(
         inherited_mode.clone(),
     );
     startup_bridge.stop().await;
-    let resumed_title = match &control {
-        crate::resume::ResumeControl::Resumed(outcome) => outcome.title.clone(),
-        crate::resume::ResumeControl::Fresh { .. } => None,
-    };
-    let permission_override = if let Some(mode) = args.permission_mode {
-        Some(mode.into())
-    } else {
-        match &control {
-            crate::resume::ResumeControl::Resumed(outcome) => outcome.permission_mode,
-            crate::resume::ResumeControl::Fresh { .. } => None,
-        }
-    };
-    let saver = match saver_root {
-        Some(root) => crate::session::SessionSaver::with_base_dir(session_id, model, root),
-        None => crate::session::SessionSaver::with_model(session_id, model),
-    }
-    .with_workdir(&workdir)
-    .with_title(resumed_title)
-    .with_permission_mode(permission_override);
     let mut transcript = match &control {
         crate::resume::ResumeControl::Resumed(outcome) => outcome.messages.clone(),
         crate::resume::ResumeControl::Fresh { .. } => Vec::new(),
@@ -812,6 +886,12 @@ struct ConstructedRun {
     /// same endpoint, model, and credential the run itself used.
     api: dch_config::ApiConfig,
 
+    /// The defaults file's hash the launch resolution read.
+    ///
+    /// Recorded on the session's envelope beside the transcript, so a
+    /// later resume can say the defaults moved under the session.
+    defaults_hash: u64,
+
     /// Whether the observer narrates the run while it happens.
     ///
     /// False at the quiet default, where the observer writes nothing to
@@ -842,6 +922,21 @@ struct ConstructedRun {
     /// Disabled for a run at `off`, which costs the run one branch per
     /// call site.
     telemetry: crate::telemetry::Recorder,
+
+    /// The adopted session layer the run was built from.
+    ///
+    /// Carried out of construction so the saver records the layer after
+    /// adoption — the entries today's defaults accept — rather than the
+    /// file as stored, which may still hold entries the defaults refuse.
+    /// Empty for a fresh run, which saves no layer of its own.
+    resumed_overlay: dch_config::SessionOverlay,
+
+    /// The resumed session's overlay entries the defaults refused.
+    ///
+    /// Reported on the operator's terminal before the run starts: the
+    /// run proceeds without them, and silence would read as if they
+    /// were honored. Empty for a fresh run.
+    dropped_overlay: Vec<String>,
 }
 
 /// Resolve the prompt, load the config, and build the runner.
@@ -875,8 +970,9 @@ async fn construct_run(
         .await
         .map_err(|message| construction_failure(args, message, inherited_mode))?;
 
-    let (config, _config_base, _config_file) = resolve_session_config_pair(args, control)
+    let launch = resolve_launch(args, control)
         .map_err(|message| construction_failure(args, message, inherited_mode))?;
+    let config = launch.effective;
     let telemetry = crate::telemetry::Recorder::new(crate::telemetry::configure(
         install,
         &config,
@@ -981,6 +1077,9 @@ async fn construct_run(
         workdir,
         model,
         api: config.api.clone(),
+        defaults_hash: launch.defaults_hash,
+        resumed_overlay: launch.overlay.clone(),
+        dropped_overlay: launch.dropped_overlay.clone(),
         streams_answer,
         resumed_compactions,
         compaction_counter: observer.compaction_counter(),
@@ -1157,181 +1256,223 @@ fn read_stdin_prompt() -> Result<String, String> {
 ///
 /// Returns an error message when the file cannot be read, parsed, or
 /// accepted.
-pub(crate) fn load_config(path: Option<&Path>) -> Result<dch_config::DchConfig, String> {
+pub(crate) fn load_loaded_config(path: Option<&Path>) -> Result<dch_config::LoadedConfig, String> {
     match path {
-        Some(path) => {
-            let content = std::fs::read_to_string(path)
-                .map_err(|e| format!("config read error ({}): {e}", path.display()))?;
-            dch_config::DchConfig::from_toml_str(&content)
-                .map_err(|e| format!("config parse error ({}): {e}", path.display()))
-        }
-        None => dch_config::DchConfig::load().map_err(|e| format!("config error: {e}")),
+        Some(path) => match dch_config::DchConfig::load_path(path) {
+            Ok(loaded) => Ok(loaded),
+            Err(dch_config::DchConfigError::Io(err)) => {
+                Err(format!("config read error ({}): {err}", path.display()))
+            }
+            Err(err) => Err(format!("config parse error ({}): {err}", path.display())),
+        },
+        None => dch_config::DchConfig::load_with_source().map_err(|e| format!("config error: {e}")),
     }
 }
 
-/// Apply CLI overrides to the config before agent construction.
+/// The layers a launch resolved, and the config they produced.
 ///
-/// Deliberately small: `--model` is the only per-run provider override,
-/// `--theme` the only per-run display switch, `--unsafe-paths` the
-/// only per-run access switch, `--permission-mode` the only per-run
-/// policy switch, `--reasoning-effort` the only per-run thinking
-/// budget, and `--no-redact` the only per-run redaction switch — it
-/// removes the scrubbing pass together with the overwrite guard that
-/// refuses whole-file writes over secret-bearing targets. Verbosity
-/// resolves separately when the observer is built. Both mode runners
-/// apply the same overrides.
-///
-/// `--model` runs first and selects rather than renames: a config declaring
-/// `[[models]]` entries keeps one provider bundle per model, so the flag
-/// chooses the bundle — endpoint, protocol, and credential included — and the
-/// per-field switches after it still override the selected bundle. A name
-/// matching no declared entry is the one override that can fail, and both
-/// runners carry that failure to their own startup error path rather than
-/// beginning a run against the wrong endpoint.
-///
-/// The non-model overrides land first via
-/// [`apply_non_model_overrides`], then the boot model selection runs —
-/// the file's saved `[api] model` names the default when it matches a
-/// declared entry, else the first entry does — so a host that wants the
-/// pre-selection base for later re-selection snapshots between the two.
-///
-/// # Errors
-///
-/// Returns the user-facing message for a `--model` name that matches no
-/// configured entry — the text names the entries that do exist — and
-/// the same message for a `--permissions-preset` selection that names
-/// no configured preset.
-pub(crate) fn apply_cli_overrides(
-    config: &mut dch_config::DchConfig,
-    args: &Args,
-) -> Result<(), String> {
-    apply_non_model_overrides(config, args);
-    config.permissions.validate()?;
-    config
-        .select_model(args.model.as_deref())
-        .map_err(|err| err.to_string())
+/// The defaults the session follows (with the source and hash a default
+/// write and a resume notice need), the launch flags' layer, the session's
+/// own overlay (the resumed one, seeded with its mirrors and the flag's
+/// mode), and the effective config the loop runs on. The effective config
+/// is never stored — it is this resolution's output, recomputed at every
+/// layer change.
+#[derive(Debug)]
+pub(crate) struct LaunchConfig {
+    /// The defaults, as the file (or the built-ins) stated them.
+    ///
+    /// The bottom layer: every key neither other layer states reads from
+    /// here, and the driver's rebuilds resolve against it.
+    pub(crate) defaults: dch_config::DchConfig,
+
+    /// The file the defaults were loaded from, when one stood.
+    ///
+    /// The exact path a `/setg` edits; `None` when the built-ins ran and
+    /// the directory beside it is the first default's target.
+    pub(crate) defaults_source: Option<std::path::PathBuf>,
+
+    /// The directory the default lookup scanned.
+    ///
+    /// The `--config` file's directory when one was named, else the
+    /// user's config dir — where a first default write lands.
+    pub(crate) defaults_dir: std::path::PathBuf,
+
+    /// The defaults file's text hash, for the changed-defaults notice.
+    ///
+    /// FNV-1a over the bytes the load read; compared against the
+    /// session's stored hash at the next resume.
+    pub(crate) defaults_hash: u64,
+
+    /// The launch flags' layer, above the defaults in the resolution.
+    ///
+    /// `--model`, `--theme`, and the rest, as the sparse document the
+    /// resolution merges over the overlay.
+    pub(crate) flags: dch_config::SessionOverlay,
+
+    /// The session's own overlay, after the resume's adoption.
+    ///
+    /// The adopted session's choices, seeded with the envelope's
+    /// mirrors, and with the flag's mode written when it named one.
+    pub(crate) overlay: dch_config::SessionOverlay,
+
+    /// The overlay entries dropped because today's defaults refuse them.
+    ///
+    /// Named in the launch notice; the session starts without them
+    /// rather than half-applied.
+    pub(crate) dropped_overlay: Vec<String>,
+
+    /// The config the loop runs on.
+    ///
+    /// The three layers resolved; recomputed at every layer change,
+    /// never stored as a whole.
+    pub(crate) effective: dch_config::DchConfig,
+
+    /// Whether `--permission-mode` named the run's mode.
+    ///
+    /// A live resume adopts no saved mode over the flag's own.
+    pub(crate) permission_named: bool,
 }
 
-/// Apply every CLI override except the boot model selection.
+/// The launch flags' layer: the per-run statements, spelled as the file does.
 ///
-/// The base a later model selection layers onto: theme, reasoning
-/// effort, path-safety, permission mode, and redaction are user
-/// statements the selection must not displace, while the model choice
-/// itself is the selection's whole job. Applying exactly these to a
-/// clone of the loaded file yields the pre-selection base the interactive
-/// host carries beside its live config.
-pub(crate) fn apply_non_model_overrides(config: &mut dch_config::DchConfig, args: &Args) {
+/// Every flag but one lands here: `--permission-mode` is the session's
+/// own standing override and is written into the overlay instead —
+/// `--model` included, strict in the resolution the way a restart's
+/// is.
+fn flags_layer(args: &Args) -> dch_config::SessionOverlay {
+    let mut flags = dch_config::SessionOverlay::new();
+    if let Some(model) = &args.model {
+        flags.set("api.model", toml::Value::String(model.clone()));
+    }
     if let Some(theme) = &args.theme {
-        config.display.theme.clone_from(theme);
-    }
-    let mut verbosity = config.display.verbosity;
-    for _ in 0..args.verbose {
-        verbosity = match verbosity {
-            Verbosity::Quiet => Verbosity::Normal,
-            Verbosity::Normal | Verbosity::Verbose => Verbosity::Verbose,
-        };
+        flags.set("display.theme", toml::Value::String(theme.clone()));
     }
     if args.quiet {
-        verbosity = Verbosity::Quiet;
+        flags.set(
+            "display.verbosity",
+            toml::Value::String("quiet".to_string()),
+        );
     }
-    config.display.verbosity = verbosity;
     if let Some(effort) = &args.config.reasoning_effort {
-        config.api.reasoning_effort = Some(effort.clone());
+        flags.set("api.reasoning_effort", toml::Value::String(effort.clone()));
     }
     if args.config.unsafe_paths {
-        config.runner.unsafe_paths = true;
-    }
-    if let Some(mode) = args.permission_mode {
-        config.runner.permission_mode = mode.into();
+        flags.set("runner.unsafe_paths", toml::Value::Boolean(true));
     }
     if let Some(preset) = &args.permissions_preset {
-        config.permissions.preset = Some(preset.clone());
+        flags.set("permissions.preset", toml::Value::String(preset.clone()));
     }
     if args.config.no_redact {
-        config.security.redact_secrets = false;
+        flags.set("security.redact_secrets", toml::Value::Boolean(false));
     }
+    flags
 }
 
-/// Resolve the session's (live, base, file) config triple.
+/// Resolve a launch's three config layers and the config they produce.
 ///
-/// The override order is the one both run modes stand on. The live config
-/// is the file with every CLI override applied and the
-/// boot model selection made; the base is the same file with every
-/// override *except* that selection; the file element is the file as
-/// loaded — no overrides, no selection — the panel's write-through
-/// persists, so run-scoped flags and the selected profile's expanded
-/// `[api]` never reach the user's config. Later selections — a
-/// mid-session `/model`, a cross-provider switch — layer onto the base
-/// so each equals a restart naming the model, never a stack of every
-/// selection so far. A resumed session adopts the saved conversation's
-/// own model into the live half — over the base, replacing the boot
-/// selection wholesale — unless the CLI named a model outright, in
-/// which case the flag's selection stands as the overrides left it. It
-/// adopts the saved conversation's permission mode the same way — the
-/// session's own override outranks the configuration's global default
-/// — unless the CLI named a mode outright.
-///
-/// The steps run in one fixed order — non-model overrides onto the
-/// base, the full overrides onto the live config, the boot selection,
-/// the resume adoptions, then [`reapply_displaced_flag_overrides`] — so
-/// a per-run flag never loses to a value no word of the user's named.
+/// The order both run modes stand on: the defaults load once (with the
+/// source and hash a default write targets); a resumed session's own
+/// overlay is adopted against today's defaults, entries the defaults no
+/// longer accept dropped whole and named; the envelope's mirrors seed
+/// what the overlay lacks (the model last run, the mode override); the
+/// `--permission-mode` flag writes the session's standing mode last, so
+/// an explicit flag outranks even the adopted record; and the effective
+/// config is [`dch_config::resolve`] over all three
+/// layers — the flag's model selecting strictly, the overlay's leniently,
+/// flags over overlay over entry over file.
 ///
 /// # Errors
 ///
-/// Returns the config loader's message, or the `--model` refusal's,
-/// both as the mode's startup error.
-pub(crate) fn resolve_session_config_pair(
+/// Returns the loader's message for a file that cannot be read or
+/// accepted, and the resolution's message for layers that cannot merge —
+/// in practice a `--model` no declared entry matches.
+pub(crate) fn resolve_launch(
     args: &Args,
     control: &crate::resume::ResumeControl,
-) -> Result<
-    (
-        dch_config::DchConfig,
-        dch_config::DchConfig,
-        dch_config::DchConfig,
-    ),
-    String,
-> {
-    let mut config = load_config(args.config.config_path.as_deref())?;
-    let file = config.clone();
-    let mut base = config.clone();
-    apply_non_model_overrides(&mut base, args);
-    apply_cli_overrides(&mut config, args)?;
-    crate::resume::adopt_resumed_model(&mut config, &base, control, args.model.as_deref());
-    crate::resume::adopt_resumed_permission_mode(
-        &mut config,
-        control,
-        args.permission_mode.is_some(),
-    );
-    reapply_displaced_flag_overrides(&mut config, args);
-    Ok((config, base, file))
-}
-
-/// Re-apply the flag overrides the config's own selection steps may have displaced.
-///
-/// The reasoning-effort dial is the one flag those steps can overwrite
-/// after the flag first landed: a `[[models]]` entry may state its own
-/// `reasoning_effort`, which the boot selection layers on, and the
-/// resume adoption rebuilds `[api]` wholesale from the base. Running
-/// this after the last of those steps restores the documented
-/// precedence — the flag is a per-run statement and outranks both. Pure
-/// over the config, so the precedence is pinnable without a provider.
-pub(crate) fn reapply_displaced_flag_overrides(config: &mut dch_config::DchConfig, args: &Args) {
-    reapply_reasoning_effort(config, args.config.reasoning_effort.as_deref());
-}
-
-/// Restore the run's `--reasoning-effort` flag over any later selection.
-///
-/// The step every selection shares: a `[[models]]` entry may state its
-/// own dial, and a selection — the boot choice, a mid-session `/model`
-/// or provider switch, a resume's adoption — layers it on after the
-/// flag first landed. Shared here so the boot order and the
-/// mid-session restores spell one precedence: the flag is a per-run
-/// statement and outranks every dial the configuration names. A `None`
-/// effort states no flag, and whatever the selection left stands.
-pub(crate) fn reapply_reasoning_effort(config: &mut dch_config::DchConfig, effort: Option<&str>) {
-    if let Some(effort) = effort {
-        config.api.reasoning_effort = Some(effort.to_string());
+) -> Result<LaunchConfig, String> {
+    let loaded = load_loaded_config(args.config.config_path.as_deref())?;
+    let mut flags = flags_layer(args);
+    if args.verbose > 0 && !args.quiet {
+        let mut verbosity = loaded.config.display.verbosity;
+        for _ in 0..args.verbose {
+            verbosity = match verbosity {
+                Verbosity::Quiet => Verbosity::Normal,
+                Verbosity::Normal | Verbosity::Verbose => Verbosity::Verbose,
+            };
+        }
+        flags.set(
+            "display.verbosity",
+            toml::Value::String(
+                serde_json::to_value(verbosity)
+                    .ok()
+                    .and_then(|value| value.as_str().map(str::to_string))
+                    .unwrap_or_default(),
+            ),
+        );
     }
+    let mut overlay = dch_config::SessionOverlay::new();
+    let mut dropped_overlay = Vec::new();
+    if let crate::resume::ResumeControl::Resumed(outcome) = control {
+        let (adopted, dropped) =
+            dch_config::adopt_resumed_overlay(&loaded.config, &flags, &outcome.overlay)
+                .map_err(|err| err.to_string())?;
+        overlay = adopted;
+        dropped_overlay = dropped;
+        if overlay.get("api.model").is_none() && !outcome.model.trim().is_empty() {
+            overlay.set("api.model", toml::Value::String(outcome.model.clone()));
+        }
+        if overlay.get("runner.permission_mode").is_none()
+            && let Some(mode) = outcome.permission_mode
+        {
+            overlay.set(
+                "runner.permission_mode",
+                toml::Value::String(mode.as_str().to_string()),
+            );
+        }
+    }
+    if let Some(mode) = args.permission_mode {
+        // The flag is the opened session's own standing override: it
+        // writes last, so an explicit word outranks the adopted record.
+        let mode: dch_config::PermissionMode = mode.into();
+        overlay.set(
+            "runner.permission_mode",
+            toml::Value::String(mode.as_str().to_string()),
+        );
+    }
+    let effective =
+        dch_config::resolve(&loaded.config, &overlay, &flags).map_err(|err| err.to_string())?;
+    Ok(LaunchConfig {
+        defaults: loaded.config,
+        defaults_source: loaded.source,
+        defaults_dir: args
+            .config
+            .config_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map_or_else(dch_config::config_dir, Path::to_path_buf),
+        defaults_hash: loaded.defaults_hash,
+        flags,
+        overlay,
+        dropped_overlay,
+        effective,
+        permission_named: args.permission_mode.is_some(),
+    })
+}
+
+/// The layered resolution itself, re-exported at the host's seam.
+///
+/// The driver's rebuilds resolve through this name so the precedence
+/// rules live in one crate and one place.
+///
+/// # Errors
+///
+/// The loader's own refusals — see [`dch_config::resolve`].
+pub(crate) fn resolve(
+    defaults: &dch_config::DchConfig,
+    overlay: &dch_config::SessionOverlay,
+    flags: &dch_config::SessionOverlay,
+) -> Result<dch_config::DchConfig, dch_config::DchConfigError> {
+    dch_config::resolve(defaults, overlay, flags)
 }
 
 /// Resolve the console verbosity for a headless run from the CLI flags.
@@ -1650,7 +1791,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let path = tmp.path().join("config.toml");
         std::fs::write(&path, "[runner]\nturn_timeout_secs = 119\n").unwrap();
-        let err = load_config(Some(&path)).unwrap_err();
+        let err = load_loaded_config(Some(&path)).unwrap_err();
         assert!(
             err.contains("turn_timeout_secs = 119") && err.contains("120"),
             "the --config route names the rejected value and the floor: {err}"
@@ -1662,9 +1803,9 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let path = tmp.path().join("config.toml");
         std::fs::write(&path, "[runner]\nturn_timeout_secs = 120\n").unwrap();
-        let config = load_config(Some(&path)).unwrap();
+        let config = load_loaded_config(Some(&path)).unwrap();
         assert_eq!(
-            config.runner.turn_timeout_secs, 120,
+            config.config.runner.turn_timeout_secs, 120,
             "the floor itself is an accepted budget on the flag route"
         );
     }
@@ -1678,7 +1819,7 @@ mod tests {
             "[runner]\nread_max_bytes = 1000\nmax_tool_output_chars = 512\n",
         )
         .unwrap();
-        let err = load_config(Some(&path)).unwrap_err();
+        let err = load_loaded_config(Some(&path)).unwrap_err();
         assert!(
             err.contains("read_max_bytes = 1000") && err.contains("max_tool_output_chars = 512"),
             "the --config route names both ceilings of a crossing pair: {err}"
@@ -1975,6 +2116,9 @@ mod tests {
             session_id: id,
             model: "test-model".to_string(),
             permission_mode: None,
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            defaults_hash: None,
             messages: Vec::new(),
             tokens: crate::session::SessionTokens::default(),
             machine: None,
@@ -2054,6 +2198,9 @@ mod tests {
             session_id: id,
             model: "test-model".to_string(),
             permission_mode: None,
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            defaults_hash: None,
             messages: Vec::new(),
             tokens: crate::session::SessionTokens::default(),
             machine: None,
@@ -2119,6 +2266,9 @@ mod tests {
             session_id: id,
             model: "test-model".to_string(),
             permission_mode: None,
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            defaults_hash: None,
             messages: Vec::new(),
             tokens: crate::session::SessionTokens::default(),
             machine: None,
@@ -2737,15 +2887,17 @@ mod tests {
     }
 
     #[test]
-    fn the_model_flag_overrides_the_configured_model() {
-        let mut config = dch_config::DchConfig::default();
-        apply_cli_overrides(&mut config, &parse(&["--model", "m2"])).unwrap();
-        assert_eq!(config.api.model, "m2");
-
-        let mut config = dch_config::DchConfig::default();
-        let original = config.api.model.clone();
-        apply_cli_overrides(&mut config, &parse(&[])).unwrap();
-        assert_eq!(config.api.model, original);
+    fn the_model_flag_states_the_layer_and_the_resolution_selects() {
+        let flags = flags_layer(&parse(&["--model", "m2"]));
+        assert_eq!(
+            flags.get("api.model"),
+            Some(&toml::Value::String("m2".to_string())),
+            "the flag lands on the layer, spelled as the file spells it"
+        );
+        assert!(
+            flags_layer(&parse(&[])).get("api.model").is_none(),
+            "with no flag the layer states nothing"
+        );
     }
 
     /// A `[api]` default plus one selectable entry — the config shape
@@ -2777,80 +2929,103 @@ mod tests {
 
     #[test]
     fn the_model_flag_selects_an_entry_with_its_endpoint_and_key() {
-        let mut config = config_with_entries();
-        apply_cli_overrides(&mut config, &parse(&["--model", "glm-5.3"])).unwrap();
-        assert_eq!(config.api.model, "glm-5.3");
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, config_with_entries().to_toml_string().unwrap()).unwrap();
+        let args = parse(&["--config", path.to_str().unwrap(), "--model", "glm-5.3"]);
+        let effective = resolve_launch(&args, &fresh_control())
+            .expect("the selection resolves")
+            .effective;
+        assert_eq!(effective.api.model, "glm-5.3");
         assert_eq!(
-            config.api.base_url, "https://api.z.ai/api/anthropic",
+            effective.api.base_url, "https://api.z.ai/api/anthropic",
             "the flag reaches the provider, not merely the model name — which is the whole \
              reason entries exist"
         );
-        assert_eq!(config.api.api_type, dch_config::ApiType::Anthropic);
-        assert_eq!(config.api.api_key.as_deref(), Some("zk-one"));
+        assert_eq!(effective.api.api_type, dch_config::ApiType::Anthropic);
+        assert_eq!(effective.api.api_key.as_deref(), Some("zk-one"));
     }
 
     #[test]
     fn a_selected_entry_still_takes_the_per_field_overrides() {
-        let mut config = config_with_entries();
-        apply_cli_overrides(
-            &mut config,
-            &parse(&["--model", "glm-5.3", "--reasoning-effort", "low"]),
-        )
-        .unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, config_with_entries().to_toml_string().unwrap()).unwrap();
+        let args = parse(&[
+            "--config",
+            path.to_str().unwrap(),
+            "--model",
+            "glm-5.3",
+            "--reasoning-effort",
+            "low",
+        ]);
+        let effective = resolve_launch(&args, &fresh_control())
+            .expect("the selection resolves")
+            .effective;
         assert_eq!(
-            config.api.reasoning_effort.as_deref(),
+            effective.api.reasoning_effort.as_deref(),
             Some("low"),
-            "selection runs first, so an explicit dial still outranks the entry's inheritance"
+            "the flags merge over the selection, so an explicit dial outranks the entry's \
+             inheritance"
         );
     }
 
     #[test]
     fn an_unknown_model_flag_fails_naming_the_configured_models() {
-        let mut config = config_with_entries();
-        let message = apply_cli_overrides(&mut config, &parse(&["--model", "cloude-haiku"]))
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, config_with_entries().to_toml_string().unwrap()).unwrap();
+        let args = parse(&[
+            "--config",
+            path.to_str().unwrap(),
+            "--model",
+            "cloude-haiku",
+        ]);
+        let message = resolve_launch(&args, &fresh_control())
             .expect_err("a declared set closes the name before a request is spent on it");
         assert!(
             message.contains("glm-5.3") && !message.contains("qwen-local"),
             "the failure names what can actually be run — the entries alone, never a base \
              name no entry claims: {message}"
         );
-        assert_eq!(
-            config.api.base_url, "http://localhost:8080/v1",
-            "the refused selection leaves the configured provider exactly as configured"
-        );
     }
 
     #[test]
     fn the_no_redact_flag_forces_redaction_off_over_the_config() {
-        let mut config = dch_config::DchConfig::default();
-        assert!(
-            config.security.redact_secrets,
-            "redaction defaults on, so the flag has something to disable"
+        let flags = flags_layer(&parse(&["--no-redact"]));
+        assert_eq!(
+            flags.get("security.redact_secrets"),
+            Some(&toml::Value::Boolean(false)),
+            "the flag lands as the file would spell it"
         );
-        apply_cli_overrides(&mut config, &parse(&["--no-redact"])).unwrap();
-        assert!(!config.security.redact_secrets);
-
-        let mut config = dch_config::DchConfig::default();
-        config.security.redact_secrets = false;
-        apply_cli_overrides(&mut config, &parse(&[])).unwrap();
         assert!(
-            !config.security.redact_secrets,
-            "the flag is one-way: it never re-enables a config-level opt-out"
+            flags_layer(&parse(&[]))
+                .get("security.redact_secrets")
+                .is_none(),
+            "the flag is one-way: nothing lands without it, so a config-level opt-out stands"
+        );
+        let resolved = resolve(
+            &dch_config::DchConfig::default(),
+            &dch_config::SessionOverlay::new(),
+            &flags,
+        )
+        .expect("the layer resolves");
+        assert!(
+            !resolved.security.redact_secrets,
+            "the resolution applies what the flag stated"
         );
     }
 
     #[test]
     fn the_theme_flag_overrides_the_configured_theme() {
-        let mut config = dch_config::DchConfig::default();
-        let original = config.display.theme.clone();
-        apply_cli_overrides(&mut config, &parse(&["--theme", "nord"])).unwrap();
-        assert_eq!(config.display.theme, "nord");
-
-        let mut config = dch_config::DchConfig::default();
-        apply_cli_overrides(&mut config, &parse(&[])).unwrap();
+        let flags = flags_layer(&parse(&["--theme", "nord"]));
         assert_eq!(
-            config.display.theme, original,
-            "with no flag the configured theme stands"
+            flags.get("display.theme"),
+            Some(&toml::Value::String("nord".to_string())),
+        );
+        assert!(
+            flags_layer(&parse(&[])).get("display.theme").is_none(),
+            "with no flag the layer states nothing, so the configured theme stands"
         );
     }
 
@@ -2858,53 +3033,61 @@ mod tests {
     fn the_unsafe_paths_flag_overrides_the_config() {
         // Containment stays on unless the flag is passed; the flag can only
         // lift it, never re-impose it over a config that opted out.
-        let mut config = dch_config::DchConfig::default();
-        apply_cli_overrides(&mut config, &parse(&["--unsafe-paths"])).unwrap();
-        assert!(config.runner.unsafe_paths);
-
-        let mut config = dch_config::DchConfig::default();
-        apply_cli_overrides(&mut config, &parse(&[])).unwrap();
-        assert!(!config.runner.unsafe_paths);
+        let flags = flags_layer(&parse(&["--unsafe-paths"]));
+        assert_eq!(
+            flags.get("runner.unsafe_paths"),
+            Some(&toml::Value::Boolean(true)),
+        );
+        assert!(
+            flags_layer(&parse(&[]))
+                .get("runner.unsafe_paths")
+                .is_none(),
+            "nothing lands without the flag"
+        );
     }
 
     #[test]
     fn the_reasoning_effort_flag_overrides_the_config() {
-        let mut config = dch_config::DchConfig::default();
-        apply_cli_overrides(&mut config, &parse(&["--reasoning-effort", "low"])).unwrap();
-        assert_eq!(config.api.reasoning_effort.as_deref(), Some("low"));
-
-        let mut config = dch_config::DchConfig::default();
-        config.api.reasoning_effort = Some("high".to_string());
-        apply_cli_overrides(&mut config, &parse(&["--reasoning-effort", "low"])).unwrap();
+        let flags = flags_layer(&parse(&["--reasoning-effort", "low"]));
         assert_eq!(
-            config.api.reasoning_effort.as_deref(),
+            flags.get("api.reasoning_effort"),
+            Some(&toml::Value::String("low".to_string())),
+        );
+        let mut configured = dch_config::DchConfig::default();
+        configured.api.reasoning_effort = Some("high".to_string());
+        let resolved = resolve(&configured, &dch_config::SessionOverlay::new(), &flags)
+            .expect("the layer resolves");
+        assert_eq!(
+            resolved.api.reasoning_effort.as_deref(),
             Some("low"),
             "an explicit flag wins over the configured level"
         );
-
-        let mut config = dch_config::DchConfig::default();
-        apply_cli_overrides(&mut config, &parse(&[])).unwrap();
-        assert_eq!(config.api.reasoning_effort, None);
+        assert_eq!(
+            resolve(
+                &configured,
+                &dch_config::SessionOverlay::new(),
+                &flags_layer(&parse(&[])),
+            )
+            .expect("resolves")
+            .api
+            .reasoning_effort
+            .as_deref(),
+            Some("high"),
+            "with no flag the configured level stands"
+        );
     }
 
     #[test]
-    fn the_permission_mode_flag_overrides_the_configured_mode() {
-        let mut config = dch_config::DchConfig::default();
-        config.runner.permission_mode = dch_config::PermissionMode::Interactive;
-        apply_cli_overrides(&mut config, &parse(&["--permission-mode", "plan"])).unwrap();
-        assert_eq!(
-            config.runner.permission_mode,
-            dch_config::PermissionMode::ReadOnly,
-            "the flag beats the configured mode"
-        );
-
-        let mut config = dch_config::DchConfig::default();
-        config.runner.permission_mode = dch_config::PermissionMode::Interactive;
-        apply_cli_overrides(&mut config, &parse(&[])).unwrap();
-        assert_eq!(
-            config.runner.permission_mode,
-            dch_config::PermissionMode::Interactive,
-            "with no flag the configured mode stands"
+    fn the_permission_mode_flag_never_lands_on_the_flags_layer() {
+        // `--permission-mode` is the opened session's own standing
+        // override: it writes into the overlay at launch — where a
+        // `/clear` drops it — never onto the per-run layer, which every
+        // later session of the process would inherit.
+        assert!(
+            flags_layer(&parse(&["--permission-mode", "plan"]))
+                .get("runner.permission_mode")
+                .is_none(),
+            "the mode is not a per-run layer value"
         );
     }
 
@@ -2939,38 +3122,55 @@ mod tests {
 
     #[test]
     fn the_flags_set_the_panels_initial_verbosity() {
-        // The panel's first tool-line mode reads display.verbosity: -q
-        // stands it on Quiet, each -v steps the configured level up one
-        // rung, clamped at Verbose. The headless console never reads
-        // this field — its levels come from the flags directly.
-        let mut quiet_panel = dch_config::DchConfig::default();
-        apply_non_model_overrides(&mut quiet_panel, &parse(&["-q"]));
-        assert_eq!(quiet_panel.display.verbosity, Verbosity::Quiet);
-
-        let mut stepped = dch_config::DchConfig::default();
-        stepped.display.verbosity = Verbosity::Quiet;
-        apply_non_model_overrides(&mut stepped, &parse(&["-v"]));
+        // The panel's first tool-line mode reads display.verbosity: the
+        // flags land on the layer and the resolution applies them over
+        // the configured level — `-q` states quiet, each `-v` steps the
+        // configured level up one rung, clamped at Verbose.
+        let resolved = |args: crate::args::Args, configured: dch_config::Verbosity| {
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir.path().join("config.toml");
+            let level = serde_json::to_value(configured)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_string))
+                .unwrap_or_default();
+            std::fs::write(&path, format!("[display]\nverbosity = \"{level}\"\n")).unwrap();
+            let mut args = args;
+            args.config.config_path = Some(path);
+            resolve_launch(&args, &fresh_control())
+                .expect("the layer resolves")
+                .effective
+                .display
+                .verbosity
+        };
         assert_eq!(
-            stepped.display.verbosity,
+            resolved(parse(&["-q"]), Verbosity::Normal),
+            Verbosity::Quiet,
+            "-q states quiet over the configured level"
+        );
+        assert_eq!(
+            resolved(parse(&["-v"]), Verbosity::Quiet),
             Verbosity::Normal,
             "one -v lifts a quiet panel to normal tool lines"
         );
-
-        let mut loud = dch_config::DchConfig::default();
-        apply_non_model_overrides(&mut loud, &parse(&["-vv"]));
         assert_eq!(
-            loud.display.verbosity,
+            resolved(parse(&["-v"]), Verbosity::Normal),
+            Verbosity::Verbose,
+            "one -v from normal reaches verbose"
+        );
+        assert_eq!(
+            resolved(parse(&["-vv"]), Verbosity::Normal),
             Verbosity::Verbose,
             "two -v reach Verbose from the normal default"
         );
-
-        let mut clamped = dch_config::DchConfig::default();
-        clamped.display.verbosity = Verbosity::Verbose;
-        apply_non_model_overrides(&mut clamped, &parse(&["-vvv"]));
         assert_eq!(
-            clamped.display.verbosity,
+            resolved(parse(&["-vvv"]), Verbosity::Verbose),
             Verbosity::Verbose,
             "the ladder clamps at Verbose"
+        );
+        assert_eq!(
+            resolved(parse(&["-v", "-q"]), Verbosity::Normal),
+            Verbosity::Quiet,
+            "--quiet wins when both flags are passed"
         );
     }
 
@@ -2994,20 +3194,21 @@ mod tests {
             format!("{parse_err:?}").contains("unknown field"),
             "the parse names the unknown field: {parse_err:?}"
         );
-        let mut config = dch_config::DchConfig::from_toml_str(concat!(
-            "[permissions.presets.rust-dev]\n",
-            "rules = [{ outcome = \"allow\", shell_prefix = \"cargo test\" }]\n",
-        ))
-        .unwrap();
-        let args = parse(&["--permissions-preset", "rust-ev"]);
-        let err = apply_cli_overrides(&mut config, &args).unwrap_err();
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[permissions.presets.rust-dev]\n").unwrap();
+        let args = parse(&[
+            "--config",
+            path.to_str().unwrap(),
+            "--permissions-preset",
+            "rust-ev",
+        ]);
         assert!(
-            err.contains("rust-dev"),
-            "the error names the preset that does exist: {err}"
+            resolve_launch(&args, &fresh_control())
+                .expect_err("a typo'd selection refuses the startup")
+                .contains("rust-dev"),
+            "the error names the preset that does exist"
         );
-        let args = parse(&["--permissions-preset", "rust-dev"]);
-        apply_cli_overrides(&mut config, &args).unwrap();
-        assert_eq!(config.permissions.preset.as_deref(), Some("rust-dev"));
     }
 
     #[test]
@@ -3058,6 +3259,9 @@ mod tests {
             session_id: uuid::Uuid::nil(),
             model: "qwen".to_string(),
             permission_mode: Some(dch_config::PermissionMode::Interactive),
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            defaults_hash: None,
             messages: Vec::new(),
             tokens: crate::session::SessionTokens::default(),
             machine: None,
@@ -3065,7 +3269,7 @@ mod tests {
             title: None,
         });
         let bare = parse(&["--config", &config_path]);
-        let (config, _base, _file) = resolve_session_config_pair(&bare, &resumed).unwrap();
+        let config = resolve_launch(&bare, &resumed).unwrap().effective;
         assert_eq!(
             config.runner.permission_mode,
             dch_config::PermissionMode::Interactive,
@@ -3073,15 +3277,14 @@ mod tests {
         );
 
         let flagged = parse(&["--config", &config_path, "--permission-mode", "plan"]);
-        let (flagged_config, _base, _file) =
-            resolve_session_config_pair(&flagged, &resumed).unwrap();
+        let flagged_config = resolve_launch(&flagged, &resumed).unwrap().effective;
         assert_eq!(
             flagged_config.runner.permission_mode,
             dch_config::PermissionMode::ReadOnly,
             "the CLI flag outranks the session file's own record"
         );
 
-        let (fresh, _base, _file) = resolve_session_config_pair(&bare, &fresh_control()).unwrap();
+        let fresh = resolve_launch(&bare, &fresh_control()).unwrap().effective;
         assert_eq!(
             fresh.runner.permission_mode,
             dch_config::PermissionMode::Auto,
@@ -3107,7 +3310,7 @@ mod tests {
         let config_path = path.display().to_string();
 
         let args = parse(&["--config", &config_path, "--reasoning-effort", "low"]);
-        let (fresh, _base, _file) = resolve_session_config_pair(&args, &fresh_control()).unwrap();
+        let fresh = resolve_launch(&args, &fresh_control()).unwrap().effective;
         assert_eq!(
             fresh.api.reasoning_effort.as_deref(),
             Some("low"),
@@ -3118,14 +3321,16 @@ mod tests {
             session_id: uuid::Uuid::nil(),
             model: "glm".to_string(),
             permission_mode: None,
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            defaults_hash: None,
             messages: Vec::new(),
             tokens: crate::session::SessionTokens::default(),
             machine: None,
             machine_compactions: 0,
             title: None,
         });
-        let (resumed_config, _resumed_base, _resumed_file) =
-            resolve_session_config_pair(&args, &resumed).unwrap();
+        let resumed_config = resolve_launch(&args, &resumed).unwrap().effective;
         assert_eq!(
             resumed_config.api.reasoning_effort.as_deref(),
             Some("low"),
@@ -3136,8 +3341,7 @@ mod tests {
         // a restore of the flag's precedence, not an override of the
         // entry's own statement.
         let bare = parse(&["--config", &config_path]);
-        let (no_flag, _no_flag_base, _no_flag_file) =
-            resolve_session_config_pair(&bare, &fresh_control()).unwrap();
+        let no_flag = resolve_launch(&bare, &fresh_control()).unwrap().effective;
         assert_eq!(
             no_flag.api.reasoning_effort.as_deref(),
             Some("medium"),
@@ -4005,6 +4209,9 @@ mod tests {
             machine_compactions: 0,
             title: None,
             permission_mode: None,
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            defaults_hash: None,
         };
         let args = parse(&[
             "now chart the tides",

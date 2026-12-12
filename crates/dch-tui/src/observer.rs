@@ -794,6 +794,19 @@ pub struct TuiObserverState {
     /// a row can be compared by age even when one frame drains both.
     pub plan_generation: Arc<AtomicU64>,
 
+    /// How many times the driver changed the session's overlay on its
+    /// own.
+    ///
+    /// Bumped by every change the driver originates rather than adopts
+    /// from the display — a model or provider switch, a live resume, a
+    /// `/clear` rotation. The display stamps each
+    /// [`Reconfigure`](crate::queue::SessionCommand::Reconfigure) with the
+    /// count it has applied, so the driver can tell a snapshot built
+    /// before one of these changes from one built after it, and never
+    /// lets the older snapshot write the change back out of the
+    /// session's layer.
+    pub overlay_generation: Arc<AtomicU64>,
+
     /// The plan generation the newest `TodoWrite` graduation enqueued
     /// under.
     ///
@@ -1064,6 +1077,7 @@ impl TuiObserverState {
             rescued_corrections: Arc::new(Mutex::new(Vec::new())),
             retired_plan_entries: Arc::new(Mutex::new(Vec::new())),
             plan_generation: Arc::new(AtomicU64::new(0)),
+            overlay_generation: Arc::new(AtomicU64::new(0)),
             todo_graduation_generation: Arc::new(AtomicU64::new(0)),
             tokens: Arc::new(Mutex::new(TokenCounts::default())),
             render_notify: Arc::new(event_listener::Event::new()),

@@ -1718,6 +1718,9 @@ mod tests {
             machine_compactions: 0,
             title: None,
             permission_mode: None,
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            defaults_hash: None,
         })
     }
 

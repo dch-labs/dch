@@ -209,7 +209,7 @@ Common options:
 | `--telemetry-kind KIND` | Show only these record kinds in a timeline; repeatable — the totals still cover the whole session |
 | `--telemetry-full` | Add each shown record's `data` as JSON under its line: what the file holds, scrubbed and capped as it was written |
 | `--telemetry-dir PATH` | The telemetry root to read, when the file sink was not the default one |
-| `-v, --verbose` / `-q, --quiet` | Adjust verbosity — repeat `-v` to step up (`-v` narrates a single run, `-vv` adds token and duration detail; in the TUI the flags set the initial tool-line verbosity). A single-run invocation is quiet by default |
+| `-v, --verbose` / `-q, --quiet` | Adjust verbosity — repeat `-v` to step up (`-v` narrates a single run, `-vv` adds token and duration detail; in the TUI the flags set the initial detail level — Quiet is one dim line per tool call and no thinking sections, Normal adds elapsed times, Verbose each tool's raw name and input). A single-run invocation is quiet by default |
 
 Themes: `dch` (the house palette and the default — an
 `opencode`-leaning blend of `opencode` and `autumn_night`),
@@ -285,7 +285,7 @@ Anywhere:
 
 | Key | Action |
 | --- | --- |
-| `F2` | Cycle tool-line verbosity (Quiet → Normal → Verbose; initial mode from `display.verbosity`) |
+| `F2` | Cycle the conversation's detail level (Quiet → Normal → Verbose → Quiet; initial mode from `display.verbosity`): Quiet shows one dim line per tool call and no thinking sections, Normal adds elapsed times, Verbose shows each tool's raw name and input |
 | `Ctrl-C` `Ctrl-C` | While a run is in flight, the double press is one action: the fire cancels the run exactly as `Esc Esc` cancels it (same stop, same `Agent cancelled` record) and terminates the program on the same press. (A permission ask on screen owns the keyboard and `Ctrl-C` under it denies the ask — see the sheet's own row below — so the chord runs only once the sheet is closed.) The first press only arms and says so; a stray key between the presses stands the whole action down. Text in the composer clears first wherever it stands, run or not — clearing is not consenting, and a paste never feeds an exit it was not offered to — so the ladder is always clear, then arm, then fire. At rest, with an empty composer, first press arms, second press quits. A prompt with its `Agent cancelled` record beside it was stopped deliberately and stays stopped. The prompts still waiting when the exit fires were never sent at all, and do not vanish with the process: each is written into the transcript as an unclaimed row — the record a resume reads, because the waiting queue itself is process state and dies with the process. The row renders dimmed: the model never read those words, so lift them from the transcript and re-send them if you still want them |
 | `Esc` `Esc` | Cancel the run in flight — only that turn, and the prompts waiting behind it keep their place in the queue and run next (see [Waiting prompts](#waiting-prompts)). One press arms and says so on the notice (the right edge of the place row), the next fires, any other key between stands it down. Permission asks, questions, and the waiting section own Esc first — under them, close the sheet or release the section and the cancel is two presses away |
 | `Ctrl-Shift-C` | Copy the selected transcript text (where the terminal reports the modifier) |
@@ -543,6 +543,33 @@ falls back to the configured default. A `/mode` never writes the
 config file: what one session chose cannot govern the next.
 
 ## Configuration
+
+Configuration resolves in layers, each winning over the one below:
+
+1. **Built-in defaults** — what an unconfigured `dch` runs.
+2. **Your defaults file** — `~/.dch/config.toml` (a
+   `~/.dch/config.local.toml`, when present, replaces it; `--config PATH`
+   replaces both). Changes only by hand or by `/setg` and `/unsetg`, which
+   edit one key in place, keep your comments and line endings, and validate
+   before writing, under a companion lock file so two `dch` sessions cannot
+   lose each other's edit.
+3. **The session's own choices** — every `/set <key> <value>` (and
+   `/preset`, `/model`) lands on the session's overlay, stored beside
+   the transcript. A `/unset` drops one; a `/clear` drops them all but
+   keeps the `/preset` selection; a resume carries them. They never touch
+   your file. A launch `--model` outranks `/model` for the whole run.
+4. **Launch flags** — this run's words: `--model`, `--theme`,
+   `--reasoning-effort`, `--no-redact`, and the rest. Never stored — with
+   one exception: `--permission-mode` becomes the opened session's
+   standing override and is saved with it, until a `/clear`.
+
+A session that never overrode a key follows your file when it changes
+(the model excepted: a resume keeps the model the session last ran —
+whichever command moved it; a mode the session opened under stands the
+same way until a `/clear`); `/config` shows every value with its origin —
+`s` set for this session, `f` from a flag, `*` differing from your default. A credential is
+refused in session scope: put it in the defaults file
+(`/setg api_key …`) or the provider's environment variable.
 
 Configuration lives in `~/.dch/config.toml`; a
 `~/.dch/config.local.toml`, when present, is loaded instead of it —

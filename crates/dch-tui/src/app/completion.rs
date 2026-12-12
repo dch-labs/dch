@@ -442,10 +442,12 @@ impl TuiApp {
             .into_iter()
             .map(str::to_string)
             .collect();
+        let presets: Vec<String> = self.config.permissions.presets.keys().cloned().collect();
         let sources = CompletionSources {
             models: &models,
             themes: &themes,
             keys: &keys,
+            presets: &presets,
         };
         (
             completion_prefix(line),

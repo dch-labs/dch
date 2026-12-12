@@ -528,6 +528,9 @@ mod tests {
             machine_compactions: 2,
             title: Some("earlier work".to_string()),
             permission_mode: Some(dch_config::PermissionMode::default()),
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            defaults_hash: None,
         }
     }
 

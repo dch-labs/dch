@@ -650,12 +650,14 @@ version = "0.1.0"
 dependencies = [
  "dch-permissions",
  "dirs",
+ "libc",
  "loopctl",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "toml",
+ "toml_edit 0.22.27",
 ]
 
 [[package]]
@@ -769,6 +771,7 @@ dependencies = [
  "tempfile",
  "textwrap",
  "tokio",
+ "toml",
  "tracing",
  "tree-sitter",
  "tree-sitter-bash",

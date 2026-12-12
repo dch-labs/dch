@@ -1262,6 +1262,11 @@ mod tests {
             .store(131_072, std::sync::atomic::Ordering::SeqCst);
         app.apply_session_update(SessionUpdate::ModelName {
             name: "wide".to_string(),
+            overlay: {
+                let mut overlay = dch_config::SessionOverlay::new();
+                overlay.set("api.model", toml::Value::String("wide".to_string()));
+                overlay
+            },
         });
         let (_, window) = app.context_snapshot();
         assert_eq!(
@@ -1271,60 +1276,59 @@ mod tests {
     }
 
     #[test]
-    fn a_provider_update_replaces_the_api_section_whole() {
-        // The panel's no-accretion rule, pinned: a provider verdict
-        // lands only the [api] section — the wire fields first, the
-        // entry's layer over the base after — and the display-side
-        // state a /theme change rewired is not the selection's to
-        // touch. A name no entry declares keeps the base bundle under
-        // the bare name, and a protocol the vocabulary rejects leaves
-        // the wire fields standing on the base's own kind.
-        let base = dch_config::DchConfig {
+    fn a_provider_verdict_lands_only_the_model_and_keeps_the_session_theme() {
+        // The panel's layer rule, pinned: a provider verdict lands the
+        // model on the session's own layer and lets the resolution imply
+        // the entry's endpoint and protocol from it — the wire fields
+        // never pin, or a stated key would travel to another profile's
+        // endpoint on the next switch. A display value the session set
+        // (a /theme change) is not the selection's to touch.
+        let defaults = dch_config::DchConfig {
             models: vec![dch_config::ModelProfile {
                 model: "elsewhere".to_string(),
+                base_url: Some("https://elsewhere.example/v1".to_string()),
                 ..dch_config::ModelProfile::default()
             }],
             ..dch_config::DchConfig::default()
         };
-        let mut app = TuiApp::new(base.clone());
-        app.set_config_base(base);
-        // A display value the installed base never stated, the way a
-        // `/theme` change leaves the live config: a regression that
-        // replaced the whole config with the base would drop it. The
-        // base is installed first on purpose — left to materialize at
-        // its first selection, the panel would snapshot the live
-        // theme into it, and the comparison could not see the drop.
-        app.config.display.theme = "nord".to_string();
+        let mut app = TuiApp::new(defaults.clone());
+        app.set_config_defaults(defaults);
+        // A display value the session set, on the layer the resolution
+        // never overwrites: the model lands beside it, not over it.
+        app.config_state
+            .overlay
+            .set("display.theme", toml::Value::String("nord".to_string()));
+        let _ = app.adopt_effective_config("theme");
+        assert_eq!(
+            app.config.display.theme, "nord",
+            "fixture premise: the session theme runs"
+        );
         app.apply_session_update(SessionUpdate::Provider {
             model: "elsewhere".to_string(),
             base_url: "http://wire/v1".to_string(),
-            api_type: "anthropic".to_string(),
+            api_type: "openai".to_string(),
+            overlay: {
+                // The driver commits the session's whole layer: the theme
+                // the session set rides beside the model, and no wire
+                // field is pinned into it.
+                let mut overlay = app.session_overlay().clone();
+                overlay.set("api.model", toml::Value::String("elsewhere".to_string()));
+                overlay
+            },
         });
-        assert_eq!(app.config.api.model, "elsewhere");
-        assert_eq!(app.config.api.base_url, "http://wire/v1");
         assert_eq!(
-            app.config.api.api_type,
-            dch_config::ApiType::Anthropic,
-            "the wire's protocol parsed and landed"
+            app.config.api.model, "elsewhere",
+            "the verdict's model is what runs"
+        );
+        assert_eq!(
+            app.config.api.base_url, "https://elsewhere.example/v1",
+            "the entry's own endpoint is implied — the command's wire echo never pins"
         );
         assert_eq!(
             app.config.display.theme, "nord",
-            "only the [api] section moved — the live display stands"
-        );
-        app.apply_session_update(SessionUpdate::Provider {
-            model: "undeclared".to_string(),
-            base_url: "http://second/v1".to_string(),
-            api_type: "not-a-protocol".to_string(),
-        });
-        assert_eq!(app.config.api.model, "undeclared");
-        assert_eq!(app.config.api.base_url, "http://second/v1");
-        assert_eq!(
-            app.config.api.api_type,
-            dch_config::DchConfig::default().api.api_type,
-            "the unparsable protocol inherits the base's own kind, never the last selection's"
+            "the session's own theme survives the provider verdict"
         );
     }
-
     #[test]
     fn a_model_verdict_persists_the_transcript_at_once() {
         // The switch changes the envelope's model the moment it lands
@@ -1339,6 +1343,14 @@ mod tests {
         }));
         app.apply_session_update(SessionUpdate::ModelName {
             name: "switched-model".to_string(),
+            overlay: {
+                let mut overlay = dch_config::SessionOverlay::new();
+                overlay.set(
+                    "api.model",
+                    toml::Value::String("switched-model".to_string()),
+                );
+                overlay
+            },
         });
         assert_eq!(
             fired.load(std::sync::atomic::Ordering::SeqCst),
@@ -1392,16 +1404,15 @@ mod tests {
     }
 
     #[test]
-    fn a_model_verdict_persists_the_selection_not_the_expanded_bundle() {
-        // The verdict's [api] is the selected profile expanded — model,
-        // endpoint, credential. Persisting it would freeze the endpoint
-        // into [api] for every profile that names none of its own; the
-        // file records the intended selection alone.
+    fn a_model_verdict_rides_the_session_and_never_touches_the_file() {
+        // Pinned at the panel: the loop's verdict records the model
+        // on the session's own layer — a resume keeps it — and the
+        // defaults file is not written, not even with the bare
+        // selection: your default is /setg's act, not a /model's.
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dch_config::DchConfig {
             models: vec![dch_config::ModelProfile {
                 model: "glm".to_string(),
-                base_url: Some("https://profile.example".to_string()),
                 ..dch_config::ModelProfile::default()
             }],
             api: dch_config::ApiConfig {
@@ -1415,97 +1426,101 @@ mod tests {
         live.api.model = "glm".to_string();
         live.api.base_url = "https://profile.example".to_string();
         let mut app = TuiApp::new(live);
-        app.set_config_file(file);
-        app.set_config_persist_dir(Some(dir.path().to_path_buf()));
+        app.set_config_defaults(file);
+        app.set_defaults_target(Some(crate::app::session_commands::DefaultsTarget {
+            source: None,
+            dir: dir.path().to_path_buf(),
+        }));
         app.apply_session_update(crate::queue::SessionUpdate::ModelName {
             name: "glm".to_string(),
+            overlay: {
+                let mut overlay = dch_config::SessionOverlay::new();
+                overlay.set("api.model", toml::Value::String("glm".to_string()));
+                overlay
+            },
         });
-        let saved =
-            std::fs::read_to_string(dir.path().join("config.toml")).expect("the verdict landed");
-        let reloaded = dch_config::DchConfig::from_toml_str(&saved).expect("the file reloads");
-        assert_eq!(
-            reloaded.api.model, "glm",
-            "the selection is recorded: {saved}"
+        assert!(
+            !dir.path().join("config.toml").exists(),
+            "the verdict writes no defaults file"
+        );
+        assert!(
+            app.config_state.overlay.contains("api.model"),
+            "the selection rides the session's own layer"
         );
         assert_eq!(
-            reloaded.api.base_url, "https://base.example",
-            "the file's own endpoint stands in [api]: {saved}"
-        );
-        assert_eq!(
-            reloaded.models.len(),
-            1,
-            "the profile list survives beside the selection: {saved}"
+            app.config.api.base_url, "https://base.example",
+            "the entry states no endpoint, and the defaults' own stands"
         );
     }
 
     #[test]
-    fn a_model_switch_persists_only_on_the_loops_verdict() {
-        // The send is not the switch: the panel writes nothing when the
-        // command leaves, and the file lands when the loop's acceptance
-        // comes back over the session channel — a refused switch leaves
-        // the file describing the loop that kept running.
+    fn a_model_switch_records_nothing_until_the_verdict() {
+        // The send is not the switch: the panel stores nothing when the
+        // command leaves, and the session's layer moves only when the
+        // loop's acceptance comes back over the session channel — a
+        // refused switch leaves the session describing the loop that
+        // kept running. Nothing is written anywhere in either half:
+        // the defaults file is /setg's to change.
         let dir = tempfile::tempdir().expect("tempdir");
         let mut app = TuiApp::new(dch_config::DchConfig::default());
-        app.set_config_persist_dir(Some(dir.path().to_path_buf()));
+        // The directory is wired as the defaults target, so the absence
+        // checked below is a claim about a place the panel could write to.
+        app.set_defaults_target(Some(crate::app::session_commands::DefaultsTarget {
+            source: None,
+            dir: dir.path().to_path_buf(),
+        }));
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         app.set_submit_tx(tx);
         app.run_command(Command::Model {
             name: "other-model".to_string(),
         });
         assert!(
-            !dir.path().join("config.toml").exists(),
-            "the send alone writes nothing"
+            app.config_state.overlay.get("api.model").is_none(),
+            "the send alone records nothing"
         );
         app.apply_session_update(crate::queue::SessionUpdate::ModelName {
             name: "other-model".to_string(),
+            overlay: {
+                let mut overlay = dch_config::SessionOverlay::new();
+                overlay.set("api.model", toml::Value::String("other-model".to_string()));
+                overlay
+            },
         });
-        let saved =
-            std::fs::read_to_string(dir.path().join("config.toml")).expect("the verdict landed");
-        assert!(saved.contains("\"other-model\""), "got {saved}");
+        assert_eq!(
+            app.config_state.overlay.get("api.model"),
+            Some(&toml::Value::String("other-model".to_string())),
+            "the verdict's model is the session's own now"
+        );
+        assert!(
+            !dir.path().join("config.toml").exists(),
+            "and no defaults file was created"
+        );
     }
 
     #[test]
-    fn a_verdict_reselects_over_the_base_not_the_accreted_live_config() {
-        // The no-accretion rule: the boot selection laid the seed entry
-        // (its 200_000 window) onto the live config; a later verdict for
-        // an entry stating no window must resolve over the user-stated
-        // base — whose own window is 64_000 — not over the live bundle,
-        // where the seed's 200_000 would silently stand and /config
-        // would misreport the very figure the switch's notice prints.
-        let file_config = dch_config::DchConfig::from_toml_str(
-            r#"
-[api]
-model = "seed"
-context_window = 64_000
-
-[[models]]
-model = "seed"
-context_window = 200_000
-
-[[models]]
-model = "plain"
-"#,
-        )
-        .expect("the fixture parses");
-        let mut booted = file_config.clone();
-        booted
-            .select_model(None)
-            .expect("the boot selection lays the seed entry");
-        assert_eq!(
-            booted.api.context_window,
-            Some(200_000),
-            "fixture premise: the live config carries the seed's window after boot"
-        );
-        let mut app = TuiApp::new(booted);
-        app.set_config_base(file_config);
+    fn a_second_verdict_resolves_from_the_defaults_not_the_previous_entry() {
+        // The no-accretion rule under the layers: every verdict resolves
+        // from the defaults, so switching to an entry that states no
+        // window cannot inherit the first entry's bundle — a second
+        // `/model` equals a restart naming it.
+        let file_config: dch_config::DchConfig =
+            toml::from_str("[[models]]\nmodel = \"seeded\"\ncontext_window = 200000\n\n                            [[models]]\nmodel = \"plain\"\ncontext_window = 64000\n")
+                .expect("the fixture parses");
+        let mut app = TuiApp::new(file_config.clone());
+        app.set_config_defaults(file_config);
         app.apply_session_update(crate::queue::SessionUpdate::ModelName {
             name: "plain".to_string(),
+            overlay: {
+                let mut overlay = dch_config::SessionOverlay::new();
+                overlay.set("api.model", toml::Value::String("plain".to_string()));
+                overlay
+            },
         });
         assert_eq!(app.config.api.model, "plain", "the verdict's model stands");
         assert_eq!(
             app.config.api.context_window,
             Some(64_000),
-            "the base's own window is what runs — the seed entry's 200_000 did not accrete"
+            "the defaults' own window is what runs — the first entry's 200_000 did not accrete"
         );
     }
 }

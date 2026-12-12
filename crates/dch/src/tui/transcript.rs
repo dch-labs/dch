@@ -102,6 +102,16 @@ pub(crate) struct TranscriptHandle {
     /// opens the target, and a session whose file already stands — a
     /// resumed one — is opened by the swap that names it.
     opened: Arc<AtomicBool>,
+
+    /// The saved-session composer history, when a host wired one.
+    ///
+    /// The panel writes it on every sent prompt; the publish path reads
+    /// it under its lock and stamps the pinned saver, so every save
+    /// carries the list as of that turn. Shared behind an arc-and-mutex
+    /// because the panel's submit path and this lane run on different
+    /// tasks, and because a cell installed after the clones propagated
+    /// must still reach them.
+    history_cell: Arc<std::sync::Mutex<Option<dch_tui::ComposerHistory>>>,
 }
 
 impl Clone for TranscriptHandle {
@@ -119,6 +129,7 @@ impl Clone for TranscriptHandle {
             naming_in_flight: Arc::clone(&self.naming_in_flight),
             naming_task: Arc::clone(&self.naming_task),
             opened: Arc::clone(&self.opened),
+            history_cell: Arc::clone(&self.history_cell),
         }
     }
 }
@@ -157,8 +168,18 @@ impl TranscriptHandle {
             }
             self.opened.store(true, Ordering::SeqCst);
         }
-        let saver = saver_cell.clone();
+        let mut saver = saver_cell.clone();
         drop(saver_cell);
+        if let Some(cell) = self
+            .history_cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            let id = saver.session_id();
+            let model = saver.model.clone();
+            saver = Arc::new(saver.with_identity(id, model).with_history(cell.snapshot()));
+        }
         let mut pending = self
             .pending
             .lock()
@@ -255,6 +276,9 @@ impl TranscriptHandle {
             permission_mode: display.saver.permission_mode(),
             saved_at: display.saved_at,
             title: display.saver.title().map(str::to_string),
+            overlay: display.saver.overlay.clone(),
+            history: display.saver.history.clone(),
+            defaults_hash: display.saver.defaults_hash,
         })
     }
 
@@ -272,6 +296,7 @@ impl TranscriptHandle {
             naming_in_flight: Arc::new(std::sync::Mutex::new(None)),
             naming_task: Arc::new(std::sync::Mutex::new(None)),
             opened: Arc::new(AtomicBool::new(false)),
+            history_cell: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -345,6 +370,8 @@ impl TranscriptHandle {
         model: &str,
         title: Option<String>,
         permission_mode: Option<dch_config::PermissionMode>,
+        overlay: dch_config::SessionOverlay,
+        history: Vec<String>,
     ) -> String {
         let mut saver = self
             .saver
@@ -354,7 +381,9 @@ impl TranscriptHandle {
             saver
                 .with_identity(id, model.to_string())
                 .with_title(title)
-                .with_permission_mode(permission_mode),
+                .with_permission_mode(permission_mode)
+                .with_overlay(overlay)
+                .with_history(history),
         );
         self.opened.store(true, Ordering::SeqCst);
         id.to_string()
@@ -520,6 +549,62 @@ impl TranscriptHandle {
         let id = saver.session_id();
         let model = saver.model.clone();
         *saver = Arc::new(saver.with_identity(id, model).with_permission_mode(mode));
+    }
+
+    /// Record the session's configuration overlay on the save target.
+    ///
+    /// The value commands' remembering half: the choices the session made
+    /// — every `/set` and `/preset` — ride the saver from the next save
+    /// on, so a resume resolves the session's own layer again. The
+    /// identity, model, workdir, and title ride untouched — like the
+    /// mode, the overlay belongs to whatever session the cell currently
+    /// targets — and an empty overlay drops every recorded choice, which
+    /// a `/clear`'s fresh identity does on purpose.
+    pub(crate) fn set_overlay(&self, overlay: dch_config::SessionOverlay) {
+        let mut saver = self
+            .saver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = saver.session_id();
+        let model = saver.model.clone();
+        *saver = Arc::new(saver.with_identity(id, model).with_overlay(overlay));
+    }
+
+    /// Record the defaults file's hash on the save target.
+    ///
+    /// A `/setg` or `/unsetg` rewrote the defaults file and the driver
+    /// adopted the result: the session's file then says the defaults it
+    /// was saved against are the written file's, so a later resume
+    /// compares like with like instead of calling a move this session
+    /// itself made an outside change. An adoption the layers refuse
+    /// hands the previous hash back, so the file never names defaults
+    /// the session did not run. The identity and every recorded fact
+    /// ride untouched — the hash belongs to whatever session the cell
+    /// currently targets.
+    pub(crate) fn set_defaults_hash(&self, defaults_hash: Option<u64>) {
+        let mut saver = self
+            .saver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = saver.session_id();
+        let model = saver.model.clone();
+        *saver = Arc::new(
+            saver
+                .with_identity(id, model)
+                .with_defaults_hash(defaults_hash),
+        );
+    }
+
+    /// Hand the save lane the composer-history cell to read at publish.
+    ///
+    /// The host's wiring: one cell shared with the panel's submit path.
+    /// Installable any time — the cell sits behind an arc-and-mutex, so
+    /// handles cloned before the wiring read the same slot after it.
+    pub(crate) fn set_history_cell(&self, history: dch_tui::ComposerHistory) {
+        *self
+            .history_cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(history);
     }
 }
 
@@ -736,6 +821,28 @@ pub(crate) struct QueuedForResume {
     /// disk write and this publish is newer than the file's own
     /// record, and the adoption trusts the newer one.
     pub(crate) model: String,
+    /// The session's own layer as the queued state carried it.
+    ///
+    /// Read from the pinned saver: the `/set` choices the display held
+    /// when the snapshot published are newer than the file's stored
+    /// layer whenever the writer stalled, and a resume that adopts the
+    /// queued conversation must adopt its layer with it — the next
+    /// save would otherwise write the older file's layer over the
+    /// values the session actually ran.
+    pub(crate) overlay: dch_config::SessionOverlay,
+    /// The composer recall the queued state carried.
+    ///
+    /// The session's own prompts as the pinned saver held them — newer
+    /// than the file's whenever the writer stalled, for the same
+    /// reason the layer is.
+    pub(crate) history: Vec<String>,
+    /// The defaults hash the queued state carried.
+    ///
+    /// A `/setg` that landed after the file's last write made the
+    /// running session newer than the file; the adoption takes the
+    /// hash with the rest, so the resumed session's next save says
+    /// what it was saved against.
+    pub(crate) defaults_hash: Option<u64>,
 
     /// The permission-mode override the queued state carried.
     ///
@@ -960,6 +1067,7 @@ impl TranscriptWorker {
                 naming_in_flight: Arc::new(std::sync::Mutex::new(None)),
                 naming_task: Arc::new(std::sync::Mutex::new(None)),
                 opened: Arc::new(AtomicBool::new(false)),
+                history_cell: Arc::new(std::sync::Mutex::new(None)),
             },
             TranscriptWorker {
                 pending: worker_pending,
@@ -1135,7 +1243,14 @@ mod tests {
         let (saver, dir, _id) = worker_saver();
         let (handle, worker) = TranscriptWorker::spawn(saver);
         let resumed = uuid::Uuid::new_v4();
-        handle.retarget(resumed, "worker-model", None, None);
+        handle.retarget(
+            resumed,
+            "worker-model",
+            None,
+            None,
+            dch_config::SessionOverlay::new(),
+            Vec::new(),
+        );
         assert!(handle.is_opened(), "a retarget opens the resumed session");
         handle.send_machine(machine(vec![loopctl::message::Message::user("resumed")]));
         worker.join();
@@ -1808,13 +1923,18 @@ mod tests {
             rx,
             DriverContext {
                 config: config.clone(),
-                config_base: std::sync::Arc::new(config),
+                defaults: Arc::new(config),
+                defaults_hash: None,
+                overlay: dch_config::SessionOverlay::new(),
+                flags: Arc::new(dch_config::SessionOverlay::new()),
                 workdir: dir.path().to_path_buf(),
                 sessions_root: root.clone(),
                 state: state.clone(),
                 shutting_down: shutdown_flag(false),
                 lanes: InteractiveLanes::detached(),
-                overrides: RunOverrides::default(),
+                overrides: RunOverrides {
+                    permission_named: false,
+                },
             },
             transcript.clone(),
             session_tx,
@@ -1918,5 +2038,100 @@ mod tests {
              conversation's words never land on it, and its first prompt always \
              buys a naming call"
         );
+    }
+    #[test]
+    fn the_history_cell_stamps_the_pinned_saver_and_set_overlay_lands_on_it() {
+        // The save-lane contract: the panel's history cell is read at
+        // publish, so the pinned saver carries the prompts as of that
+        // turn; set_overlay lands the session's choices on the save
+        // target. Both ride the envelope beside the transcript.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            uuid::Uuid::new_v4(),
+            "m".to_string(),
+            dir.path().to_path_buf(),
+        ));
+        let (handle, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
+        let cell = dch_tui::ComposerHistory::new();
+        cell.push("p1".to_string());
+        cell.push("p2".to_string());
+        handle.set_history_cell(cell.clone());
+        handle.mark_opened();
+        // The overlay lands before the publish — the choice rides the
+        // same save as the turn.
+        handle.set_overlay({
+            let mut overlay = dch_config::SessionOverlay::new();
+            overlay.set("display.theme", toml::Value::String("nord".to_string()));
+            overlay
+        });
+        let user = TuiMessage::User {
+            text: "the turn".to_string(),
+            timestamp: chrono::Utc::now(),
+            steered: false,
+            unsent: false,
+        };
+        assert!(
+            handle.send(vec![user], crate::session::SessionTokens::default()),
+            "the first prompt opens the target and is written"
+        );
+        // A prompt recorded after the publish waits for the next turn:
+        // the file carries the history as of the snapshot, never a mix.
+        cell.push("p3".to_string());
+        // Drain: the writer persists what it holds.
+        worker.join();
+        let loaded = crate::session::load_with_meta_in(saver.session_id(), dir.path())
+            .expect("the file loads");
+        assert_eq!(
+            loaded.history,
+            vec!["p1".to_string(), "p2".to_string()],
+            "the history stamped at publish is the file's — p3 waits for the next turn"
+        );
+        assert_eq!(
+            loaded.overlay.get("display.theme"),
+            Some(&toml::Value::String("nord".to_string())),
+            "the overlay landed on the save target"
+        );
+    }
+
+    #[test]
+    fn set_overlay_replaces_the_recorded_choices_whole() {
+        // An empty overlay drops every recorded choice — a `/clear`'s
+        // fresh identity does that on purpose — and a fresh document
+        // replaces the previous one, key for key.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            uuid::Uuid::new_v4(),
+            "m".to_string(),
+            dir.path().to_path_buf(),
+        ));
+        let (handle, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
+        let mut first = dch_config::SessionOverlay::new();
+        first.set("display.theme", toml::Value::String("nord".to_string()));
+        handle.set_overlay(first);
+        {
+            // The swap replaces the Arc in the handle's cell; the pin
+            // reads through the cell, not the spawn-time clone.
+            let pinned = handle
+                .saver
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .overlay()
+                .get("display.theme")
+                .cloned();
+            assert_eq!(
+                pinned,
+                Some(toml::Value::String("nord".to_string())),
+                "the first overlay landed"
+            );
+        }
+        handle.set_overlay(dch_config::SessionOverlay::new());
+        let after = handle
+            .saver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .overlay()
+            .clone();
+        assert!(after.is_empty(), "an empty overlay drops every choice");
+        worker.join();
     }
 }
