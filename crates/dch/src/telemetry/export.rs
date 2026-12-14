@@ -98,7 +98,10 @@ impl SharedOtel {
 /// of it, but every span it forwards from here on is recorded under it, so
 /// the tree at `DEBUG` travels without the prompt unless the sink captures
 /// `prompts` — and a table the exporter cannot be built from leaves the
-/// switch where it was, since nothing stands to export under it. A
+/// switch where it was, since nothing stands to export under it. The content
+/// switches follow it: the turn's is on when the policy captures the prompt
+/// and the reply both, the tool's when it captures tool I/O, and only the
+/// raw `query` is withheld by key. A
 /// collector that cannot be reached is not the builder's to know: the
 /// exporter posts on its own clock, and a post that fails is lost there,
 /// with no retry of it — the only refusals here are a configuration the
@@ -130,12 +133,19 @@ pub(crate) fn build(
         observer: Some(agent),
         registry: Some(registry),
         headers: otlp.headers.clone(),
-        withheld_fields: Vec::new(),
+        // The raw query never leaves: `input.value` carries the same text
+        // scrubbed. Every other key stands or falls with its switch, since
+        // a `tracing` span is every layer's to read, not this exporter's.
+        withheld_fields: vec![loopctl::tracing_spans::fields::QUERY.to_owned()],
     };
     let layer = loopctl_otel::otel_layer(&config).map_err(|error| error.to_string())?;
     #[cfg(test)]
     let _switch = crate::telemetry::test_support::lock_prompt_switch();
     loopctl::tracing_spans::set_prompt_capture(policy.captures(Capture::Prompts));
+    loopctl::tracing_spans::set_turn_content_capture(
+        policy.captures(Capture::Prompts) && policy.captures(Capture::Responses),
+    );
+    loopctl::tracing_spans::set_tool_content_capture(policy.captures(Capture::ToolIo));
     let content = [Capture::Prompts, Capture::Responses, Capture::ToolIo]
         .into_iter()
         .any(|class| policy.captures(class));

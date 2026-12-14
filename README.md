@@ -691,7 +691,11 @@ log when `RUST_LOG` names none (an `http` sink, an `otlp` sink and a
 `langfuse` sink are built in the default build: the first posts its
 records as NDJSON to its URL, stripped of every class its `capture` line
 does not list; the second exports the run's spans and metrics over OTLP —
-its `capture` list also deciding whether the prompt rides the shared
+its `capture` list deciding what content rides the spans (`prompts` and
+`responses` together the turn's input and reply as `input.value` and
+`output.value` — listed alone, neither leaves; `tool_io` a tool call's
+arguments and result; each scrubbed and cut as the file's records are,
+the raw `query` never sent) and whether the prompt rides the shared
 events every sink records, the file's among them; the third, the run as a
 Langfuse trace with its scores, filed under the session's id — a resumed
 session's runs beside the ones before it — metadata only,

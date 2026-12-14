@@ -1263,10 +1263,27 @@ fn traces_at(collector: &ScriptedServer) -> Vec<(String, Vec<u8>)> {
 /// `capture` list.
 #[cfg(feature = "telemetry-otel")]
 fn exporting(answer: &str, collector: &ScriptedServer, detail: &str, capture: &str) -> Sandbox {
-    let sandbox = Sandbox::with_server(CannedServer::sse(vec![sse_text_turn(answer)]));
+    exporting_turns(
+        vec![sse_text_turn(answer)],
+        collector,
+        &format!("[telemetry]\ndetail = \"{detail}\"\n[[telemetry.sinks]]\ntype = \"file\"\n"),
+        capture,
+    )
+}
+
+/// A sandbox whose telemetry exports to `collector`, answering the scripted
+/// `turns`: the `telemetry` section given — its table, sinks and all — then the
+/// exporter's own sink with its `capture` list.
+#[cfg(feature = "telemetry-otel")]
+fn exporting_turns(
+    turns: Vec<String>,
+    collector: &ScriptedServer,
+    telemetry: &str,
+    capture: &str,
+) -> Sandbox {
+    let sandbox = Sandbox::with_server(CannedServer::sse(turns));
     sandbox.extend_config(&format!(
-        "[telemetry]\ndetail = \"{detail}\"\n[[telemetry.sinks]]\ntype = \"file\"\n\
-         \n[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"{}\"\ncapture = [{capture}]\n",
+        "{telemetry}\n[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"{}\"\ncapture = [{capture}]\n",
         collector.url().trim_end_matches('/')
     ));
     sandbox
@@ -1345,11 +1362,14 @@ fn no_message_content_is_on_any_exported_span_by_default() {
 #[cfg(feature = "telemetry-otel")]
 #[test]
 fn the_prompt_is_absent_from_exported_turn_spans_unless_captured() {
-    // The turn span records its query only while the upstream switch is on,
-    // and the exporter turns it on only for a sink that captures `prompts`:
-    // with the class listed the prompt marker is in a traces body, and
-    // without it the tree travels — `invoke_agent` present — minus the
-    // prompt.
+    // The prompt leaves an exported turn span only scrubbed, and only with
+    // the reply class beside it: the exporter turns the upstream prompt
+    // switch on for a sink that captures `prompts`, but the raw `query` it
+    // records is withheld by key — unscrubbed as it is — for `input.value`,
+    // which rides the content switch and needs `responses` too. Without the
+    // class the tree travels — `invoke_agent` present — minus the prompt;
+    // with `prompts` alone it travels minus the prompt as well; with both
+    // the prompt is in a traces body under its key and never under `query`.
     let collector = ScriptedServer::start(Vec::new());
     let sandbox = exporting("fine", &collector, "full", "");
     let out = sandbox.dch(&["--telemetry", "QUERY-MARK-5be1"]);
@@ -1367,13 +1387,31 @@ fn the_prompt_is_absent_from_exported_turn_spans_unless_captured() {
     let sandbox = exporting("fine", &collector, "full", "\"prompts\"");
     let out = sandbox.dch(&["--telemetry", "QUERY-MARK-5be1"]);
     assert!(out.status.success());
+    let prompt_alone = traces_at(&collector);
+    assert!(!prompt_alone.is_empty(), "the tree travelled");
+    assert!(
+        prompt_alone
+            .iter()
+            .all(|(_, body)| !holds(body, "QUERY-MARK-5be1")),
+        "no prompt for the class alone: the raw query is never sent, and its scrubbed twin needs the reply: {} bodies",
+        prompt_alone.len()
+    );
+
+    let collector = ScriptedServer::start(Vec::new());
+    let sandbox = exporting("fine", &collector, "full", "\"prompts\", \"responses\"");
+    let out = sandbox.dch(&["--telemetry", "QUERY-MARK-5be1"]);
+    assert!(out.status.success());
     let captured = traces_at(&collector);
     assert!(
         captured
             .iter()
-            .any(|(_, body)| holds(body, "QUERY-MARK-5be1")),
-        "the prompt on the turn span once its class is captured: {} bodies",
+            .any(|(_, body)| holds(body, "input.value") && holds(body, "QUERY-MARK-5be1")),
+        "the prompt on the turn span under its key once the reply class is beside it: {} bodies",
         captured.len()
+    );
+    assert!(
+        captured.iter().all(|(_, body)| !holds(body, "\"query\"")),
+        "and the raw query never stands on the wire"
     );
 
     // The exporter's list cannot widen past the global policy: at
@@ -1394,6 +1432,229 @@ fn the_prompt_is_absent_from_exported_turn_spans_unless_captured() {
             .all(|(_, body)| !holds(body, "QUERY-MARK-5be1")),
         "no prompt at lifecycle, however the table lists it: {} bodies",
         narrowed.len()
+    );
+}
+
+#[cfg(feature = "telemetry-otel")]
+#[test]
+fn a_captured_turn_leaves_with_its_input_and_reply_under_the_collector_s_keys() {
+    // With `prompts` and `responses` listed the turn span carries the prompt
+    // as `input.value` and the reply as `output.value` — the keys a collector
+    // reads its input and output from. Either class alone turns the turn
+    // switch off, and neither the prompt nor the reply leaves under any key:
+    // upstream serves the two from one switch, and a `tracing` span is every
+    // sink's to read, so the other class could not be withheld from this
+    // exporter alone — it would ride the span into the file beside it. The
+    // raw `query` never stands in for either: with the prompt captured it is
+    // withheld for its scrubbed twin, `input.value`.
+    let collector = ScriptedServer::start(Vec::new());
+    let sandbox = exporting(
+        "ANSWER-MARK-7f3a",
+        &collector,
+        "full",
+        "\"prompts\", \"responses\"",
+    );
+    let out = sandbox.dch(&["--telemetry", "PROMPT-MARK-91c0"]);
+    assert!(out.status.success(), "{:?}", out.status.code());
+    let both = traces_at(&collector);
+    assert!(
+        both.iter()
+            .any(|(_, body)| holds(body, "input.value") && holds(body, "PROMPT-MARK-91c0")),
+        "the prompt under `input.value`: {} bodies",
+        both.len()
+    );
+    assert!(
+        both.iter()
+            .any(|(_, body)| holds(body, "output.value") && holds(body, "ANSWER-MARK-7f3a")),
+        "the reply under `output.value`: {} bodies",
+        both.len()
+    );
+    assert!(
+        both.iter().all(|(_, body)| !holds(body, "\"query\"")),
+        "and the raw query is on no body, its scrubbed twin in its place"
+    );
+
+    for alone in ["\"responses\"", "\"prompts\""] {
+        let collector = ScriptedServer::start(Vec::new());
+        let sandbox = exporting("ANSWER-MARK-7f3a", &collector, "full", alone);
+        let out = sandbox.dch(&["--telemetry", "PROMPT-MARK-91c0"]);
+        assert!(out.status.success(), "{:?}", out.status.code());
+        let traces = traces_at(&collector);
+        assert!(
+            traces.iter().any(|(_, body)| holds(body, "invoke_agent")),
+            "the span tree travelled with {alone} alone: {} bodies",
+            traces.len()
+        );
+        assert!(
+            traces.iter().all(|(_, body)| {
+                !holds(body, "PROMPT-MARK-91c0")
+                    && !holds(body, "ANSWER-MARK-7f3a")
+                    && !holds(body, "input.value")
+                    && !holds(body, "output.value")
+            }),
+            "and with {alone} alone neither the prompt nor the reply leaves, under any key"
+        );
+    }
+}
+
+#[cfg(feature = "telemetry-otel")]
+#[test]
+fn a_captured_tool_call_leaves_with_its_arguments_and_result() {
+    // The scripted model calls Bash once before it answers. With `tool_io`
+    // listed the tool span carries the call's arguments as `input.value` and
+    // the command's output as `output.value`; without the class the tool span
+    // travels — `execute_tool` in a body — minus both. The command is chosen
+    // so its output differs from its text: the arguments carry the marker as
+    // typed, the result carries it upper-cased.
+    let turns = || {
+        vec![
+            sse_tool_call_turn(
+                "Bash",
+                &json!({"command": "echo TOOL-ARG-MARK-8e4d | tr a-z A-Z"}),
+            ),
+            sse_text_turn("done"),
+        ]
+    };
+    let collector = ScriptedServer::start(Vec::new());
+    let sandbox = exporting_turns(
+        turns(),
+        &collector,
+        "[telemetry]\ndetail = \"full\"\n",
+        "\"tool_io\"",
+    );
+    let out = sandbox.dch(&["--telemetry", "run it"]);
+    assert!(
+        out.status.success(),
+        "the run completes: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let traces = traces_at(&collector);
+    assert!(
+        traces.iter().any(|(_, body)| holds(body, "execute_tool")),
+        "the tool span travelled: {} bodies",
+        traces.len()
+    );
+    assert!(
+        traces
+            .iter()
+            .any(|(_, body)| holds(body, "input.value") && holds(body, "TOOL-ARG-MARK-8e4d")),
+        "the arguments under `input.value`"
+    );
+    assert!(
+        traces
+            .iter()
+            .any(|(_, body)| holds(body, "output.value") && holds(body, "TOOL-ARG-MARK-8E4D")),
+        "the result under `output.value`"
+    );
+
+    let collector = ScriptedServer::start(Vec::new());
+    let sandbox = exporting_turns(turns(), &collector, "[telemetry]\ndetail = \"full\"\n", "");
+    let out = sandbox.dch(&["--telemetry", "run it"]);
+    assert!(out.status.success(), "{:?}", out.status.code());
+    let plain = traces_at(&collector);
+    assert!(
+        plain.iter().any(|(_, body)| holds(body, "execute_tool")),
+        "the tool span travelled without the class: {} bodies",
+        plain.len()
+    );
+    assert!(
+        plain
+            .iter()
+            .all(|(_, body)| !holds(body, "TOOL-ARG-MARK-8e4d")
+                && !holds(body, "TOOL-ARG-MARK-8E4D")),
+        "and neither the arguments nor the result left"
+    );
+}
+
+#[cfg(feature = "telemetry-otel")]
+#[test]
+fn a_captured_secret_is_scrubbed_before_it_leaves() {
+    // The exporter's scrub is the recorder's own: with the prompt and the
+    // reply captured and `redact_secrets` on — its default — a prompt naming
+    // an API key leaves
+    // with the key replaced by the placeholder, on every span that would carry
+    // it, and the file beside the exporter holds the same scrubbed line. The
+    // key is one the recorder's own pins prove it knows by shape. The raw
+    // `query` would have carried it whole; it is withheld.
+    let collector = ScriptedServer::start(Vec::new());
+    let sandbox = exporting("fine", &collector, "full", "\"prompts\", \"responses\"");
+    let out = sandbox.dch(&[
+        "--telemetry",
+        "deploy with API_KEY=sk-live-0123456789abcdef please",
+    ]);
+    assert!(out.status.success(), "{:?}", out.status.code());
+    let traces = traces_at(&collector);
+    assert!(
+        traces.iter().any(|(_, body)| holds(body, "input.value")),
+        "the prompt's key is on the wire: {} bodies",
+        traces.len()
+    );
+    assert!(
+        traces
+            .iter()
+            .any(|(_, body)| holds(body, "[REDACTED:api_key]")),
+        "and the placeholder with it"
+    );
+    assert!(
+        traces
+            .iter()
+            .all(|(_, body)| !holds(body, "sk-live-0123456789abcdef")),
+        "the secret is in no body"
+    );
+    let files = all_session_events(&sandbox.telemetry_dir());
+    let text: String = files
+        .iter()
+        .map(|file| std::fs::read_to_string(file).expect("the file reads"))
+        .collect();
+    assert!(
+        text.contains("[REDACTED:api_key]") && !text.contains("sk-live-0123456789abcdef"),
+        "and the operator's own file holds the same scrubbed line"
+    );
+}
+
+#[cfg(feature = "telemetry-otel")]
+#[test]
+fn a_captured_field_is_cut_at_the_configured_cap() {
+    // `max_field_bytes` is the wire's cap as it is the file's — its floor,
+    // 256, chosen so the cut is the configuration's and not the switch's
+    // default: a prompt past it leaves cut once — its head, then the
+    // switch's marker naming the cut and the full size, under `input.value`,
+    // never its tail — and the whole of it stands in no body. With the
+    // recorder's pass scrubbing and the switch cutting, one marker rides the
+    // field, not the file's inside the switch's.
+    let collector = ScriptedServer::start(Vec::new());
+    let sandbox = exporting_turns(
+        vec![sse_text_turn("fine")],
+        &collector,
+        "[telemetry]\ndetail = \"full\"\nmax_field_bytes = 256\n",
+        "\"prompts\", \"responses\"",
+    );
+    let prompt = format!("HEAD-MARK-6c1e {}TAIL-MARK-90af", "x".repeat(400));
+    let out = sandbox.dch(&["--telemetry", &prompt]);
+    assert!(out.status.success(), "{:?}", out.status.code());
+    let traces = traces_at(&collector);
+    assert!(
+        traces
+            .iter()
+            .any(|(_, body)| holds(body, "input.value") && holds(body, "HEAD-MARK-6c1e")),
+        "the head of the prompt under its key: {} bodies",
+        traces.len()
+    );
+    assert!(
+        traces
+            .iter()
+            .any(|(_, body)| holds(body, "[loopctl: cut at 256 of ")),
+        "cut once, and saying so with the full size"
+    );
+    assert!(
+        traces.iter().all(|(_, body)| !holds(body, "\"truncated\"")),
+        "and the file's own marker is not inside it"
+    );
+    assert!(
+        traces
+            .iter()
+            .all(|(_, body)| !holds(body, "TAIL-MARK-90af")),
+        "and the tail in no body"
     );
 }
 

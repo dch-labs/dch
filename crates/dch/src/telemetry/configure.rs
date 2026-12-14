@@ -469,6 +469,7 @@ pub(crate) fn configure_with(
 ) -> TelemetryHandle {
     let options = options_from_with(config, args, instance, lookup);
     set_prompt_switch(&options.policy);
+    set_content_switches(&options.policy, options.redaction, options.max_field_bytes);
     let mut said: Vec<(&'static str, String)> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
     let (sinks, exporter, langfuse) = if options.policy.detail == Detail::Off {
@@ -753,6 +754,51 @@ fn set_prompt_switch(policy: &dch_telemetry::ContentPolicy) {
     loopctl::tracing_spans::set_prompt_capture(
         policy.detail != Detail::Off && policy.captures(dch_telemetry::Capture::Prompts),
     );
+}
+
+/// Set the process-wide content switches from the session's own policy, with
+/// the recorder's cap and its redaction pass.
+///
+/// The same discipline as [`set_prompt_switch`], and for the same reason: a
+/// `tracing` span is every subscriber's to read — the file sink's relay and
+/// a `DEBUG` log among them, not the exporter's alone — so a record made
+/// here cannot be taken back per sink, and each switch follows the policy as
+/// the recorder is configured, an exporter narrowing it when it is built.
+/// Upstream puts a turn's input and reply under one switch and a tool call's
+/// arguments and result under another. The tool's is tool I/O's alone. The
+/// turn's serves two classes from one switch, so it is on only when the
+/// policy captures the prompt and the reply both: with one alone the other
+/// would ride the shared span to every sink, the file's among them. The
+/// scrub is the recorder's own pass, so a span field leaves scrubbed as the
+/// file's is, and the cut is the switch's own, once, at the recorder's
+/// `max_field_bytes` — a character-boundary cut with a marker naming the
+/// full size; the pass itself caps nothing, or a field past the cap would
+/// carry two markers, one inside the other. A session with redaction off
+/// installs no pass, and the engine's text is recorded as it stood.
+fn set_content_switches(
+    policy: &dch_telemetry::ContentPolicy,
+    redaction: Redaction,
+    max_field_bytes: usize,
+) {
+    #[cfg(test)]
+    let _switch = crate::telemetry::test_support::lock_prompt_switch();
+    let live = policy.detail != Detail::Off;
+    loopctl::tracing_spans::set_turn_content_capture(
+        live && (policy.captures(dch_telemetry::Capture::Prompts)
+            && policy.captures(dch_telemetry::Capture::Responses)),
+    );
+    loopctl::tracing_spans::set_tool_content_capture(
+        live && policy.captures(dch_telemetry::Capture::ToolIo),
+    );
+    loopctl::tracing_spans::set_content_max_bytes(max_field_bytes);
+    let scrub = (redaction != Redaction::Off).then(|| {
+        // The recorder's pass with no cap of its own: `usize::MAX` leaves
+        // every text under it, so the pass scrubs and the switch cuts.
+        let redactor = dch_telemetry::redact::Redactor::new(redaction, usize::MAX);
+        Arc::new(move |text: &str| redactor.scrub_text(text))
+            as loopctl::tracing_spans::ContentRedactor
+    });
+    loopctl::tracing_spans::set_content_redactor(scrub);
 }
 
 /// Build the Langfuse layer over `agent`, behind the native route's filter.
@@ -1603,6 +1649,117 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg(feature = "telemetry-langfuse")]
+    #[test]
+    fn the_content_switches_follow_the_session_policy_whatever_the_sinks() {
+        // The content switches are the prompt switch's siblings: process-
+        // wide, set as the recorder is configured, and following the
+        // session's policy with a file sink alone, which no exporter would
+        // have set them for. Upstream records the turn's input and reply
+        // under one switch, so the turn's is on for the prompt and the reply
+        // both and for neither alone — one alone would ride the shared span
+        // to this very file — tool I/O is the tool switch's alone, and a run
+        // with telemetry off leaves both off.
+        // The prompt switch's lock: the switches are the process's, every
+        // configuration writes them, and this test reads them between
+        // builds. Both are put back to off, the default, before it returns.
+        let _switch = crate::telemetry::test_support::lock_prompt_switch();
+        loopctl::tracing_spans::set_turn_content_capture(true);
+        loopctl::tracing_spans::set_tool_content_capture(true);
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let configured = |section: &str| {
+            let config = config_with(section);
+            let _ = configured_with_warnings(&config, &instance, &|_| {
+                Err(std::env::VarError::NotPresent)
+            });
+        };
+        configured(
+            "[telemetry]\ndetail = \"full\"\ncapture = []\n[[telemetry.sinks]]\ntype = \"file\"\n",
+        );
+        assert!(
+            !loopctl::tracing_spans::turn_content_capture()
+                && !loopctl::tracing_spans::tool_content_capture(),
+            "a session that captures no class leaves both off, file sink alone"
+        );
+        configured(
+            "[telemetry]\ndetail = \"full\"\ncapture = [\"tool_io\"]\n[[telemetry.sinks]]\ntype = \"file\"\n",
+        );
+        assert!(
+            !loopctl::tracing_spans::turn_content_capture()
+                && loopctl::tracing_spans::tool_content_capture(),
+            "tool I/O alone turns the tool's on and leaves the turn's off"
+        );
+        configured(
+            "[telemetry]\ndetail = \"full\"\ncapture = [\"responses\"]\n[[telemetry.sinks]]\ntype = \"file\"\n",
+        );
+        assert!(
+            !loopctl::tracing_spans::turn_content_capture()
+                && !loopctl::tracing_spans::tool_content_capture(),
+            "the reply alone leaves the turn's off: the prompt would ride the shared span to this file"
+        );
+        configured(
+            "[telemetry]\ndetail = \"full\"\ncapture = [\"prompts\"]\n[[telemetry.sinks]]\ntype = \"file\"\n",
+        );
+        assert!(
+            !loopctl::tracing_spans::turn_content_capture()
+                && !loopctl::tracing_spans::tool_content_capture(),
+            "and the prompt alone: the reply would"
+        );
+        configured(
+            "[telemetry]\ndetail = \"full\"\ncapture = [\"prompts\", \"responses\"]\n[[telemetry.sinks]]\ntype = \"file\"\n",
+        );
+        assert!(
+            loopctl::tracing_spans::turn_content_capture()
+                && !loopctl::tracing_spans::tool_content_capture(),
+            "the prompt and the reply together turn the turn's on, and only the turn's"
+        );
+        configured("[telemetry]\ndetail = \"off\"\n");
+        assert!(
+            !loopctl::tracing_spans::turn_content_capture()
+                && !loopctl::tracing_spans::tool_content_capture(),
+            "and a run with telemetry off leaves both off"
+        );
+        loopctl::tracing_spans::set_turn_content_capture(false);
+        loopctl::tracing_spans::set_tool_content_capture(false);
+    }
+
+    #[cfg(unix)]
+    #[cfg(feature = "telemetry-langfuse")]
+    #[test]
+    fn the_content_cap_is_the_recorder_s_own() {
+        // `max_field_bytes` is one figure for the file and the wire: the
+        // recorder's cap is the switch's, whatever the sinks, and follows the
+        // configuration each time it changes. The scrub beside it is
+        // installed only when the recorder scrubs, and that is proven where
+        // it can be seen — on the wire, by the integration pin
+        // `a_captured_secret_is_scrubbed_before_it_leaves`.
+        let _switch = crate::telemetry::test_support::lock_prompt_switch();
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let configured = |section: &str| {
+            let config = config_with(section);
+            let _ = configured_with_warnings(&config, &instance, &|_| {
+                Err(std::env::VarError::NotPresent)
+            });
+        };
+        configured(
+            "[telemetry]\ndetail = \"full\"\nmax_field_bytes = 512\n[[telemetry.sinks]]\ntype = \"file\"\n",
+        );
+        assert_eq!(
+            loopctl::tracing_spans::content_max_bytes(),
+            512,
+            "the cap is the recorder's own figure"
+        );
+        configured("[telemetry]\ndetail = \"off\"\nmax_field_bytes = 4096\n");
+        assert_eq!(
+            loopctl::tracing_spans::content_max_bytes(),
+            4096,
+            "and follows the configuration, a telemetry-off run included"
+        );
+    }
+
+    #[cfg(unix)]
     #[test]
     fn the_recorder_says_a_failed_rekey_through_the_ear_the_mode_chose() {
         // The recorder's one mid-session word — a sink that cannot file its
@@ -2349,6 +2506,97 @@ mod tests {
             "and the switch stays where it was: on"
         );
         loopctl::tracing_spans::set_prompt_capture(true);
+    }
+
+    #[cfg(feature = "telemetry-otel")]
+    #[test]
+    fn the_content_switches_narrow_with_the_sink_and_stay_when_the_exporter_refuses() {
+        // The content switches are narrowed as the prompt switch is: read
+        // from the sink's own policy as the layer is built — off for a
+        // metadata-only table, the tool's alone on for `tool_io`, the turn's
+        // off for the reply alone and on for the prompt and the reply both —
+        // and off again when the global detail withholds the class, however
+        // the table lists it. A table the exporter cannot
+        // be built from leaves them where they were. Both are put back to
+        // off, the default, before the test returns.
+        let _environment = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _switch = crate::telemetry::test_support::lock_prompt_switch();
+        let full = ContentPolicy::with_default_capture(Detail::Full);
+        let lifecycle = ContentPolicy::with_default_capture(Detail::Lifecycle);
+        let otlp = |capture: &[Capture]| OtlpSinkOptions {
+            endpoint: "http://127.0.0.1:1".to_owned(),
+            service_name: "dch".to_owned(),
+            capture: capture.iter().copied().collect(),
+            ..OtlpSinkOptions::default()
+        };
+        let narrowed = |otlp: &OtlpSinkOptions, global: &ContentPolicy| {
+            SinkOptions::Otlp(otlp.clone()).policy(global)
+        };
+        let agent = || Arc::new(MetricsObserver::new());
+        let registry = || Arc::new(MetricsRegistry::default());
+        loopctl::tracing_spans::set_turn_content_capture(true);
+        let exporter = export::build(
+            &otlp(&[]),
+            &narrowed(&otlp(&[]), &full),
+            agent(),
+            registry(),
+        )
+        .expect("built");
+        assert!(
+            !loopctl::tracing_spans::turn_content_capture()
+                && !loopctl::tracing_spans::tool_content_capture(),
+            "off for a metadata-only sink"
+        );
+        let _ = exporter.shut_down();
+        let tool = otlp(&[Capture::ToolIo]);
+        let exporter =
+            export::build(&tool, &narrowed(&tool, &full), agent(), registry()).expect("built");
+        assert!(
+            !loopctl::tracing_spans::turn_content_capture()
+                && loopctl::tracing_spans::tool_content_capture(),
+            "tool I/O alone: the tool's on, the turn's off"
+        );
+        let _ = exporter.shut_down();
+        let reply = otlp(&[Capture::Responses]);
+        let exporter =
+            export::build(&reply, &narrowed(&reply, &full), agent(), registry()).expect("built");
+        assert!(
+            !loopctl::tracing_spans::turn_content_capture()
+                && !loopctl::tracing_spans::tool_content_capture(),
+            "the reply alone turns the turn's off, the prompt's class with it"
+        );
+        let _ = exporter.shut_down();
+        let both = otlp(&[Capture::Prompts, Capture::Responses]);
+        let exporter =
+            export::build(&both, &narrowed(&both, &full), agent(), registry()).expect("built");
+        assert!(
+            loopctl::tracing_spans::turn_content_capture()
+                && !loopctl::tracing_spans::tool_content_capture(),
+            "the prompt and the reply together turn the turn's on"
+        );
+        let _ = exporter.shut_down();
+        let exporter =
+            export::build(&both, &narrowed(&both, &lifecycle), agent(), registry()).expect("built");
+        assert!(
+            !loopctl::tracing_spans::turn_content_capture(),
+            "and off again when the global detail withholds the class, however the table lists it"
+        );
+        let _ = exporter.shut_down();
+        loopctl::tracing_spans::set_turn_content_capture(true);
+        let mut broken = otlp(&[]);
+        broken.endpoint = "not a url".to_owned();
+        assert!(
+            export::build(&broken, &narrowed(&broken, &full), agent(), registry()).is_err(),
+            "not built"
+        );
+        assert!(
+            loopctl::tracing_spans::turn_content_capture(),
+            "and the switch stays where it was: on"
+        );
+        loopctl::tracing_spans::set_turn_content_capture(false);
+        loopctl::tracing_spans::set_tool_content_capture(false);
     }
 
     #[tokio::test]
