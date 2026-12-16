@@ -1770,7 +1770,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 [[package]]
 name = "loopctl"
 version = "0.7.0"
-source = "git+https://github.com/dch-labs/loopctl.git?branch=master#56bb498d321b25ced0a5ad3588a09abf9d9ae0ef"
+source = "git+https://github.com/dch-labs/loopctl.git?branch=master#62c57551a4f85b7634e1361fd5b46852d5c609b6"
 dependencies = [
  "async-stream",
  "base64 0.23.1",
@@ -1802,7 +1802,7 @@ dependencies = [
 [[package]]
 name = "loopctl-derive"
 version = "0.7.0"
-source = "git+https://github.com/dch-labs/loopctl.git?branch=master#56bb498d321b25ced0a5ad3588a09abf9d9ae0ef"
+source = "git+https://github.com/dch-labs/loopctl.git?branch=master#62c57551a4f85b7634e1361fd5b46852d5c609b6"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1813,7 +1813,7 @@ dependencies = [
 [[package]]
 name = "loopctl-langfuse"
 version = "0.7.0"
-source = "git+https://github.com/dch-labs/loopctl.git?branch=master#56bb498d321b25ced0a5ad3588a09abf9d9ae0ef"
+source = "git+https://github.com/dch-labs/loopctl.git?branch=master#62c57551a4f85b7634e1361fd5b46852d5c609b6"
 dependencies = [
  "base64 0.23.1",
  "httpdate",
@@ -1832,7 +1832,7 @@ dependencies = [
 [[package]]
 name = "loopctl-otel"
 version = "0.7.0"
-source = "git+https://github.com/dch-labs/loopctl.git?branch=master#56bb498d321b25ced0a5ad3588a09abf9d9ae0ef"
+source = "git+https://github.com/dch-labs/loopctl.git?branch=master#62c57551a4f85b7634e1361fd5b46852d5c609b6"
 dependencies = [
  "async-trait",
  "http",
