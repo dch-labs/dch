@@ -234,6 +234,28 @@ impl InputHistory {
     pub fn reset(&mut self) {
         self.cursor = None;
     }
+
+    /// How many entries the list holds.
+    ///
+    /// The figure a `/clear` records when it is submitted: the head of
+    /// that length is the ended conversation's recall, and what was
+    /// recorded after it belongs to the fresh session.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Drop the oldest `count` entries, and return to the live position.
+    ///
+    /// A rotation's half: the ended conversation's prompts leave the
+    /// recall while the entries recorded after the clear was submitted
+    /// — the fresh session's own — stay, which an emptying would lose.
+    /// Navigation is aborted, so the next Up recalls the newest entry
+    /// that remains.
+    pub fn forget_head(&mut self, count: usize) {
+        self.entries.drain(..count.min(self.entries.len()));
+        self.cursor = None;
+    }
 }
 
 impl Default for InputHistory {
@@ -410,6 +432,24 @@ impl ComposerHistory {
         guard.session = None;
     }
 
+    /// Keep only the entries recorded from `kept_from` on, and release the claim.
+    ///
+    /// A rotation's half on the shared list: the head that stood when
+    /// the `/clear` was submitted is the ended conversation's recall and
+    /// leaves, while the prompts recorded after it — the fresh
+    /// session's own — stay for the saver. The claim goes with the head,
+    /// as [`clear`](Self::clear) releases it: the list that remains is
+    /// the fresh session's, recorded unclaimed.
+    pub fn keep_tail(&self, kept_from: usize) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cut = kept_from.min(guard.entries.len());
+        guard.entries.drain(..cut);
+        guard.session = None;
+    }
+
     /// The list as it stands, oldest first.
     ///
     /// The save lane's read: one copy, taken under the lock, so the
@@ -582,6 +622,24 @@ impl InputEditor {
     #[must_use]
     pub fn has_history(&self) -> bool {
         !self.history.is_empty()
+    }
+
+    /// How many prompts the recall list holds.
+    ///
+    /// The editor's own figure for the cut a `/clear` records at
+    /// submission, taken beside the shared cell's.
+    #[must_use]
+    pub fn history_len(&self) -> usize {
+        self.history.len()
+    }
+
+    /// Drop the oldest `count` prompts from the recall list.
+    ///
+    /// The rotation's half on the editor's list: the ended
+    /// conversation's prompts leave, the fresh session's stay. A count
+    /// past the list's length empties it.
+    pub fn forget_history_head(&mut self, count: usize) {
+        self.history.forget_head(count);
     }
 
     /// Replace the whole buffer; the cursor lands at the end.
@@ -881,6 +939,10 @@ impl InputEditor {
         let text = std::mem::take(&mut self.text);
         self.cursor = 0;
         self.draft = None;
+        // A submit ends navigation whatever the send makes of the text:
+        // the next Up recalls from the newest entry again, not from where
+        // the submitted one was browsed.
+        self.history.reset();
         InputAction::Submit(text)
     }
 
@@ -905,6 +967,10 @@ impl InputEditor {
         for entry in entries {
             self.history.push(entry);
         }
+        // The draft stashed for the replaced list's navigation belongs to
+        // that list: the live position stands on its own again, so the
+        // next browse stashes the buffer as it is now.
+        self.draft = None;
     }
 
     /// Empty the recall list.
@@ -913,6 +979,7 @@ impl InputEditor {
     /// fresh session's recall, any more than its transcript is.
     pub fn clear_history(&mut self) {
         self.history = InputHistory::new(InputHistory::max_entries());
+        self.draft = None;
     }
 
     /// Insert one character through the shared insert path.
@@ -1374,6 +1441,30 @@ mod composer_history_tests {
         assert_eq!(clone.snapshot(), vec!["kept".to_string()], "handles share");
         clone.clear();
         assert!(cell.snapshot().is_empty(), "the clear is shared too");
+    }
+
+    #[test]
+    fn a_kept_tail_leaves_the_fresh_session_s_prompts_and_releases_the_claim() {
+        // One prompt before a rotation's verdict and one after: the head
+        // that stood at the clear leaves with the ended conversation, the
+        // tail stays, and the claim goes with the head — the list that
+        // remains is the fresh session's, filed by its own publish.
+        let cell = ComposerHistory::new();
+        cell.push("before the clear".to_string());
+        let cut = cell.snapshot().len();
+        cell.push("after the clear".to_string());
+        cell.claim(uuid::Uuid::new_v4());
+        cell.keep_tail(cut);
+        assert_eq!(
+            cell.snapshot(),
+            vec!["after the clear".to_string()],
+            "the tail alone stays"
+        );
+        assert_eq!(
+            cell.snapshot_for(uuid::Uuid::new_v4()),
+            Some(vec!["after the clear".to_string()]),
+            "unclaimed again: the fresh session's publish files the tail"
+        );
     }
 
     #[test]

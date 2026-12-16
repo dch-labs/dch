@@ -673,11 +673,16 @@ impl TuiApp {
             false
         };
         self.composer.input.clear();
-        self.composer.input.remember(text.clone());
         if retired_slot {
             self.deliver_guidance_literal(text);
-        } else {
-            self.deliver_guidance(text);
+        } else if self.deliver_guidance(text.clone()) {
+            // Accepted as guidance, the words left for the model: recorded
+            // on both holders as a sent prompt is, so Up recalls them and
+            // the session file carries them across a resume. A retired
+            // queue entry was recorded when it was submitted; a text the
+            // run would not take falls back to the submit path, which
+            // records its own.
+            self.record_prompt(&text);
         }
         true
     }
@@ -697,8 +702,11 @@ impl TuiApp {
     ///
     /// Recording on recall stays with the callers: a prompt that arrives
     /// out of the queue was already recorded when it was submitted, and
-    /// saying it twice would list it twice.
-    fn deliver_guidance(&mut self, text: String) {
+    /// saying it twice would list it twice. The answer says whether the
+    /// run took the text — `true` when it did, `false` when the ordinary
+    /// path took it and records it itself — so the composer's entrance
+    /// records exactly the guidance that left.
+    fn deliver_guidance(&mut self, text: String) -> bool {
         let steered = self
             .state
             .steering
@@ -714,9 +722,10 @@ impl TuiApp {
         if steered {
             self.state.push_steered(text);
             self.scroll.scroll_to_bottom();
-            return;
+            return true;
         }
         self.submit_text(text);
+        false
     }
 
     /// Guide the named prompt into the run on screen: `s`'s act.

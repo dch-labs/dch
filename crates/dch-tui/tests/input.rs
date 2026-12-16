@@ -819,3 +819,90 @@ fn ctrl_m_submits_where_the_terminal_reports_the_modifier() {
     );
     assert!(editor.text().is_empty(), "a submitted buffer clears");
 }
+
+#[test]
+fn a_submit_resets_navigation_so_the_next_up_recalls_the_newest() {
+    // History [A, B]: recall A, the oldest, and submit it — wherever the
+    // send goes is the app's; the editor's part is that a submit ends the
+    // browsing, so the next Up recalls B, the newest, and not the oldest
+    // again.
+    let mut editor = InputEditor::new();
+    editor.record("A".to_string());
+    editor.record("B".to_string());
+    editor.handle_key(plain(KeyCode::Up), WRAP);
+    editor.handle_key(plain(KeyCode::Up), WRAP);
+    assert_eq!(editor.text(), "A", "the oldest entry is browsed");
+    match editor.handle_key(plain(KeyCode::Enter), WRAP) {
+        InputAction::Submit(sent) => assert_eq!(sent, "A"),
+        other => panic!("the browsed entry submits, got {other:?}"),
+    }
+    editor.handle_key(plain(KeyCode::Up), WRAP);
+    assert_eq!(
+        editor.text(),
+        "B",
+        "the next Up recalls from the newest entry again"
+    );
+}
+
+#[test]
+fn a_replaced_history_stashes_the_buffer_as_it_stands_for_its_own_navigation() {
+    // Browsing stashes the live buffer as the draft; a history that
+    // arrives meanwhile — a resume's seed — ends that navigation, and the
+    // stash goes with the list it belonged to: the next browse stashes the
+    // buffer as it stands now, and returning to live restores that, not
+    // the earlier navigation's draft.
+    let mut editor = InputEditor::new();
+    editor.record("sent".to_string());
+    type_str(&mut editor, "the earlier draft");
+    editor.handle_key(plain(KeyCode::Up), WRAP);
+    assert_eq!(editor.text(), "sent", "the first browse stashes the draft");
+    editor.set_history(vec!["one".to_string(), "two".to_string()]);
+    editor.handle_key(plain(KeyCode::Up), WRAP);
+    assert_eq!(editor.text(), "two", "the replaced list is browsed");
+    editor.handle_key(plain(KeyCode::Down), WRAP);
+    assert_eq!(
+        editor.text(),
+        "sent",
+        "returning to live restores the buffer the new navigation stashed"
+    );
+}
+
+#[test]
+fn a_cleared_history_leaves_no_draft_for_the_next_recalled_entry() {
+    // The emptying's case: the list a `/clear` leaves is refilled by the
+    // fresh session's prompts, and a browse over them stashes the buffer
+    // as it stands — never the draft the ended conversation's navigation
+    // left behind.
+    let mut editor = InputEditor::new();
+    editor.record("sent".to_string());
+    type_str(&mut editor, "the earlier draft");
+    editor.handle_key(plain(KeyCode::Up), WRAP);
+    editor.clear_history();
+    editor.record("fresh".to_string());
+    editor.handle_key(plain(KeyCode::Up), WRAP);
+    assert_eq!(editor.text(), "fresh");
+    editor.handle_key(plain(KeyCode::Down), WRAP);
+    assert_eq!(
+        editor.text(),
+        "sent",
+        "the live buffer the new browse stashed comes back, not the old draft"
+    );
+}
+
+#[test]
+fn a_forgotten_head_leaves_the_tail_recalled_from_its_newest() {
+    // Two prompts before a clear, one after: the head of the length that
+    // stood at the clear leaves, the tail stays, and navigation reads the
+    // tail alone; a count past the length empties the list.
+    let mut history = InputHistory::new(10);
+    history.push("before the clear".to_string());
+    history.push("also before".to_string());
+    let cut = history.len();
+    history.push("after the clear".to_string());
+    history.forget_head(cut);
+    assert_eq!(history.len(), 1, "the tail alone remains");
+    assert_eq!(history.older(), Some("after the clear"));
+    assert_eq!(history.older(), None, "and nothing older");
+    history.forget_head(5);
+    assert!(history.is_empty(), "a count past the length empties it");
+}

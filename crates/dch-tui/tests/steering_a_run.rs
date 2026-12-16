@@ -329,6 +329,7 @@ fn a_refused_offer_takes_the_ordinary_path_instead() {
 #[test]
 fn a_steered_prompt_is_recallable_like_any_submission() {
     let (mut app, kept, _rx, guidance) = app_steerable();
+    app.set_composer_history(dch_tui::input::ComposerHistory::new());
     running(&kept, true);
     guidance.live.store(true, Ordering::SeqCst);
 
@@ -340,11 +341,17 @@ fn a_steered_prompt_is_recallable_like_any_submission() {
         "use the staging branch",
         "recall lists the prompts actually sent, however they were sent"
     );
+    assert_eq!(
+        app.session_history(),
+        Some(vec!["use the staging branch".to_string()]),
+        "and the shared cell carries it for the saver — a resume recalls it too"
+    );
 }
 
 #[test]
 fn steering_a_prompt_out_for_editing_retires_its_slot() {
     let (mut app, kept, _rx, guidance) = app_steerable();
+    app.set_composer_history(dch_tui::input::ComposerHistory::new());
     running(&kept, true);
     guidance.live.store(true, Ordering::SeqCst);
     submit(&mut app, "first waiting");
@@ -363,6 +370,11 @@ fn steering_a_prompt_out_for_editing_retires_its_slot() {
         waiting(&kept).is_empty(),
         "and the waiting slot is retired with them, or the same words would \
          run again later"
+    );
+    assert_eq!(
+        app.session_history(),
+        Some(vec!["first waiting".to_string()]),
+        "recorded once — at its submission — never again as guidance"
     );
     rows(&mut app, 80, 12);
     assert_eq!(

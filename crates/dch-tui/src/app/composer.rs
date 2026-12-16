@@ -106,7 +106,7 @@ impl TuiApp {
     /// holders, recorded at the moment the prompt left. Commands, refused
     /// sends, and queue corrections never reach here, which is what
     /// keeps the recall list "the prompts actually sent".
-    fn record_prompt(&mut self, text: &str) {
+    pub(crate) fn record_prompt(&mut self, text: &str) {
         self.composer.input.record(text.to_string());
         if let Some(history) = &self.composer_history {
             history.push(text.to_string());

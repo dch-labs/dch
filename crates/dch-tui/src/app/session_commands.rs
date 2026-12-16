@@ -1505,6 +1505,12 @@ impl TuiApp {
         self.scroll.scroll_to_bottom();
         if self.send_command(SessionCommand::Clear) {
             self.pending_clear = true;
+            self.pending_clear_recall = Some((
+                self.composer.input.history_len(),
+                self.composer_history
+                    .as_ref()
+                    .map_or(0, |history| history.snapshot().len()),
+            ));
         } else {
             self.land_clear_on_the_panel();
         }
@@ -1542,9 +1548,20 @@ impl TuiApp {
         // config — /config may say `dch` while the palette still shows
         // the ended session's until this re-apply.
         self.apply_display_state();
-        self.composer.input.clear_history();
-        if let Some(history) = &self.composer_history {
-            history.clear();
+        if let Some((editor, shared)) = self.pending_clear_recall.take() {
+            // The head that stood when the clear was submitted is the
+            // ended conversation's recall; what was recorded after it is
+            // the fresh session's own and stays. A refused rotation never
+            // reaches here, so the lists keep the old history whole.
+            self.composer.input.forget_history_head(editor);
+            if let Some(history) = &self.composer_history {
+                history.keep_tail(shared);
+            }
+        } else {
+            self.composer.input.clear_history();
+            if let Some(history) = &self.composer_history {
+                history.clear();
+            }
         }
     }
 
@@ -3628,6 +3645,56 @@ mod tests {
             reconfigure_stamp(&mut rx),
             3,
             "the verdict's figure is the one the next snapshot carries, not the panel's own tally"
+        );
+    }
+
+    #[test]
+    fn a_prompt_keyed_behind_a_clear_in_the_same_burst_stays_in_the_fresh_session_s_recall() {
+        // /clear and a prompt in one input burst: the prompt is recorded
+        // before the rotation's verdict lands, and it is the fresh
+        // session's. The verdict drops the ended conversation's recall —
+        // the head that stood when the clear was submitted — and keeps the
+        // tail, on both holders; the editor's next Up recalls the fresh
+        // session's prompt. A refused rotation lands no verdict, so the
+        // old history stands whole in that case.
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_composer_history(crate::input::ComposerHistory::new());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
+        app.submit_text("the ended conversation's prompt".to_string());
+        assert!(
+            matches!(rx.try_recv(), Ok(crate::queue::Submission::Run { .. })),
+            "the first prompt crosses"
+        );
+        app.run_command(Command::Clear);
+        let crate::queue::Submission::Command {
+            command: SessionCommand::Clear,
+        } = rx.try_recv().expect("the clear crosses to the driver")
+        else {
+            panic!("a clear travels as a command")
+        };
+        app.submit_text("the fresh session's prompt".to_string());
+        assert!(
+            matches!(rx.try_recv(), Ok(crate::queue::Submission::Run { .. })),
+            "the prompt crosses behind the clear"
+        );
+        app.apply_session_update(SessionUpdate::SessionId {
+            id: "22222222-2222-2222-2222-222222222222".to_string(),
+            cleared: true,
+            generation: 1,
+        });
+        assert_eq!(
+            app.session_history(),
+            Some(vec!["the fresh session's prompt".to_string()]),
+            "the shared cell keeps the fresh session's prompt for the saver"
+        );
+        app.composer
+            .input
+            .handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 80);
+        assert_eq!(
+            app.composer.input.text(),
+            "the fresh session's prompt",
+            "and the editor's own recall starts on it"
         );
     }
 

@@ -511,6 +511,17 @@ pub struct TuiApp {
     /// after the rotation actually landed.
     pub(crate) pending_clear: bool,
 
+    /// Where the two recall lists stood when the pending `/clear` was submitted.
+    ///
+    /// The editor's entry count and the shared cell's, in that order.
+    /// The rotation verdict drops exactly that head — the ended
+    /// conversation's recall — and keeps what was recorded after it: a
+    /// prompt keyed behind the `/clear` in the same burst belongs to the
+    /// fresh session, and emptying the lists at the verdict would lose
+    /// it. `None` when no clear is pending, and for a clear the panel
+    /// lands by itself, which empties the lists whole as before.
+    pub(crate) pending_clear_recall: Option<(usize, usize)>,
+
     /// The composer's state: the editor, wrap geometry, and cache.
     ///
     /// See [`ComposerState`].
@@ -670,6 +681,7 @@ impl TuiApp {
             },
             composer_history: None,
             pending_clear: false,
+            pending_clear_recall: None,
             queue: QueueState::default(),
             questions: QuestionState::default(),
             completion: CompletionState::default(),
@@ -886,6 +898,18 @@ impl TuiApp {
     #[must_use]
     pub fn session_overlay(&self) -> &dch_config::SessionOverlay {
         &self.config_state.overlay
+    }
+
+    /// The session's recall list as the saver will write it.
+    ///
+    /// A read-only view for hosts and tests: the prompts this session
+    /// sent, oldest first, as the shared cell holds them — `None` when no
+    /// shared cell is installed and only the editor recalls.
+    #[must_use]
+    pub fn session_history(&self) -> Option<Vec<String>> {
+        self.composer_history
+            .as_ref()
+            .map(crate::input::ComposerHistory::snapshot)
     }
 
     /// Recompute the effective config from the three layers.
