@@ -2947,6 +2947,28 @@ mod tests {
     }
 
     #[test]
+    fn a_model_flag_in_another_case_sends_the_configured_spelling() {
+        // The flag states the layer and the resolution selects the entry,
+        // case-insensitively; the client is built on the entry's own
+        // spelling — `--model GLM-5.3` over `model = "glm-5.3"` sends
+        // "glm-5.3", the selection's contract — and the raw flag value
+        // never reaches the provider or the saver.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, config_with_entries().to_toml_string().unwrap()).unwrap();
+        let args = parse(&["--config", path.to_str().unwrap(), "--model", "GLM-5.3"]);
+        let launch = resolve_launch(&args, &fresh_control()).expect("the selection resolves");
+        assert_eq!(
+            launch.effective.api.model, "glm-5.3",
+            "the configured spelling, not the flag's"
+        );
+        assert_eq!(
+            launch.effective.api.base_url, "https://api.z.ai/api/anthropic",
+            "and the entry it selected"
+        );
+    }
+
+    #[test]
     fn a_selected_entry_still_takes_the_per_field_overrides() {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("config.toml");

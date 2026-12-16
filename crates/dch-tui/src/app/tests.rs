@@ -2064,6 +2064,37 @@ fn tab_completes_a_command_name_from_its_prefix() {
 }
 
 #[test]
+fn tab_completes_a_preset_name_with_spaces_over_the_whole_argument() {
+    // A preset may be named with spaces, and its name is the whole
+    // argument: Tab on `/preset rust d` offers `rust dev` and the line
+    // becomes `/preset rust dev` — the final-token rule would keep the
+    // typed `rust` and produce a name the command refuses.
+    let mut config = dch_config::DchConfig::default();
+    config.permissions.presets.insert(
+        "rust dev".to_string(),
+        dch_permissions::Preset { rules: Vec::new() },
+    );
+    let mut app = TuiApp::new(config);
+    app.composer.input.set_text("/preset rust d".to_string());
+    assert!(app.complete_command_line(false));
+    assert_eq!(
+        app.composer.input.text(),
+        "/preset rust dev",
+        "the candidate replaces the whole argument"
+    );
+    // The keyed rule stands for `/setg`: the key stays in the composer and
+    // only the value is completed.
+    let mut app = TuiApp::new(dch_config::DchConfig::default());
+    app.composer.input.set_text("/setg theme no".to_string());
+    assert!(app.complete_command_line(false));
+    assert_eq!(
+        app.composer.input.text(),
+        "/setg theme nord",
+        "the key stays; the value completes"
+    );
+}
+
+#[test]
 fn tab_completes_past_a_multibyte_separator() {
     // A nonbreaking space separates the command word from its argument
     // as well as an ASCII one does. The prefix must keep the whole
