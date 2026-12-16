@@ -1443,11 +1443,6 @@ fn resumed_run_config(
             toml::Value::String(mode.as_str().to_string()),
         );
     }
-    if overlay.get("permissions.preset").is_none()
-        && let Some(selection) = context.overlay.get("permissions.preset")
-    {
-        overlay.set("permissions.preset", selection.clone());
-    }
     let (overlay, dropped) =
         dch_config::adopt_resumed_overlay(&context.defaults, &context.flags, &overlay)
             .map_err(|err| ResumedConfigError::Unresolvable(err.to_string()))?;
@@ -1598,8 +1593,6 @@ pub(crate) async fn resume_into_session(
     else {
         return false;
     };
-    let machine =
-        crate::resume::history_for_resume(&outcome, context.config.security.redact_secrets);
     let resumed_history = outcome.history.clone();
     let (config, adopted_overlay) = match resumed_run_config(context, &outcome, session_tx) {
         Ok(pieces) => pieces,
@@ -1614,6 +1607,11 @@ pub(crate) async fn resume_into_session(
             return false;
         }
     };
+    // The target's own redaction policy scrubs its history: the config just
+    // resolved names it, and the ended session's setting must not stand in
+    // for a target that redacts where that one did not — an older unredacted
+    // tool result would otherwise reach a runner whose config says redact.
+    let machine = crate::resume::history_for_resume(&outcome, config.security.redact_secrets);
     let (standing_mode, recorded_mode) = resumed_modes(context, &config, &outcome);
     let mut config = config;
     config.runner.permission_mode = standing_mode;

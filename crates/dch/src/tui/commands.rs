@@ -274,14 +274,21 @@ pub(crate) fn adopt_resumed_permissions(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
+    // The target's resolved preset is the selection from here on, and the
+    // rules re-seed from it beside the config, together under the guard: the
+    // cell the ended session wrote would otherwise name its selection, and
+    // the gate would read the ended session's rules while the config named
+    // the target's. A damaged restore keeps the tightened cell and takes the
+    // selection only — `/permissions repair` re-seeds from it as chosen.
+    let mut selection = context
+        .lanes
+        .preset_cell
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    selection.clone_from(&context.config.permissions.preset);
     if damage_stands {
         tighten_config_rules_cell(&context.lanes.config_rules_cell);
     } else {
-        let selection = context
-            .lanes
-            .preset_cell
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         reseed_config_rules_cell(
             &context.lanes.config_rules_cell,
             &context.config,
@@ -2889,23 +2896,36 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_preset_selection_survives_a_healthy_live_resume() {
-        // The round-4 regression on the resume lane: the boot config
-        // selected p1, a mid-session `/preset p2` recorded the swap
-        // on the lanes, and a healthy live resume adopts its fresh
-        // memory — the re-seed must compile the config layer at the
-        // selection in effect, or the live preset's deny silently
-        // leaves the gate while the boot preset's allow returns.
-        let dir = tempfile::tempdir().expect("sessions tempdir");
-        let root = dir.keep();
-        let c = uuid::Uuid::new_v4();
-        let saver =
-            crate::session::SessionSaver::with_base_dir(c, "test-model".to_string(), root.clone());
+    /// A driver parked on p1 with two sessions on disk: one that selected
+    /// p2 and saved, one that selected nothing.
+    ///
+    /// The resume lane's fixture: the ended session runs p1 with the gate
+    /// seeded from it, and the two targets sit under `root` — `own` saved
+    /// with `permissions.preset = p2` on its layer, `plain` saved bare.
+    /// p1 allows Bash; p2 denies `git push`.
+    async fn preset_resume_harness(
+        root: &std::path::Path,
+    ) -> (
+        dch_loop::Runner,
+        DriverContext,
+        TranscriptHandle,
+        dch_config::DchConfig,
+        uuid::Uuid,
+        uuid::Uuid,
+    ) {
+        let own = uuid::Uuid::new_v4();
+        let mut selection = dch_config::SessionOverlay::new();
+        selection.set("permissions.preset", toml::Value::String("p2".to_string()));
+        let saver = crate::session::SessionSaver::with_base_dir(
+            own,
+            "test-model".to_string(),
+            root.to_path_buf(),
+        )
+        .with_overlay(selection);
         saver
             .save_at(
                 &[dch_tui::TuiMessage::User {
-                    text: "the healthy session's turn".to_string(),
+                    text: "the session that selected p2".to_string(),
                     timestamp: chrono::Utc::now(),
                     steered: false,
                     unsent: false,
@@ -2913,7 +2933,7 @@ mod tests {
                 crate::session::SessionTokens::default(),
                 chrono::Utc::now(),
             )
-            .expect("the healthy session lands");
+            .expect("the selecting session lands");
         saver
             .save_permissions(
                 &[dch_tui::PermissionRule::ShellPrefix {
@@ -2923,9 +2943,25 @@ mod tests {
                 false,
             )
             .expect("the healthy sibling saves");
-        let mut runner = unreachable_runner().await;
+        let plain = uuid::Uuid::new_v4();
+        crate::session::SessionSaver::with_base_dir(
+            plain,
+            "test-model".to_string(),
+            root.to_path_buf(),
+        )
+        .save_at(
+            &[dch_tui::TuiMessage::User {
+                text: "the session that selected nothing".to_string(),
+                timestamp: chrono::Utc::now(),
+                steered: false,
+                unsent: false,
+            }],
+            crate::session::SessionTokens::default(),
+            chrono::Utc::now(),
+        )
+        .expect("the plain session lands");
+        let runner = unreachable_runner().await;
         let (_, state) = TuiObserverState::new().into_observer();
-        let (session_tx, _session_rx) = mpsc::unbounded_channel();
         let mut config = unreachable_config();
         config.permissions.preset = Some("p1".to_string());
         config.permissions.presets.insert(
@@ -2953,15 +2989,15 @@ mod tests {
             },
         );
         let mut live_overlay = dch_config::SessionOverlay::new();
-        live_overlay.set("permissions.preset", toml::Value::String("p2".to_string()));
-        let mut context = DriverContext {
+        live_overlay.set("permissions.preset", toml::Value::String("p1".to_string()));
+        let context = DriverContext {
             config: config.clone(),
             defaults: Arc::new(config.clone()),
             defaults_hash: None,
             overlay: live_overlay,
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
-            sessions_root: root.clone(),
+            sessions_root: root.to_path_buf(),
             state,
             shutting_down: shutdown_flag(false),
             lanes: InteractiveLanes::detached(),
@@ -2973,12 +3009,197 @@ mod tests {
             .lanes
             .config_rules_cell
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = dch_loop::config_rules(&config);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            dch_loop::config_rules_at(&config, Some("p1"));
         *context
             .lanes
             .preset_cell
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some("p2".to_string());
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some("p1".to_string());
+        let parked_saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            uuid::Uuid::new_v4(),
+            "m".to_string(),
+            root.to_path_buf(),
+        ));
+        let transcript = TranscriptWorker::spawn(parked_saver).0;
+        (runner, context, transcript, config, own, plain)
+    }
+
+    /// The selection cell and the rules cell as they stand.
+    fn selection_and_rules(
+        context: &DriverContext,
+    ) -> (Option<String>, Vec<dch_permissions::Rule>) {
+        (
+            context
+                .lanes
+                .preset_cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            context
+                .lanes
+                .config_rules_cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_live_resume_re_seeds_the_gate_from_the_target_s_own_resolved_preset() {
+        // The preset the adoption enforces is the target's own, resolved:
+        // a session that selected p2 and saved carries it, and the gate
+        // re-seeds from p2 — the ended session's p1 does not stay in the
+        // cell while the adopted config names p2. The earlier carry-over
+        // of the ended session's selection is gone: it wrote that
+        // selection into the target's saver, so the same session ran two
+        // ways by the route it was opened.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let root = dir.keep();
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        let (mut runner, mut context, transcript, config, own, _plain) =
+            preset_resume_harness(&root).await;
+        apply_session_command(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            SessionCommand::Resume {
+                id: own.to_string(),
+            },
+            &mut context,
+        )
+        .await;
+        assert_eq!(
+            context.config.permissions.preset.as_deref(),
+            Some("p2"),
+            "the target's own selection is the adopted config's"
+        );
+        let (selection, rules) = selection_and_rules(&context);
+        assert_eq!(
+            selection,
+            Some("p2".to_string()),
+            "and the selection cell follows the adopted config, not the ended session"
+        );
+        assert_eq!(
+            rules,
+            dch_loop::config_rules_at(&config, Some("p2")),
+            "the gate re-seeds from the target's preset — its deny is in force"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_live_resume_into_a_session_without_a_preset_follows_the_defaults_and_records_none() {
+        // A target that never selected a preset follows the defaults' —
+        // the cell and the gate say so, as a direct launch of it would —
+        // and the ended session's selection is neither enforced nor
+        // recorded as the target's own. `/clear`, which the README
+        // documents separately, keeps its carry-over.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let root = dir.keep();
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        let (mut runner, mut context, transcript, config, _own, plain) =
+            preset_resume_harness(&root).await;
+        apply_session_command(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            SessionCommand::Resume {
+                id: plain.to_string(),
+            },
+            &mut context,
+        )
+        .await;
+        assert_eq!(
+            context.config.permissions.preset.as_deref(),
+            Some("p1"),
+            "a target that selected nothing follows the defaults' preset"
+        );
+        let (selection, rules) = selection_and_rules(&context);
+        assert_eq!(
+            selection,
+            Some("p1".to_string()),
+            "the cell follows — the ended session's p1 stays only because it is the defaults'"
+        );
+        assert_eq!(
+            rules,
+            dch_loop::config_rules_at(&config, Some("p1")),
+            "and the gate reads the defaults' preset, as a direct launch of it would"
+        );
+        assert_eq!(
+            context.overlay.get("permissions.preset"),
+            None,
+            "with nothing recorded as the target's own choice: {:?}",
+            context.overlay.entries()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_live_resume_scrubs_the_target_s_history_under_the_target_s_redaction() {
+        // The target's own policy scrubs its history, not the ended
+        // session's: a session saved with redaction on, carrying a tool
+        // result with a secret in it, is resumed from a session that runs
+        // with redaction off — the config just resolved names the policy
+        // before the history is prepared, so the raw bytes never reach the
+        // runner. The launch route reads the same figure for the same
+        // history.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let root = dir.keep();
+        let id = uuid::Uuid::new_v4();
+        let mut overlay = dch_config::SessionOverlay::new();
+        overlay.set("security.redact_secrets", toml::Value::Boolean(true));
+        let saver =
+            crate::session::SessionSaver::with_base_dir(id, "test-model".to_string(), root.clone())
+                .with_overlay(overlay);
+        saver
+            .save_at(
+                &[
+                    dch_tui::TuiMessage::User {
+                        text: "read the config".to_string(),
+                        timestamp: chrono::Utc::now(),
+                        steered: false,
+                        unsent: false,
+                    },
+                    dch_tui::TuiMessage::Assistant {
+                        blocks: vec![dch_tui::ContentBlock::Tool {
+                            call_id: String::new(),
+                            name: "Read".to_string(),
+                            input_preview: "env.conf".to_string(),
+                            success: true,
+                            elapsed_secs: 0.25,
+                            output_preview: "api_key=abcdefghijklmnop\nport = 8080\n".to_string(),
+                            retained_input: String::new(),
+                        }],
+                        timestamp: chrono::Utc::now(),
+                        duration_ms: None,
+                    },
+                ],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the redacting session lands");
+        saver
+            .save_permissions(&[], &[], false)
+            .expect("the healthy sibling saves");
+        let mut runner = unreachable_runner().await;
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        let mut running = unreachable_config();
+        running.security.redact_secrets = false;
+        let mut context = DriverContext {
+            config: running,
+            defaults: Arc::new(dch_config::DchConfig::default()),
+            defaults_hash: None,
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
+            workdir: std::path::PathBuf::from("."),
+            sessions_root: root.clone(),
+            state,
+            shutting_down: shutdown_flag(false),
+            lanes: InteractiveLanes::detached(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
+        };
         let parked_saver = Arc::new(crate::session::SessionSaver::with_base_dir(
             uuid::Uuid::new_v4(),
             "m".to_string(),
@@ -2989,20 +3210,35 @@ mod tests {
             &mut runner,
             &transcript,
             &session_tx,
-            SessionCommand::Resume { id: c.to_string() },
+            SessionCommand::Resume { id: id.to_string() },
             &mut context,
         )
         .await;
-        assert_eq!(
-            context
-                .lanes
-                .config_rules_cell
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone(),
-            dch_loop::config_rules_at(&config, Some("p2")),
-            "the healthy resume compiles the config layer at the live \
-             selection — the boot preset does not come back with the adoption"
+        assert!(
+            context.config.security.redact_secrets,
+            "the adopted config carries the target's policy"
+        );
+        let machine = context
+            .state
+            .machine_history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .expect("the resume stored the adopted history");
+        let raw = machine
+            .iter()
+            .flat_map(|message| &message.parts)
+            .any(|part| {
+                matches!(
+                    part,
+                    loopctl::message::MessagePart::ToolResult { output, .. }
+                        if matches!(output, loopctl::message::ToolContent::Text(text)
+                            if text.contains("abcdefghijklmnop"))
+                )
+            });
+        assert!(
+            !raw,
+            "the target's policy scrubbed its history before the runner took it"
         );
     }
 
