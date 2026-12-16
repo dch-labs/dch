@@ -29,15 +29,17 @@ use super::transcript::TranscriptHandle;
 /// loop under the rotated id, so the native routes file the runs after
 /// the clear under the session they belong to, at once and not at the
 /// next rebuild. The history is empty here, and no retirement latch is
-/// owed — a cleared session carries no finished plan. A rebuild that
-/// cannot stand leaves the old runner in place and says so: the loop
-/// keeps running, its id the cleared session's until something rebuilds
-/// it again.
+/// owed — a cleared session carries no finished plan. `running` is the
+/// configuration the engine still in place was built on: a rebuild that
+/// cannot stand leaves that runner running and hands its configuration
+/// back to the context — the two travel together, so a later `/mode`
+/// clones what the loop runs rather than the configuration it refused.
 async fn rebuild_engine_under_the_fresh_id(
     runner: &mut dch_loop::Runner,
     transcript: &TranscriptHandle,
     session_tx: &mpsc::UnboundedSender<SessionUpdate>,
     context: &mut DriverContext,
+    running: dch_config::DchConfig,
 ) {
     let history = runner.committed_history();
     let observer = context.state.clone().into_observer().0;
@@ -66,10 +68,23 @@ async fn rebuild_engine_under_the_fresh_id(
                 })),
             );
         }
-        Err(err) => post_session_notice(
-            session_tx,
-            format!("the loop kept its engine: the rebuild failed ({err})"),
-        ),
+        Err(err) => {
+            // The runner and its configuration travel together: the engine
+            // still in place runs what it was built on, so the context
+            // takes that configuration back — under the mode the gate
+            // enforces now, the fresh session's default — and the next
+            // value command rebuilds from what the loop actually runs.
+            let mut running = running;
+            super::rebuilds::carry_live_permission_mode(&mut running, &context.lanes.mode_cell);
+            context.config = running;
+            post_session_notice(
+                session_tx,
+                format!(
+                    "the loop kept its engine: the rebuild failed ({err}) — the session was \
+                     cleared, and the loop runs on the configuration it was built on"
+                ),
+            );
+        }
     }
 }
 
@@ -114,10 +129,12 @@ pub(crate) async fn apply_session_command(
             let rotated =
                 land_session_clear(runner.rewind_history_to(0), transcript, session_tx, context)
                     .await;
-            if rotated {
-                rebuild_engine_under_the_fresh_id(runner, transcript, session_tx, context).await;
+            let landed = rotated.is_some();
+            if let Some(running) = rotated {
+                rebuild_engine_under_the_fresh_id(runner, transcript, session_tx, context, running)
+                    .await;
             }
-            rotated
+            landed
         }
         SessionCommand::SwitchProvider { model, api_type } => {
             Box::pin(switch_provider(
@@ -305,14 +322,21 @@ fn rewind_earned_fresh_session<E>(rewind: &Result<usize, E>) -> bool {
 /// resume adopts the resumed file's own standing instead of
 /// re-reading the cleared default as an override — a refused rewind
 /// keeps the statement, the still-open session still runs under it.
+///
+/// # Returns
+///
+/// The configuration the engine still in place was built on, once the
+/// rotation landed — the caller's rebuild hands it back should the new
+/// loop fail to stand — or `None` when nothing rotated.
 async fn land_session_clear<E: std::fmt::Display>(
     rewind: Result<usize, E>,
     transcript: &TranscriptHandle,
     session_tx: &mpsc::UnboundedSender<SessionUpdate>,
     context: &mut DriverContext,
-) -> bool {
+) -> Option<dch_config::DchConfig> {
     let rotated = rewind_earned_fresh_session(&rewind);
     if rotated {
+        let running = context.config.clone();
         transcript.reap_naming().await;
         let _adoption = context
             .lanes
@@ -407,14 +431,14 @@ async fn land_session_clear<E: std::fmt::Display>(
         {
             tracing::warn!("session cleared but the display is gone");
         }
-        return true;
+        return Some(running);
     } else if let Err(err) = rewind {
         post_session_notice(
             session_tx,
             format!("the session could not be cleared — the loop kept its history ({err})"),
         );
     }
-    false
+    None
 }
 
 #[cfg(test)]
@@ -510,6 +534,87 @@ mod tests {
         );
         worker.join();
         let _ = driver.await;
+    }
+
+    #[tokio::test]
+    async fn a_clear_whose_fresh_loop_cannot_build_keeps_the_running_configuration_beside_its_engine()
+     {
+        // The rotation lands on the rewind's verdict and the fresh loop is
+        // built after it; a build that cannot stand leaves the engine still
+        // running in place, and the context keeps the configuration that
+        // engine was built on rather than the unbuildable one — the two
+        // travel together, so the next value command rebuilds from what the
+        // loop actually runs and a later /mode clones the same. Here the
+        // fresh session resolves to a blank fallback model, which the
+        // runner builder refuses.
+        let mut runner = unreachable_runner().await;
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let id = uuid::Uuid::new_v4();
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            id,
+            "m".to_string(),
+            dir.path().to_path_buf(),
+        ));
+        let (transcript, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (session_tx, mut session_rx) = mpsc::unbounded_channel();
+        let mut defaults = dch_config::DchConfig::default();
+        defaults.api.fallback_model = Some(String::new());
+        let mut context = DriverContext {
+            config: unreachable_config(),
+            defaults: Arc::new(defaults),
+            defaults_hash: None,
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
+            workdir: std::path::PathBuf::from("."),
+            sessions_root: dir.path().to_path_buf(),
+            state,
+            shutting_down: shutdown_flag(false),
+            lanes: InteractiveLanes::detached(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
+        };
+        let running_model = context.config.api.model.clone();
+        assert!(
+            apply_session_command(
+                &mut runner,
+                &transcript,
+                &session_tx,
+                SessionCommand::Clear,
+                &mut context,
+            )
+            .await,
+            "the rewind emptied the history, so the rotation landed"
+        );
+        assert_eq!(
+            context.config.api.fallback_model, None,
+            "the context names the configuration the engine still runs, not the unbuildable one"
+        );
+        assert_eq!(
+            context.config.api.model, running_model,
+            "and the model the running engine was built on"
+        );
+        let mut rotated = false;
+        let mut kept = false;
+        while let Ok(update) = session_rx.try_recv() {
+            match update {
+                SessionUpdate::SessionId { .. } => rotated = true,
+                SessionUpdate::Notice { text } if text.contains("the loop kept its engine") => {
+                    kept = true;
+                    assert!(
+                        text.contains("the configuration it was built on"),
+                        "the notice says the loop runs on what it was built on: {text}"
+                    );
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            rotated && kept,
+            "the rotation verdict and the kept engine are both said aloud"
+        );
+        worker.join();
     }
 
     #[tokio::test]
