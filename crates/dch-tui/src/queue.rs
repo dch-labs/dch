@@ -602,6 +602,15 @@ pub enum SessionUpdate {
         /// ended session's overlay and recall drop only once the
         /// rotation actually happened.
         cleared: bool,
+
+        /// The driver's own overlay count after the rotation.
+        ///
+        /// Every landed rotation moves the driver's count, and the panel
+        /// dates its snapshots from that count; carrying it on the verdict
+        /// keeps the two equal even when a second rotation's local flag
+        /// was already consumed by an earlier verdict — a panel left one
+        /// behind would have every later `/set` refused as stale.
+        generation: u64,
     },
 
     /// The live loop's model is now `name`; the status bar shows it.
@@ -742,6 +751,31 @@ pub enum SessionUpdate {
         /// [`DchConfig::from_toml_value`](dch_config::DchConfig::from_toml_value),
         /// the loader's own validated entry.
         defaults: Option<toml::Value>,
+
+        /// The driver's own overlay count after the rollback.
+        ///
+        /// A failed build moves the count, so a snapshot the panel dated
+        /// before the rollback is refused as stale rather than committed
+        /// over the restored layers without a build; the panel re-dates
+        /// its own snapshots from this figure.
+        generation: u64,
+    },
+
+    /// The driver committed the session's overlay; the saver holds it.
+    ///
+    /// Posted after a value command landed — with or without a rebuild —
+    /// so the display publishes the transcript at once: the committed
+    /// overlay rides the saver from the next save on, and a session left
+    /// idle exits without another save, which would lose the accepted
+    /// setting. The count is the driver's own, for the display to date
+    /// its snapshots from.
+    OverlayCommitted {
+        /// The driver's own overlay count at the commit.
+        ///
+        /// The figure the next `Reconfigure` from the display carries,
+        /// so the driver can tell a snapshot built before this commit
+        /// from one built after it.
+        generation: u64,
     },
 
     /// The permission mode now in force, moved without a `/mode` of

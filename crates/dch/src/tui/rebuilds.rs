@@ -145,6 +145,7 @@ pub(crate) async fn move_mode(
                 .then_some(mode);
             transcript.set_permission_mode(stated);
             context.config = config;
+            announce_overlay_committed(session_tx, context);
             post_session_notice(
                 session_tx,
                 format!("mode is {} — the next turn runs under it", mode.as_str()),
@@ -156,10 +157,12 @@ pub(crate) async fn move_mode(
                 mode,
                 context.config.runner.permission_mode,
             );
+            let generation = roll_back_generation(context);
             if session_tx
                 .send(SessionUpdate::ConfigRestored {
                     overlay: context.overlay.clone(),
                     defaults: None,
+                    generation,
                 })
                 .is_err()
             {
@@ -400,6 +403,7 @@ pub(crate) async fn apply_reconfigure(
             .send(SessionUpdate::ConfigRestored {
                 overlay: context.overlay.clone(),
                 defaults: None,
+                generation: context.state.overlay_generation.load(Ordering::SeqCst),
             })
             .is_err()
         {
@@ -422,12 +426,14 @@ pub(crate) async fn apply_reconfigure(
             context.defaults_hash = previous_hash;
             transcript.set_defaults_hash(previous_hash);
             context.overlay = previous_overlay.clone();
+            let generation = roll_back_generation(context);
             if session_tx
                 .send(SessionUpdate::ConfigRestored {
                     overlay: previous_overlay,
                     defaults: adopted_new_defaults
                         .then(|| restored_defaults_document(&context.defaults))
                         .flatten(),
+                    generation,
                 })
                 .is_err()
             {
@@ -458,6 +464,7 @@ pub(crate) async fn apply_reconfigure(
     };
     if !rebuild {
         commit(context, &overlay, &effective);
+        announce_overlay_committed(session_tx, context);
         return;
     }
     let mut config = effective.clone();
@@ -499,46 +506,142 @@ pub(crate) async fn apply_reconfigure(
             // have moved it before the build; the loop runs what the
             // config above carries.
             commit(context, &overlay, &config);
+            announce_overlay_committed(session_tx, context);
             post_session_notice(
                 session_tx,
                 "the loop rebuilt on the session's value — the conversation carried".to_string(),
             );
         }
-        Err(err) => {
-            // The written defaults stay saved (the file landed), but the
-            // running session keeps the defaults from the last successful
-            // build: `context.defaults` is restored here with the hash it
-            // ran under — on the context and the saver alike, as the
-            // resolution refusal above restores them — and `context.config`
-            // is left as the still-running engine holds it.
-            context.defaults = std::sync::Arc::clone(&previous_defaults);
-            context.defaults_hash = previous_hash;
-            transcript.set_defaults_hash(previous_hash);
-            context.overlay = previous_overlay.clone();
-            if let Ok(mut restored) =
-                crate::headless::resolve(&context.defaults, &previous_overlay, &context.flags)
-            {
-                carry_live_permission_mode(&mut restored, &context.lanes.mode_cell);
-                context.config = restored;
-            }
-            transcript.set_overlay(previous_overlay.clone());
-            if session_tx
-                .send(SessionUpdate::ConfigRestored {
-                    overlay: previous_overlay,
-                    defaults: adopted_new_defaults
-                        .then(|| restored_defaults_document(&context.defaults))
-                        .flatten(),
-                })
-                .is_err()
-            {
-                tracing::warn!("the config restore landed but the display is gone");
-            }
-            post_session_notice(
-                session_tx,
-                format!("the loop kept its config — the rebuild failed ({err})"),
-            );
-        }
+        Err(err) => restore_after_a_failed_build(
+            transcript,
+            session_tx,
+            context,
+            RunningLayers {
+                defaults: previous_defaults,
+                defaults_hash: previous_hash,
+                overlay: previous_overlay,
+            },
+            adopted_new_defaults,
+            err,
+        ),
     }
+}
+
+/// The layers a still-running engine was built on.
+///
+/// What a failed build hands back to the context: the defaults it ran
+/// under, the hash the saver stamped for them, and the session's overlay.
+struct RunningLayers {
+    /// The defaults the running engine resolved from.
+    ///
+    /// Taken back by the context on a failed build, so the layers the
+    /// next value command resolves from are the ones the loop still
+    /// runs on rather than the written file's.
+    defaults: Arc<dch_config::DchConfig>,
+
+    /// The hash of the defaults file the running defaults came from.
+    ///
+    /// `None` when no file was recorded for them. Restored on the
+    /// context and stamped on the saver beside the defaults, so the
+    /// session's file never names defaults the loop did not run.
+    defaults_hash: Option<u64>,
+
+    /// The session's own layer the running engine resolved with.
+    ///
+    /// The overlay as it stood before the refused command's snapshot:
+    /// restored on the context and the saver, and the one the display
+    /// is handed back to re-resolve from.
+    overlay: dch_config::SessionOverlay,
+}
+
+/// Roll the context back to the layers the still-running engine was built on, and tell the display.
+///
+/// A rebuild that could not stand leaves the old runner in place, so the
+/// context takes back the defaults, the hash and the overlay it ran under:
+/// the written defaults stay saved — the file landed — but the running
+/// session keeps the ones from the last successful build, on the context
+/// and the saver alike, as the resolution refusal restores them.
+/// `context.config` is re-resolved from those layers under the mode the
+/// gate enforces, so it names what the loop actually runs. The count moves
+/// past the rollback, so a snapshot dated before it is refused rather than
+/// committed over the restored layers without a build, and the restore
+/// carries the new figure; the saver's restored overlay is announced so
+/// the display publishes it.
+fn restore_after_a_failed_build(
+    transcript: &TranscriptHandle,
+    session_tx: &mpsc::UnboundedSender<SessionUpdate>,
+    context: &mut DriverContext,
+    running: RunningLayers,
+    adopted_new_defaults: bool,
+    err: impl std::fmt::Display,
+) {
+    let RunningLayers {
+        defaults,
+        defaults_hash,
+        overlay,
+    } = running;
+    context.defaults = defaults;
+    context.defaults_hash = defaults_hash;
+    transcript.set_defaults_hash(defaults_hash);
+    context.overlay = overlay.clone();
+    let generation = roll_back_generation(context);
+    if let Ok(mut restored) = crate::headless::resolve(&context.defaults, &overlay, &context.flags)
+    {
+        carry_live_permission_mode(&mut restored, &context.lanes.mode_cell);
+        context.config = restored;
+    }
+    transcript.set_overlay(overlay.clone());
+    if session_tx
+        .send(SessionUpdate::ConfigRestored {
+            overlay,
+            defaults: adopted_new_defaults
+                .then(|| restored_defaults_document(&context.defaults))
+                .flatten(),
+            generation,
+        })
+        .is_err()
+    {
+        tracing::warn!("the config restore landed but the display is gone");
+    }
+    announce_overlay_committed(session_tx, context);
+    post_session_notice(
+        session_tx,
+        format!("the loop kept its config — the rebuild failed ({err})"),
+    );
+}
+
+/// Tell the display the saver holds the committed overlay, so it publishes now.
+///
+/// The commit paths' last step: the saver's overlay changed, and only a
+/// save writes it to disk — a session left idle exits without one, which
+/// would lose an accepted setting. The count is the driver's own, for the
+/// display to date its next snapshot from.
+fn announce_overlay_committed(
+    session_tx: &mpsc::UnboundedSender<SessionUpdate>,
+    context: &DriverContext,
+) {
+    if session_tx
+        .send(SessionUpdate::OverlayCommitted {
+            generation: context.state.overlay_generation.load(Ordering::SeqCst),
+        })
+        .is_err()
+    {
+        tracing::warn!("the overlay commit landed but the display is gone");
+    }
+}
+
+/// Move the overlay count past a rollback, and answer the new figure.
+///
+/// A failed build restores the previous layers, and a snapshot the
+/// display dated before that restoration must not commit over it without
+/// a build; the count is what tells the two apart, so it moves here and
+/// the figure rides the restore for the display to re-date its own.
+fn roll_back_generation(context: &DriverContext) -> u64 {
+    context
+        .state
+        .overlay_generation
+        .fetch_add(1, Ordering::SeqCst)
+        .saturating_add(1)
 }
 
 /// Apply one manual compaction pass, between runs.
@@ -873,6 +976,15 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         worker.join();
+        let committed = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
+            .await
+            .expect("the move reports its commit")
+            .expect("the session channel is open");
+        assert!(
+            matches!(committed, SessionUpdate::OverlayCommitted { generation: 0 }),
+            "a landed move announces the saver's committed overlay first, dated before any \
+             verdict moved the count: {committed:?}"
+        );
         let notice = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
             .await
             .expect("the move reports its verdict")
@@ -1466,17 +1578,23 @@ mod tests {
             .expect("driver channel open");
         let mut restored = None;
         let mut told = None;
+        let mut rolled_back_to = None;
         loop {
             let update = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
                 .await
                 .expect("the driver answers the command")
                 .expect("the session channel is open when the command lands");
             match update {
-                SessionUpdate::ConfigRestored { overlay, defaults } => {
+                SessionUpdate::ConfigRestored {
+                    overlay,
+                    defaults,
+                    generation,
+                } => {
                     assert!(
                         defaults.is_none(),
                         "a mode move's rollback carries the overlay alone"
                     );
+                    rolled_back_to = Some(generation);
                     restored = Some(overlay);
                 }
                 SessionUpdate::PermissionMode { mode } => told = Some(mode),
@@ -1484,6 +1602,36 @@ mod tests {
                     break;
                 }
                 _ => {}
+            }
+        }
+        // The rollback moved the driver's count: a display-only snapshot dated
+        // before it is refused as stale rather than committed over the
+        // restored layers without a build.
+        let generation = rolled_back_to.expect("the rollback carries the driver's new count");
+        assert!(
+            generation >= 1,
+            "a rollback moves the count past the refused move: {generation}"
+        );
+        submit_tx
+            .send(Submission::Command {
+                command: SessionCommand::Reconfigure {
+                    overlay: dch_config::SessionOverlay::new(),
+                    defaults: None,
+                    defaults_hash: None,
+                    rebuild: false,
+                    generation: generation.saturating_sub(1),
+                },
+            })
+            .expect("driver channel open");
+        loop {
+            let update = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
+                .await
+                .expect("the driver answers the stale snapshot")
+                .expect("the session channel is open");
+            if let SessionUpdate::Notice { text } = update
+                && text.contains("the session changed under that command")
+            {
+                break;
             }
         }
         (
@@ -1998,6 +2146,62 @@ mod tests {
         let _ = driver.await;
     }
 
+    /// A display-only snapshot dated before a rollback is refused as stale.
+    ///
+    /// The rollback moved the driver's count, so a snapshot keyed by the
+    /// panel while a rebuild was still failing — dated before the
+    /// restoration — does not commit its layers over the restored ones
+    /// without a build: the driver answers the stale refusal, and the
+    /// overlay the loop runs under keeps the theme it restored.
+    async fn assert_a_snapshot_dated_before_the_rollback_is_refused(
+        runner: &mut dch_loop::Runner,
+        transcript: &TranscriptHandle,
+        session_tx: &mpsc::UnboundedSender<SessionUpdate>,
+        session_rx: &mut mpsc::UnboundedReceiver<SessionUpdate>,
+        context: &mut DriverContext,
+        theme: Option<toml::Value>,
+    ) {
+        // The rollback moved the driver's count: a display-only snapshot
+        // dated before it is refused as stale instead of committing its
+        // layers over the restored ones without a build.
+        assert_eq!(
+            context.state.overlay_generation.load(Ordering::SeqCst),
+            1,
+            "the failed build moved the count once"
+        );
+        let mut late = context.overlay.clone();
+        late.remove("display.theme");
+        apply_reconfigure(
+            &mut *runner,
+            transcript,
+            session_tx,
+            context,
+            OverlaySnapshot {
+                overlay: late,
+                generation: 0,
+            },
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(
+            context.overlay.get("display.theme"),
+            theme.as_ref(),
+            "a snapshot dated before the rollback does not commit over the restored layers"
+        );
+        loop {
+            let update = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
+                .await
+                .expect("the driver answers the stale snapshot")
+                .expect("the channel is open");
+            if let SessionUpdate::Notice { text } = update
+                && text.contains("the session changed under that command")
+            {
+                break;
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_reconfigure_adopt_commits_the_layers_and_a_failed_rebuild_restores_them() {
         // The adopt path (rebuild=false) commits overlay, config, and
@@ -2135,7 +2339,10 @@ mod tests {
                 .await
                 .expect("the driver answers")
                 .expect("the channel is open");
-            if let SessionUpdate::ConfigRestored { overlay, defaults } = update {
+            if let SessionUpdate::ConfigRestored {
+                overlay, defaults, ..
+            } = update
+            {
                 break (overlay, defaults);
             }
         };
@@ -2152,6 +2359,15 @@ mod tests {
             restored_defaults.api.fallback_model.is_none(),
             "and they are the defaults from before the refused write, not the written file's: {restored_defaults:?}"
         );
+        assert_a_snapshot_dated_before_the_rollback_is_refused(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            &mut session_rx,
+            &mut context,
+            overlay.get("display.theme").cloned(),
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -2725,9 +2941,14 @@ mod tests {
             context.overlay.entries()
         );
         assert!(
-            session_rx.try_recv().is_err(),
-            "an adopted snapshot needs no restore"
+            matches!(
+                session_rx.try_recv(),
+                Ok(SessionUpdate::OverlayCommitted { generation: 1 })
+            ),
+            "an adopted snapshot commits with no restore — the commit's announce is all that \
+             follows, dated with the switch's count"
         );
+        assert!(session_rx.try_recv().is_err(), "and nothing else");
     }
 
     #[tokio::test]

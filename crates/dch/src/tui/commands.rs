@@ -392,7 +392,11 @@ async fn land_session_clear<E: std::fmt::Display>(
             selection.as_deref(),
         );
         if session_tx
-            .send(SessionUpdate::SessionId { id, cleared: true })
+            .send(SessionUpdate::SessionId {
+                id,
+                cleared: true,
+                generation: context.state.overlay_generation.load(Ordering::SeqCst),
+            })
             .is_err()
         {
             tracing::warn!("session cleared but the display is gone");

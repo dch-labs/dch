@@ -14854,6 +14854,7 @@ fn a_mode_override_dies_with_the_session_it_was_recorded_in() {
     app.apply_session_update(dch_tui::queue::SessionUpdate::SessionId {
         id: "33333333-3333-3333-3333-333333333333".to_string(),
         cleared: true,
+        generation: 1,
     });
     app.run_command(Command::Unset {
         key: "permission_mode".to_string(),

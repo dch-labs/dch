@@ -793,12 +793,21 @@ impl TuiApp {
     /// is the loop's verdict, never the send.
     pub fn apply_session_update(&mut self, update: SessionUpdate) {
         match update {
-            SessionUpdate::SessionId { id, cleared } => {
+            SessionUpdate::SessionId {
+                id,
+                cleared,
+                generation,
+            } => {
                 self.host.session_id = Some(id);
                 if cleared {
                     self.pending_clear = false;
                     self.land_clear_on_the_panel();
                 }
+                // The driver's count is the authority, applied whatever the
+                // local flag did: a second rotation whose flag an earlier
+                // verdict consumed still moved it, and a panel one behind
+                // would have every later /set refused as stale.
+                self.config_state.overlay_generation = generation;
             }
             SessionUpdate::ModelName { overlay, .. } | SessionUpdate::Provider { overlay, .. } => {
                 // The driver's committed overlay replaces the panel's — the
@@ -834,7 +843,11 @@ impl TuiApp {
             SessionUpdate::PermissionMode { mode } => {
                 self.config.runner.permission_mode = mode;
             }
-            SessionUpdate::ConfigRestored { overlay, defaults } => {
+            SessionUpdate::ConfigRestored {
+                overlay,
+                defaults,
+                generation,
+            } => {
                 self.set_session_overlay(overlay);
                 if let Some(document) = defaults {
                     match dch_config::DchConfig::from_toml_value(document) {
@@ -848,6 +861,17 @@ impl TuiApp {
                 }
                 let _adopted = self.adopt_effective_config("config");
                 self.apply_display_state();
+                // The rollback moved the driver's count past every snapshot
+                // dated before it; the panel's follows, so its next value
+                // command is dated after the restoration, not before.
+                self.config_state.overlay_generation = generation;
+            }
+            SessionUpdate::OverlayCommitted { generation } => {
+                // The saver holds the committed overlay, and only a save writes
+                // it: published now, a session left idle exits with the
+                // accepted setting on disk.
+                self.config_state.overlay_generation = generation;
+                self.publish_transcript_now();
             }
             SessionUpdate::Notice { text } => self.post_notice(text),
             SessionUpdate::SessionCatalog { rows } => self.open_session_picker(rows),

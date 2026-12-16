@@ -3538,12 +3538,85 @@ mod tests {
         app.apply_session_update(SessionUpdate::SessionId {
             id: "22222222-2222-2222-2222-222222222222".to_string(),
             cleared: true,
+            generation: 1,
         });
         command_output(&mut app, "/set max_turns 8");
         assert_eq!(
             reconfigure_stamp(&mut rx),
             1,
             "after the fresh id, the panel has applied the rotation"
+        );
+    }
+
+    #[test]
+    fn a_second_rotation_s_verdict_still_dates_the_panel_from_the_driver_s_count() {
+        // Two /clear commands in one burst set one local flag, and the driver
+        // rotates twice: the second verdict carries the driver's count even
+        // though no local flag is left to consume, and a value command keyed
+        // after it is dated with that count — a panel left one behind would
+        // have every later /set declined as stale.
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.host.submit_tx = Some(tx);
+        app.run_command(Command::Clear);
+        app.run_command(Command::Clear);
+        for _ in 0..2 {
+            let crate::queue::Submission::Command {
+                command: SessionCommand::Clear,
+            } = rx.try_recv().expect("each clear crosses to the driver")
+            else {
+                panic!("a clear travels as a command")
+            };
+        }
+        app.apply_session_update(SessionUpdate::SessionId {
+            id: "22222222-2222-2222-2222-222222222222".to_string(),
+            cleared: true,
+            generation: 1,
+        });
+        // The driver's count is the authority: a rotation whose verdict
+        // never reached this panel still moved it, and the next verdict
+        // carries the figure as the driver holds it.
+        app.apply_session_update(SessionUpdate::SessionId {
+            id: "33333333-3333-3333-3333-333333333333".to_string(),
+            cleared: true,
+            generation: 3,
+        });
+        command_output(&mut app, "/set max_turns 8");
+        assert_eq!(
+            reconfigure_stamp(&mut rx),
+            3,
+            "the verdict's figure is the one the next snapshot carries, not the panel's own tally"
+        );
+    }
+
+    #[test]
+    fn an_overlay_commit_verdict_publishes_the_transcript_and_re_dates_the_panel() {
+        // A value command that landed changes the saver and nothing else the
+        // display can see; the driver's commit verdict is the display's cue to
+        // publish now, so a session left idle — no later turn, an exit that
+        // skips the flush — still has the accepted setting on disk. The
+        // verdict also carries the driver's count, which the panel dates its
+        // next snapshot from.
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        let published = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&published);
+        app.set_turn_end_hook(Box::new(move |_conversation, _machine| {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        assert_eq!(
+            published.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "nothing is published before a commit"
+        );
+        app.apply_session_update(SessionUpdate::OverlayCommitted { generation: 3 });
+        assert_eq!(
+            published.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the commit publishes the transcript, once"
+        );
+        assert_eq!(
+            app.config_state.overlay_generation, 3,
+            "and the panel's snapshots are dated from the driver's count"
         );
     }
 
@@ -4142,6 +4215,7 @@ mod tests {
         app.apply_session_update(crate::queue::SessionUpdate::ConfigRestored {
             overlay: dch_config::SessionOverlay::new(),
             defaults: Some(restored),
+            generation: 0,
         });
         assert_eq!(
             app.config_state.defaults.display.theme,

@@ -246,6 +246,7 @@ mod tests {
         app.apply_session_update(crate::queue::SessionUpdate::SessionId {
             id: "abc-123".to_string(),
             cleared: false,
+            generation: 0,
         });
         assert_eq!(app.host.session_id.as_deref(), Some("abc-123"));
         app.apply_session_update(crate::queue::SessionUpdate::ModelName {
