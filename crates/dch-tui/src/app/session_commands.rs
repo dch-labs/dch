@@ -479,24 +479,36 @@ impl TuiApp {
             self.post_notice(format!("no preset {selected:?} — configured: {available}"));
             return;
         }
-        self.config.permissions.preset = Some(selected.to_string());
         let mut candidate = self.config_state.overlay.clone();
         candidate.set(
             "permissions.preset",
             toml::Value::String(selected.to_string()),
         );
+        let damaged = self.permission.permission_memory.damage_standing();
         let adoption = self.permission.permission_adoption_guard.clone();
         let _held = adoption.as_ref().map(|guard| {
             guard
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         });
+        // The layers resolve first: a selection they refuse moves nothing
+        // shared — neither the cell nor the saver hears of it.
+        if let Err(why) = self.send_reconfigure("preset", candidate, None, None) {
+            self.post_notice(format!(
+                "preset {selected:?} not adopted — the layers no longer resolve ({why})"
+            ));
+            return;
+        }
         if let Some(cell) = &self.permission.permission_preset_cell {
             *cell
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(selected.to_string());
         }
-        if self.permission.permission_memory.damage_standing() {
+        if damaged {
+            // The selection is the session's to remember even while its
+            // rules wait: the resolve above handed the overlay to the
+            // saver, and the rules cell stays tightened until
+            // /permissions repair re-seeds it from this selection.
             self.post_notice(format!(
                 "preset {selected:?} selected — its rules wait for /permissions repair"
             ));
@@ -509,12 +521,6 @@ impl TuiApp {
                 .clone_from(&rules);
         } else {
             self.post_notice("the loop adopts the selection on its next rebuild".to_string());
-        }
-        if let Err(why) = self.send_reconfigure("preset", candidate, None, None) {
-            self.post_notice(format!(
-                "preset {selected:?} not adopted — the layers no longer resolve ({why})"
-            ));
-            return;
         }
         self.post_notice(format!(
             "preset {selected:?} selected — its rules join the config layer, and this \
@@ -615,8 +621,13 @@ impl TuiApp {
     /// snapshot that predates one — with a rebuild asked for exactly when
     /// the key's class needs the loop rebuilt. Defaults a default-changing
     /// command landed commit only once the resolution against them stands,
-    /// so the panel never holds a file the driver's layers refuse. The mode
-    /// key is the one exception to a single command: the cell moves on the
+    /// so the panel never holds a file the driver's layers refuse. A
+    /// defaults file is read back whole, so a `/setg` applies every field
+    /// the reload moved — the keyed one and any the user edited by hand
+    /// since the launch — each by its own class: the display keys land on
+    /// the panel, and a construction field moved beside the keyed write
+    /// asks for the rebuild the keyed write alone would not. The mode key
+    /// is the one exception to a single command: the cell moves on the
     /// spot and the loop rebuilds under the mode through the mode command,
     /// and when a default was written the adoption — the new defaults and
     /// their hash, no rebuild — is sent ahead of that command, so the
@@ -634,16 +645,35 @@ impl TuiApp {
         defaults: Option<DchConfig>,
         defaults_hash: Option<u64>,
     ) -> Result<(), dch_config::DchConfigError> {
+        let reload = defaults.is_some();
         let layer_defaults = defaults.as_ref().unwrap_or(&self.config_state.defaults);
         let effective = dch_config::resolve(layer_defaults, &overlay, &self.config_state.flags)?;
+        let previous = std::mem::replace(&mut self.config, effective);
         if let Some(new_defaults) = &defaults {
             self.config_state.defaults = new_defaults.clone();
         }
         self.config_state.overlay = overlay;
-        self.config = effective;
-        self.apply_live_config(key);
-        let rebuild = matches!(config_fields::live(key), Some(config_fields::Live::Rebuild));
-        if key == "permission_mode" {
+        let moved: Vec<&str> = if reload {
+            config_fields::KEYS
+                .iter()
+                .copied()
+                .filter(|path| {
+                    config_fields::get(&previous, path) != config_fields::get(&self.config, path)
+                })
+                .collect()
+        } else {
+            vec![key]
+        };
+        for path in &moved {
+            self.apply_live_config(path);
+        }
+        let rebuild = moved.iter().any(|path| {
+            matches!(
+                config_fields::live(path),
+                Some(config_fields::Live::Rebuild)
+            )
+        });
+        if moved.contains(&"permission_mode") {
             if let Some(new_defaults) = defaults {
                 self.send_command(SessionCommand::Reconfigure {
                     overlay: self.config_state.overlay.clone(),
@@ -2320,6 +2350,18 @@ mod tests {
         assert!(
             notice.contains("wait for /permissions repair"),
             "the notice names the door the rules wait at: {notice}"
+        );
+        assert_eq!(
+            app.config_state.overlay.get("permissions.preset"),
+            Some(&toml::Value::String("p1".to_string())),
+            "the selection rides the session's own layer even while its rules wait — the \
+             saver records it, so a save and a resume keep the choice without another \
+             value command"
+        );
+        assert_eq!(
+            app.config.permissions.preset.as_deref(),
+            Some("p1"),
+            "and the resolved config names it"
         );
 
         // The user walks the door the notices name: the listing reviews
@@ -4192,6 +4234,47 @@ mod tests {
             written.contains("max_tool_output_chars = 50000")
                 && written.contains("read_max_bytes = 49152"),
             "the file takes the value against its own figure: {written}"
+        );
+    }
+
+    #[test]
+    fn a_defaults_reload_applies_every_field_it_moved_and_rebuilds_for_any_that_needs_it() {
+        // The file is read back whole on a /setg: a theme and a runner
+        // field edited by hand since the launch land with the keyed write,
+        // and each is applied by its own class — the palette follows the
+        // theme the reload brought in, and the runner field asks for the
+        // rebuild the keyed display write alone would not.
+        let (_dir, file, target) = file_target("[display]\nverbosity = \"normal\"\n");
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_defaults_target(Some(target));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.host.submit_tx = Some(tx);
+        let opened_on = app.theme.name;
+        let nord = Theme::by_name("nord").expect("nord is a palette").name;
+        assert_ne!(opened_on, nord, "the panel opens on another palette");
+        std::fs::write(
+            &file,
+            "[display]\nverbosity = \"normal\"\ntheme = \"nord\"\n[runner]\nmax_turns = 9\n",
+        )
+        .expect("the hand edit since the launch");
+        command_output(&mut app, "/setg verbosity quiet");
+        assert_eq!(
+            app.theme.name, nord,
+            "the palette follows the theme the reload brought in"
+        );
+        assert_eq!(
+            app.config.runner.max_turns, 9,
+            "and the runner field the reload brought in is adopted"
+        );
+        let crate::queue::Submission::Command {
+            command: SessionCommand::Reconfigure { rebuild, .. },
+        } = rx.try_recv().expect("the setg crosses to the driver")
+        else {
+            panic!("a value command travels as a reconfigure")
+        };
+        assert!(
+            rebuild,
+            "a construction field moved beside the keyed write asks for the rebuild"
         );
     }
 
