@@ -497,11 +497,16 @@ pub enum SinkConfig {
 #[serde(rename_all = "lowercase")]
 pub enum LangfuseTracesConfig {
     /// This build's own envelopes over the batch-ingest API, the default.
+    ///
+    /// The sink speaks to Langfuse directly and carries the whole trace
+    /// itself, scores included.
     #[default]
     Ingest,
 
-    /// The `otlp` sink carries the trace; the `langfuse` sink sends the
-    /// scores.
+    /// The `otlp` sink carries the trace.
+    ///
+    /// The `langfuse` sink sends the scores and nothing else, posted
+    /// under the trace the `otlp` sink exported.
     Otel,
 }
 

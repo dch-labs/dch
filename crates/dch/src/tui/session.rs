@@ -1335,7 +1335,7 @@ fn resumed_modes(
 /// Write the mode a launch flag named onto the resumed session's adopted
 /// layer, or leave the layer as it was adopted.
 ///
-/// The launch's rule ([`resolve_launch`](crate::headless::resolve_launch)
+/// The launch's rule ([`resolve_launch`]
 /// writes the flag last, over the adopted record), mid-session: a flag
 /// named at launch is the process's own standing override, so it
 /// replaces whatever entry the resumed file carried — the loop runs that

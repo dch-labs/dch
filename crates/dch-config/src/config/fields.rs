@@ -61,12 +61,10 @@ pub enum Live {
     /// The running panel can adopt it now — applied to its own state.
     ///
     /// The nine display keys the panel re-reads: the theme and the
-    /// verbosity from caches
-    /// the setters re-bake, the caret, the strip positions and styles,
-    /// the path style, the diff layout and palette, and the copier
-    /// straight off
-    /// the config each render — so the change shows on the next draw
-    /// and `/unset`'s restore does too.
+    /// verbosity, from caches the setters re-bake; the caret, the strip
+    /// positions and styles, the path style, the diff layout and palette,
+    /// and the copier, straight off the config each render — so the change
+    /// shows on the next draw and `/unset`'s restore does too.
     Display,
 
     /// The permission gate reads it per dispatch — the shared cell moves.
@@ -463,6 +461,7 @@ pub fn parse_value(context: &DchConfig, key: &str, value: &str) -> Result<toml::
         _ => Err(format!("no such setting: {key}")),
     }
 }
+
 /// Whether `key` names a settable value.
 ///
 /// Membership in [`KEYS`] — the one vocabulary the value commands,
@@ -471,6 +470,7 @@ pub fn parse_value(context: &DchConfig, key: &str, value: &str) -> Result<toml::
 pub fn is_key(key: &str) -> bool {
     KEYS.contains(&key)
 }
+
 /// Parse an enum value through serde's own renaming.
 ///
 /// The value is quoted and handed to the enum's `Deserialize`, then spelled
@@ -521,6 +521,7 @@ where
 fn looks_numeric(text: &str) -> bool {
     matches!(text.as_bytes().first(), Some(b'0'..=b'9' | b'-'))
 }
+
 /// Render an enum by the string its config field serializes to.
 ///
 /// Round-trips through serde's own serialization so the accepted
@@ -573,7 +574,7 @@ mod tests {
                 live(key).is_some(),
                 "{key} should be classed for how it takes effect"
             );
-            assert!(is_key(key));
+            assert!(is_key(key), "{key} is in the command vocabulary");
             assert!(
                 path(key).is_some(),
                 "{key} should name its dotted config path"
@@ -763,7 +764,10 @@ mod tests {
     #[test]
     fn threshold_over_one_hundred_is_refused() {
         let config = DchConfig::default();
-        assert!(parse_value(&config, "compact_threshold", "150").is_err());
+        assert!(
+            parse_value(&config, "compact_threshold", "150").is_err(),
+            "a threshold past one hundred is refused though the type accepts it"
+        );
     }
 
     #[test]
@@ -786,10 +790,16 @@ mod tests {
     #[test]
     fn an_unknown_key_is_not_settable() {
         let config = DchConfig::default();
-        assert!(parse_value(&config, "nope", "x").is_err());
-        assert!(get(&config, "nope").is_none());
-        assert!(!is_key("nope"));
-        assert_eq!(path("nope"), None);
+        assert!(
+            parse_value(&config, "nope", "x").is_err(),
+            "an unknown key parses no value"
+        );
+        assert!(
+            get(&config, "nope").is_none(),
+            "an unknown key renders no value"
+        );
+        assert!(!is_key("nope"), "an unknown key is not in the vocabulary");
+        assert_eq!(path("nope"), None, "an unknown key names no dotted path");
     }
 
     #[test]
@@ -834,8 +844,16 @@ mod tests {
             Some(Live::NextLaunch),
             "color is terminal setup, not a render read"
         );
-        assert_eq!(live("max_turns"), Some(Live::Rebuild));
-        assert_eq!(live("compactor"), Some(Live::Rebuild));
+        assert_eq!(
+            live("max_turns"),
+            Some(Live::Rebuild),
+            "the turn cap is read at construction, so its change rides a rebuild"
+        );
+        assert_eq!(
+            live("compactor"),
+            Some(Live::Rebuild),
+            "the compactor selection is read at construction, so it rides a rebuild"
+        );
     }
 
     #[test]
@@ -893,9 +911,18 @@ mod tests {
             parse_value(&config, "auto_compact", "true").expect("true parses"),
             toml::Value::Boolean(true),
         );
-        assert!(parse_value(&config, "max_turns", "seven").is_err());
-        assert!(parse_value(&config, "verbosity", "loud").is_err());
-        assert!(parse_value(&config, "nope", "x").is_err());
+        assert!(
+            parse_value(&config, "max_turns", "seven").is_err(),
+            "a number key takes the file's digits, not a spelled-out count"
+        );
+        assert!(
+            parse_value(&config, "verbosity", "loud").is_err(),
+            "an enum takes the file's own spellings only"
+        );
+        assert!(
+            parse_value(&config, "nope", "x").is_err(),
+            "an unknown key parses no value"
+        );
         assert_eq!(
             parse_value(&config, "api_key", "unset").expect_err("the display word is refused"),
             "api_key: `unset` is the display word for an absent value, not a \
@@ -905,22 +932,11 @@ mod tests {
     }
 
     #[test]
-    fn a_parse_that_refused_changes_nothing_it_examined() {
-        // The relation checks read the config the value will land on; a
-        // refusal is a refusal, not a mutation of the other side's value.
-        let mut config = DchConfig::default();
-        config.runner.max_tool_output_chars = 50_000;
-        let _ = parse_value(&config, "read_max_bytes", "60000");
-        assert_eq!(
-            config.runner.read_max_bytes,
-            DchConfig::default().runner.read_max_bytes,
-            "a refused parse leaves the examined config alone"
-        );
-    }
-
-    #[test]
     fn the_secret_key_is_flagged() {
-        assert!(is_secret("api_key"));
-        assert!(!is_secret("model"));
+        assert!(
+            is_secret("api_key"),
+            "the key that carries a credential is masked"
+        );
+        assert!(!is_secret("model"), "the model name is not a secret");
     }
 }

@@ -597,8 +597,8 @@ pub enum SessionUpdate {
     /// request's body agree on the model without the panel having to guess
     /// whether the driver's apply succeeded. The panel keys on the
     /// committed overlay — the name itself is the loop's own report of
-    /// the switch it accepted, carried for the log and the tests that
-    /// pin the verdict.
+    /// the switch it accepted, carried for the tests that pin the
+    /// verdict.
     ModelName {
         /// The model name now carried by the live loop.
         ///
@@ -624,8 +624,8 @@ pub enum SessionUpdate {
     /// copy with the driver's and re-resolves, so its configuration
     /// mirrors what the engine runs field for field, and a resume keeps
     /// the switch. The model and wire fields are the rebuild's own
-    /// report of what it built, carried for the log and the tests that
-    /// pin the verdict.
+    /// report of what it built, carried for the tests that pin the
+    /// verdict.
     Provider {
         /// The model name now carried by the live loop.
         ///

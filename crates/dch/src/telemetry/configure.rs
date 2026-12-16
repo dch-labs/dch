@@ -1607,7 +1607,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[cfg(feature = "telemetry-langfuse")]
     #[test]
     fn the_prompt_switch_follows_the_session_policy_whatever_the_sinks() {
         // The switch is process-wide and read by emitters that share their
@@ -1649,7 +1648,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[cfg(feature = "telemetry-langfuse")]
     #[test]
     fn the_content_switches_follow_the_session_policy_whatever_the_sinks() {
         // The content switches are the prompt switch's siblings: process-
@@ -1725,7 +1723,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[cfg(feature = "telemetry-langfuse")]
     #[test]
     fn the_content_cap_is_the_recorder_s_own() {
         // `max_field_bytes` is one figure for the file and the wire: the
@@ -2981,7 +2978,6 @@ mod tests {
 
     /// `configure` for `config` under a detached install, with the warnings
     /// it says captured: the handle, the install, and the captured text.
-    #[cfg(feature = "telemetry-langfuse")]
     fn configured_with_warnings(
         config: &DchConfig,
         instance: &Instance,

@@ -804,20 +804,8 @@ impl TuiApp {
                     self.land_clear_on_the_panel();
                 }
             }
-            SessionUpdate::ModelName { name: _, overlay } => {
-                self.set_session_overlay(overlay);
-                self.count_driver_overlay_change();
-                let _adopted = self.adopt_effective_config("model");
-                self.publish_transcript_now();
-            }
-            SessionUpdate::Provider {
-                model: _,
-                overlay,
-                base_url: _,
-                api_type: _,
-            } => {
-                // The driver's committed overlay replaces the panel's, the
-                // same replacement the `ModelName` verdict makes — the
+            SessionUpdate::ModelName { overlay, .. } | SessionUpdate::Provider { overlay, .. } => {
+                // The driver's committed overlay replaces the panel's — the
                 // wire fields imply from the entry, they never pin.
                 self.set_session_overlay(overlay);
                 self.count_driver_overlay_change();
@@ -1395,7 +1383,7 @@ impl TuiApp {
     /// following the tail notes nothing and keeps following. The way back
     /// has nothing to note — a Quiet frame paints no thinking line — so
     /// the switch also carries the pin's identity across the restored
-    /// rows, as a rewrap does ([`ScrollPosture::rows_remapped`]).
+    /// rows, as a rewrap does, by the posture's `rows_remapped` mark.
     pub fn set_verbosity(&mut self, verbosity: Verbosity) {
         if matches!(verbosity, Verbosity::Quiet)
             != matches!(self.display.verbosity, Verbosity::Quiet)

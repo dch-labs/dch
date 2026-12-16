@@ -81,21 +81,34 @@ pub struct WrittenDefaults {
 ///
 /// The walk descends every parent, standard tables and inline tables
 /// alike — an inline section one level up still holds the leaf, and a
-/// deeper inline section is walked through the same way — so a nested
-/// key such as `runner.compaction.auto_compact` is removed wherever it
-/// was spelled. Moving the position by value keeps the mutable borrows
-/// flowing down the path.
+/// deeper inline section is walked through the same way — so a key
+/// spelled through nested sections is removed wherever the file spelled
+/// it, whatever the loader makes of that spelling. Moving the position
+/// by value keeps the mutable borrows flowing down the path.
 enum Spot<'a> {
-    /// A standard `[section]` table the walk descends into.
+    /// A standard `[section]` table the walk stands in.
+    ///
+    /// The header's own table: its children are the keys under the
+    /// header and the tables nested below it, each reachable by name.
     Table(&'a mut toml_edit::Table),
 
-    /// An inline `{ ... }` section the walk descends into.
+    /// An inline `{ ... }` section the walk stands in.
+    ///
+    /// A table written in braces on one line; its children are the
+    /// comma-separated keys inside the braces, and the walk descends
+    /// them exactly as a header's.
     Inline(&'a mut toml_edit::InlineTable),
 }
 
 impl Spot<'_> {
-    /// Step one parent deeper, or `None` when the parent is absent or
-    /// is a value the walk cannot descend through.
+    /// Step one parent deeper along the removal's key path.
+    ///
+    /// Answers `None` when the parent is absent, or when it is something
+    /// the walk cannot descend through: a scalar where a section was
+    /// expected, or an array of tables, the one shape the command surface
+    /// never reshapes one key at a time. A parent that is a standard
+    /// table keeps the walk in the header's shape; one written inline
+    /// keeps it inside the braces.
     fn descend<'b>(spot: Spot<'b>, parent: &str) -> Option<Spot<'b>> {
         match spot {
             Spot::Table(table) => {
@@ -112,8 +125,11 @@ impl Spot<'_> {
         }
     }
 
-    /// Take the leaf key out of whichever section shape holds it,
-    /// answering whether it was there.
+    /// Take the leaf key out of whichever section shape holds it.
+    ///
+    /// Answers whether the key stood there, which is what
+    /// [`remove_default`] reports: a key the file never carried is a
+    /// no-op the caller can name, not a rewrite of the file for nothing.
     fn take_leaf(&mut self, leaf: &str) -> bool {
         match self {
             Spot::Table(table) => table.remove(leaf).is_some(),
@@ -166,6 +182,7 @@ pub fn remove_default(
         )
     })
 }
+
 /// Read, edit, validate, and land the defaults file; answer the new config.
 ///
 /// The one body [`set_default`] and [`remove_default`] share, so the file
@@ -357,10 +374,6 @@ fn edit_locked(
         rendered = rendered.replace('\n', "\r\n");
     }
     let config = DchConfig::from_toml_str(&rendered)?;
-    // The model default answers to the file being written, not to a
-    // copy a session read earlier: with [[models]] declared the write
-    // must name one of the entries as the file now stands, or the next
-    // launch silently runs the first one instead.
     if closed_model_set
         && !config.models.is_empty()
         && !config.models.iter().any(|entry| {
@@ -383,10 +396,6 @@ fn edit_locked(
     if changed {
         write_atomic(target, &rendered)?;
     }
-    // The hash answers to the bytes on disk: a written file carries
-    // `rendered`, and an unchanged one still carries `existing`, which
-    // the loader hashes as it reads — a session's file must record the
-    // same figure for the same bytes, or its own no-op reads as a move.
     let defaults_hash = crate::defaults_hash(if changed { &rendered } else { &existing });
     Ok((config, defaults_hash, changed))
 }
@@ -427,18 +436,35 @@ fn path_segments(key: &str) -> impl Iterator<Item = &str> {
 /// missing standard table becomes a header, an inline section grows
 /// inside its braces — and refuses an array of tables, the one shape
 /// the command surface never reshapes one key at a time.
+/// The position a write's key walk stands at.
+///
+/// The write's counterpart of [`Spot`]: where a removal only descends
+/// what stands, a write creates the sections it needs on the way down,
+/// and carries which kind it stands in so each parent lands in the
+/// shape the file already uses around it.
 enum Section<'a> {
-    /// A standard `[section]` table the write descends into.
+    /// A standard `[section]` table the write stands in.
+    ///
+    /// A missing child here becomes a header of its own, or a key under
+    /// the present one.
     Table(&'a mut toml_edit::Table),
 
-    /// An inline `{ ... }` section the write descends into.
+    /// An inline `{ ... }` section the write stands in.
+    ///
+    /// A missing child here grows inside the braces, so a one-line
+    /// table stays one line.
     Inline(&'a mut toml_edit::InlineTable),
 }
 
 impl Section<'_> {
-    /// Step one parent deeper, creating the section when it is absent,
-    /// or `None` when the parent is an array of tables the write must
-    /// not reshape.
+    /// Step one parent deeper along the write's key path, creating it.
+    ///
+    /// An absent parent is inserted in the shape the walk stands in — a
+    /// header under a standard table, an inline table inside the braces —
+    /// and so is a parent that is some other value, which the write
+    /// replaces. An array of tables under a standard table is the one
+    /// shape refused, answered `None`: the command surface never reshapes
+    /// a `[[models]]` block one key at a time.
     fn descend<'a>(section: Section<'a>, parent: &str) -> Option<Section<'a>> {
         match section {
             Section::Table(table) => {
@@ -517,11 +543,6 @@ fn assign(
     }
     match section {
         Section::Table(table) => {
-            // The replacement keeps both decors the old spelling wore:
-            // the key's (the comment lines and padding around it) and
-            // the value's (a comment riding the value itself), so a
-            // comment such as `# chosen palette` beside the value
-            // survives the edit.
             let key_decor = table
                 .key_mut(leaf)
                 .map(|existing| existing.leaf_decor().clone());
@@ -675,9 +696,9 @@ mod tests {
 
     #[test]
     fn a_set_keeps_every_other_byte_of_the_file() {
-        // The comment-destruction pin: the user's file carries prose the
-        // whole-document save used to strip; a one-key edit must leave
-        // every comment and every unrelated line byte for byte.
+        // The comment-preservation pin: the user's file carries prose a
+        // re-rendering loses; a one-key edit leaves every comment and
+        // every unrelated line byte for byte.
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config.toml");
         std::fs::write(
@@ -909,13 +930,16 @@ mod tests {
         let (written, removed) = remove_default(None, dir.path(), "runner.compaction.auto_compact")
             .expect("the remove lands");
         assert!(removed, "the nested key was there to remove");
-        // The key's absence now spells the built-in default, which for
-        // auto_compact is true — the removal is proven by the text, not
-        // by the value the default re-fills.
+        // The removal is proven by the text: the loader reads the flat
+        // `runner.auto_compact`, not this nested spelling, so the value
+        // would answer the built-in default before and after alike. The
+        // leaf is out of the file and the sibling beside it stands.
         assert_eq!(
-            written.config.runner.compaction.compact_threshold, 80,
-            "the sibling inside the nested inline section stays"
+            text(&path),
+            "runner = { compaction = { threshold = 80 } }\n",
+            "the nested leaf is gone and the sibling inside the inline section stays"
         );
+        let _ = written;
     }
 
     #[test]

@@ -1238,11 +1238,10 @@ mod tests {
     #[test]
     fn a_compaction_notice_collapses_to_one_row_whether_or_not_it_carries_a_summary() {
         // The shape every collapsed block has — a tool call's, a
-        // thinking section's — is one row. A pass that left a summary
-        // used to add a second collapsed row for a peek at it, so two
-        // passes read at different heights for a reason the reader
-        // never sees; the summary is the expansion's now, and the
-        // width stops mattering to a collapsed row.
+        // thinking section's — is one row, whether or not a summary
+        // stands behind it: two passes never read at different heights
+        // for a reason the reader cannot see. The summary is the
+        // expansion's, and the width stops mattering to a collapsed row.
         let dim = Color::Rgb(1, 2, 3);
         for summary in [
             None,

@@ -237,8 +237,11 @@ mod tests {
             overlay.get("display.theme"),
             Some(&toml::Value::String("nord".to_string())),
         );
-        assert!(overlay.contains("display.theme"));
-        assert!(!overlay.is_empty());
+        assert!(
+            overlay.contains("display.theme"),
+            "the set key stands at its path"
+        );
+        assert!(!overlay.is_empty(), "one key set is an overlay");
     }
 
     #[test]
@@ -258,8 +261,11 @@ mod tests {
         let mut overlay = SessionOverlay::new();
         overlay.set("", toml::Value::String("x".to_string()));
         overlay.set(".", toml::Value::String("x".to_string()));
-        assert!(overlay.is_empty());
-        assert_eq!(overlay.get(""), None);
+        assert!(
+            overlay.is_empty(),
+            "an empty or bare-dotted path sets no key"
+        );
+        assert_eq!(overlay.get(""), None, "the empty path gets nothing");
     }
 
     #[test]
@@ -269,7 +275,10 @@ mod tests {
             subject.remove("display.theme"),
             Some(toml::Value::String("nord".to_string())),
         );
-        assert!(!subject.contains("display.theme"));
+        assert!(
+            !subject.contains("display.theme"),
+            "the removed key no longer stands"
+        );
         assert!(
             subject.get("display").is_none(),
             "the emptied section is pruned: {subject:?}"
@@ -287,7 +296,11 @@ mod tests {
     #[test]
     fn removing_an_absent_path_removes_nothing() {
         let mut subject = overlay(&[("display.theme", "nord")]);
-        assert_eq!(subject.remove("runner.max_turns"), None);
+        assert_eq!(
+            subject.remove("runner.max_turns"),
+            None,
+            "nothing stood at the absent path"
+        );
         assert!(subject.contains("display.theme"), "untouched");
     }
 
@@ -305,7 +318,7 @@ mod tests {
     }
 
     #[test]
-    fn iter_walks_every_leaf_sorted_by_path() {
+    fn entries_walks_every_leaf_sorted_by_path() {
         let mut subject = overlay(&[("display.theme", "nord"), ("api.model", "m")]);
         subject.set("runner.compaction.max_turns_total", toml::Value::Integer(5));
         let paths: Vec<String> = subject
@@ -357,7 +370,11 @@ mod tests {
     #[test]
     fn an_empty_overlay_serializes_to_an_empty_document() {
         let json = serde_json::to_value(SessionOverlay::new()).expect("serializes");
-        assert_eq!(json, serde_json::json!({}));
+        assert_eq!(
+            json,
+            serde_json::json!({}),
+            "the empty overlay is the empty document"
+        );
     }
 
     #[test]

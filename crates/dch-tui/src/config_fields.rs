@@ -1,13 +1,11 @@
-//! The settable configuration surface, under the TUI's own path.
+//! The settable configuration surface, as the panel reaches it.
 //!
-//! The vocabulary itself — the keys, their liveness classes, their value
-//! tables, the set/get pair, the dotted paths — lives in
-//! [`dch_config::fields`], where the binary, the TUI,
-//! and the loop all read it: one vocabulary for `/set`, `/setg`, `/unset`,
-//! `/unsetg`, `/config`, and `Tab`, spelled once. This module re-exports it
-//! under the path the panel has always used, and adds the one check the
-//! config crate cannot make: the theme fold, which needs the palette
-//! registry that lives here.
+//! The vocabulary — the keys, their liveness classes, their value tables,
+//! the set/get pair, the dotted paths — is [`dch_config::fields`], one
+//! table for `/set`, `/setg`, `/unset`, `/unsetg`, `/config`, and `Tab`.
+//! This module re-exports it and adds the one check the config crate
+//! cannot make: the theme fold, which needs the palette registry that
+//! lives in this crate.
 pub use dch_config::fields::*;
 
 /// Fold a typed theme spelling to the registry key the config stores.
