@@ -835,8 +835,18 @@ impl TuiApp {
             SessionUpdate::PermissionMode { mode } => {
                 self.config.runner.permission_mode = mode;
             }
-            SessionUpdate::ConfigRestored { overlay } => {
+            SessionUpdate::ConfigRestored { overlay, defaults } => {
                 self.set_session_overlay(overlay);
+                if let Some(document) = defaults {
+                    match dch_config::DchConfig::from_toml_value(document) {
+                        Ok(defaults) => self.config_state.defaults = defaults,
+                        Err(why) => self.post_notice(format!(
+                            "the loop restored its defaults, but the display could not re-read \
+                             them ({why}) — /config may show the refused value until the next \
+                             /setg"
+                        )),
+                    }
+                }
                 let _adopted = self.adopt_effective_config("config");
                 self.apply_display_state();
             }

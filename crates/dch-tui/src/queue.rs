@@ -357,8 +357,12 @@ pub enum SessionCommand {
     /// the in-flight turn's next dispatch already runs under the new
     /// matrix — and the driver rebuilds the runner on the mode this
     /// carries, the conversation carried whole, everything else as it
-    /// stood. A rebuild that fails is the driver's to undo: its `Err`
-    /// arm restores the cell to the mode the loop still runs under,
+    /// stood, and commits the session's layer as the display holds it
+    /// after the move — a `/mode` states the mode on it, an `/unset
+    /// permission_mode` takes the key off — so the save target records
+    /// the choice the session made, or its absence. A rebuild that
+    /// fails is the driver's to undo: its `Err` arm restores the cell to
+    /// the mode the loop still runs under, keeps the layer it ran under,
     /// and the notice says the loop kept its mode.
     Mode {
         /// The mode the loop moves to.
@@ -366,6 +370,14 @@ pub enum SessionCommand {
         /// The config's own spelling, already validated: the display
         /// sends only a value the file would accept.
         mode: dch_config::PermissionMode,
+
+        /// The session's own layer as the display holds it after the move.
+        ///
+        /// Authoritative for the driver's copy of the layer: a `/mode`
+        /// names the mode on it and an `/unset permission_mode` leaves
+        /// the key off, and the driver commits exactly that, never a key
+        /// of its own.
+        overlay: dch_config::SessionOverlay,
     },
 
     /// Rebuild the runner on a different provider, carrying the
@@ -441,8 +453,9 @@ pub enum SessionCommand {
     /// asks for the loop to be rebuilt on the resolved config (the
     /// construction keys' live class); a `false` only adopts, the way a
     /// display key needs no rebuild. A failed rebuild is the driver's to
-    /// undo: the previous layers are restored and the display hears of
-    /// it, the `/mode` pattern.
+    /// undo: the previous layers — the defaults this command adopted
+    /// among them — are restored and the display hears of it, the
+    /// `/mode` pattern.
     ///
     /// The overlay is authoritative only while it is current. The driver
     /// also changes the overlay on its own — a model or provider switch,
@@ -707,14 +720,28 @@ pub enum SessionUpdate {
     ///
     /// The `/mode` rollback's config-layer shape: the driver could not
     /// rebuild on the session's value, so it restored the previous
-    /// overlay and the display re-resolves from it — what the panel
-    /// shows matches the loop again.
+    /// overlay — and the previous defaults, when the refused command had
+    /// adopted new ones — and the display re-resolves from both, so what
+    /// the panel shows matches the loop again.
     ConfigRestored {
         /// The overlay the loop actually runs under now.
         ///
         /// The panel re-resolves from it, so its copy and the driver's
         /// agree again after the rollback.
         overlay: dch_config::SessionOverlay,
+
+        /// The defaults the loop resolves from again, when the refused command replaced them.
+        ///
+        /// `None` when it had not. The document is the one the loader
+        /// reads back: a `/setg` or `/unsetg` whose rebuild fails adopted the
+        /// written file before the loop refused it; the panel takes the
+        /// previous defaults back with the overlay, so its default
+        /// column and every later panel-side resolve read the document
+        /// the loop runs on, not the file the loop refused. The display
+        /// re-reads the document through
+        /// [`DchConfig::from_toml_value`](dch_config::DchConfig::from_toml_value),
+        /// the loader's own validated entry.
+        defaults: Option<toml::Value>,
     },
 
     /// The permission mode now in force, moved without a `/mode` of

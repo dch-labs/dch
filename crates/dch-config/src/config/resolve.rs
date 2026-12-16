@@ -100,12 +100,16 @@ pub fn resolve(
 /// Adopt a resumed overlay against today's defaults, dropping what refuses.
 ///
 /// A session stores its choices, and the defaults they were chosen against
-/// can change between two launches: a key the moved, renamed, or re-bounded
-/// defaults no longer accept must not be applied half-way. Each entry is
-/// resolved against the defaults alone, in path order; the ones that fail
-/// come back named, and never reach the session. The flags layer rides
-/// beside the check, because it outranks the overlay in the real resolution
-/// — a key it names is shadowed whatever the overlay says.
+/// can change between two launches: a key the defaults no longer accept —
+/// re-bounded, re-typed, re-validated — must not be applied half-way. Each
+/// entry is resolved against the defaults alone, in path order; the ones
+/// that fail come back named, and never reach the session. A key no field
+/// of this build reads is not among them: the loader ignores what it does
+/// not know, so the entry is adopted as it stands and does nothing, and
+/// the drop notices do not name it — a renamed key is a rename this build
+/// cannot see. The flags layer rides beside the check, because it outranks
+/// the overlay in the real resolution — a key it names is shadowed
+/// whatever the overlay says.
 ///
 /// # Errors
 ///
@@ -380,6 +384,28 @@ mod tests {
         assert_eq!(
             resolved.api.model, "GLM-5.3",
             "the entry's configured spelling wins over the raw flag word"
+        );
+    }
+
+    #[test]
+    fn a_key_no_field_reads_rides_the_adopted_layer_unnamed() {
+        // The one shape the drop notices do not cover: an entry whose path
+        // no field answers is not refused — the loader ignores what it does
+        // not know — so a setting saved under a key this build renamed is
+        // adopted as it stands, changes nothing, and is named by no notice.
+        // Pinned so that naming it would be a deliberate change.
+        let mut resumed = SessionOverlay::new();
+        resumed.set("display.colour", toml::Value::String("always".to_string()));
+        let (adopted, dropped) =
+            adopt_resumed_overlay(&DchConfig::default(), &SessionOverlay::new(), &resumed)
+                .expect("a key the loader does not know is no refusal");
+        assert!(
+            dropped.is_empty(),
+            "nothing was refused, so nothing is named: {dropped:?}"
+        );
+        assert!(
+            adopted.contains("display.colour"),
+            "and the entry rides the layer, doing nothing: {adopted:?}"
         );
     }
 

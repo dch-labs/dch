@@ -366,7 +366,11 @@ impl TuiApp {
     /// the driver rebuilds the loop under the mode the config now
     /// names, a rebuild whose failure is the driver's to undo, from
     /// the loop's own config. Skipping any half of it leaves the
-    /// display naming one mode while the gate enforces another.
+    /// display naming one mode while the gate enforces another. The
+    /// session's layer rides the command as the display holds it — the
+    /// mode stated on it by a `/mode`, the key taken off it by an `/unset
+    /// permission_mode` — and the driver commits that, never a key of
+    /// its own, so the save target records the choice the session made.
     pub(crate) fn move_permission_mode_live(&mut self) {
         if let Some(cell) = self.permission.permission_mode_cell.as_ref() {
             *cell
@@ -376,6 +380,7 @@ impl TuiApp {
         }
         self.send_command(SessionCommand::Mode {
             mode: self.config.runner.permission_mode,
+            overlay: self.config_state.overlay.clone(),
         });
     }
 

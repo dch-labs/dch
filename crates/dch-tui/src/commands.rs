@@ -287,7 +287,8 @@ const REGISTRY: &[Spec] = &[
                  validates the result before \
                  anything is written, so a value the next start would refuse \
                  never lands. A session that never overrode the key picks the \
-                 new default up at once; one that did keeps its own value. \
+                 new default up when the loop can run it; one that did keeps its \
+                 own value. \
                  A launch flag that states the key still outranks both this run. \
                  `/unsetg <key>` drops it again.",
     },
@@ -625,7 +626,9 @@ pub enum Command {
     /// The one writer of the defaults file: the key is edited in place —
     /// comments kept — the edited document is validated before anything
     /// is written, and the session re-resolves so a key it never
-    /// overrode picks the new default up.
+    /// overrode picks the new default up once the loop can run it. A
+    /// rebuild the loop refuses leaves the session on its previous
+    /// layers and says so; the file keeps the written value.
     SetGlobal {
         /// The config key to make a default.
         ///
@@ -644,8 +647,9 @@ pub enum Command {
     ///
     /// The key is removed from the defaults file in place; a key the
     /// file never carried changes nothing and says so. The session
-    /// re-resolves, so a key it never overrode follows the built-in
-    /// default at once.
+    /// re-resolves, so a key it never overrode follows what the file
+    /// selects without it — the built-in value, or for the model the
+    /// entry the file now names — once the loop can run it.
     UnsetGlobal {
         /// The config key to drop from the defaults.
         ///

@@ -333,29 +333,18 @@ impl TuiApp {
         };
         let mut candidate = self.config_state.overlay.clone();
         candidate.set(path, parsed);
-        let effective = match dch_config::resolve(
-            &self.config_state.defaults,
-            &candidate,
-            &self.config_state.flags,
-        ) {
-            Ok(effective) => effective,
-            Err(why) => {
-                self.post_notice(format!(
-                    "could not set {key}: {why} — the session keeps its value"
-                ));
-                return;
-            }
-        };
-        self.config_state.overlay = candidate;
-        self.config = effective;
-        self.apply_live_config(key);
+        if let Err(why) = self.send_reconfigure(key, candidate, None, None) {
+            self.post_notice(format!(
+                "could not set {key}: {why} — the session keeps its value"
+            ));
+            return;
+        }
         let flagged = self.config_state.flags.contains(path);
         let flag_note = if flagged {
             " — a launch flag states this key and outranks it this run"
         } else {
             ""
         };
-        self.send_reconfigure(key, None, None);
         let shown = Self::shown_value(key, &self.config);
         match config_fields::live(key) {
             Some(config_fields::Live::Display) => {
@@ -373,7 +362,7 @@ impl TuiApp {
             }
             Some(config_fields::Live::Rebuild) => {
                 self.post_notice(format!(
-                    "{key} = {shown} — applied to the running loop, this session keeps it\
+                    "{key} = {shown} — sent to the running loop, this session keeps it\
                      {flag_note} (make it the default: /setg {key} {value})"
                 ));
             }
@@ -491,7 +480,8 @@ impl TuiApp {
             return;
         }
         self.config.permissions.preset = Some(selected.to_string());
-        self.config_state.overlay.set(
+        let mut candidate = self.config_state.overlay.clone();
+        candidate.set(
             "permissions.preset",
             toml::Value::String(selected.to_string()),
         );
@@ -520,7 +510,12 @@ impl TuiApp {
         } else {
             self.post_notice("the loop adopts the selection on its next rebuild".to_string());
         }
-        self.send_reconfigure("preset", None, None);
+        if let Err(why) = self.send_reconfigure("preset", candidate, None, None) {
+            self.post_notice(format!(
+                "preset {selected:?} not adopted — the layers no longer resolve ({why})"
+            ));
+            return;
+        }
         self.post_notice(format!(
             "preset {selected:?} selected — its rules join the config layer, and this \
              session keeps it"
@@ -607,49 +602,59 @@ impl TuiApp {
         self.config_state.defaults_target = target;
     }
 
-    /// Re-resolve the session after a layer changed, and tell the driver.
+    /// Re-resolve the session on a changed overlay, and tell the driver.
     ///
-    /// The one throat every layer change swallows: the effective config
-    /// is recomputed from the three layers, display keys are applied to
-    /// the panel, the mode cell follows the mode key, and the driver is
-    /// sent the session's authoritative overlay — dated with the
-    /// driver-side changes the panel has applied, so the driver can tell
-    /// it from a snapshot that predates one — with a rebuild asked for
-    /// exactly when the key's class needs the loop rebuilt. A resolution
-    /// that refuses (a relation the layers break) changes nothing and
-    /// says so, answering `false` so the caller keeps its success notice
-    /// to itself; defaults a default-changing command landed commit only
-    /// once the resolution against them stands, so the panel never holds
-    /// a file the driver's layers refuse.
+    /// The one throat every layer change swallows: `overlay` is the
+    /// session's layer as the command would leave it, and the effective
+    /// config is resolved from it and the other two layers exactly once —
+    /// the overlay is committed only once the resolution stands, so a
+    /// refusal changes nothing. Display keys are applied to the panel, the
+    /// mode cell follows the mode key, and the driver is sent the
+    /// session's authoritative overlay — dated with the driver-side
+    /// changes the panel has applied, so the driver can tell it from a
+    /// snapshot that predates one — with a rebuild asked for exactly when
+    /// the key's class needs the loop rebuilt. Defaults a default-changing
+    /// command landed commit only once the resolution against them stands,
+    /// so the panel never holds a file the driver's layers refuse. The mode
+    /// key is the one exception to a single command: the cell moves on the
+    /// spot and the loop rebuilds under the mode through the mode command,
+    /// and when a default was written the adoption — the new defaults and
+    /// their hash, no rebuild — is sent ahead of that command, so the
+    /// driver's layers and the saver's hash follow the file too.
+    ///
+    /// # Errors
+    ///
+    /// The resolution's own refusal — a relation the layers break. Nothing
+    /// is committed and nothing is sent; the caller words it for its
+    /// command.
     fn send_reconfigure(
         &mut self,
         key: &str,
+        overlay: dch_config::SessionOverlay,
         defaults: Option<DchConfig>,
         defaults_hash: Option<u64>,
-    ) -> bool {
+    ) -> Result<(), dch_config::DchConfigError> {
         let layer_defaults = defaults.as_ref().unwrap_or(&self.config_state.defaults);
-        let effective = match dch_config::resolve(
-            layer_defaults,
-            &self.config_state.overlay,
-            &self.config_state.flags,
-        ) {
-            Ok(effective) => effective,
-            Err(why) => {
-                self.post_notice(format!(
-                    "the session keeps its values — the layers no longer resolve ({why})"
-                ));
-                return false;
-            }
-        };
+        let effective = dch_config::resolve(layer_defaults, &overlay, &self.config_state.flags)?;
         if let Some(new_defaults) = &defaults {
             self.config_state.defaults = new_defaults.clone();
         }
+        self.config_state.overlay = overlay;
         self.config = effective;
         self.apply_live_config(key);
         let rebuild = matches!(config_fields::live(key), Some(config_fields::Live::Rebuild));
         if key == "permission_mode" {
+            if let Some(new_defaults) = defaults {
+                self.send_command(SessionCommand::Reconfigure {
+                    overlay: self.config_state.overlay.clone(),
+                    defaults: Some(Box::new(new_defaults)),
+                    defaults_hash,
+                    rebuild: false,
+                    generation: self.config_state.overlay_generation,
+                });
+            }
             self.move_permission_mode_live();
-            return true;
+            return Ok(());
         }
         self.send_command(SessionCommand::Reconfigure {
             overlay: self.config_state.overlay.clone(),
@@ -658,7 +663,18 @@ impl TuiApp {
             rebuild,
             generation: self.config_state.overlay_generation,
         });
-        true
+        Ok(())
+    }
+
+    /// Say that a written default is not one this session's layers resolve against.
+    ///
+    /// The `/setg` and `/unsetg` refusal: the file has changed by then, so
+    /// the notice names that beside the session's standing values.
+    fn defaults_written_but_session_kept(&mut self, why: &dch_config::DchConfigError) {
+        self.post_notice(format!(
+            "the default was written to the defaults file, but the session keeps its values — \
+             the layers no longer resolve ({why})"
+        ));
     }
 
     /// Drop the session override on `key`, back to the default.
@@ -682,23 +698,12 @@ impl TuiApp {
         }
         let mut candidate = self.config_state.overlay.clone();
         candidate.remove(path);
-        let effective = match dch_config::resolve(
-            &self.config_state.defaults,
-            &candidate,
-            &self.config_state.flags,
-        ) {
-            Ok(effective) => effective,
-            Err(why) => {
-                self.post_notice(format!(
-                    "could not unset {key}: {why} — the override stands"
-                ));
-                return;
-            }
-        };
-        self.config_state.overlay = candidate;
-        self.config = effective;
-        self.apply_live_config(key);
-        self.send_reconfigure(key, None, None);
+        if let Err(why) = self.send_reconfigure(key, candidate, None, None) {
+            self.post_notice(format!(
+                "could not unset {key}: {why} — the override stands"
+            ));
+            return;
+        }
         let shown = Self::shown_value(key, &self.config);
         let scope = if self.config_state.flags.contains(path) {
             "the launch flag's value"
@@ -733,7 +738,14 @@ impl TuiApp {
                 return;
             }
         };
-        let parsed = match config_fields::parse_value(&self.config, key, &folded) {
+        // The value is read against the defaults the file carries, not
+        // the session's effective config: a relation the two differ on —
+        // a `/set` that moved one side — is the file's to hold, and a
+        // refusal naming the session's figure would blame a value the
+        // write never touches. The closed model set is the file's own
+        // check at write time, so an entry added to the file since the
+        // launch is one the default may name.
+        let parsed = match config_fields::parse_value(&self.config_state.defaults, key, &folded) {
             Ok(parsed) => parsed,
             Err(why) => {
                 self.post_notice(format!("could not set the default {key}: {why}"));
@@ -748,22 +760,6 @@ impl TuiApp {
             );
             return;
         };
-        if key == "model"
-            && !self.config_state.defaults.models.is_empty()
-            && !self
-                .config_state
-                .defaults
-                .models
-                .iter()
-                .any(|entry| entry.model.trim().eq_ignore_ascii_case(value.trim()))
-        {
-            let names = self.config_state.defaults.model_names().join(", ");
-            self.post_notice(format!(
-                "could not set the default model: with [[models]] declared the name must \
-                 be one of them — {names}"
-            ));
-            return;
-        }
         match dch_config::set_default(target.source.as_deref(), &target.dir, path, &parsed) {
             Ok(written) => {
                 let shown = Self::shown_value(key, &self.config);
@@ -774,9 +770,13 @@ impl TuiApp {
                 };
                 let kept = self.config_state.overlay.contains(path);
                 let flagged = self.config_state.flags.contains(path);
-                let landed =
-                    self.send_reconfigure(key, Some(written.config), Some(written.defaults_hash));
-                if !landed {
+                if let Err(why) = self.send_reconfigure(
+                    key,
+                    self.config_state.overlay.clone(),
+                    Some(written.config),
+                    Some(written.defaults_hash),
+                ) {
+                    self.defaults_written_but_session_kept(&why);
                     return;
                 }
                 if kept {
@@ -831,9 +831,13 @@ impl TuiApp {
                     self.post_notice(format!("{key} has no default in your file to drop"));
                     return;
                 }
-                let landed =
-                    self.send_reconfigure(key, Some(written.config), Some(written.defaults_hash));
-                if !landed {
+                if let Err(why) = self.send_reconfigure(
+                    key,
+                    self.config_state.overlay.clone(),
+                    Some(written.config),
+                    Some(written.defaults_hash),
+                ) {
+                    self.defaults_written_but_session_kept(&why);
                     return;
                 }
                 let shown = Self::shown_value(key, &self.config);
@@ -1289,29 +1293,17 @@ impl TuiApp {
         self.browse.theme_before_browse = None;
         match config_fields::fold_theme(name) {
             Ok(key) => {
-                let Some(theme) = Theme::by_name(&key) else {
+                if Theme::by_name(&key).is_none() {
                     self.post_notice(format!("unknown theme '{name}'"));
                     return;
-                };
+                }
                 let mut candidate = self.config_state.overlay.clone();
                 candidate.set("display.theme", toml::Value::String(key.clone()));
-                let effective = match dch_config::resolve(
-                    &self.config_state.defaults,
-                    &candidate,
-                    &self.config_state.flags,
-                ) {
-                    Ok(effective) => effective,
-                    Err(why) => {
-                        self.post_notice(format!("could not set the theme: {why}"));
-                        return;
-                    }
-                };
-                self.land_theme_change(theme);
-                self.config_state.overlay = candidate;
-                self.config = effective;
-                self.apply_live_config("theme");
                 let flagged = self.config_state.flags.contains("display.theme");
-                self.send_reconfigure("theme", None, None);
+                if let Err(why) = self.send_reconfigure("theme", candidate, None, None) {
+                    self.post_notice(format!("could not set the theme: {why}"));
+                    return;
+                }
                 if flagged {
                     self.post_notice(format!(
                         "theme {key} — stored with this session; a launch flag states the \
@@ -1890,6 +1882,7 @@ pub(crate) struct ModelPicker {
     /// Wraps at both ends; Enter switches to this model.
     pub(crate) cursor: usize,
 }
+
 /// Fit a session's name to the picker's title column.
 ///
 /// The name is the reason a row is readable, so it stands right of
@@ -2134,7 +2127,7 @@ mod tests {
         let crate::queue::Submission::Command { command } = sent else {
             panic!("the mode travels as a command, got {sent:?}")
         };
-        let SessionCommand::Mode { mode } = command else {
+        let SessionCommand::Mode { mode, .. } = command else {
             panic!("the command is a mode move, got {command:?}")
         };
         assert_eq!(
@@ -2606,8 +2599,8 @@ mod tests {
         let mut app = TuiApp::new(dch_config::DchConfig::default());
         let out = command_output(&mut app, "/set auto_compact false");
         assert!(
-            out.contains("applied to the running loop, this session keeps it"),
-            "the notice names honestly when a construction-class value lands: {out:?}"
+            out.contains("sent to the running loop, this session keeps it"),
+            "the notice says what is true when it posts — the value is on its way to the loop: {out:?}"
         );
         assert!(
             out.contains("/setg auto_compact"),
@@ -3197,6 +3190,34 @@ mod tests {
         assert!(
             out.contains("now your default"),
             "the closed set ignores case and lands: {out:?}"
+        );
+    }
+
+    #[test]
+    fn a_clear_whose_fresh_layers_do_not_resolve_keeps_the_config_the_loop_runs() {
+        // The clear's one silent arm, pinned: the fresh session's layers are
+        // the file's defaults under an empty overlay, and when those do not
+        // resolve — defaults that fail their own validation — the panel keeps
+        // the config it had, which is the one the loop keeps too (the loop's
+        // own notice names that refusal). The ended session's layers drop all
+        // the same: the fresh session is not left running the ended one's
+        // choices because its config could not be rebuilt.
+        let mut config = dch_config::DchConfig::default();
+        config.runner.read_max_bytes = 60_000;
+        config.runner.max_tool_output_chars = 50_000;
+        let mut app = TuiApp::new(config.clone());
+        app.set_config_defaults(config);
+        app.config_state
+            .overlay
+            .set("display.theme", toml::Value::String("nord".to_string()));
+        app.land_clear_on_the_panel();
+        assert!(
+            !app.config_state.overlay.contains("display.theme"),
+            "the ended session's layer is dropped, resolve or not"
+        );
+        assert_eq!(
+            app.config.runner.read_max_bytes, 60_000,
+            "and the config is the one that stood — the loop's own fallback"
         );
     }
 
@@ -3867,6 +3888,11 @@ mod tests {
             "the refusal names the broken relation: {said:?}"
         );
         assert!(
+            said.as_deref()
+                .is_some_and(|text| text.contains("written to the defaults file")),
+            "and the written file, since the write stands: {said:?}"
+        );
+        assert!(
             !said
                 .as_deref()
                 .is_some_and(|text| text.contains("now your default")),
@@ -3880,6 +3906,208 @@ mod tests {
         assert!(
             landed.contains("theme = \"nord\""),
             "the file write itself landed, as /setg's contract says: {landed}"
+        );
+    }
+
+    #[test]
+    fn a_setg_of_permission_mode_hands_the_driver_the_defaults_before_the_move() {
+        // The mode key's default is the one a single command cannot carry:
+        // the loop rebuilds under the mode through the mode command, so the
+        // written defaults and their hash go ahead of it as an adoption —
+        // no rebuild, since the mode command is the rebuild — and the mode
+        // command carries the session's layer as the panel holds it, which
+        // a `/setg` leaves without the key.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_defaults_target(Some(DefaultsTarget {
+            source: None,
+            dir: dir.path().to_path_buf(),
+        }));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.host.submit_tx = Some(tx);
+        app.run_command(Command::SetGlobal {
+            key: "permission_mode".to_string(),
+            value: "read_only".to_string(),
+        });
+        let crate::queue::Submission::Command { command } =
+            rx.try_recv().expect("the adoption goes first")
+        else {
+            panic!("a command, not a prompt");
+        };
+        let SessionCommand::Reconfigure {
+            overlay,
+            defaults: Some(defaults),
+            defaults_hash: Some(hash),
+            rebuild,
+            generation: _,
+        } = command
+        else {
+            panic!("the adoption is a reconfigure carrying the written defaults: {command:?}");
+        };
+        assert!(
+            !rebuild,
+            "the adoption asks for no rebuild — the mode command is the rebuild"
+        );
+        assert_eq!(
+            defaults.display.theme,
+            dch_config::DchConfig::default().display.theme,
+            "the written file's defaults ride whole"
+        );
+        assert!(
+            hash != 0,
+            "and the file's hash rides beside them, so the next resume never calls this \
+         session's own write a move: {hash}"
+        );
+        assert!(
+            !overlay.contains("runner.permission_mode"),
+            "a default states nothing on the session's layer: {overlay:?}"
+        );
+        let crate::queue::Submission::Command { command } =
+            rx.try_recv().expect("the move follows")
+        else {
+            panic!("a command, not a prompt");
+        };
+        let SessionCommand::Mode { mode, overlay } = command else {
+            panic!("the move is a mode command: {command:?}");
+        };
+        assert_eq!(
+            mode,
+            dch_config::PermissionMode::ReadOnly,
+            "the loop is asked for the mode the file now defaults to"
+        );
+        assert!(
+            !overlay.contains("runner.permission_mode"),
+            "and the layer it commits states no mode: {overlay:?}"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "the adoption and the move are the whole command"
+        );
+    }
+
+    #[test]
+    fn a_setg_of_a_model_the_file_declares_since_the_launch_lands() {
+        // The closed set is read where it stands — the file, at the write —
+        // and not off the panel's copy from the launch: an entry hand-added
+        // to `[[models]]` since is one the default may name, and a name no
+        // entry declares is still refused by the file's own check.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("config.toml");
+        let declared = "[[models]]\nmodel = \"glm-5.3\"\n";
+        std::fs::write(&file, declared).expect("the file stands");
+        let config = dch_config::DchConfig {
+            models: vec![dch_config::ModelProfile {
+                model: "glm-5.3".to_string(),
+                ..dch_config::ModelProfile::default()
+            }],
+            ..dch_config::DchConfig::default()
+        };
+        let mut app = TuiApp::new(config.clone());
+        app.set_config_defaults(config);
+        app.set_defaults_target(Some(DefaultsTarget {
+            source: Some(file.clone()),
+            dir: dir.path().to_path_buf(),
+        }));
+        std::fs::write(
+            &file,
+            "[[models]]\nmodel = \"glm-5.3\"\n\n[[models]]\nmodel = \"glm-5.4\"\n",
+        )
+        .expect("the file gains an entry after the launch");
+        let out = command_output(&mut app, "/setg model glm-5.4");
+        assert!(
+            out.contains("model = glm-5.4 — now your default"),
+            "the entry the file now declares lands: {out:?}"
+        );
+        let written = std::fs::read_to_string(&file).expect("the file reads");
+        assert!(
+            written.contains("model = \"glm-5.4\"") && written.contains("model = \"glm-5.3\""),
+            "the file keeps its entries and names the default: {written}"
+        );
+        let out = command_output(&mut app, "/setg model cloude-haiku");
+        assert!(
+            out.contains("could not set the default model")
+                && out.contains("glm-5.3, glm-5.4")
+                && out.contains("the file is untouched"),
+            "a name no entry declares is refused by the file's check, naming its entries: {out:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("the file reads"),
+            written,
+            "the refusal writes nothing"
+        );
+    }
+
+    #[test]
+    fn a_setg_reads_its_relations_off_the_file_not_the_session() {
+        // The pair the two readings disagree on: a `/set` moved the
+        // session's `read_max_bytes` to 60000, and the file still carries
+        // 49,152 — a `max_tool_output_chars` of 50,000 holds against the
+        // file and is the file's to accept, whatever the session's figure
+        // would say. The write lands, and whether the session can run the
+        // pair under its own override is then the loop's verdict — the
+        // notice names the written file and the session's figure as the
+        // loop's, where the write's own refusal used to blame 60000.
+        let (_dir, file, target) = file_target("[runner]\nread_max_bytes = 49152\n");
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_defaults_target(Some(target));
+        assert_eq!(
+            app.config.runner.read_max_bytes, 49_152,
+            "the fixture reads back"
+        );
+        command_output(&mut app, "/set read_max_bytes 60000");
+        assert_eq!(
+            app.config.runner.read_max_bytes, 60_000,
+            "the session overrides the figure"
+        );
+        let out = command_output(&mut app, "/setg max_tool_output_chars 50000");
+        assert!(
+            out.contains("written to the defaults file")
+                && out.contains("the session keeps its values")
+                && out.contains("read_max_bytes = 60000"),
+            "the write stands, and the loop's own verdict names the session's figure: {out:?}"
+        );
+        assert!(
+            !out.contains("the file is untouched"),
+            "nothing says the write was refused: {out:?}"
+        );
+        let written = std::fs::read_to_string(&file).expect("the file reads");
+        assert!(
+            written.contains("max_tool_output_chars = 50000")
+                && written.contains("read_max_bytes = 49152"),
+            "the file takes the value against its own figure: {written}"
+        );
+    }
+
+    #[test]
+    fn a_refused_rebuild_takes_the_panel_back_to_the_defaults_the_loop_runs() {
+        // A `/setg` whose rebuild the loop refuses: the panel had adopted
+        // the written file, and the loop put it back — the rollback carries
+        // the restored defaults as the document the loader reads, and the
+        // panel re-reads them, so `/config` shows the default the loop
+        // runs and its next resolve reads the same document.
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        let written = dch_config::DchConfig::from_toml_str("display.theme = \"nord\"\n")
+            .expect("the fixture parses");
+        app.set_config_defaults(written);
+        assert_eq!(
+            app.config_state.defaults.display.theme, "nord",
+            "the panel adopted the written file"
+        );
+        let restored = toml::Value::try_from(dch_config::DchConfig::default())
+            .expect("the running defaults serialize");
+        app.apply_session_update(crate::queue::SessionUpdate::ConfigRestored {
+            overlay: dch_config::SessionOverlay::new(),
+            defaults: Some(restored),
+        });
+        assert_eq!(
+            app.config_state.defaults.display.theme,
+            dch_config::DchConfig::default().display.theme,
+            "the panel holds the defaults the loop runs again"
+        );
+        assert_eq!(
+            app.config.display.theme,
+            dch_config::DchConfig::default().display.theme,
+            "and resolves from them"
         );
     }
 

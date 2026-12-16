@@ -877,4 +877,36 @@ redact_secrets = false
         assert!(c.runner.role_override(Role::Coding).is_none());
         assert!(c.to_session_config().system_prompt.is_none());
     }
+    #[test]
+    fn from_toml_value_reads_a_serialized_config_and_refuses_what_the_text_door_refuses() {
+        // The re-read a rollback makes: a document serialized from a running
+        // config loads back as that config, and the two doors share their
+        // refusals — a document that is not a config at all, and one that
+        // deserializes but breaks a bound.
+        let mut config = DchConfig::default();
+        config.display.theme = "nord".to_string();
+        config.runner.max_turns = 7;
+        let document = toml::Value::try_from(&config).expect("the config serializes");
+        let read = DchConfig::from_toml_value(document).expect("the document reads back");
+        assert_eq!(
+            read.runner.max_turns, 7,
+            "the runner layer survives the round trip"
+        );
+        assert_eq!(read.display.theme, "nord", "and the display layer");
+        let mut out_of_bound = toml::Value::try_from(DchConfig::default()).expect("serializes");
+        out_of_bound["runner"]["read_max_bytes"] = toml::Value::Integer(60_000);
+        out_of_bound["runner"]["max_tool_output_chars"] = toml::Value::Integer(50_000);
+        let refused = DchConfig::from_toml_value(out_of_bound)
+            .expect_err("a read ceiling above the output cap is refused");
+        assert!(
+            matches!(refused, DchConfigError::Invalid(_)),
+            "as the loader's refusal, not a parse error: {refused}"
+        );
+        let not_a_config = DchConfig::from_toml_value(toml::Value::String("nope".to_string()))
+            .expect_err("a document of another shape is refused");
+        assert!(
+            matches!(not_a_config, DchConfigError::Parse(_)),
+            "as a parse error: {not_a_config}"
+        );
+    }
 }

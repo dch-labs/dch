@@ -103,8 +103,11 @@ pub(crate) async fn apply_session_command(
             false
         }
 
-        SessionCommand::Mode { mode } => {
-            Box::pin(move_mode(runner, transcript, session_tx, context, mode)).await;
+        SessionCommand::Mode { mode, overlay } => {
+            Box::pin(move_mode(
+                runner, transcript, session_tx, context, mode, overlay,
+            ))
+            .await;
             false
         }
         SessionCommand::Clear => {

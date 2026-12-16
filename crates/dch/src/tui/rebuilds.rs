@@ -57,11 +57,34 @@ pub(crate) fn carry_live_permission_mode(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 }
 
+/// The defaults a refused command restored, as the document the display re-reads.
+///
+/// `Some` for the config the loop resolves from again — serialized whole,
+/// the document the loader reads back — and `None` when it cannot be
+/// serialized, which no config of this loader's own making can be; the
+/// display then keeps the defaults it holds and the refusal's notice is
+/// the whole account.
+fn restored_defaults_document(defaults: &dch_config::DchConfig) -> Option<toml::Value> {
+    match toml::Value::try_from(defaults) {
+        Ok(document) => Some(document),
+        Err(err) => {
+            tracing::warn!(
+                "the restored defaults did not serialize ({err}); the display keeps its own"
+            );
+            None
+        }
+    }
+}
+
 /// `/mode`'s driver half: the running gate re-reads the shared mode
 /// cell on every dispatch, so the move updates that cell and rebuilds
 /// the runner on the new mode — the conversation and its recorded
 /// reads carried whole, everything else as it stood — and the loop's
-/// own config names the mode the next dispatch enforces.
+/// own config names the mode the next dispatch enforces. The session's
+/// layer is committed as the display holds it after the move — a `/mode`
+/// states the mode on it, an `/unset permission_mode` takes the key off
+/// — so the save target records the choice the session made, or its
+/// absence, and the driver never pins a key of its own.
 ///
 /// The panel flips the cell before dispatching — that is the mid-run
 /// liveness — so the failure direction is this function's to write: a
@@ -77,6 +100,7 @@ pub(crate) async fn move_mode(
     session_tx: &mpsc::UnboundedSender<SessionUpdate>,
     context: &mut DriverContext,
     mode: dch_config::PermissionMode,
+    overlay: dch_config::SessionOverlay,
 ) {
     let previous = context.config.runner.permission_mode;
     let mut config = context.config.clone();
@@ -106,7 +130,6 @@ pub(crate) async fn move_mode(
             context.lanes.attach(&built);
             settle_mode_cell_if_still(&context.lanes.mode_cell, mode, mode);
             mode_moved(previous, mode, "user");
-            transcript.set_permission_mode(Some(mode));
             *runner = built;
             context.state.adopt_runner_handles(
                 runner.cancel_signal(),
@@ -114,11 +137,13 @@ pub(crate) async fn move_mode(
                     steering: runner.steering(),
                 })),
             );
-            context.overlay.set(
-                "runner.permission_mode",
-                toml::Value::String(mode.as_str().to_string()),
-            );
+            context.overlay = overlay;
             transcript.set_overlay(context.overlay.clone());
+            let stated = context
+                .overlay
+                .contains("runner.permission_mode")
+                .then_some(mode);
+            transcript.set_permission_mode(stated);
             context.config = config;
             post_session_notice(
                 session_tx,
@@ -134,6 +159,7 @@ pub(crate) async fn move_mode(
             if session_tx
                 .send(SessionUpdate::ConfigRestored {
                     overlay: context.overlay.clone(),
+                    defaults: None,
                 })
                 .is_err()
             {
@@ -362,6 +388,7 @@ pub(crate) async fn apply_reconfigure(
     let previous_overlay = context.overlay.clone();
     let previous_defaults = std::sync::Arc::clone(&context.defaults);
     let previous_hash = context.defaults_hash;
+    let adopted_new_defaults = adopted.is_some();
     if let Some(adopted) = adopted {
         context.defaults = Arc::new(*adopted.config);
         context.defaults_hash = Some(adopted.hash);
@@ -372,6 +399,7 @@ pub(crate) async fn apply_reconfigure(
         if session_tx
             .send(SessionUpdate::ConfigRestored {
                 overlay: context.overlay.clone(),
+                defaults: None,
             })
             .is_err()
         {
@@ -397,6 +425,9 @@ pub(crate) async fn apply_reconfigure(
             if session_tx
                 .send(SessionUpdate::ConfigRestored {
                     overlay: previous_overlay,
+                    defaults: adopted_new_defaults
+                        .then(|| restored_defaults_document(&context.defaults))
+                        .flatten(),
                 })
                 .is_err()
             {
@@ -494,6 +525,9 @@ pub(crate) async fn apply_reconfigure(
             if session_tx
                 .send(SessionUpdate::ConfigRestored {
                     overlay: previous_overlay,
+                    defaults: adopted_new_defaults
+                        .then(|| restored_defaults_document(&context.defaults))
+                        .flatten(),
                 })
                 .is_err()
             {
@@ -828,10 +862,16 @@ mod tests {
             &session_tx,
             SessionCommand::Mode {
                 mode: dch_config::PermissionMode::ReadOnly,
+                overlay: dch_config::SessionOverlay::new(),
             },
             &mut context,
         )
         .await;
+        let recorded = transcript
+            .saver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         worker.join();
         let notice = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
             .await
@@ -849,6 +889,17 @@ mod tests {
             context.config.runner.permission_mode,
             dch_config::PermissionMode::ReadOnly,
             "the loop's config carries the mode the next dispatch reads"
+        );
+        assert!(
+            !context.overlay.contains("runner.permission_mode"),
+            "and the layer is the display's, which stated no mode: {:?}",
+            context.overlay
+        );
+        assert!(
+            !recorded.overlay().contains("runner.permission_mode")
+                && recorded.permission_mode.is_none(),
+            "so the save target records no mode the session did not choose: {:?}",
+            recorded.overlay()
         );
     }
 
@@ -1340,6 +1391,7 @@ mod tests {
         submit_tx
             .send(Submission::Command {
                 command: SessionCommand::Mode {
+                    overlay: dch_config::SessionOverlay::new(),
                     mode: dch_config::PermissionMode::ReadOnly,
                 },
             })
@@ -1406,7 +1458,10 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = requested;
         submit_tx
             .send(Submission::Command {
-                command: SessionCommand::Mode { mode: requested },
+                command: SessionCommand::Mode {
+                    mode: requested,
+                    overlay: dch_config::SessionOverlay::new(),
+                },
             })
             .expect("driver channel open");
         let mut restored = None;
@@ -1417,7 +1472,13 @@ mod tests {
                 .expect("the driver answers the command")
                 .expect("the session channel is open when the command lands");
             match update {
-                SessionUpdate::ConfigRestored { overlay } => restored = Some(overlay),
+                SessionUpdate::ConfigRestored { overlay, defaults } => {
+                    assert!(
+                        defaults.is_none(),
+                        "a mode move's rollback carries the overlay alone"
+                    );
+                    restored = Some(overlay);
+                }
                 SessionUpdate::PermissionMode { mode } => told = Some(mode),
                 SessionUpdate::Notice { text } if text.contains("the loop kept its mode") => {
                     break;
@@ -1734,6 +1795,7 @@ mod tests {
         submit_tx
             .send(Submission::Command {
                 command: SessionCommand::Mode {
+                    overlay: dch_config::SessionOverlay::new(),
                     mode: dch_config::PermissionMode::ReadOnly,
                 },
             })
@@ -1881,6 +1943,7 @@ mod tests {
         submit_tx
             .send(Submission::Command {
                 command: SessionCommand::Mode {
+                    overlay: dch_config::SessionOverlay::new(),
                     mode: dch_config::PermissionMode::ReadOnly,
                 },
             })
@@ -2067,18 +2130,27 @@ mod tests {
             overlay.get("display.theme"),
             "the adopted key survives the rollback"
         );
-        let restored = loop {
+        let (restored, restored_defaults) = loop {
             let update = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
                 .await
                 .expect("the driver answers")
                 .expect("the channel is open");
-            if let SessionUpdate::ConfigRestored { overlay } = update {
-                break overlay;
+            if let SessionUpdate::ConfigRestored { overlay, defaults } = update {
+                break (overlay, defaults);
             }
         };
         assert!(
             !restored.contains("runner.max_turns"),
             "the restored layers are what the loop runs: {restored:?}"
+        );
+        let restored_defaults = restored_defaults.expect(
+            "the refused command adopted defaults, so the rollback names the previous ones",
+        );
+        let restored_defaults = dch_config::DchConfig::from_toml_value(restored_defaults)
+            .expect("the rollback's document is one the loader reads back");
+        assert!(
+            restored_defaults.api.fallback_model.is_none(),
+            "and they are the defaults from before the refused write, not the written file's: {restored_defaults:?}"
         );
     }
 
@@ -2242,7 +2314,7 @@ mod tests {
                 .await
                 .expect("the driver answers")
                 .expect("the channel is open");
-            if let SessionUpdate::ConfigRestored { overlay } = update {
+            if let SessionUpdate::ConfigRestored { overlay, .. } = update {
                 break overlay;
             }
         };
@@ -2619,7 +2691,7 @@ mod tests {
         assert!(
             told.iter().any(|update| matches!(
                 update,
-                SessionUpdate::ConfigRestored { overlay }
+                SessionUpdate::ConfigRestored { overlay, .. }
                     if overlay.contains("api.model") && !overlay.contains("display.theme")
             )),
             "the display is given the driver's layer back: {told:?}"
@@ -3580,6 +3652,7 @@ mod tests {
         // naming the mode before and after, in their wire spellings, and
         // the one asker there is.
         let events = commanded_events(SessionCommand::Mode {
+            overlay: dch_config::SessionOverlay::new(),
             mode: dch_config::PermissionMode::ReadOnly,
         })
         .await;

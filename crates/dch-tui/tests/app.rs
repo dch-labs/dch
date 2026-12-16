@@ -14564,7 +14564,7 @@ fn an_unset_of_permission_mode_moves_the_gate_back_with_the_display() {
     let mut modes = Vec::new();
     while let Ok(submission) = rx.try_recv() {
         if let dch_tui::Submission::Command { command } = submission
-            && let dch_tui::SessionCommand::Mode { mode } = command
+            && let dch_tui::SessionCommand::Mode { mode, .. } = command
         {
             modes.push(mode);
         }
@@ -14892,7 +14892,7 @@ fn an_unset_of_permission_mode_returns_to_the_default_and_touches_no_file() {
         toml::Value::String("read_only".to_string()),
     );
     app.set_session_overlay(resumed);
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     app.set_submit_tx(tx);
     let cell = std::sync::Arc::new(std::sync::Mutex::new(dch_config::PermissionMode::ReadOnly));
     app.set_permission_mode_cell(Some(std::sync::Arc::clone(&cell)));
@@ -14904,6 +14904,20 @@ fn an_unset_of_permission_mode_returns_to_the_default_and_touches_no_file() {
         dch_config::PermissionMode::Interactive,
         "the move lands on the cell"
     );
+    let dch_tui::Submission::Command { command } =
+        rx.try_recv().expect("the move reaches the driver")
+    else {
+        panic!("a command, not a prompt");
+    };
+    let dch_tui::SessionCommand::Mode { mode, overlay } = command else {
+        panic!("a mode move: {command:?}");
+    };
+    assert_eq!(mode, dch_config::PermissionMode::Interactive);
+    assert_eq!(
+        overlay.get("runner.permission_mode"),
+        Some(&toml::Value::String("interactive".to_string())),
+        "the command carries the session's layer with the mode stated on it"
+    );
     app.run_command(Command::Unset {
         key: "permission_mode".to_string(),
     });
@@ -14911,6 +14925,19 @@ fn an_unset_of_permission_mode_returns_to_the_default_and_touches_no_file() {
         *cell.lock().unwrap(),
         dch_config::PermissionMode::Auto,
         "the undo returns to the default, not the seeded mode the move replaced"
+    );
+    let dch_tui::Submission::Command { command } =
+        rx.try_recv().expect("the undo reaches the driver")
+    else {
+        panic!("a command, not a prompt");
+    };
+    let dch_tui::SessionCommand::Mode { overlay, .. } = command else {
+        panic!("a mode move: {command:?}");
+    };
+    assert!(
+        !overlay.contains("runner.permission_mode"),
+        "and carries the layer with the key off — the driver commits that, so the \
+         save target records no mode the session un-made"
     );
     assert!(
         !app.session_overlay().contains("runner.permission_mode"),
