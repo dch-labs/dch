@@ -555,6 +555,19 @@ impl SessionSaver {
         self
     }
 
+    /// The prompts this session sent, oldest first.
+    ///
+    /// The target's own list, read by a publish that cannot use the
+    /// panel's cell — one another session claims, between a resume's
+    /// move of the save target and the panel's re-seed — so the file
+    /// never carries a list the target did not record. The same list
+    /// [`with_history`](Self::with_history) sets and the envelope writes
+    /// beside the transcript.
+    #[must_use]
+    pub(crate) fn history(&self) -> &[String] {
+        &self.history
+    }
+
     /// Record the defaults file's hash at the last load.
     ///
     /// Eight bytes, no values: a resume that finds a different hash says

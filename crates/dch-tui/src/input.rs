@@ -264,12 +264,36 @@ impl InputHistory {
 /// list's own, so memory and file keep one number.
 #[derive(Clone, Default)]
 pub struct ComposerHistory {
-    /// The shared list, oldest first.
+    /// The shared list, oldest first, beside the session it belongs to.
     ///
     /// Behind a mutex because the panel's submit path and the driver's
     /// save lane run on different tasks; the lock is never held across a
-    /// yield.
-    entries: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// yield. The session claim rides under the same lock as the list,
+    /// so a reader never sees one session's claim beside another's list.
+    inner: std::sync::Arc<std::sync::Mutex<Listed>>,
+}
+
+/// The composer history's list and its claim, as one locked whole.
+///
+/// Private to [`ComposerHistory`]: every read and write of the two goes
+/// through the cell's methods under the one lock, so no reader pairs a
+/// session's claim with another session's list.
+#[derive(Default)]
+struct Listed {
+    /// The prompts, oldest first.
+    ///
+    /// The list as the editor recalls it and as the envelope records it;
+    /// capped and de-duplicated by the pushes that fill it.
+    entries: Vec<String>,
+
+    /// The session whose prompts the list is, once a resume claimed it.
+    ///
+    /// `None` until one has: the list is then the recording process's
+    /// own — a fresh launch's, or the session a launch resumed into,
+    /// whose file already stands under it. A [`clear`](ComposerHistory::clear)
+    /// releases the claim the same way, the fresh session recording
+    /// unclaimed.
+    session: Option<uuid::Uuid>,
 }
 
 impl ComposerHistory {
@@ -289,9 +313,10 @@ impl ComposerHistory {
     /// file holds never disagree.
     pub fn push(&self, entry: String) {
         let mut guard = self
-            .entries
+            .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = &mut guard.entries;
         if guard.last().is_some_and(|kept| *kept == entry) {
             return;
         }
@@ -304,40 +329,85 @@ impl ComposerHistory {
 
     /// Replace the list with a session's saved history, oldest first.
     ///
-    /// A resume's seed: the adopted session's own prompts replace
-    /// whatever this process recorded so far, because the list belongs
-    /// to one session. Every entry passes through the same push the
+    /// Claimed for no session — a launch resume's seed: the save target
+    /// already stands under the resumed session, so the list needs no
+    /// claim to be its own. A live resume seeds through
+    /// [`replace_session`](Self::replace_session) instead, where the
+    /// claim is what keeps the list off another
+    /// session's file. Every entry passes through the same push the
     /// panel uses — the cap evicts the oldest past it and consecutive
     /// duplicates collapse — so what the file held and what the cell
     /// holds agree on the same rules.
     pub fn replace(&self, entries: Vec<String>) {
+        self.replace_listed(None, entries);
+    }
+
+    /// Replace the list with `session`'s saved history, claimed for it.
+    ///
+    /// A live resume's seed. The claim answers the save lane's question
+    /// — is this list the file's own session's? — for every publish
+    /// until a [`clear`](Self::clear) or another claim changes it: the
+    /// driver moves the save target onto the resumed session before the
+    /// panel lands this arm, and a publish in between must not file the
+    /// outgoing session's prompts under the resumed session's id.
+    pub fn replace_session(&self, session: uuid::Uuid, entries: Vec<String>) {
+        self.replace_listed(Some(session), entries);
+    }
+
+    /// Hold the list where it stands, as `session`'s.
+    ///
+    /// The save lane's half of a move: the target leaves `session` — a
+    /// resume moves it onto another session, a `/clear` onto a fresh one
+    /// — while the list recorded so far is still `session`'s prompts,
+    /// and stays so until the panel re-seeds it
+    /// ([`replace_session`](Self::replace_session)) or empties it
+    /// ([`clear`](Self::clear)). An unclaimed list is the opening
+    /// session's; the move is what names it.
+    pub fn claim(&self, session: uuid::Uuid) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .session = Some(session);
+    }
+
+    /// One body for both seeds: the claim, then the list, under one lock.
+    ///
+    /// [`replace`](Self::replace) and [`replace_session`](Self::replace_session)
+    /// differ only in the claim they set, so a reader never sees the new
+    /// list beside the old claim or the reverse; the entries pass through
+    /// the same cap and duplicate collapse the push applies.
+    fn replace_listed(&self, session: Option<uuid::Uuid>, entries: Vec<String>) {
         let mut guard = self
-            .entries
+            .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.clear();
+        guard.session = session;
+        let kept = &mut guard.entries;
+        kept.clear();
         for entry in entries {
-            if guard.last().is_some_and(|kept| *kept == entry) {
+            if kept.last().is_some_and(|held| *held == entry) {
                 continue;
             }
             let cap = InputHistory::max_entries();
-            if guard.len() >= cap {
-                guard.remove(0);
+            if kept.len() >= cap {
+                kept.remove(0);
             }
-            guard.push(entry);
+            kept.push(entry);
         }
     }
 
-    /// Empty the list.
+    /// Empty the list, and release its claim.
     ///
     /// A `/clear`'s half: the ended conversation's prompts are not the
-    /// fresh session's history, any more than its transcript is.
+    /// fresh session's history, any more than its transcript is, and
+    /// the fresh session is the one this process now records under.
     pub fn clear(&self) {
         let mut guard = self
-            .entries
+            .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.clear();
+        guard.entries.clear();
+        guard.session = None;
     }
 
     /// The list as it stands, oldest first.
@@ -346,10 +416,28 @@ impl ComposerHistory {
     /// envelope writes a coherent list however the panel interleaves.
     #[must_use]
     pub fn snapshot(&self) -> Vec<String> {
-        self.entries
+        self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
             .clone()
+    }
+
+    /// The list when it is `session`'s, else `None`.
+    ///
+    /// Unclaimed, or claimed by `session`, the list answers; one another
+    /// session claims does not.
+    ///
+    /// The save lane's guarded read: a snapshot filed under a session
+    /// never carries a list that session does not own, whatever the
+    /// order of the driver's retarget and the panel's resume arm.
+    #[must_use]
+    pub fn snapshot_for(&self, session: uuid::Uuid) -> Option<Vec<String>> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (guard.session.is_none_or(|claim| claim == session)).then(|| guard.entries.clone())
     }
 }
 
@@ -1286,5 +1374,52 @@ mod composer_history_tests {
         assert_eq!(clone.snapshot(), vec!["kept".to_string()], "handles share");
         clone.clear();
         assert!(cell.snapshot().is_empty(), "the clear is shared too");
+    }
+
+    #[test]
+    fn a_resume_claims_the_list_and_a_clear_releases_it() {
+        // The claim is the save lane's guard: the list answers for its
+        // own session and for none while unclaimed, and never for the
+        // session a resume moved the target off of.
+        let cell = ComposerHistory::new();
+        cell.push("mine".to_string());
+        let anyone = uuid::Uuid::new_v4();
+        assert_eq!(
+            cell.snapshot_for(anyone),
+            Some(vec!["mine".to_string()]),
+            "an unclaimed list is the recording process's own, whoever files it"
+        );
+        let resumed = uuid::Uuid::new_v4();
+        cell.replace_session(resumed, vec!["theirs".to_string()]);
+        assert_eq!(
+            cell.snapshot_for(resumed),
+            Some(vec!["theirs".to_string()]),
+            "the resumed session's list answers to the resumed session"
+        );
+        assert_eq!(
+            cell.snapshot_for(anyone),
+            None,
+            "and to no other session's file"
+        );
+        cell.clear();
+        assert_eq!(
+            cell.snapshot_for(anyone),
+            Some(Vec::new()),
+            "a /clear releases the claim: the fresh session records unclaimed"
+        );
+        cell.push("the opening session's".to_string());
+        let opening = uuid::Uuid::new_v4();
+        let moved_to = uuid::Uuid::new_v4();
+        cell.claim(opening);
+        assert_eq!(
+            cell.snapshot_for(opening),
+            Some(vec!["the opening session's".to_string()]),
+            "a move names the opening session's list its own"
+        );
+        assert_eq!(
+            cell.snapshot_for(moved_to),
+            None,
+            "and the session the target moved to files its own list until the arm lands"
+        );
     }
 }

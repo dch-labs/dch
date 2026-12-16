@@ -3986,6 +3986,50 @@ mod tests {
     }
 
     #[test]
+    fn a_resume_claims_the_composer_history_for_the_adopted_session() {
+        // The panel's half of the resume, beside the driver's retarget: the
+        // adopted session's prompts replace the cell's list and are claimed
+        // for its id, so the save lane — which reads the cell only for the
+        // target's own session — files that list under the resumed session
+        // and nothing under another's until a `/clear` empties it.
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        let cell = crate::input::ComposerHistory::new();
+        cell.push("the ended session's prompt".to_string());
+        app.set_composer_history(cell.clone());
+        let resumed = uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111")
+            .expect("the fixture's id — the update below carries the same");
+        app.apply_session_update(SessionUpdate::Resumed {
+            id: "11111111-1111-1111-1111-111111111111".to_string(),
+            transcript: Vec::new(),
+            tokens: crate::queue::ResumedTokens {
+                cumulative_input: 0,
+                cumulative_output: 0,
+                last_input: 0,
+                context_tokens: 0,
+            },
+            permission_mode: dch_config::PermissionMode::Auto,
+            overlay: dch_config::SessionOverlay::new(),
+            history: vec!["the resumed session's prompt".to_string()],
+        });
+        assert_eq!(
+            cell.snapshot_for(resumed),
+            Some(vec!["the resumed session's prompt".to_string()]),
+            "the resumed session's prompts are its own on the cell"
+        );
+        assert_eq!(
+            cell.snapshot_for(uuid::Uuid::new_v4()),
+            None,
+            "and no other session's file carries them"
+        );
+        app.land_clear_on_the_panel();
+        assert!(
+            cell.snapshot_for(uuid::Uuid::new_v4())
+                .is_some_and(|list| list.is_empty()),
+            "the /clear empties the list and releases the claim"
+        );
+    }
+
+    #[test]
     fn a_setg_of_a_model_the_file_declares_since_the_launch_lands() {
         // The closed set is read where it stands — the file, at the write —
         // and not off the panel's copy from the launch: an entry hand-added

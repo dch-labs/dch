@@ -110,7 +110,10 @@ pub(crate) struct TranscriptHandle {
     /// carries the list as of that turn. Shared behind an arc-and-mutex
     /// because the panel's submit path and this lane run on different
     /// tasks, and because a cell installed after the clones propagated
-    /// must still reach them.
+    /// must still reach them. The list is read for the saver's session
+    /// alone ([`dch_tui::ComposerHistory::snapshot_for`]): a cell another session
+    /// claims is the panel's not-yet-replaced list, and the publish
+    /// falls back to the target's own.
     history_cell: Arc<std::sync::Mutex<Option<dch_tui::ComposerHistory>>>,
 }
 
@@ -150,6 +153,12 @@ impl TranscriptHandle {
     /// no user row — a launch's, a `/model` switch's republish of it, a
     /// `/clear`'s — is no session's record and is dropped, `false`.
     /// The first user row opens the target and is written.
+    ///
+    /// The composer history on the saver is the target session's own
+    /// list, never another session's: the panel's cell answers only
+    /// while it is unclaimed or claimed for the target, and a cell a
+    /// resume has not yet re-seeded — the target moved first, the
+    /// panel's arm lands after — leaves the target's own list standing.
     pub(crate) fn send(
         &self,
         messages: Vec<TuiMessage>,
@@ -178,7 +187,10 @@ impl TranscriptHandle {
         {
             let id = saver.session_id();
             let model = saver.model.clone();
-            saver = Arc::new(saver.with_identity(id, model).with_history(cell.snapshot()));
+            let history = cell
+                .snapshot_for(id)
+                .unwrap_or_else(|| saver.history().to_vec());
+            saver = Arc::new(saver.with_identity(id, model).with_history(history));
         }
         let mut pending = self
             .pending
@@ -339,10 +351,12 @@ impl TranscriptHandle {
             .saver
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.hold_history_to(saver.session_id());
         let fresh = saver
             .with_identity(uuid::Uuid::new_v4(), model.to_string())
             .with_title(None)
-            .with_permission_mode(None);
+            .with_permission_mode(None)
+            .with_history(Vec::new());
         let id = fresh.session_id().to_string();
         *saver = Arc::new(fresh);
         self.opened.store(false, Ordering::SeqCst);
@@ -377,6 +391,7 @@ impl TranscriptHandle {
             .saver
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.hold_history_to(saver.session_id());
         *saver = Arc::new(
             saver
                 .with_identity(id, model.to_string())
@@ -553,9 +568,11 @@ impl TranscriptHandle {
 
     /// Record the session's configuration overlay on the save target.
     ///
-    /// The value commands' remembering half: the choices the session made
-    /// — every `/set` and `/preset` — ride the saver from the next save
-    /// on, so a resume resolves the session's own layer again. The
+    /// The value commands' remembering half: the choices the session
+    /// made — every `/set` and `/preset`, and the absence a `/unset`
+    /// left — ride the saver from the next save on, as the driver
+    /// committed them, so a resume resolves the session's own layer
+    /// again. The
     /// identity, model, workdir, and title ride untouched — like the
     /// mode, the overlay belongs to whatever session the cell currently
     /// targets — and an empty overlay drops every recorded choice, which
@@ -593,6 +610,26 @@ impl TranscriptHandle {
                 .with_identity(id, model)
                 .with_defaults_hash(defaults_hash),
         );
+    }
+
+    /// Keep the panel's composer history with the session it was recorded under.
+    ///
+    /// Done as the target leaves that session — the move's first half,
+    /// ahead of the saver swap. The list in the cell is `outgoing`'s
+    /// prompts — recorded under it, or seeded for
+    /// it by the resume that adopted it — and is claimed for it, so a
+    /// publish before the panel's own half (the resume arm's re-seed,
+    /// the `/clear`'s emptying) files the target's own list in
+    /// [`send`](Self::send) rather than this one under the new id.
+    fn hold_history_to(&self, outgoing: uuid::Uuid) {
+        if let Some(cell) = self
+            .history_cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            cell.claim(outgoing);
+        }
     }
 
     /// Hand the save lane the composer-history cell to read at publish.
@@ -2090,6 +2127,117 @@ mod tests {
             loaded.overlay.get("display.theme"),
             Some(&toml::Value::String("nord".to_string())),
             "the overlay landed on the save target"
+        );
+    }
+
+    #[test]
+    fn a_history_another_session_claims_never_rides_the_targets_snapshot() {
+        // The resume order, pinned at the seam: the driver moves the save
+        // target onto the resumed session — its own list is that session's —
+        // and the panel's arm re-seeds the cell after. A publish between the
+        // two carries the target's own list, never the one the outgoing
+        // session still claims — the snapshot a quit or a crash in that
+        // window would leave on disk; once the arm lands, the cell answers
+        // again. No writer: the snapshots are read as they wait.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            uuid::Uuid::new_v4(),
+            "m".to_string(),
+            dir.path().to_path_buf(),
+        ));
+        let handle = TranscriptHandle::handle_without_writer(saver);
+        let cell = dch_tui::ComposerHistory::new();
+        cell.push("the ended session's prompt".to_string());
+        handle.set_history_cell(cell.clone());
+        let resumed = uuid::Uuid::new_v4();
+        handle.retarget(
+            resumed,
+            "m",
+            None,
+            None,
+            dch_config::SessionOverlay::new(),
+            vec!["the resumed session's prompt".to_string()],
+        );
+        let user = |text: &str| TuiMessage::User {
+            text: text.to_string(),
+            timestamp: chrono::Utc::now(),
+            steered: false,
+            unsent: false,
+        };
+        let newest_history = |handle: &TranscriptHandle| {
+            let pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending
+                .display
+                .last()
+                .expect("a snapshot waits")
+                .saver
+                .history()
+                .to_vec()
+        };
+        assert!(
+            handle.send(
+                vec![user("before the arm")],
+                crate::session::SessionTokens::default()
+            ),
+            "the retarget opened the resumed target"
+        );
+        assert_eq!(
+            newest_history(&handle),
+            vec!["the resumed session's prompt".to_string()],
+            "the publish before the arm files the target's own list, not the cell the \
+         ended session still claims"
+        );
+        cell.replace_session(
+            resumed,
+            vec![
+                "the resumed session's prompt".to_string(),
+                "typed after the arm".to_string(),
+            ],
+        );
+        assert!(
+            handle.send(
+                vec![user("after the arm")],
+                crate::session::SessionTokens::default()
+            ),
+            "the publish lands"
+        );
+        assert_eq!(
+            newest_history(&handle),
+            vec![
+                "the resumed session's prompt".to_string(),
+                "typed after the arm".to_string()
+            ],
+            "and once the arm claims the cell for the resumed session, its list rides again"
+        );
+    }
+
+    #[test]
+    fn a_rotation_starts_the_fresh_target_on_an_empty_history() {
+        // The fresh identity's list starts empty: the ended session's
+        // prompts are its own no longer, whichever path reads the target's
+        // list — the panel's cell, which the /clear empties, or the target
+        // itself when the cell is not the fresh session's.
+        let saver = Arc::new(
+            crate::session::SessionSaver::with_base_dir(
+                uuid::Uuid::new_v4(),
+                "m".to_string(),
+                tempfile::tempdir().expect("tempdir").path().to_path_buf(),
+            )
+            .with_history(vec!["the ended session's prompt".to_string()]),
+        );
+        let handle = TranscriptHandle::handle_without_writer(Arc::clone(&saver));
+        let fresh = handle.rotate("m");
+        assert_eq!(
+            handle
+                .saver
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .history(),
+            &[] as &[String],
+            "the fresh target {fresh} carries no prompt of the ended session"
         );
     }
 

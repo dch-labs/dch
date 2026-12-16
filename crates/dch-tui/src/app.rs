@@ -795,10 +795,6 @@ impl TuiApp {
         match update {
             SessionUpdate::SessionId { id, cleared } => {
                 self.host.session_id = Some(id);
-                // The driver's verdict is authoritative: a rotation that
-                // landed applies the wipe even if an earlier verdict
-                // already cleared the local flag, and one that was
-                // refused never does.
                 if cleared {
                     self.pending_clear = false;
                     self.land_clear_on_the_panel();
@@ -828,7 +824,10 @@ impl TuiApp {
                 self.count_driver_overlay_change();
                 self.composer.input.set_history(history.clone());
                 if let Some(cell) = &self.composer_history {
-                    cell.replace(history);
+                    match uuid::Uuid::parse_str(&id) {
+                        Ok(session) => cell.replace_session(session, history),
+                        Err(_) => cell.replace(history),
+                    }
                 }
                 self.adopt_resumed_session(id, transcript, tokens);
             }
