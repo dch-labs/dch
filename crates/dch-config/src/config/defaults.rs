@@ -3,7 +3,9 @@
 //! The default-changing commands' writer: it re-reads the file at the
 //! moment of the write, changes one key in place with [`toml_edit`] so
 //! every other byte — comments and the file's own line endings included —
-//! survives, validates the edited
+//! survives — a multi-line string's body byte for byte, the lines in the
+//! file's own line-ending convention, a file of mixed conventions in its
+//! first line's — validates the edited
 //! document through the loader's own entry point, and lands it atomically
 //! with the same staging discipline the whole-document save uses. Nothing
 //! session-scoped ever reaches this path: the defaults file changes only
@@ -366,13 +368,7 @@ fn edit_locked(
         ))
     })?;
     let changed = edit(&mut document)?;
-    let mut rendered = document.to_string();
-    if existing.contains("\r\n") {
-        // toml_edit renders LF; a file edited on Windows — or checked
-        // out with `core.autocrlf=true` — keeps its endings, or the
-        // first one-key edit turns every line of it into a diff.
-        rendered = rendered.replace('\n', "\r\n");
-    }
+    let rendered = with_line_terminator(&document.to_string(), line_terminator(&existing));
     let config = DchConfig::from_toml_str(&rendered)?;
     if closed_model_set
         && !config.models.is_empty()
@@ -398,6 +394,118 @@ fn edit_locked(
     }
     let defaults_hash = crate::defaults_hash(if changed { &rendered } else { &existing });
     Ok((config, defaults_hash, changed))
+}
+
+/// The line terminator the file's lines are written with.
+///
+/// The terminator that ends its first line outside string values —
+/// `"\r\n"` or `"\n"` — and `"\n"` for a file with no line to end
+/// (a fresh one). Read off the document's lines and not off the bytes
+/// as a whole: a multi-line string's body may carry either terminator
+/// under either convention, and says nothing about the lines around
+/// it. A file whose lines mix the two is written in its first line's,
+/// the one convention it may be said to have.
+fn line_terminator(text: &str) -> &'static str {
+    let mut terminator = "\n";
+    scan_lines(text, |_, crlf| {
+        terminator = if crlf { "\r\n" } else { "\n" };
+        false
+    });
+    terminator
+}
+
+/// `rendered` with every line of the document ending in `terminator`.
+///
+/// String values are left as they are: `toml_edit`'s rendering ends each
+/// line with a bare LF and reproduces a multi-line string's body exactly,
+/// and this walks the text knowing which is which, so a body's own
+/// newlines — the value's bytes — are never rewritten and never doubled,
+/// whichever terminator the lines take.
+fn with_line_terminator(rendered: &str, terminator: &str) -> String {
+    let mut ends = Vec::new();
+    scan_lines(rendered, |at, crlf| {
+        ends.push((at, crlf));
+        true
+    });
+    let mut out = String::with_capacity(rendered.len());
+    let mut cursor = 0;
+    for (at, crlf) in ends {
+        debug_assert!(rendered.is_char_boundary(cursor) && rendered.is_char_boundary(at));
+        out.push_str(rendered.get(cursor..at).unwrap_or_default());
+        out.push_str(terminator);
+        cursor = at.saturating_add(if crlf { 2 } else { 1 });
+    }
+    out.push_str(rendered.get(cursor..).unwrap_or_default());
+    out
+}
+
+/// Call `line` for every line end outside string values.
+///
+/// Each call names the byte where the terminator begins and whether that
+/// terminator is CRLF, and the scan stops once `line` answers `false`.
+/// It is the one reader of TOML's lexical shape the edit needs: a comment
+/// runs to its line's end, a basic string's `\` escapes the byte after
+/// it, and a multi-line string's body is the value — its newlines are
+/// not line ends. Everything else is the document, where a newline
+/// ends a line.
+fn scan_lines(text: &str, mut line: impl FnMut(usize, bool) -> bool) {
+    let bytes = text.as_bytes();
+    let mut at = 0usize;
+    let (mut comment, mut in_basic, mut in_literal, mut multi) = (false, false, false, false);
+    let ends_line = |at: usize| {
+        let crlf = bytes.get(at.saturating_sub(1)) == Some(&b'\r') && at > 0;
+        (at.saturating_sub(usize::from(crlf)), crlf)
+    };
+    while let Some(&byte) = bytes.get(at) {
+        if comment {
+            if byte == b'\n' {
+                let (start, crlf) = ends_line(at);
+                if !line(start, crlf) {
+                    return;
+                }
+                comment = false;
+            }
+            at = at.saturating_add(1);
+        } else if in_basic || in_literal {
+            let quote = if in_basic { b'"' } else { b'\'' };
+            if in_basic && byte == b'\\' {
+                at = at.saturating_add(2);
+            } else if byte == quote {
+                let mut run = 1usize;
+                while bytes.get(at.saturating_add(run)) == Some(&quote) {
+                    run = run.saturating_add(1);
+                }
+                if !multi || run >= 3 {
+                    in_basic = false;
+                    in_literal = false;
+                }
+                at = at.saturating_add(run);
+            } else {
+                at = at.saturating_add(1);
+            }
+        } else {
+            match byte {
+                b'#' => comment = true,
+                b'"' | b'\'' => {
+                    in_basic = byte == b'"';
+                    in_literal = byte == b'\'';
+                    let quote = byte;
+                    multi = bytes.get(at.saturating_add(1)) == Some(&quote)
+                        && bytes.get(at.saturating_add(2)) == Some(&quote);
+                    at = at.saturating_add(if multi { 3 } else { 1 });
+                    continue;
+                }
+                b'\n' => {
+                    let (start, crlf) = ends_line(at);
+                    if !line(start, crlf) {
+                        return;
+                    }
+                }
+                _ => {}
+            }
+            at = at.saturating_add(1);
+        }
+    }
 }
 
 /// The file a default write lands in.
@@ -1087,6 +1195,106 @@ mod tests {
         assert_eq!(
             text, "[runner]\r\nmax_turns = 50\r\n",
             "the endings survive and only the value moved"
+        );
+    }
+
+
+    #[test]
+    fn a_multi_line_string_keeps_its_own_bytes_whatever_the_lines_carry() {
+        // The four shapes a byte check conflated. A body's newlines are
+        // the value's: the file's convention is read off its lines alone
+        // and put back on its lines alone, so a CRLF file with a
+        // CRLF-bodied string edits (its body was doubled into invalid
+        // TOML before), an LF file with a CRLF body stays LF outside and
+        // untouched inside, a CRLF file's LF body keeps its LF, and the
+        // value read back is the file's own in every case.
+        let rows: [(&str, &str, &str); 3] = [
+            (
+                "crlf lines, crlf body",
+                "[api]\r\nsystem_prompt = \"\"\"\r\nline one\r\nline two\r\n\"\"\"\r\n[runner]\r\n",
+                "[api]\r\nsystem_prompt = \"\"\"\r\nline one\r\nline two\r\n\"\"\"\r\n[runner]\r\nmax_turns = 7\r\n",
+            ),
+            (
+                "lf lines, crlf body",
+                "[api]\nsystem_prompt = \"\"\"\r\nline one\r\nline two\r\n\"\"\"\n[runner]\n",
+                "[api]\nsystem_prompt = \"\"\"\r\nline one\r\nline two\r\n\"\"\"\n[runner]\nmax_turns = 7\n",
+            ),
+            (
+                "crlf lines, lf body",
+                "[api]\r\nsystem_prompt = \"\"\"\nline one\nline two\n\"\"\"\r\n[runner]\r\n",
+                "[api]\r\nsystem_prompt = \"\"\"\nline one\nline two\n\"\"\"\r\n[runner]\r\nmax_turns = 7\r\n",
+            ),
+        ];
+        for (label, before, after) in rows {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let file = dir.path().join("config.toml");
+            std::fs::write(&file, before).expect("the file stands");
+            let written = set_default(
+                Some(&file),
+                dir.path(),
+                "runner.max_turns",
+                &toml::Value::Integer(7),
+            )
+            .unwrap_or_else(|err| panic!("{label}: the edit lands: {err}"));
+            assert_eq!(written.config.runner.max_turns, 7, "{label}");
+            assert_eq!(
+                text(&file),
+                after,
+                "{label}: the lines take the file's convention, the body its own bytes"
+            );
+            let value = |source: &str| {
+                source
+                    .parse::<toml::Value>()
+                    .expect("the document parses")
+                    .get("api")
+                    .and_then(|api| api.get("system_prompt"))
+                    .cloned()
+                    .expect("the prompt stands")
+                    .as_str()
+                    .map(str::to_owned)
+            };
+            assert_eq!(
+                value(&text(&file)),
+                value(before),
+                "{label}: the value read back is the one the file carried"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_of_mixed_line_endings_is_written_in_its_first_lines_convention() {
+        // The one shape without a convention to keep: the first line's
+        // is the one the file may be said to have, and every line takes
+        // it — never the terminator of a string body, which is no line's.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("config.toml");
+        let mixed = "[api]\r\nbase_url = \"\"\"\n\"\"\"\n[runner]\nmax_turns = 3\n";
+        std::fs::write(&file, mixed).expect("the file stands");
+        set_default(
+            Some(&file),
+            dir.path(),
+            "runner.max_turns",
+            &toml::Value::Integer(7),
+        )
+        .expect("the edit lands");
+        let after = text(&file);
+        assert_eq!(
+            after, "[api]\r\nbase_url = \"\"\"\n\"\"\"\r\n[runner]\r\nmax_turns = 7\r\n",
+            "every line ends CRLF, the first line's convention; the body keeps its LF"
+        );
+        let lf_first = "[api]\nbase_url = \"\"\"\r\n\"\"\"\r\n[runner]\r\n";
+        std::fs::write(&file, lf_first).expect("the file stands");
+        set_default(
+            Some(&file),
+            dir.path(),
+            "runner.max_turns",
+            &toml::Value::Integer(7),
+        )
+        .expect("the edit lands");
+        assert_eq!(
+            text(&file),
+            "[api]\nbase_url = \"\"\"\r\n\"\"\"\n[runner]\nmax_turns = 7\n",
+            "and LF when the first line says so — the body's CRLF decides nothing"
         );
     }
 

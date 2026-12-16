@@ -550,9 +550,10 @@ Configuration resolves in layers, each winning over the one below:
 2. **Your defaults file** — `~/.dch/config.toml` (a
    `~/.dch/config.local.toml`, when present, replaces it; `--config PATH`
    replaces both). Changes only by hand or by `/setg` and `/unsetg`, which
-   edit one key in place, keep your comments and line endings, and validate
-   before writing, under a companion lock file so two `dch` sessions cannot
-   lose each other's edit.
+   edit one key in place, keep your comments and line endings (a file that
+   mixes the two conventions takes its first line's), and validate before
+   writing, under a companion lock file so two `dch` sessions cannot lose
+   each other's edit.
 3. **The session's own choices** — every `/set <key> <value>` (and
    `/preset`, `/model`) lands on the session's overlay, stored beside
    the transcript. A `/unset` drops one; a `/clear` drops them all but
