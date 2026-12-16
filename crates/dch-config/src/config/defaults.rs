@@ -260,12 +260,18 @@ const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(20);
 ///
 /// [`flock(2)`]: https://man7.org/linux/man-pages/man2/flock.2.html
 struct DefaultsLock<'a> {
-    /// The locked file; the advisory lock rides its descriptor and is
-    /// released on drop.
+    /// The lock file's open descriptor, which holds the advisory lock.
+    ///
+    /// The `flock` rides this descriptor for the guard's lifetime, and the
+    /// kernel releases it as the descriptor closes with the drop; the
+    /// file's contents are never read.
     file: std::fs::File,
 
-    /// Ties the guard's lifetime to the borrow of the target path the
-    /// lock file's name derives from; never read.
+    /// Ties the guard's lifetime to the borrow of the target path.
+    ///
+    /// The lock file's name derives from that borrow, so a guard cannot
+    /// outlive the path it was named from; the marker itself is never
+    /// read.
     _marker: std::marker::PhantomData<&'a ()>,
 }
 
@@ -277,8 +283,10 @@ impl<'a> DefaultsLock<'a> {
     ///
     /// Returns [`DchConfigError::Io`] when the lock file cannot be
     /// created, when the exclusive lock cannot be taken within
-    /// [`LOCK_WAIT`], or — where the platform has no advisory lock —
-    /// never for the lock itself.
+    /// [`LOCK_WAIT`], when the system refuses the lock outright — a
+    /// filesystem or sandbox without `flock`, answered at once as the
+    /// error it is and never as another edit's hold — or, where the
+    /// platform has no advisory lock, never for the lock itself.
     fn acquire(target: &'a Path) -> Result<Self, DchConfigError> {
         let path = target.with_extension("toml.lock");
         // The lock sits in the target's own directory, so a first edit
@@ -309,8 +317,19 @@ impl<'a> DefaultsLock<'a> {
                 .unwrap_or_else(std::time::Instant::now);
             loop {
                 let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-                if rc == 0 {
-                    break;
+                match flock_verdict(rc) {
+                    Ok(true) => break,
+                    Ok(false) => {}
+                    Err(err) => {
+                        return Err(DchConfigError::Io(std::io::Error::new(
+                            err.kind(),
+                            format!(
+                                "the defaults file's lock could not be taken ({}) — {err}; \
+                                 it was left untouched",
+                                path.display()
+                            ),
+                        )));
+                    }
                 }
                 if std::time::Instant::now() >= deadline {
                     return Err(DchConfigError::Io(std::io::Error::new(
@@ -330,6 +349,40 @@ impl<'a> DefaultsLock<'a> {
             _marker: std::marker::PhantomData,
         })
     }
+}
+
+/// What one `flock` try answered.
+///
+/// `Ok(true)` — the lock is taken; `Ok(false)` — another edit holds it,
+/// to be tried again; `Err` — the system's own refusal, not a hold.
+///
+/// # Errors
+///
+/// The errno `flock` left, for a refusal that is not a hold.
+#[cfg(unix)]
+fn flock_verdict(rc: i32) -> std::io::Result<bool> {
+    flock_verdict_for(rc, std::io::Error::last_os_error())
+}
+
+/// [`flock_verdict`] over an outcome the caller names.
+///
+/// The one `flock` left in the errno, or one a test injects: the verdict
+/// is a function of `rc` and that errno alone, so the mapping is pinned
+/// without a filesystem that refuses `flock`.
+///
+/// # Errors
+///
+/// The `errno` given, when `rc` is not a success and the errno is not a
+/// hold.
+#[cfg(unix)]
+fn flock_verdict_for(rc: i32, errno: std::io::Error) -> std::io::Result<bool> {
+    if rc == 0 {
+        return Ok(true);
+    }
+    if errno.raw_os_error() == Some(libc::EWOULDBLOCK) {
+        return Ok(false);
+    }
+    Err(errno)
 }
 
 impl Drop for DefaultsLock<'_> {
@@ -1198,6 +1251,30 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn only_a_held_lock_reads_as_contention() {
+        // The lock's one honest stall is another edit's hold; a system that
+        // refuses `flock` — no locks on the filesystem, a sandbox — is
+        // answered as the error it is, at once, and never after a second's
+        // wait as a holder that does not exist.
+        let refused = flock_verdict_for(-1, std::io::Error::from_raw_os_error(libc::ENOLCK))
+            .expect_err("a refused lock is an error");
+        assert!(
+            refused.raw_os_error() != Some(libc::EWOULDBLOCK),
+            "the refusal is not a hold"
+        );
+        assert!(
+            !flock_verdict_for(-1, std::io::Error::from_raw_os_error(libc::EWOULDBLOCK))
+                .expect("a hold is not an error"),
+            "a held lock alone reads as contention"
+        );
+        assert!(
+            flock_verdict_for(0, std::io::Error::from_raw_os_error(libc::ENOLCK))
+                .expect("a taken lock is not an error"),
+            "a taken lock is taken, whatever a stale errno says"
+        );
+    }
 
     #[test]
     fn a_multi_line_string_keeps_its_own_bytes_whatever_the_lines_carry() {
@@ -1299,18 +1376,23 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_second_edit_waits_for_a_held_lock_and_reads_its_key() {
-        // The lock's contract against a live holder: a second edit
-        // blocks until the holder releases, then reads the file the
-        // holder wrote — it never races the holder's read with its own.
-        // The two edits run on separate open file descriptions, the
-        // same contention separate processes meet.
+        // The lock's contract against a live holder: a second edit blocks
+        // until the holder releases, then reads the file the holder wrote —
+        // it never races the holder's write with its own read. The holder
+        // lands its key only once the second edit is under way: a file the
+        // second edit read early would come back without it. The wait is
+        // proven by the second edit's inability to finish under the hold,
+        // not by a clock — the hold outlasts the check by construction.
         let dir = tempfile::tempdir().expect("tempdir");
         let dir_for_writer = dir.path().to_path_buf();
         let target = default_target(None, dir.path());
         let holder = DefaultsLock::acquire(&target).expect("the first lock takes");
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started_for_writer = std::sync::Arc::clone(&started);
         let writer = std::thread::spawn(move || {
-            let started = std::time::Instant::now();
+            started_for_writer.store(true, std::sync::atomic::Ordering::SeqCst);
             set_default(
                 None,
                 dir_for_writer.as_path(),
@@ -1318,14 +1400,30 @@ mod tests {
                 &toml::Value::String("nord".to_string()),
             )
             .expect("the second edit lands once the holder lets go");
-            started.elapsed()
         });
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        drop(holder);
-        let waited = writer.join().expect("the writer finishes");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !started.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the second edit starts"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Several of the lock's retries: the second edit is at the lock
+        // by now, and cannot be past it while the holder holds it.
+        std::thread::sleep(LOCK_RETRY * 5);
         assert!(
-            waited >= std::time::Duration::from_millis(150),
-            "the second edit waited for the holder: {waited:?}"
+            !writer.is_finished(),
+            "the second edit waits: the hold is the only thing it can be waiting on"
+        );
+        std::fs::write(&target, "[display]\ncolour = \"solarized\"\n")
+            .expect("the holder lands its key");
+        drop(holder);
+        writer.join().expect("the writer finishes");
+        assert_eq!(
+            text(&target),
+            "[display]\ncolour = \"solarized\"\ntheme = \"nord\"\n",
+            "the second edit read the file the holder wrote, and kept its key"
         );
     }
 
@@ -1564,6 +1662,7 @@ mod tests {
         assert_eq!(text(&target), standing, "the refused edit wrote nothing");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_symlink_and_its_target_take_one_lock() {
         // A config.toml linked into a dotfiles directory is one file
