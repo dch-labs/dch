@@ -888,21 +888,3 @@ fn a_cleared_history_leaves_no_draft_for_the_next_recalled_entry() {
         "the live buffer the new browse stashed comes back, not the old draft"
     );
 }
-
-#[test]
-fn a_forgotten_head_leaves_the_tail_recalled_from_its_newest() {
-    // Two prompts before a clear, one after: the head of the length that
-    // stood at the clear leaves, the tail stays, and navigation reads the
-    // tail alone; a count past the length empties the list.
-    let mut history = InputHistory::new(10);
-    history.push("before the clear".to_string());
-    history.push("also before".to_string());
-    let cut = history.len();
-    history.push("after the clear".to_string());
-    history.forget_head(cut);
-    assert_eq!(history.len(), 1, "the tail alone remains");
-    assert_eq!(history.older(), Some("after the clear"));
-    assert_eq!(history.older(), None, "and nothing older");
-    history.forget_head(5);
-    assert!(history.is_empty(), "a count past the length empties it");
-}

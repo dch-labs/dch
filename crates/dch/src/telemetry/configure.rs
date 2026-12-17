@@ -791,14 +791,44 @@ fn set_content_switches(
         live && policy.captures(dch_telemetry::Capture::ToolIo),
     );
     loopctl::tracing_spans::set_content_max_bytes(max_field_bytes);
-    let scrub = (redaction != Redaction::Off).then(|| {
-        // The recorder's pass with no cap of its own: `usize::MAX` leaves
-        // every text under it, so the pass scrubs and the switch cuts.
+    loopctl::tracing_spans::set_content_redactor(content_redactor(redaction));
+}
+
+/// The span content path's redaction pass, or none when redaction is off.
+///
+/// The recorder's own pass with no cap of its own: `usize::MAX` leaves
+/// every text under it, so the pass scrubs and the switch cuts. `None`
+/// installs no pass, and the engine's text is recorded as it stood.
+fn content_redactor(redaction: Redaction) -> Option<loopctl::tracing_spans::ContentRedactor> {
+    (redaction != Redaction::Off).then(|| {
         let redactor = dch_telemetry::redact::Redactor::new(redaction, usize::MAX);
         Arc::new(move |text: &str| redactor.scrub_text(text))
             as loopctl::tracing_spans::ContentRedactor
-    });
-    loopctl::tracing_spans::set_content_redactor(scrub);
+    })
+}
+
+/// Set the span content switches again for a session whose redaction changed.
+///
+/// Called by the driver's commit seam when the committed config's
+/// `redact_secrets` differs from the one before it — a `/set
+/// redact_secrets` rebuilds the runner, and the switches set at configure
+/// time would otherwise stand for the rest of the process: spans exported
+/// after a flip to on would carry the secrets the recorder now scrubs, and
+/// a flip to off would keep scrubbing what the user asked to see. The
+/// switches are set from the handle's own policy and cap, so nothing else
+/// moves. The file recorder is not reached: its sinks took their redaction
+/// when they were built, and follow the launch value for the process's
+/// life. A disabled handle configured no switches, so none are touched.
+pub(crate) fn refresh_redaction(handle: &TelemetryHandle, redact: bool) {
+    if !handle.is_on() {
+        return;
+    }
+    let redaction = if redact {
+        Redaction::Common
+    } else {
+        Redaction::Off
+    };
+    set_content_switches(&handle.policy(), redaction, handle.max_field_bytes());
 }
 
 /// Build the Langfuse layer over `agent`, behind the native route's filter.
@@ -1267,6 +1297,40 @@ fn rotation_off(reason: &str) {
     ));
 }
 
+/// A handle configured from `section` under `dir`, the way a run configures one.
+///
+/// For the pins that read the span content path after a commit: the same
+/// `configure_with` the run calls, over a detached install and no
+/// environment, under the prompt switch's lock.
+#[cfg(test)]
+pub(crate) fn configured_handle(dir: &std::path::Path, section: &str) -> TelemetryHandle {
+    let _switch = crate::telemetry::test_support::lock_prompt_switch();
+    let install = TracingInstall::detached(false, None);
+    let config = DchConfig::from_toml_str(section).expect("the fixture parses");
+    let instance = Instance {
+        pid: 42,
+        started: chrono::DateTime::from_timestamp_millis(1_700_000_000_000).expect("a time"),
+        config_dir: dir.to_path_buf(),
+        mode: Mode::Headless,
+    };
+    let args = <Args as clap::Parser>::try_parse_from(["dch"]).expect("no flags parse");
+    let control = ResumeControl::Fresh {
+        session_id: None,
+        warn: None,
+    };
+    tracing::subscriber::with_default(tracing_subscriber::registry(), || {
+        configure_with(
+            &install,
+            &config,
+            &args,
+            &instance,
+            crate::telemetry::terminal_line(),
+            &control,
+            &|_| Err(std::env::VarError::NotPresent),
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1603,6 +1667,49 @@ mod tests {
             install.swaps(),
             1,
             "rebuilt in the text shape just the same"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_runtime_redaction_refresh_moves_the_span_content_path() {
+        use crate::telemetry::test_support::{Recorded, record_turn_input_through};
+        // A session configured with redaction off installs no pass; the
+        // refresh for a `/set redact_secrets true` installs one, and a turn
+        // input recorded afterwards reaches the span scrubbed — the same
+        // pass the recorder's file would apply. A refresh back to off
+        // takes the pass out again, and the text is recorded verbatim.
+        let _switch = crate::telemetry::test_support::lock_prompt_switch();
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = config_with(
+            "[telemetry]\ndetail = \"full\"\ncapture = [\"prompts\", \"responses\", \"tool_io\"]\n\
+             [[telemetry.sinks]]\ntype = \"file\"\n[security]\nredact_secrets = false\n",
+        );
+        let (handle, _install, _) =
+            configured_with_warnings(&config, &instance, &|_| Err(std::env::VarError::NotPresent));
+        let recorded = Recorded::default();
+        let secret = "api_key=abcdefghijklmnop\nport = 8080\n";
+        let seen = record_turn_input_through(&recorded, secret);
+        assert!(
+            seen.contains("abcdefghijklmnop"),
+            "redaction off records the turn's input verbatim: {seen:?}"
+        );
+        refresh_redaction(&handle, true);
+        let seen = record_turn_input_through(&recorded, secret);
+        assert!(
+            !seen.contains("abcdefghijklmnop"),
+            "the refresh scrubs the span content path: {seen:?}"
+        );
+        assert!(
+            seen.contains("port = 8080"),
+            "and leaves the rest of the text as it stood: {seen:?}"
+        );
+        refresh_redaction(&handle, false);
+        let seen = record_turn_input_through(&recorded, secret);
+        assert!(
+            seen.contains("abcdefghijklmnop"),
+            "a refresh back to off records verbatim again: {seen:?}"
         );
     }
 

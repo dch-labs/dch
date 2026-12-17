@@ -6131,6 +6131,63 @@ fn a_reasoning_only_reply_renders_nothing_and_leaves_no_gap() {
 }
 
 #[test]
+fn a_detached_view_on_a_thinking_summary_returns_to_it_from_quiet() {
+    // The reader pins the view on a thinking summary and switches to Quiet:
+    // the summary's rows leave, the view holds where it can, and the pin's
+    // identity — the block the reader chose — must stand through the hide,
+    // so the way back to Normal lands on the summary again, not on whatever
+    // row the hidden block's fallback happened to name.
+    let mut app = app();
+    app.push_message(TuiMessage::Assistant {
+        blocks: vec![
+            ContentBlock::Thinking {
+                text: "first thought\n\nsecond thought".to_string(),
+                redacted: false,
+                duration_ms: 1_200,
+            },
+            ContentBlock::Text {
+                text: "the answer below the summary".to_string(),
+            },
+        ],
+        timestamp: chrono::Utc::now(),
+        duration_ms: None,
+    });
+    push_plain_rows(&mut app, "trailing row", 40);
+    app.expansion.expanded_thinking.insert("m0b0".to_string());
+    let mut pane =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 22)).expect("terminal");
+    pane.draw(|frame| app.render(frame)).expect("first draw");
+    let summary_start = app.bake.message_units[0][0][0];
+    let summary_line = app.bake.conversation_cache[summary_start].to_string();
+    assert!(
+        summary_line.contains("Thinking"),
+        "the summary's row is where the indexes say: {summary_line:?}"
+    );
+    seat_the_pin_at(&mut app, summary_start, &mut pane);
+    app.set_verbosity(dch_config::Verbosity::Quiet);
+    pane.draw(|frame| app.render(frame))
+        .expect("the quiet draw");
+    assert!(
+        !app.scroll.stick.follows(),
+        "the switch leaves a detached view detached"
+    );
+    app.set_verbosity(dch_config::Verbosity::Normal);
+    pane.draw(|frame| app.render(frame))
+        .expect("the normal draw");
+    assert!(
+        !app.scroll.stick.follows(),
+        "and the way back leaves it detached too"
+    );
+    assert_eq!(
+        top_text(&app).as_deref(),
+        Some(summary_line.as_str()),
+        "the way back returns to the summary the reader pinned, the identity kept through \
+         the hide: {:?}",
+        top_text(&app)
+    );
+}
+
+#[test]
 fn a_detached_view_keeps_its_top_row_when_quiet_removes_the_thinking_above_it() {
     let mut app = app();
     app.push_message(TuiMessage::Assistant {

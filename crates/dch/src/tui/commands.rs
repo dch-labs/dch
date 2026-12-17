@@ -13,11 +13,11 @@ use tokio::sync::mpsc;
 use super::driver::DriverContext;
 use super::permissions_bridge::{
     LoopGuidance, fail_permissions_restore_closed, reseed_config_rules_cell,
-    tighten_config_rules_cell,
+    reseed_config_rules_cell_tightened,
 };
 use super::rebuilds::{
-    AdoptedDefaults, OverlaySnapshot, apply_manual_compaction, apply_reconfigure, move_mode,
-    switch_model, switch_provider,
+    AdoptedDefaults, ModeMove, OverlaySnapshot, apply_manual_compaction, apply_reconfigure,
+    move_mode, switch_model, switch_provider,
 };
 use super::session::{assemble_runner_builder, resume_into_session};
 use super::transcript::TranscriptHandle;
@@ -76,7 +76,8 @@ async fn rebuild_engine_under_the_fresh_id(
             // value command rebuilds from what the loop actually runs.
             let mut running = running;
             super::rebuilds::carry_live_permission_mode(&mut running, &context.lanes.mode_cell);
-            context.config = running;
+            super::rebuilds::commit_running_config(context, running);
+            super::rebuilds::publish_running_config(session_tx, context);
             post_session_notice(
                 session_tx,
                 format!(
@@ -118,9 +119,25 @@ pub(crate) async fn apply_session_command(
             false
         }
 
-        SessionCommand::Mode { mode, overlay } => {
+        SessionCommand::Mode {
+            mode,
+            stated,
+            generation,
+            defaults,
+            defaults_hash,
+        } => {
             Box::pin(move_mode(
-                runner, transcript, session_tx, context, mode, overlay,
+                runner,
+                transcript,
+                session_tx,
+                context,
+                ModeMove {
+                    mode,
+                    stated,
+                    generation,
+                    defaults,
+                    defaults_hash,
+                },
             ))
             .await;
             false
@@ -274,12 +291,6 @@ pub(crate) fn adopt_resumed_permissions(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
-    // The target's resolved preset is the selection from here on, and the
-    // rules re-seed from it beside the config, together under the guard: the
-    // cell the ended session wrote would otherwise name its selection, and
-    // the gate would read the ended session's rules while the config named
-    // the target's. A damaged restore keeps the tightened cell and takes the
-    // selection only — `/permissions repair` re-seeds from it as chosen.
     let mut selection = context
         .lanes
         .preset_cell
@@ -287,7 +298,11 @@ pub(crate) fn adopt_resumed_permissions(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     selection.clone_from(&context.config.permissions.preset);
     if damage_stands {
-        tighten_config_rules_cell(&context.lanes.config_rules_cell);
+        reseed_config_rules_cell_tightened(
+            &context.lanes.config_rules_cell,
+            &context.config,
+            selection.as_deref(),
+        );
     } else {
         reseed_config_rules_cell(
             &context.lanes.config_rules_cell,
@@ -403,6 +418,12 @@ async fn land_session_clear<E: std::fmt::Display>(
                     })
             }
         };
+        if fresh.security.redact_secrets != context.config.security.redact_secrets {
+            crate::telemetry::refresh_redaction(
+                &context.lanes.telemetry,
+                fresh.security.redact_secrets,
+            );
+        }
         context.config = fresh;
         let default = context.config.runner.permission_mode;
         *context
@@ -440,6 +461,9 @@ async fn land_session_clear<E: std::fmt::Display>(
         }
         return Some(running);
     } else if let Err(err) = rewind {
+        if session_tx.send(SessionUpdate::ClearRefused).is_err() {
+            tracing::warn!("the refused clear landed but the display is gone");
+        }
         post_session_notice(
             session_tx,
             format!("the session could not be cleared — the loop kept its history ({err})"),
@@ -604,9 +628,11 @@ mod tests {
         );
         let mut rotated = false;
         let mut kept = false;
+        let mut running_document = None;
         while let Ok(update) = session_rx.try_recv() {
             match update {
                 SessionUpdate::SessionId { .. } => rotated = true,
+                SessionUpdate::RunningConfig { config } => running_document = Some(config),
                 SessionUpdate::Notice { text } if text.contains("the loop kept its engine") => {
                     kept = true;
                     assert!(
@@ -621,7 +647,280 @@ mod tests {
             rotated && kept,
             "the rotation verdict and the kept engine are both said aloud"
         );
+        let running = running_document.expect("the engine's configuration is published");
+        assert_eq!(
+            running.get("api").and_then(|api| api.get("fallback_model")),
+            None,
+            "and it is the engine's: the fresh session's unbuildable fallback is not in it: {running}"
+        );
         worker.join();
+    }
+
+    #[tokio::test]
+    async fn a_failed_rebuild_after_a_failed_clear_keeps_the_engine_s_configuration() {
+        // A clear onto unbuildable layers fails its build and hands the
+        // engine's configuration back; a later rebuild over the same layers
+        // fails too, and its rollback must not re-resolve them: the context
+        // keeps naming what the loop actually runs, so a /mode after it
+        // clones a configuration a runner can be built from.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let runner = unreachable_runner().await;
+        let mut runner = runner;
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            uuid::Uuid::new_v4(),
+            "m".to_string(),
+            dir.path().to_path_buf(),
+        ));
+        let (transcript, _worker) = TranscriptWorker::spawn(Arc::clone(&saver));
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        let mut defaults = dch_config::DchConfig::default();
+        defaults.api.fallback_model = Some(String::new());
+        let mut context = DriverContext {
+            config: unreachable_config(),
+            defaults: Arc::new(defaults),
+            defaults_hash: None,
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
+            workdir: std::path::PathBuf::from("."),
+            sessions_root: dir.path().to_path_buf(),
+            state,
+            shutting_down: shutdown_flag(false),
+            lanes: InteractiveLanes::detached(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
+        };
+        assert!(
+            apply_session_command(
+                &mut runner,
+                &transcript,
+                &session_tx,
+                SessionCommand::Clear,
+                &mut context,
+            )
+            .await,
+            "the clear rotated"
+        );
+        assert_eq!(
+            context.config.api.fallback_model, None,
+            "the failed clear build left the engine's configuration in place"
+        );
+        let mut overlay = context.overlay.clone();
+        overlay.set("runner.max_turns", toml::Value::Integer(9));
+        let generation = context.state.overlay_generation.load(Ordering::SeqCst);
+        super::super::rebuilds::apply_reconfigure(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            &mut context,
+            super::super::rebuilds::OverlaySnapshot {
+                overlay,
+                generation,
+            },
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(
+            context.config.api.fallback_model, None,
+            "the failed rebuild's rollback re-resolved nothing: the context still names the \
+             engine's configuration"
+        );
+    }
+
+    /// A context whose session layer states `runner.max_turns`, parked on a saver.
+    fn layered_context(
+        root: &std::path::Path,
+        state: TuiObserverState,
+        lanes: InteractiveLanes,
+    ) -> (DriverContext, TranscriptHandle) {
+        let mut overlay = dch_config::SessionOverlay::new();
+        overlay.set("runner.max_turns", toml::Value::Integer(7));
+        let parked_saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            uuid::Uuid::new_v4(),
+            "m".to_string(),
+            root.to_path_buf(),
+        ));
+        let (transcript, _worker) = TranscriptWorker::spawn(parked_saver);
+        let context = DriverContext {
+            config: unreachable_config(),
+            defaults: Arc::new(dch_config::DchConfig::default()),
+            defaults_hash: None,
+            overlay,
+            flags: Arc::new(dch_config::SessionOverlay::new()),
+            workdir: std::path::PathBuf::from("."),
+            sessions_root: root.to_path_buf(),
+            state,
+            shutting_down: shutdown_flag(false),
+            lanes,
+            overrides: RunOverrides {
+                permission_named: false,
+            },
+        };
+        (context, transcript)
+    }
+
+    #[tokio::test]
+    async fn a_mode_keyed_behind_a_clear_is_refused_as_stale_and_the_cell_returns_to_the_running_mode()
+     {
+        // Session A states max_turns; /clear and /mode read_only arrive in
+        // one burst. The rotation moved the driver's count, so the mode
+        // command — dated before it — is refused the Reconfigure way: the
+        // fresh layer takes no key of the ended session's, neither its
+        // max_turns nor its mode; the cell the display flipped on dispatch
+        // returns to the mode the loop runs; and the display hears the
+        // restore with the driver's count.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let (mut runner, transcript, session_tx, mut session_rx, mut context, mode_cell) = {
+            let runner = unreachable_runner().await;
+            let (session_tx, session_rx) = mpsc::unbounded_channel();
+            let (_, state) = TuiObserverState::new().into_observer();
+            let lanes = InteractiveLanes::detached();
+            let mode_cell = Arc::clone(&lanes.mode_cell);
+            let (context, transcript) = layered_context(dir.path(), state, lanes);
+            (
+                runner, transcript, session_tx, session_rx, context, mode_cell,
+            )
+        };
+        assert!(
+            apply_session_command(
+                &mut runner,
+                &transcript,
+                &session_tx,
+                SessionCommand::Clear,
+                &mut context,
+            )
+            .await,
+            "the rotation landed"
+        );
+        let running = context.config.runner.permission_mode;
+        *mode_cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            dch_config::PermissionMode::ReadOnly;
+        apply_session_command(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            SessionCommand::Mode {
+                mode: dch_config::PermissionMode::ReadOnly,
+                stated: true,
+                generation: 0,
+                defaults: None,
+                defaults_hash: None,
+            },
+            &mut context,
+        )
+        .await;
+        assert!(
+            !context.overlay.contains("runner.max_turns")
+                && !context.overlay.contains("runner.permission_mode"),
+            "the fresh layer carries no key of the ended session's: {:?}",
+            context.overlay.entries()
+        );
+        assert_eq!(
+            *mode_cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            running,
+            "the cell the display flipped returns to the mode the loop runs"
+        );
+        let mut restored = None;
+        let mut told = false;
+        let mut said = false;
+        while let Ok(update) = session_rx.try_recv() {
+            match update {
+                SessionUpdate::ConfigRestored {
+                    overlay,
+                    generation,
+                    ..
+                } => restored = Some((overlay, generation)),
+                SessionUpdate::PermissionMode { mode } => told = mode == running,
+                SessionUpdate::Notice { text }
+                    if text.contains("the session changed under that command") =>
+                {
+                    said = true;
+                }
+                _ => {}
+            }
+        }
+        let (restored, generation) = restored.expect("the refusal hands the layers back");
+        assert!(
+            !restored.contains("runner.max_turns") && generation == 1,
+            "the restore carries the fresh layer and the driver's count: {restored:?} {generation}"
+        );
+        assert!(
+            told && said,
+            "the running mode is told and the refusal is said"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mode_move_applies_its_delta_to_the_driver_s_layer_and_nothing_else() {
+        // The move is a delta: a stated move sets the one key on the
+        // driver's copy of the layer, an unstated one removes it, and
+        // every other key — here max_turns — stays as the driver held it.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let (mut runner, transcript, session_tx, _session_rx, mut context, _mode_cell) = {
+            let runner = unreachable_runner().await;
+            let (session_tx, session_rx) = mpsc::unbounded_channel();
+            let (_, state) = TuiObserverState::new().into_observer();
+            let lanes = InteractiveLanes::detached();
+            let mode_cell = Arc::clone(&lanes.mode_cell);
+            let (context, transcript) = layered_context(dir.path(), state, lanes);
+            (
+                runner, transcript, session_tx, session_rx, context, mode_cell,
+            )
+        };
+        apply_session_command(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            SessionCommand::Mode {
+                mode: dch_config::PermissionMode::ReadOnly,
+                stated: true,
+                generation: 0,
+                defaults: None,
+                defaults_hash: None,
+            },
+            &mut context,
+        )
+        .await;
+        assert_eq!(
+            context.overlay.get("runner.permission_mode"),
+            Some(&toml::Value::String("read_only".to_string())),
+            "a stated move sets the key on the driver's layer"
+        );
+        assert_eq!(
+            context.overlay.get("runner.max_turns"),
+            Some(&toml::Value::Integer(7)),
+            "and leaves every other key the driver held"
+        );
+        apply_session_command(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            SessionCommand::Mode {
+                mode: dch_config::PermissionMode::Auto,
+                stated: false,
+                generation: 0,
+                defaults: None,
+                defaults_hash: None,
+            },
+            &mut context,
+        )
+        .await;
+        assert_eq!(
+            context.overlay.get("runner.permission_mode"),
+            None,
+            "an unstated move removes the key"
+        );
+        assert_eq!(
+            context.overlay.get("runner.max_turns"),
+            Some(&toml::Value::Integer(7)),
+            "with the rest of the layer untouched"
+        );
     }
 
     #[tokio::test]
@@ -736,6 +1035,15 @@ mod tests {
             },
         };
         land_session_clear(Err(refused), &handle, &session_tx, &mut context).await;
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
+            .await
+            .expect("the refusal reaches the display")
+            .expect("the session channel is open");
+        assert!(
+            matches!(first, SessionUpdate::ClearRefused),
+            "the typed refusal comes first, so the display stops waiting for a fresh id: \
+             {first:?}"
+        );
         let notice = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
             .await
             .expect("the refusal is said aloud")
@@ -2637,9 +2945,30 @@ mod tests {
         let mut runner = unreachable_runner().await;
         let (_, state) = TuiObserverState::new().into_observer();
         let (session_tx, mut session_rx) = mpsc::unbounded_channel();
+        // The target resolves against defaults that configure an allow and
+        // a deny: a damaged restore takes the target's own rules with the
+        // allows dropped, so the configured allow would cover the asking
+        // posture the fallback moves the cell to, and the deny survives it.
+        let mut defaults = unreachable_config();
+        defaults.permissions.rules = vec![
+            dch_config::PermissionRuleConfig {
+                id: Some("allow-bash".to_string()),
+                outcome: dch_config::PermissionRuleOutcome::Allow,
+                tool: Some("Bash".to_string()),
+                shell_prefix: None,
+                path_glob: None,
+            },
+            dch_config::PermissionRuleConfig {
+                id: Some("deny-env".to_string()),
+                outcome: dch_config::PermissionRuleOutcome::Deny,
+                tool: Some("Write".to_string()),
+                shell_prefix: None,
+                path_glob: None,
+            },
+        ];
         let mut context = DriverContext {
-            config: unreachable_config(),
-            defaults: Arc::new(unreachable_config()),
+            config: defaults.clone(),
+            defaults: Arc::new(defaults),
             defaults_hash: None,
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
@@ -2652,24 +2981,14 @@ mod tests {
                 permission_named: false,
             },
         };
-        // A configured allow would cover the asking posture the
-        // fallback moves the cell to; a deny must survive it.
+        // The outgoing cell holds the ended session's rules as the gate
+        // ran them; the damaged restore replaces it from the target's.
         *context
             .lanes
             .config_rules_cell
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = vec![
-            dch_permissions::Rule {
-                id: "allow-bash".to_string(),
-                outcome: dch_permissions::PermissionOutcome::Allow,
-                matcher: dch_permissions::Matcher::Tool("Bash".to_string()),
-            },
-            dch_permissions::Rule {
-                id: "deny-env".to_string(),
-                outcome: dch_permissions::PermissionOutcome::Block,
-                matcher: dch_permissions::Matcher::Tool("Write".to_string()),
-            },
-        ];
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            dch_loop::config_rules(&unreachable_config());
         let parked_saver = Arc::new(crate::session::SessionSaver::with_base_dir(
             uuid::Uuid::new_v4(),
             "m".to_string(),
@@ -2744,7 +3063,7 @@ mod tests {
             remaining
                 .iter()
                 .any(|rule| rule.outcome == dch_permissions::PermissionOutcome::Block),
-            "the configured tightening half stays"
+            "the target's configured tightening half stays"
         );
     }
 
@@ -3130,6 +3449,62 @@ mod tests {
             None,
             "with nothing recorded as the target's own choice: {:?}",
             context.overlay.entries()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_damaged_resume_seeds_the_gate_with_the_target_preset_s_denies_before_tightening() {
+        // p2 denies `git push` and allows nothing. A damaged restore used
+        // to keep the outgoing cell's rules with the allows dropped, so
+        // none of the target preset's denies reached the gate while the
+        // config named it. The cell now takes p2's rules tightened: its
+        // deny is in force, no allow is, and the mode still fails closed.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let root = dir.keep();
+        let (mut runner, mut context, transcript, config, own, _plain) =
+            preset_resume_harness(&root).await;
+        crate::session::SessionSaver::with_base_dir(own, "test-model".to_string(), root.clone())
+            .save_permissions(&[], &[], true)
+            .expect("the damaged sibling saves");
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        apply_session_command(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            SessionCommand::Resume {
+                id: own.to_string(),
+            },
+            &mut context,
+        )
+        .await;
+        let (selection, rules) = selection_and_rules(&context);
+        assert_eq!(selection, Some("p2".to_string()), "the target's selection");
+        let tightened: Vec<dch_permissions::Rule> = dch_loop::config_rules_at(&config, Some("p2"))
+            .into_iter()
+            .filter(|rule| rule.outcome != dch_permissions::PermissionOutcome::Allow)
+            .collect();
+        assert_eq!(
+            rules, tightened,
+            "the gate carries the target preset's rules with every allow dropped"
+        );
+        assert!(
+            rules.iter().any(|rule| matches!(
+                rule,
+                dch_permissions::Rule {
+                    matcher: dch_permissions::Matcher::ShellPrefix(prefix),
+                    ..
+                } if prefix == "git push"
+            )),
+            "p2's own deny is in force: {rules:?}"
+        );
+        assert_eq!(
+            *context
+                .lanes
+                .mode_cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            dch_config::PermissionMode::Interactive,
+            "and the mode fails closed as a damaged restore does"
         );
     }
 

@@ -358,6 +358,71 @@ pub fn get(config: &DchConfig, key: &str) -> Option<String> {
 /// a settable value or `value` does not parse into the field's type or past
 /// its bound.
 pub fn parse_value(context: &DchConfig, key: &str, value: &str) -> Result<toml::Value, String> {
+    parse_value_with(context, key, value, Relations::Checked)
+}
+
+/// Parse one value with the relations between fields left to the document.
+///
+/// The `/setg` door: a default is written into a file that may have been
+/// edited by hand since the session loaded its defaults, so a relation the
+/// cached config would refuse — a read ceiling the file lowered under a
+/// cap the user now writes — is the file's to hold. Type, bounds and the
+/// enum vocabularies still apply here; the pair is checked by the whole
+/// document's own validation under the file lock, whose refusal names the
+/// field.
+///
+/// # Errors
+///
+/// Returns a message naming the field and why it was refused when `value`
+/// does not parse into the field's type or past its bound.
+pub fn parse_value_deferring_relations(
+    context: &DchConfig,
+    key: &str,
+    value: &str,
+) -> Result<toml::Value, String> {
+    parse_value_with(context, key, value, Relations::Deferred)
+}
+
+/// Whether a value parse checks the relations between fields.
+///
+/// The two doors into [`parse_value_with`]: a session's `/set` checks the
+/// limit pair against the effective config the value lands on, and a
+/// `/setg` defers the pair to the file, which may have been edited by
+/// hand since the session loaded its defaults. Type, bounds and the
+/// vocabularies apply through both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Relations {
+    /// The pair is checked against the config the value will land on.
+    ///
+    /// The session's door: the config is the one the value takes effect
+    /// in at once, so a cap under its own read ceiling is refused here,
+    /// naming the other side of the relation as it stands.
+    Checked,
+
+    /// The pair is left to the document's own validation.
+    ///
+    /// The file's door: the whole document is validated under the file
+    /// lock when it is written, and that refusal names the field — a
+    /// cached figure would blame a value the write never touches.
+    Deferred,
+}
+
+/// Parse one value for `key`, the relations checked or deferred as asked.
+///
+/// The one body behind both doors: the unset word, the type and bound of
+/// each key, the enum vocabularies, and — checked or not — the limit pair.
+///
+/// # Errors
+///
+/// Returns a message naming the field and why it was refused when `key`
+/// is not a settable value or `value` does not parse into the field's
+/// type or past its bound.
+fn parse_value_with(
+    context: &DchConfig,
+    key: &str,
+    value: &str,
+    relations: Relations,
+) -> Result<toml::Value, String> {
     if value == "unset" && matches!(key, "api_key" | "fallback_model" | "copy_command") {
         return Err(format!(
             "{key}: `unset` is the display word for an absent value, not a \
@@ -430,7 +495,10 @@ pub fn parse_value(context: &DchConfig, key: &str, value: &str) -> Result<toml::
         "read_max_bytes" => {
             let ceiling = whole(key)?;
             let cap = context.runner.max_tool_output_chars;
-            if cap != 0 && ceiling > u64::try_from(cap).unwrap_or(u64::MAX) {
+            if relations == Relations::Checked
+                && cap != 0
+                && ceiling > u64::try_from(cap).unwrap_or(u64::MAX)
+            {
                 return Err(format!(
                     "read_max_bytes must not exceed max_tool_output_chars = {cap}, not {ceiling}"
                 ));
@@ -440,7 +508,10 @@ pub fn parse_value(context: &DchConfig, key: &str, value: &str) -> Result<toml::
         "max_tool_output_chars" => {
             let cap = whole(key)?;
             let ceiling = context.runner.read_max_bytes;
-            if cap != 0 && u64::try_from(ceiling).unwrap_or(u64::MAX) > cap {
+            if relations == Relations::Checked
+                && cap != 0
+                && u64::try_from(ceiling).unwrap_or(u64::MAX) > cap
+            {
                 return Err(format!(
                     "max_tool_output_chars must be 0 (no cap) or at least read_max_bytes = \
                      {ceiling}, not {cap}"
@@ -692,6 +763,39 @@ mod tests {
         assert!(
             parse_value(&defaults, "diff_palette", "Soft").is_err(),
             "a display-cased palette spelling is refused, not folded"
+        );
+    }
+
+    #[test]
+    fn a_parse_deferring_the_pair_leaves_it_to_the_document() {
+        // The /setg door: a cap the cached config would refuse against its
+        // own read ceiling parses when the pair is deferred — the file may
+        // have been edited by hand since the session loaded, and the whole
+        // document's validation under the lock decides. Type, bounds and
+        // the vocabularies still apply.
+        let mut config = DchConfig::default();
+        config.runner.max_tool_output_chars = 60_000;
+        config.runner.read_max_bytes = 60_000;
+        assert!(
+            parse_value(&config, "max_tool_output_chars", "50000").is_err(),
+            "the checked parse refuses a cap under the cached read ceiling"
+        );
+        let deferred = parse_value_deferring_relations(&config, "max_tool_output_chars", "50000")
+            .expect("the deferred parse leaves the pair to the document");
+        assert_eq!(deferred, toml::Value::Integer(50_000));
+        assert!(
+            parse_value_deferring_relations(&config, "max_tool_output_chars", "fifty thousand")
+                .is_err(),
+            "type still applies"
+        );
+        assert!(
+            parse_value_deferring_relations(&config, "compact_threshold", "150").is_err(),
+            "a threshold past one hundred is refused though the pair is deferred"
+        );
+        assert_eq!(
+            parse_value_deferring_relations(&config, "theme", "nord")
+                .expect("an unrelated key parses as the checked one does"),
+            parse_value(&config, "theme", "nord").expect("the checked parse takes it")
         );
     }
 

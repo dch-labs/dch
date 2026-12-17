@@ -1645,7 +1645,7 @@ pub(crate) async fn resume_into_session(
     record_resumed_reads(&built, &outcome).await;
     *runner = built;
     adopt_live_runner(&context.state, runner);
-    context.config = config;
+    super::rebuilds::commit_running_config(context, config);
     context.overlay = adopted_overlay.clone();
     context
         .state

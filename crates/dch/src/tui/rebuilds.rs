@@ -15,6 +15,50 @@ use super::permissions_bridge::LoopGuidance;
 use super::session::{assemble_runner_builder, filtered_machine_history};
 use super::transcript::{MachineSnapshot, TranscriptHandle};
 
+/// Refuse a mode move dated before a change the driver already made.
+///
+/// The stale move's whole undo: the cell the display flipped on dispatch
+/// returns to the running mode only while it still holds the requested
+/// one, the display's layers are handed back with the driver's count — and
+/// the running defaults beside them when the move carried written ones,
+/// since the display adopted those on its side — the running mode is told,
+/// and the notice says to run the command again.
+fn refuse_stale_mode_move(
+    session_tx: &mpsc::UnboundedSender<SessionUpdate>,
+    context: &DriverContext,
+    requested: dch_config::PermissionMode,
+    running: dch_config::PermissionMode,
+    live: u64,
+    carried_defaults: bool,
+) {
+    settle_mode_cell_if_still(&context.lanes.mode_cell, requested, running);
+    let kept_defaults = carried_defaults
+        .then(|| restored_defaults_document(&context.defaults))
+        .flatten();
+    if session_tx
+        .send(SessionUpdate::ConfigRestored {
+            overlay: context.overlay.clone(),
+            defaults: kept_defaults,
+            generation: live,
+        })
+        .is_err()
+    {
+        tracing::warn!("the stale move's restore landed but the display is gone");
+    }
+    if session_tx
+        .send(SessionUpdate::PermissionMode { mode: running })
+        .is_err()
+    {
+        tracing::warn!("the stale move's mode landed but the display is gone");
+    }
+    post_session_notice(
+        session_tx,
+        "the session changed under that command — it was not applied to this session's \
+         values; run it again"
+            .to_string(),
+    );
+}
+
 /// Retarget the shared mode cell only while it still holds `was`.
 ///
 /// The panel flips the cell the moment `/mode` is keyed, so a
@@ -76,58 +120,143 @@ fn restored_defaults_document(defaults: &dch_config::DchConfig) -> Option<toml::
     }
 }
 
+/// What one mode command asks the driver to do.
+///
+/// The command's payload, handed to [`move_mode`] whole: the mode, the
+/// delta bit, the display's count the move is dated with, and the written
+/// defaults a `/setg` of the mode rides along.
+pub(crate) struct ModeMove {
+    /// The mode the loop moves to.
+    ///
+    /// The config's own spelling, already validated by the display.
+    pub(crate) mode: dch_config::PermissionMode,
+    /// Whether the display's layer states the mode after the move.
+    ///
+    /// `true` sets the key on the driver's copy of the layer, `false`
+    /// removes it; every other key is the driver's own.
+    pub(crate) stated: bool,
+    /// The display's overlay count when the command was keyed.
+    ///
+    /// Behind the driver's own, the move belongs to an ended session and
+    /// is refused.
+    pub(crate) generation: u64,
+    /// The defaults a `/setg` of the mode just wrote, when one did.
+    ///
+    /// Adopted by the build that stands on them, and by nothing else.
+    pub(crate) defaults: Option<Box<dch_config::DchConfig>>,
+    /// The written defaults file's hash, beside `defaults`.
+    ///
+    /// Stamped on the context and the saver with the defaults when the
+    /// build stands on them, so the session's file names the defaults the
+    /// loop actually ran — a later resume compares like with like instead
+    /// of calling this session's own write an outside change. `None`
+    /// beside `None` defaults: a plain `/mode` writes nothing.
+    pub(crate) defaults_hash: Option<u64>,
+}
+
 /// `/mode`'s driver half: the running gate re-reads the shared mode
 /// cell on every dispatch, so the move updates that cell and rebuilds
 /// the runner on the new mode — the conversation and its recorded
 /// reads carried whole, everything else as it stood — and the loop's
-/// own config names the mode the next dispatch enforces. The session's
-/// layer is committed as the display holds it after the move — a `/mode`
-/// states the mode on it, an `/unset permission_mode` takes the key off
-/// — so the save target records the choice the session made, or its
-/// absence, and the driver never pins a key of its own.
+/// own config names the mode the next dispatch enforces. The move is a
+/// delta on the driver's own copy of the session's layer — `stated` says
+/// whether the display's layer names the mode after the move, as a
+/// `/mode` does and an `/unset permission_mode` does not — so the save
+/// target records the choice the session made, or its absence, and no
+/// other key of the layer moves.
 ///
-/// The panel flips the cell before dispatching — that is the mid-run
-/// liveness — so the failure direction is this function's to write: a
-/// rebuild that cannot stand restores the cell to the mode still in the
-/// loop's config, leaving the loop exactly as it was, mode included, and
-/// the notice says so. Both cell writes — the confirmation and the
-/// rollback — go through only while the cell still holds this command's
-/// mode, so a newer `/mode` keyed during the rebuild is never dragged
-/// back by the older one.
+/// A command dated before a change the driver already made — a rotation
+/// or a resume that landed while the display had not yet heard of it —
+/// is refused as a `Reconfigure`'s is: the display's layers are handed
+/// back with the driver's count, the cell the display flipped on dispatch
+/// returns to the running mode only while it still holds this command's,
+/// and the notice says to run it again. The panel flips the cell before
+/// dispatching — that is the mid-run liveness — so the failure direction
+/// is this function's to write: a rebuild that cannot stand restores the
+/// cell to the mode still in the loop's config, leaving the loop exactly
+/// as it was, mode included, and the notice says so. Both cell writes —
+/// the confirmation and the rollback — go through only while the cell
+/// still holds this command's mode, so a newer `/mode` keyed during the
+/// rebuild is never dragged back by the older one.
 pub(crate) async fn move_mode(
     runner: &mut dch_loop::Runner,
     transcript: &TranscriptHandle,
     session_tx: &mpsc::UnboundedSender<SessionUpdate>,
     context: &mut DriverContext,
-    mode: dch_config::PermissionMode,
-    overlay: dch_config::SessionOverlay,
+    mode_move: ModeMove,
 ) {
+    let ModeMove {
+        mode,
+        stated,
+        generation,
+        defaults,
+        defaults_hash,
+    } = mode_move;
     let previous = context.config.runner.permission_mode;
-    let mut config = context.config.clone();
-    config.runner.permission_mode = mode;
+    let live = context.state.overlay_generation.load(Ordering::SeqCst);
+    if generation < live {
+        refuse_stale_mode_move(
+            session_tx,
+            context,
+            mode,
+            previous,
+            live,
+            defaults.is_some(),
+        );
+        return;
+    }
+    let mut overlay = context.overlay.clone();
+    if stated {
+        overlay.set(
+            "runner.permission_mode",
+            toml::Value::String(mode.as_str().to_string()),
+        );
+    } else {
+        overlay.remove("runner.permission_mode");
+    }
+    let resolved = match defaults.as_deref() {
+        Some(written) => crate::headless::resolve(written, &overlay, &context.flags)
+            .map_err(|err| err.to_string()),
+        None => Ok(context.config.clone()),
+    };
     let history = runner.committed_history();
     let read_paths = crate::resume::resumed_read_paths_with_machine(&[], Some(&history));
     let observer = context.state.clone().into_observer().0;
     let carried = runner.carried_retirement();
-    let new_runner = assemble_runner_builder(
-        &config,
-        &context.workdir,
-        observer,
-        &context.state,
-        &context.lanes,
-        &context.shutting_down,
-        Some(transcript.current_session_id()),
-    )
-    .with_history(history)
-    .with_carried_retirement(carried)
-    .build()
-    .await;
+    let new_runner = match resolved {
+        Ok(mut config) => {
+            config.runner.permission_mode = mode;
+            assemble_runner_builder(
+                &config,
+                &context.workdir,
+                observer,
+                &context.state,
+                &context.lanes,
+                &context.shutting_down,
+                Some(transcript.current_session_id()),
+            )
+            .with_history(history)
+            .with_carried_retirement(carried)
+            .build()
+            .await
+            .map(|built| (built, config))
+            .map_err(|err| err.to_string())
+        }
+        Err(err) => Err(err),
+    };
     match new_runner {
-        Ok(built) => {
+        Ok((built, config)) => {
             for path in read_paths {
                 let _recorded = built.record_resumed_read(&path).await;
             }
             context.lanes.attach(&built);
+            if let Some(written) = defaults {
+                // The build stood on the written defaults: they are the
+                // session's from here, on the context and the saver alike.
+                context.defaults = Arc::new(*written);
+                context.defaults_hash = defaults_hash;
+                transcript.set_defaults_hash(defaults_hash);
+            }
             settle_mode_cell_if_still(&context.lanes.mode_cell, mode, mode);
             mode_moved(previous, mode, "user");
             *runner = built;
@@ -144,8 +273,8 @@ pub(crate) async fn move_mode(
                 .contains("runner.permission_mode")
                 .then_some(mode);
             transcript.set_permission_mode(stated);
-            context.config = config;
-            announce_overlay_committed(session_tx, context);
+            commit_running_config(context, config);
+            announce_overlay_committed(session_tx, transcript, context);
             post_session_notice(
                 session_tx,
                 format!("mode is {} — the next turn runs under it", mode.as_str()),
@@ -158,10 +287,16 @@ pub(crate) async fn move_mode(
                 context.config.runner.permission_mode,
             );
             let generation = roll_back_generation(context);
+            // The written defaults are not adopted: the display, which took
+            // them on its side, is handed the ones the loop runs on back.
+            let kept_defaults = defaults
+                .is_some()
+                .then(|| restored_defaults_document(&context.defaults))
+                .flatten();
             if session_tx
                 .send(SessionUpdate::ConfigRestored {
                     overlay: context.overlay.clone(),
-                    defaults: None,
+                    defaults: kept_defaults,
                     generation,
                 })
                 .is_err()
@@ -176,10 +311,15 @@ pub(crate) async fn move_mode(
             {
                 tracing::warn!("mode restore landed but the display is gone");
             }
-            post_session_notice(
-                session_tx,
-                format!("the loop kept its mode: the rebuild failed ({err})"),
-            );
+            let notice = if defaults.is_some() {
+                format!(
+                    "the loop kept its mode: the rebuild failed ({err}) — the default was \
+                     written to the defaults file, and the session keeps the defaults it ran"
+                )
+            } else {
+                format!("the loop kept its mode: the rebuild failed ({err})")
+            };
+            post_session_notice(session_tx, notice);
         }
     }
 }
@@ -281,7 +421,7 @@ pub(crate) async fn switch_model(
                 })),
             );
             context.overlay = overlay;
-            context.config = config;
+            commit_running_config(context, config);
             context
                 .state
                 .overlay_generation
@@ -459,12 +599,12 @@ pub(crate) async fn apply_reconfigure(
             transcript.relabel_model(&config.api.model);
         }
         context.overlay = overlay.clone();
-        context.config = config;
+        commit_running_config(context, config.clone());
         transcript.set_overlay(overlay.clone());
     };
     if !rebuild {
         commit(context, &overlay, &effective);
-        announce_overlay_committed(session_tx, context);
+        announce_overlay_committed(session_tx, transcript, context);
         return;
     }
     let mut config = effective.clone();
@@ -506,7 +646,7 @@ pub(crate) async fn apply_reconfigure(
             // have moved it before the build; the loop runs what the
             // config above carries.
             commit(context, &overlay, &config);
-            announce_overlay_committed(session_tx, context);
+            announce_overlay_committed(session_tx, transcript, context);
             post_session_notice(
                 session_tx,
                 "the loop rebuilt on the session's value — the conversation carried".to_string(),
@@ -561,12 +701,17 @@ struct RunningLayers {
 /// the written defaults stay saved — the file landed — but the running
 /// session keeps the ones from the last successful build, on the context
 /// and the saver alike, as the resolution refusal restores them.
-/// `context.config` is re-resolved from those layers under the mode the
-/// gate enforces, so it names what the loop actually runs. The count moves
-/// past the rollback, so a snapshot dated before it is refused rather than
-/// committed over the restored layers without a build, and the restore
-/// carries the new figure; the saver's restored overlay is announced so
-/// the display publishes it.
+/// `context.config` stays exactly the configuration the still-running
+/// engine was built on — it is not re-resolved, since the restored layers
+/// may be ones no runner can be built from, and a later `/mode` must clone
+/// what the loop actually runs; only the enforced mode is carried onto it
+/// from the cell, the gate outranking the layers. That configuration is
+/// published to the display beside the restore, whose own layers would
+/// resolve to the unbuildable ones. The count moves past the rollback, so a
+/// snapshot dated before it is refused rather than committed over the
+/// restored layers without a build, and the restore carries the new
+/// figure; the saver's restored overlay is announced so the display
+/// publishes it.
 fn restore_after_a_failed_build(
     transcript: &TranscriptHandle,
     session_tx: &mpsc::UnboundedSender<SessionUpdate>,
@@ -585,11 +730,7 @@ fn restore_after_a_failed_build(
     transcript.set_defaults_hash(defaults_hash);
     context.overlay = overlay.clone();
     let generation = roll_back_generation(context);
-    if let Ok(mut restored) = crate::headless::resolve(&context.defaults, &overlay, &context.flags)
-    {
-        carry_live_permission_mode(&mut restored, &context.lanes.mode_cell);
-        context.config = restored;
-    }
+    carry_live_permission_mode(&mut context.config, &context.lanes.mode_cell);
     transcript.set_overlay(overlay.clone());
     if session_tx
         .send(SessionUpdate::ConfigRestored {
@@ -603,11 +744,29 @@ fn restore_after_a_failed_build(
     {
         tracing::warn!("the config restore landed but the display is gone");
     }
-    announce_overlay_committed(session_tx, context);
+    publish_running_config(session_tx, context);
+    announce_overlay_committed(session_tx, transcript, context);
     post_session_notice(
         session_tx,
         format!("the loop kept its config — the rebuild failed ({err})"),
     );
+}
+
+/// Commit the configuration the engine runs on, and follow its redaction.
+///
+/// Every commit path's assignment of `context.config`: when the committed
+/// config's `redact_secrets` differs from the one the context held, the
+/// span content switches are set again to match, so a `/set
+/// redact_secrets` that rebuilt the runner scrubs — or stops scrubbing —
+/// the spans exported after it. Nothing else of the telemetry moves.
+pub(crate) fn commit_running_config(context: &mut DriverContext, config: dch_config::DchConfig) {
+    if config.security.redact_secrets != context.config.security.redact_secrets {
+        crate::telemetry::refresh_redaction(
+            &context.lanes.telemetry,
+            config.security.redact_secrets,
+        );
+    }
+    context.config = config;
 }
 
 /// Tell the display the saver holds the committed overlay, so it publishes now.
@@ -618,15 +777,40 @@ fn restore_after_a_failed_build(
 /// display to date its next snapshot from.
 fn announce_overlay_committed(
     session_tx: &mpsc::UnboundedSender<SessionUpdate>,
+    transcript: &TranscriptHandle,
     context: &DriverContext,
 ) {
     if session_tx
         .send(SessionUpdate::OverlayCommitted {
             generation: context.state.overlay_generation.load(Ordering::SeqCst),
+            session_id: transcript.current_session_id(),
         })
         .is_err()
     {
         tracing::warn!("the overlay commit landed but the display is gone");
+    }
+}
+
+/// Tell the display the configuration the loop actually runs on.
+///
+/// Sent when the engine kept a configuration the display's own layers do
+/// not resolve to — a clear or a rebuild that could not stand left the
+/// engine on what it was built on — so the panel shows and re-resolves
+/// from that, not from a configuration no runner can be built from. The
+/// display assigns it and repaints; identity and recall are not its
+/// concern, and stay as the verdicts before this one left them.
+pub(crate) fn publish_running_config(
+    session_tx: &mpsc::UnboundedSender<SessionUpdate>,
+    context: &DriverContext,
+) {
+    let Some(document) = restored_defaults_document(&context.config) else {
+        return;
+    };
+    if session_tx
+        .send(SessionUpdate::RunningConfig { config: document })
+        .is_err()
+    {
+        tracing::warn!("the running configuration landed but the display is gone");
     }
 }
 
@@ -799,7 +983,7 @@ pub(crate) async fn switch_provider(
                 })),
             );
             context.overlay = overlay;
-            context.config = config.clone();
+            commit_running_config(context, config.clone());
             context
                 .state
                 .overlay_generation
@@ -965,7 +1149,10 @@ mod tests {
             &session_tx,
             SessionCommand::Mode {
                 mode: dch_config::PermissionMode::ReadOnly,
-                overlay: dch_config::SessionOverlay::new(),
+                stated: false,
+                generation: 0,
+                defaults: None,
+                defaults_hash: None,
             },
             &mut context,
         )
@@ -981,7 +1168,10 @@ mod tests {
             .expect("the move reports its commit")
             .expect("the session channel is open");
         assert!(
-            matches!(committed, SessionUpdate::OverlayCommitted { generation: 0 }),
+            matches!(
+                committed,
+                SessionUpdate::OverlayCommitted { generation: 0, .. }
+            ),
             "a landed move announces the saver's committed overlay first, dated before any \
              verdict moved the count: {committed:?}"
         );
@@ -1503,8 +1693,11 @@ mod tests {
         submit_tx
             .send(Submission::Command {
                 command: SessionCommand::Mode {
-                    overlay: dch_config::SessionOverlay::new(),
                     mode: dch_config::PermissionMode::ReadOnly,
+                    stated: false,
+                    generation: 0,
+                    defaults: None,
+                    defaults_hash: None,
                 },
             })
             .expect("driver channel open");
@@ -1563,6 +1756,7 @@ mod tests {
         session_rx: &mut mpsc::UnboundedReceiver<SessionUpdate>,
         mode_cell: &dch_config::SharedPermissionMode,
         requested: dch_config::PermissionMode,
+        generation: &Arc<std::sync::atomic::AtomicU64>,
     ) -> (dch_config::SessionOverlay, dch_config::PermissionMode) {
         // The panel flips the cell before the command dispatches.
         *mode_cell
@@ -1572,7 +1766,10 @@ mod tests {
             .send(Submission::Command {
                 command: SessionCommand::Mode {
                     mode: requested,
-                    overlay: dch_config::SessionOverlay::new(),
+                    stated: false,
+                    generation: generation.load(Ordering::SeqCst),
+                    defaults: None,
+                    defaults_hash: None,
                 },
             })
             .expect("driver channel open");
@@ -1650,6 +1847,7 @@ mod tests {
         // behind in the config.
         let runner = unreachable_runner().await;
         let (_, state) = TuiObserverState::new().into_observer();
+        let generation = Arc::clone(&state.overlay_generation);
         let (submit_tx, submit_rx) = mpsc::unbounded_channel();
         let (session_tx, mut session_rx) = mpsc::unbounded_channel();
         let mut base = unreachable_config();
@@ -1695,6 +1893,7 @@ mod tests {
             &mut session_rx,
             &mode_cell,
             dch_config::PermissionMode::Interactive,
+            &generation,
         )
         .await;
         assert_eq!(
@@ -1713,6 +1912,7 @@ mod tests {
             &mut session_rx,
             &mode_cell,
             dch_config::PermissionMode::Auto,
+            &generation,
         )
         .await;
         assert_eq!(
@@ -1749,6 +1949,7 @@ mod tests {
         // remembered refusals were dropped.
         let runner = unreachable_runner().await;
         let (_, state) = TuiObserverState::new().into_observer();
+        let generation = Arc::clone(&state.overlay_generation);
         let (submit_tx, submit_rx) = mpsc::unbounded_channel();
         let (session_tx, mut session_rx) = mpsc::unbounded_channel();
         let mut base = unreachable_config();
@@ -1832,6 +2033,7 @@ mod tests {
             &mut session_rx,
             &mode_cell,
             dch_config::PermissionMode::Auto,
+            &generation,
         )
         .await;
         assert_eq!(
@@ -1943,8 +2145,11 @@ mod tests {
         submit_tx
             .send(Submission::Command {
                 command: SessionCommand::Mode {
-                    overlay: dch_config::SessionOverlay::new(),
                     mode: dch_config::PermissionMode::ReadOnly,
+                    stated: false,
+                    generation: 0,
+                    defaults: None,
+                    defaults_hash: None,
                 },
             })
             .expect("driver channel open");
@@ -2091,8 +2296,11 @@ mod tests {
         submit_tx
             .send(Submission::Command {
                 command: SessionCommand::Mode {
-                    overlay: dch_config::SessionOverlay::new(),
                     mode: dch_config::PermissionMode::ReadOnly,
+                    stated: false,
+                    generation: 0,
+                    defaults: None,
+                    defaults_hash: None,
                 },
             })
             .expect("driver channel open");
@@ -2144,6 +2352,215 @@ mod tests {
              the cell belongs to the newest request"
         );
         let _ = driver.await;
+    }
+
+    #[tokio::test]
+    async fn a_rebuild_that_flips_redact_secrets_moves_the_span_content_path() {
+        use crate::telemetry::test_support::{Recorded, record_turn_input_through};
+        // A `/set redact_secrets true` rebuilds the runner, and the
+        // commit's one throat sets the span content switches again from the
+        // handle's own policy: a turn input recorded after the rebuild is
+        // scrubbed, where one recorded before it, under the launch value,
+        // was verbatim. The switches are process-wide, so the reads run
+        // under the prompt switch's lock.
+        let _switch = crate::telemetry::test_support::lock_prompt_switch();
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let handle = crate::telemetry::configured_handle(
+            dir.path(),
+            "[telemetry]\ndetail = \"full\"\ncapture = [\"prompts\", \"responses\"]\n\
+             [[telemetry.sinks]]\ntype = \"file\"\n[security]\nredact_secrets = false\n",
+        );
+        let runner = unreachable_runner().await;
+        let mut runner = runner;
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            uuid::Uuid::new_v4(),
+            "m".to_string(),
+            dir.path().to_path_buf(),
+        ));
+        let transcript = TranscriptWorker::spawn(Arc::clone(&saver)).0;
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        let (_, state) = TuiObserverState::new().into_observer();
+        let mut lanes = InteractiveLanes::detached();
+        lanes.telemetry = handle;
+        let mut base = unreachable_config();
+        base.security.redact_secrets = false;
+        let mut context = DriverContext {
+            config: base.clone(),
+            defaults: Arc::new(dch_config::DchConfig::default()),
+            defaults_hash: None,
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
+            workdir: std::path::PathBuf::from("."),
+            sessions_root: dir.path().to_path_buf(),
+            state,
+            shutting_down: shutdown_flag(false),
+            lanes,
+            overrides: RunOverrides {
+                permission_named: false,
+            },
+        };
+        let recorded = Recorded::default();
+        let secret = "api_key=abcdefghijklmnop\nport = 8080\n";
+        let seen = record_turn_input_through(&recorded, secret);
+        assert!(
+            seen.contains("abcdefghijklmnop"),
+            "under the launch value the span content path records verbatim: {seen:?}"
+        );
+        let mut overlay = context.overlay.clone();
+        overlay.set("security.redact_secrets", toml::Value::Boolean(true));
+        apply_reconfigure(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            &mut context,
+            OverlaySnapshot {
+                overlay,
+                generation: 0,
+            },
+            None,
+            true,
+        )
+        .await;
+        assert!(
+            context.config.security.redact_secrets,
+            "the rebuild committed the flipped key"
+        );
+        let seen = record_turn_input_through(&recorded, secret);
+        assert!(
+            !seen.contains("abcdefghijklmnop"),
+            "the commit moved the span content switches: a turn input recorded after it is scrubbed: {seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn written_defaults_ride_the_mode_move_and_are_adopted_only_by_a_standing_build() {
+        // A `/setg permission_mode` hands the written defaults to the mode
+        // command. A build that cannot stand on them — a blank fallback in
+        // the file — leaves the session on the defaults it ran, on the
+        // context and the saver alike, hands those back to the display, and
+        // the notice says the file was written; a build that stands adopts
+        // them, hash included.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let runner = unreachable_runner().await;
+        let mut runner = runner;
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            uuid::Uuid::new_v4(),
+            "m".to_string(),
+            dir.path().to_path_buf(),
+        ));
+        let transcript = TranscriptWorker::spawn(Arc::clone(&saver)).0;
+        let (session_tx, mut session_rx) = mpsc::unbounded_channel();
+        let (_, state) = TuiObserverState::new().into_observer();
+        let lanes = InteractiveLanes::detached();
+        let mut context = DriverContext {
+            config: unreachable_config(),
+            defaults: Arc::new(dch_config::DchConfig::default()),
+            defaults_hash: Some(0xABCD),
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
+            workdir: std::path::PathBuf::from("."),
+            sessions_root: dir.path().to_path_buf(),
+            state,
+            shutting_down: shutdown_flag(false),
+            lanes,
+            overrides: RunOverrides {
+                permission_named: false,
+            },
+        };
+        transcript.set_defaults_hash(Some(0xABCD));
+        let mut written = dch_config::DchConfig::default();
+        written.api.fallback_model = Some(String::new());
+        move_mode(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            &mut context,
+            ModeMove {
+                mode: dch_config::PermissionMode::ReadOnly,
+                stated: true,
+                generation: 0,
+                defaults: Some(Box::new(written)),
+                defaults_hash: Some(0xBEEF),
+            },
+        )
+        .await;
+        assert_eq!(
+            context.defaults_hash,
+            Some(0xABCD),
+            "a build that could not stand adopts neither the written defaults nor their hash"
+        );
+        assert_eq!(
+            context.defaults.api.fallback_model, None,
+            "the context keeps the defaults the loop ran"
+        );
+        assert_eq!(
+            transcript
+                .saver
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .defaults_hash,
+            Some(0xABCD),
+            "and so does the saver"
+        );
+        let mut handed_back = None;
+        let mut said = false;
+        while let Ok(update) = session_rx.try_recv() {
+            match update {
+                SessionUpdate::ConfigRestored { defaults, .. } => handed_back = defaults,
+                SessionUpdate::Notice { text } if text.contains("the rebuild failed") => {
+                    said = text.contains("written to the defaults file");
+                }
+                _ => {}
+            }
+        }
+        let handed_back = handed_back.expect("the restore hands the running defaults back");
+        let running = dch_config::DchConfig::from_toml_value(handed_back)
+            .expect("the restore's document is one the loader reads back");
+        assert_eq!(
+            running.api.fallback_model, None,
+            "and they are the ones the loop ran, not the written file's"
+        );
+        assert!(
+            said,
+            "the notice says the file was written and the session kept its defaults"
+        );
+
+        // A build that stands adopts them.
+        let mut written = dch_config::DchConfig::default();
+        written.display.theme = "nord".to_string();
+        let live = context.state.overlay_generation.load(Ordering::SeqCst);
+        move_mode(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            &mut context,
+            ModeMove {
+                mode: dch_config::PermissionMode::Auto,
+                stated: true,
+                generation: live,
+                defaults: Some(Box::new(written)),
+                defaults_hash: Some(0xBEEF),
+            },
+        )
+        .await;
+        assert_eq!(
+            context.defaults_hash,
+            Some(0xBEEF),
+            "the written file's hash"
+        );
+        assert_eq!(
+            context.defaults.display.theme, "nord",
+            "and the written file's defaults"
+        );
+        assert_eq!(
+            transcript
+                .saver
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .defaults_hash,
+            Some(0xBEEF),
+            "stamped on the saver beside them"
+        );
     }
 
     /// A display-only snapshot dated before a rollback is refused as stale.
@@ -2943,7 +3360,7 @@ mod tests {
         assert!(
             matches!(
                 session_rx.try_recv(),
-                Ok(SessionUpdate::OverlayCommitted { generation: 1 })
+                Ok(SessionUpdate::OverlayCommitted { generation: 1, .. })
             ),
             "an adopted snapshot commits with no restore — the commit's announce is all that \
              follows, dated with the switch's count"
@@ -3873,8 +4290,11 @@ mod tests {
         // naming the mode before and after, in their wire spellings, and
         // the one asker there is.
         let events = commanded_events(SessionCommand::Mode {
-            overlay: dch_config::SessionOverlay::new(),
             mode: dch_config::PermissionMode::ReadOnly,
+            stated: false,
+            generation: 0,
+            defaults: None,
+            defaults_hash: None,
         })
         .await;
         let moves: Vec<_> = events

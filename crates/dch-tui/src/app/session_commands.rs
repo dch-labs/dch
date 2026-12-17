@@ -333,12 +333,15 @@ impl TuiApp {
         };
         let mut candidate = self.config_state.overlay.clone();
         candidate.set(path, parsed);
-        if let Err(why) = self.send_reconfigure(key, candidate, None, None) {
-            self.post_notice(format!(
-                "could not set {key}: {why} — the session keeps its value"
-            ));
-            return;
-        }
+        let outcome = match self.send_reconfigure(key, candidate, None, None) {
+            Err(why) => {
+                self.post_notice(format!(
+                    "could not set {key}: {why} — the session keeps its value"
+                ));
+                return;
+            }
+            Ok(outcome) => outcome,
+        };
         let flagged = self.config_state.flags.contains(path);
         let flag_note = if flagged {
             " — a launch flag states this key and outranks it this run"
@@ -361,8 +364,17 @@ impl TuiApp {
                 ));
             }
             Some(config_fields::Live::Rebuild) => {
+                // What the notice says is what happened: a loop took the
+                // value, or nothing was running and the session stores it.
+                let landing = match outcome {
+                    ReconfigureOutcome::Sent { .. } => "sent to the running loop",
+                    ReconfigureOutcome::NotSent => {
+                        "stored with this session; no running loop to \
+                                                     take it"
+                    }
+                };
                 self.post_notice(format!(
-                    "{key} = {shown} — sent to the running loop, this session keeps it\
+                    "{key} = {shown} — {landing}, this session keeps it\
                      {flag_note} (make it the default: /setg {key} {value})"
                 ));
             }
@@ -484,15 +496,21 @@ impl TuiApp {
             "permissions.preset",
             toml::Value::String(selected.to_string()),
         );
-        let damaged = self.permission.permission_memory.damage_standing();
         let adoption = self.permission.permission_adoption_guard.clone();
         let _held = adoption.as_ref().map(|guard| {
             guard
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         });
-        // The layers resolve first: a selection they refuse moves nothing
-        // shared — neither the cell nor the saver hears of it.
+        let damaged = self.permission.permission_memory.damage_standing();
+        if self.state.overlay_generation.load(Ordering::SeqCst)
+            != self.config_state.overlay_generation
+        {
+            self.post_notice(
+                "the session is changing under that command — run it again".to_string(),
+            );
+            return;
+        }
         if let Err(why) = self.send_reconfigure("preset", candidate, None, None) {
             self.post_notice(format!(
                 "preset {selected:?} not adopted — the layers no longer resolve ({why})"
@@ -505,10 +523,6 @@ impl TuiApp {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(selected.to_string());
         }
         if damaged {
-            // The selection is the session's to remember even while its
-            // rules wait: the resolve above handed the overlay to the
-            // saver, and the rules cell stays tightened until
-            // /permissions repair re-seeds it from this selection.
             self.post_notice(format!(
                 "preset {selected:?} selected — its rules wait for /permissions repair"
             ));
@@ -633,6 +647,10 @@ impl TuiApp {
     /// their hash, no rebuild — is sent ahead of that command, so the
     /// driver's layers and the saver's hash follow the file too.
     ///
+    /// The answer says whether the command crossed to a loop and whether it
+    /// asked for a rebuild, so a caller's notice never says a value was sent
+    /// when nothing was there to take it.
+    ///
     /// # Errors
     ///
     /// The resolution's own refusal — a relation the layers break. Nothing
@@ -644,7 +662,7 @@ impl TuiApp {
         overlay: dch_config::SessionOverlay,
         defaults: Option<DchConfig>,
         defaults_hash: Option<u64>,
-    ) -> Result<(), dch_config::DchConfigError> {
+    ) -> Result<ReconfigureOutcome, dch_config::DchConfigError> {
         let reload = defaults.is_some();
         let layer_defaults = defaults.as_ref().unwrap_or(&self.config_state.defaults);
         let effective = dch_config::resolve(layer_defaults, &overlay, &self.config_state.flags)?;
@@ -672,28 +690,30 @@ impl TuiApp {
                 config_fields::live(path),
                 Some(config_fields::Live::Rebuild)
             )
-        });
+        }) || (reload && differs_beyond_display_keys(&previous, &self.config));
         if moved.contains(&"permission_mode") {
-            if let Some(new_defaults) = defaults {
-                self.send_command(SessionCommand::Reconfigure {
-                    overlay: self.config_state.overlay.clone(),
-                    defaults: Some(Box::new(new_defaults)),
-                    defaults_hash,
-                    rebuild: false,
-                    generation: self.config_state.overlay_generation,
-                });
-            }
-            self.move_permission_mode_live();
-            return Ok(());
+            // The defaults ride the move: the loop's build under the new
+            // mode adopts them on success and leaves them unadopted on
+            // failure, so the session never holds a file its layers refused.
+            let sent = self.move_permission_mode_live(defaults.map(Box::new), defaults_hash);
+            return Ok(if sent {
+                ReconfigureOutcome::Sent { rebuild: true }
+            } else {
+                ReconfigureOutcome::NotSent
+            });
         }
-        self.send_command(SessionCommand::Reconfigure {
+        let sent = self.send_command(SessionCommand::Reconfigure {
             overlay: self.config_state.overlay.clone(),
             defaults: defaults.map(Box::new),
             defaults_hash,
             rebuild,
             generation: self.config_state.overlay_generation,
         });
-        Ok(())
+        Ok(if sent {
+            ReconfigureOutcome::Sent { rebuild }
+        } else {
+            ReconfigureOutcome::NotSent
+        })
     }
 
     /// Say that a written default is not one this session's layers resolve against.
@@ -772,10 +792,17 @@ impl TuiApp {
         // the session's effective config: a relation the two differ on —
         // a `/set` that moved one side — is the file's to hold, and a
         // refusal naming the session's figure would blame a value the
-        // write never touches. The closed model set is the file's own
-        // check at write time, so an entry added to the file since the
-        // launch is one the default may name.
-        let parsed = match config_fields::parse_value(&self.config_state.defaults, key, &folded) {
+        // write never touches. The pair of limits is left to the document
+        // itself, which may have been edited by hand since the session
+        // loaded its defaults: the whole file is validated under the lock
+        // at write time, and that refusal names the field. The closed
+        // model set is the file's own check at write time, so an entry
+        // added to the file since the launch is one the default may name.
+        let parsed = match config_fields::parse_value_deferring_relations(
+            &self.config_state.defaults,
+            key,
+            &folded,
+        ) {
             Ok(parsed) => parsed,
             Err(why) => {
                 self.post_notice(format!("could not set the default {key}: {why}"));
@@ -1490,6 +1517,13 @@ impl TuiApp {
             );
             return;
         }
+        if self.pending_clear {
+            // One rotation at a time: a second clear keyed before the
+            // first verdict would reset the boundary the verdict is matched
+            // to, and the prompts keyed behind the first would be lost.
+            self.post_notice("a rotation is pending — wait for the fresh session".to_string());
+            return;
+        }
         self.permission
             .permission_memory
             .adopt(Vec::new(), Vec::new(), false);
@@ -1505,12 +1539,7 @@ impl TuiApp {
         self.scroll.scroll_to_bottom();
         if self.send_command(SessionCommand::Clear) {
             self.pending_clear = true;
-            self.pending_clear_recall = Some((
-                self.composer.input.history_len(),
-                self.composer_history
-                    .as_ref()
-                    .map_or(0, |history| history.snapshot().len()),
-            ));
+            self.pending_fresh_recall.clear();
         } else {
             self.land_clear_on_the_panel();
         }
@@ -1548,19 +1577,18 @@ impl TuiApp {
         // config — /config may say `dch` while the palette still shows
         // the ended session's until this re-apply.
         self.apply_display_state();
-        if let Some((editor, shared)) = self.pending_clear_recall.take() {
-            // The head that stood when the clear was submitted is the
-            // ended conversation's recall; what was recorded after it is
-            // the fresh session's own and stays. A refused rotation never
-            // reaches here, so the lists keep the old history whole.
-            self.composer.input.forget_history_head(editor);
+        // The ended conversation's recall leaves whole, and the prompts
+        // keyed behind the clear — the fresh session's own, kept aside
+        // since the lists may have evicted or de-duplicated them — are
+        // replayed into the empty lists through the same push.
+        self.composer.input.clear_history();
+        if let Some(history) = &self.composer_history {
+            history.clear();
+        }
+        for prompt in std::mem::take(&mut self.pending_fresh_recall) {
+            self.composer.input.record(prompt.clone());
             if let Some(history) = &self.composer_history {
-                history.keep_tail(shared);
-            }
-        } else {
-            self.composer.input.clear_history();
-            if let Some(history) = &self.composer_history {
-                history.clear();
+                history.push(prompt);
             }
         }
     }
@@ -1868,6 +1896,90 @@ pub(crate) struct ConfigState {
     /// default-changing commands with a notice rather than writing
     /// anywhere.
     pub(crate) defaults_target: Option<DefaultsTarget>,
+}
+
+/// What became of a value command once its layers resolved.
+///
+/// The resolution's refusal is the error beside it; this is the answer on
+/// success, and it says two things a caller's notice must not guess: whether
+/// a loop was there to take the command, and whether the one that took it
+/// was asked to rebuild. A value stored with no loop running is still the
+/// session's — the next loop reads it — and the notice says so rather than
+/// claiming a send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReconfigureOutcome {
+    /// The command crossed to the driver.
+    ///
+    /// `rebuild` says whether it asked for the loop to be rebuilt, so the
+    /// caller's notice names what the loop will do with the value.
+    Sent {
+        /// Whether the command asked for the loop to be rebuilt.
+        ///
+        /// True for a construction key — the loop is rebuilt on the value
+        /// — and for a mode move, which is a rebuild of its own; false for
+        /// a display key, which the panel applied itself.
+        rebuild: bool,
+    },
+
+    /// Nothing crosses to any loop: the session stores the value, and a
+    /// loop that is started later reads it.
+    NotSent,
+}
+
+/// Whether two effective configs differ anywhere outside the display keys.
+///
+/// A defaults file is read back whole, and the command vocabulary covers
+/// only its scalar keys: a model profile, an MCP server or a role override
+/// edited by hand moves nothing in `KEYS` yet changes what a runner must be
+/// built with. The two configs are compared as documents with every
+/// display key's path removed, so a pure display edit stays on the
+/// no-rebuild path and anything else asks for the build. Documents that do
+/// not serialize count as differing: no config of this loader's own making
+/// fails to, and a missed rebuild is the costlier error.
+fn differs_beyond_display_keys(previous: &DchConfig, next: &DchConfig) -> bool {
+    let strip = |config: &DchConfig| {
+        toml::Value::try_from(config).ok().map(|mut document| {
+            for key in config_fields::KEYS {
+                if matches!(config_fields::live(key), Some(config_fields::Live::Display))
+                    && let Some(path) = config_fields::path(key)
+                {
+                    remove_dotted(&mut document, path);
+                }
+            }
+            document
+        })
+    };
+    match (strip(previous), strip(next)) {
+        (Some(before), Some(after)) => before != after,
+        (None, _) | (_, None) => true,
+    }
+}
+
+/// Take the leaf at a dotted `path` out of a document.
+///
+/// Walks the parent tables by name and removes the leaf from the one that
+/// holds it; a parent missing on the way, or one that is not a table,
+/// ends the walk with nothing removed. The tables along the way stay,
+/// emptied or not — both documents of a comparison are stripped the same
+/// way, so an emptied table on one side has its twin on the other.
+fn remove_dotted(document: &mut toml::Value, path: &str) {
+    let segments: Vec<&str> = path.split('.').collect();
+    let Some((leaf, parents)) = segments.split_last() else {
+        return;
+    };
+    let mut cursor = document;
+    for parent in parents {
+        let Some(next) = cursor.get_mut(parent) else {
+            return;
+        };
+        if !next.is_table() {
+            return;
+        }
+        cursor = next;
+    }
+    if let toml::Value::Table(table) = cursor {
+        table.remove(*leaf);
+    }
 }
 
 /// The defaults file the default-changing commands write.
@@ -2404,6 +2516,178 @@ mod tests {
     }
 
     #[test]
+    fn a_preset_keyed_before_a_resume_marks_the_session_damaged_joins_no_rules() {
+        // The verdict is read under the adoption guard, not before it: a
+        // healthy `/preset` that waits for the guard while a live resume
+        // marks the session damaged must read the damage and write no
+        // rules — reading first would join the preset's allow over the
+        // standing verdict. The holder thread is that resume: it takes
+        // the guard, flips the marker once the command is surely waiting,
+        // and lets it through.
+        let mut config = dch_config::DchConfig::default();
+        config.permissions.preset = Some("p1".to_string());
+        config.permissions.presets.insert(
+            "p1".to_string(),
+            dch_permissions::Preset {
+                rules: vec![dch_config::PermissionRuleConfig {
+                    id: None,
+                    outcome: dch_config::PermissionRuleOutcome::Deny,
+                    tool: Some("Bash".to_string()),
+                    shell_prefix: None,
+                    path_glob: None,
+                }],
+            },
+        );
+        config.permissions.presets.insert(
+            "p2".to_string(),
+            dch_permissions::Preset {
+                rules: vec![dch_config::PermissionRuleConfig {
+                    id: None,
+                    outcome: dch_config::PermissionRuleOutcome::Allow,
+                    tool: Some("Bash".to_string()),
+                    shell_prefix: None,
+                    path_glob: None,
+                }],
+            },
+        );
+        let mut app = TuiApp::new(config.clone());
+        let rules_cell =
+            std::sync::Arc::new(std::sync::Mutex::new(config.permissions.engine_rules()));
+        let preset_cell = std::sync::Arc::new(std::sync::Mutex::new(None));
+        app.set_permission_config_rules_cell(Some(std::sync::Arc::clone(&rules_cell)));
+        app.set_permission_preset_cell(Some(std::sync::Arc::clone(&preset_cell)));
+        let adoption_guard = std::sync::Arc::new(std::sync::Mutex::new(()));
+        app.set_permission_adoption_guard(Some(std::sync::Arc::clone(&adoption_guard)));
+        let memory = app.permission.permission_memory.clone();
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let guard = std::sync::Arc::clone(&adoption_guard);
+        let holder = std::thread::spawn(move || {
+            let _held = guard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            held_tx.send(()).expect("the main thread listens");
+            // Long enough for the command to reach the guard and wait;
+            // the verdict lands while the guard is held, as a resume's
+            // would.
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            memory.adopt(Vec::new(), Vec::new(), true);
+        });
+        held_rx.recv().expect("the holder has the guard");
+        app.preset_command(Some("p2"));
+        holder.join().expect("the holder finishes");
+        assert_eq!(
+            *rules_cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            config.permissions.engine_rules(),
+            "the rules cell still holds the boot preset's rules — the selection's allow was \
+             not joined over the verdict"
+        );
+        assert_eq!(
+            *preset_cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            Some("p2".to_string()),
+            "the selection is recorded for the repair to seed from"
+        );
+        let notice = app
+            .transient_notice
+            .as_ref()
+            .expect("the held swap answers with a notice");
+        assert!(
+            notice.0.contains("wait for /permissions repair"),
+            "the notice names the door the rules wait at: {}",
+            notice.0
+        );
+        assert!(
+            adoption_guard.try_lock().is_ok(),
+            "a finished swap always releases the adoption guard"
+        );
+    }
+
+    #[test]
+    fn a_preset_keyed_while_a_resume_s_verdict_is_still_out_touches_neither_cell() {
+        // The driver landed a resume the display has not heard of: the
+        // shared count stands ahead of the display's own. A /preset keyed
+        // then resolves against the ended session's layers, and the driver
+        // would refuse its snapshot — but the cells are written by the
+        // display, and a refused snapshot restores the layers alone. So the
+        // ownership is checked first: both cells keep the resumed
+        // session's selection and rules, and the notice says to run it
+        // again.
+        let mut config = dch_config::DchConfig::default();
+        config.permissions.preset = Some("p1".to_string());
+        config.permissions.presets.insert(
+            "p1".to_string(),
+            dch_permissions::Preset {
+                rules: vec![dch_config::PermissionRuleConfig {
+                    id: None,
+                    outcome: dch_config::PermissionRuleOutcome::Deny,
+                    tool: Some("Bash".to_string()),
+                    shell_prefix: None,
+                    path_glob: None,
+                }],
+            },
+        );
+        config.permissions.presets.insert(
+            "p2".to_string(),
+            dch_permissions::Preset {
+                rules: vec![dch_config::PermissionRuleConfig {
+                    id: None,
+                    outcome: dch_config::PermissionRuleOutcome::Allow,
+                    tool: Some("Bash".to_string()),
+                    shell_prefix: None,
+                    path_glob: None,
+                }],
+            },
+        );
+        let mut app = TuiApp::new(config.clone());
+        let rules_cell =
+            std::sync::Arc::new(std::sync::Mutex::new(config.permissions.engine_rules()));
+        let preset_cell = std::sync::Arc::new(std::sync::Mutex::new(None));
+        app.set_permission_config_rules_cell(Some(std::sync::Arc::clone(&rules_cell)));
+        app.set_permission_preset_cell(Some(std::sync::Arc::clone(&preset_cell)));
+        // The driver's count moves as a landed resume's does; no verdict
+        // follows, so the display's tally stays behind.
+        app.state
+            .overlay_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert_ne!(
+            app.state
+                .overlay_generation
+                .load(std::sync::atomic::Ordering::SeqCst),
+            app.config_state.overlay_generation,
+            "the fixture: the shared count stands ahead of the display's"
+        );
+        app.preset_command(Some("p2"));
+        assert_eq!(
+            *rules_cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            config.permissions.engine_rules(),
+            "the rules cell keeps the resumed session's rules"
+        );
+        assert_eq!(
+            *preset_cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            None,
+            "and the selection cell is not written"
+        );
+        let notice = app
+            .transient_notice
+            .as_ref()
+            .expect("the refused selection answers with a notice");
+        assert!(
+            notice
+                .0
+                .contains("the session is changing under that command — run it again"),
+            "the notice says to run it again: {}",
+            notice.0
+        );
+    }
+
+    #[test]
     fn the_listing_names_the_selected_preset_rules_and_numbers_them() {
         // The gate evaluates the preset's rules beside the top-level
         // ones, so the listing shows both: the preset's rows marked
@@ -2654,12 +2938,42 @@ mod tests {
     }
 
     #[test]
-    fn a_session_set_stores_its_key_and_names_when_it_lands() {
+    fn a_session_set_with_a_loop_sends_the_rebuild_and_says_so() {
+        // With a driver behind the panel, a rebuild-class /set crosses as a
+        // reconfigure that asks for the build, and the notice says the
+        // value was sent — the two say the same thing.
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.host.submit_tx = Some(tx);
+        let out = command_output(&mut app, "/set auto_compact false");
+        let crate::queue::Submission::Command {
+            command: SessionCommand::Reconfigure { rebuild, .. },
+        } = rx.try_recv().expect("the set crosses to the driver")
+        else {
+            panic!("a value command travels as a reconfigure")
+        };
+        assert!(
+            rebuild,
+            "auto_compact is a construction key: the build is asked for"
+        );
+        assert!(
+            out.contains("sent to the running loop, this session keeps it"),
+            "the notice names the send: {out:?}"
+        );
+    }
+
+    #[test]
+    fn a_session_set_without_a_loop_stores_its_key_and_says_nothing_took_it() {
         let mut app = TuiApp::new(dch_config::DchConfig::default());
         let out = command_output(&mut app, "/set auto_compact false");
         assert!(
-            out.contains("sent to the running loop, this session keeps it"),
-            "the notice says what is true when it posts — the value is on its way to the loop: {out:?}"
+            out.contains("stored with this session; no running loop to take it"),
+            "the notice says what is true when it posts — nothing was there to take the \
+             value: {out:?}"
+        );
+        assert!(
+            !out.contains("sent to the running loop"),
+            "and never claims a send that did not happen: {out:?}"
         );
         assert!(
             out.contains("/setg auto_compact"),
@@ -3608,35 +3922,33 @@ mod tests {
     }
 
     #[test]
-    fn a_second_rotation_s_verdict_still_dates_the_panel_from_the_driver_s_count() {
-        // Two /clear commands in one burst set one local flag, and the driver
-        // rotates twice: the second verdict carries the driver's count even
-        // though no local flag is left to consume, and a value command keyed
-        // after it is dated with that count — a panel left one behind would
-        // have every later /set declined as stale.
+    fn a_rotation_verdict_the_display_never_saw_still_dates_the_panel_from_the_driver_s_count() {
+        // Two rotations can land while the display hears of one — a clear
+        // and a resume, or a verdict the channel dropped: the second
+        // verdict carries the driver's count even though no local flag is
+        // left to consume, and a value command keyed after it is dated
+        // with that count — a panel left one behind would have every later
+        // /set declined as stale. A second /clear is refused while one is
+        // pending, so the panel's own tally can no longer drift that way;
+        // the count is taken from the verdict, not tallied locally.
         let mut app = TuiApp::new(dch_config::DchConfig::default());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         app.host.submit_tx = Some(tx);
         app.run_command(Command::Clear);
-        app.run_command(Command::Clear);
-        for _ in 0..2 {
-            let crate::queue::Submission::Command {
-                command: SessionCommand::Clear,
-            } = rx.try_recv().expect("each clear crosses to the driver")
-            else {
-                panic!("a clear travels as a command")
-            };
-        }
+        let crate::queue::Submission::Command {
+            command: SessionCommand::Clear,
+        } = rx.try_recv().expect("the clear crosses to the driver")
+        else {
+            panic!("a clear travels as a command")
+        };
+        command_output(&mut app, "/set max_turns 7");
+        assert_eq!(
+            reconfigure_stamp(&mut rx),
+            0,
+            "keyed before the verdict, the snapshot predates the rotation"
+        );
         app.apply_session_update(SessionUpdate::SessionId {
             id: "22222222-2222-2222-2222-222222222222".to_string(),
-            cleared: true,
-            generation: 1,
-        });
-        // The driver's count is the authority: a rotation whose verdict
-        // never reached this panel still moved it, and the next verdict
-        // carries the figure as the driver holds it.
-        app.apply_session_update(SessionUpdate::SessionId {
-            id: "33333333-3333-3333-3333-333333333333".to_string(),
             cleared: true,
             generation: 3,
         });
@@ -3699,29 +4011,208 @@ mod tests {
     }
 
     #[test]
-    fn an_overlay_commit_verdict_publishes_the_transcript_and_re_dates_the_panel() {
+    fn a_second_clear_while_a_rotation_is_pending_is_refused() {
+        // One rotation at a time: a second /clear keyed before the first
+        // verdict is refused and sends nothing — two pending rotations
+        // would match one verdict to the other's boundary — and the
+        // prompt keyed behind the first still reaches the fresh session.
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_composer_history(crate::input::ComposerHistory::new());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
+        app.run_command(Command::Clear);
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Ok(crate::queue::Submission::Command {
+                    command: SessionCommand::Clear
+                })
+            ),
+            "the first clear crosses"
+        );
+        app.run_command(Command::Clear);
+        let out = app
+            .transient_notice
+            .as_ref()
+            .expect("the refusal answers")
+            .0
+            .clone();
+        assert!(
+            out.contains("a rotation is pending"),
+            "the second is refused: {out:?}"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "and sends nothing: one rotation at a time"
+        );
+        app.submit_text("the fresh session's prompt".to_string());
+        app.apply_session_update(SessionUpdate::SessionId {
+            id: "22222222-2222-2222-2222-222222222222".to_string(),
+            cleared: true,
+            generation: 1,
+        });
+        assert_eq!(
+            app.session_history(),
+            Some(vec!["the fresh session's prompt".to_string()]),
+            "the first verdict keeps the prompt keyed behind the first clear"
+        );
+        assert!(!app.pending_clear, "and the pending flag is consumed");
+    }
+
+    #[test]
+    fn a_prompt_keyed_behind_a_clear_survives_a_full_recall_list() {
+        // The recall lists evict their oldest at the cap, so a list filled
+        // to it keeps its length while the prompt keyed behind the clear
+        // pushes an old one out — a boundary taken by length would cut the
+        // wrong entry. Kept aside, the prompt is replayed whatever the
+        // lists did meanwhile.
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        let cap = crate::input::InputHistory::max_entries();
+        app.set_composer_history(crate::input::ComposerHistory::new());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
+        for n in 0..cap {
+            app.submit_text(format!("old prompt {n}"));
+        }
+        assert_eq!(
+            app.session_history().map(|list| list.len()),
+            Some(cap),
+            "the fixture: the shared list is full"
+        );
+        app.run_command(Command::Clear);
+        app.submit_text("the fresh session's prompt".to_string());
+        app.apply_session_update(SessionUpdate::SessionId {
+            id: "22222222-2222-2222-2222-222222222222".to_string(),
+            cleared: true,
+            generation: 1,
+        });
+        assert_eq!(
+            app.session_history(),
+            Some(vec!["the fresh session's prompt".to_string()]),
+            "the fresh session's recall is the prompt alone, whatever the lists evicted"
+        );
+    }
+
+    #[test]
+    fn a_prompt_repeating_the_ended_session_s_last_survives_the_clear() {
+        // The lists drop a consecutive duplicate, so a prompt that repeats
+        // the ended conversation's last one is never recorded on the fresh
+        // side — kept aside, it is replayed at the verdict all the same.
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_composer_history(crate::input::ComposerHistory::new());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
+        app.submit_text("again".to_string());
+        app.run_command(Command::Clear);
+        app.submit_text("again".to_string());
+        app.apply_session_update(SessionUpdate::SessionId {
+            id: "22222222-2222-2222-2222-222222222222".to_string(),
+            cleared: true,
+            generation: 1,
+        });
+        assert_eq!(
+            app.session_history(),
+            Some(vec!["again".to_string()]),
+            "the fresh session's recall carries the prompt the de-duplication never recorded"
+        );
+    }
+
+    #[test]
+    fn a_refused_clear_keeps_the_recall_whole_and_lets_the_side_list_go() {
+        // The driver refused the rewind: nothing rotates, the lists keep
+        // every prompt — the ones keyed behind the clear included, recorded
+        // on them all along — and the side list held for a fresh session
+        // that never came is dropped with the pending flag.
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_composer_history(crate::input::ComposerHistory::new());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
+        app.submit_text("the ended session's prompt".to_string());
+        app.run_command(Command::Clear);
+        app.submit_text("keyed behind the clear".to_string());
+        assert!(app.pending_clear, "the fixture: the rotation is pending");
+        app.apply_session_update(SessionUpdate::ClearRefused);
+        assert!(!app.pending_clear, "the pending flag drops");
+        assert!(
+            app.pending_fresh_recall.is_empty(),
+            "and the side list is let go"
+        );
+        assert_eq!(
+            app.session_history(),
+            Some(vec![
+                "the ended session's prompt".to_string(),
+                "keyed behind the clear".to_string()
+            ]),
+            "the recall keeps both prompts, the refused rotation having lost nothing"
+        );
+    }
+
+    #[test]
+    fn a_running_config_verdict_holds_what_the_loop_runs_and_repaints_from_it() {
+        // The engine kept a configuration the panel's layers do not resolve
+        // to: the verdict's document is re-read through the loader and held
+        // as the effective config — the retained fallback included — and
+        // the display's own state follows it, the palette with it.
+        let mut config = dch_config::DchConfig::default();
+        config.display.theme = "dch".to_string();
+        let mut app = TuiApp::new(config);
+        let opened_on = app.theme.name;
+        let mut running = dch_config::DchConfig::default();
+        running.display.theme = "nord".to_string();
+        running.api.fallback_model = None;
+        let document = toml::Value::try_from(&running).expect("the running config serializes");
+        app.apply_session_update(SessionUpdate::RunningConfig { config: document });
+        assert_eq!(
+            app.config.api.fallback_model, None,
+            "the effective config is the engine's, retained fallback included"
+        );
+        assert_eq!(
+            app.theme.name,
+            Theme::by_name("nord").expect("nord is a palette").name,
+            "and the display repainted from it: opened on {opened_on}"
+        );
+    }
+
+    #[test]
+    fn an_overlay_commit_verdict_publishes_only_for_the_session_that_committed() {
         // A value command that landed changes the saver and nothing else the
-        // display can see; the driver's commit verdict is the display's cue to
-        // publish now, so a session left idle — no later turn, an exit that
-        // skips the flush — still has the accepted setting on disk. The
-        // verdict also carries the driver's count, which the panel dates its
-        // next snapshot from.
+        // display can see; the driver's commit verdict is the display's cue
+        // to publish now, so a session left idle — no later turn, an exit
+        // that skips the flush — still has the accepted setting on disk.
+        // The verdict names the session that committed, and the display
+        // publishes only while it holds that session: a verdict taken after
+        // the driver moved onto another session publishes nothing, or the
+        // ended session's conversation would be written under the new one.
         let mut app = TuiApp::new(dch_config::DchConfig::default());
         let published = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = std::sync::Arc::clone(&published);
         app.set_turn_end_hook(Box::new(move |_conversation, _machine| {
             seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }));
+        let committed = uuid::Uuid::new_v4();
+        app.host.session_id = Some(uuid::Uuid::new_v4().to_string());
+        app.apply_session_update(SessionUpdate::OverlayCommitted {
+            generation: 2,
+            session_id: committed,
+        });
         assert_eq!(
             published.load(std::sync::atomic::Ordering::SeqCst),
             0,
-            "nothing is published before a commit"
+            "a verdict for a session the display no longer holds publishes nothing"
         );
-        app.apply_session_update(SessionUpdate::OverlayCommitted { generation: 3 });
+        assert_eq!(
+            app.config_state.overlay_generation, 2,
+            "and still re-dates the panel's snapshots from the driver's count"
+        );
+        app.host.session_id = Some(committed.to_string());
+        app.apply_session_update(SessionUpdate::OverlayCommitted {
+            generation: 3,
+            session_id: committed,
+        });
         assert_eq!(
             published.load(std::sync::atomic::Ordering::SeqCst),
             1,
-            "the commit publishes the transcript, once"
+            "the commit publishes the transcript, once, for its own session"
         );
         assert_eq!(
             app.config_state.overlay_generation, 3,
@@ -4092,13 +4583,14 @@ mod tests {
     }
 
     #[test]
-    fn a_setg_of_permission_mode_hands_the_driver_the_defaults_before_the_move() {
-        // The mode key's default is the one a single command cannot carry:
-        // the loop rebuilds under the mode through the mode command, so the
-        // written defaults and their hash go ahead of it as an adoption —
-        // no rebuild, since the mode command is the rebuild — and the mode
-        // command carries the session's layer as the panel holds it, which
-        // a `/setg` leaves without the key.
+    fn a_setg_of_permission_mode_rides_the_mode_move_with_its_defaults() {
+        // The mode key's default is the one a single command could not
+        // carry: the loop rebuilds under the mode through the mode command,
+        // and the written defaults and their hash ride that command — one
+        // command, no adoption ahead of the build — so the loop adopts them
+        // only once its build stands, and a build that cannot leaves the
+        // session on the defaults it ran. The move carries the session's
+        // layer as a delta, which a `/setg` leaves without the key.
         let dir = tempfile::tempdir().expect("tempdir");
         let mut app = TuiApp::new(dch_config::DchConfig::default());
         app.set_defaults_target(Some(DefaultsTarget {
@@ -4112,45 +4604,19 @@ mod tests {
             value: "read_only".to_string(),
         });
         let crate::queue::Submission::Command { command } =
-            rx.try_recv().expect("the adoption goes first")
+            rx.try_recv().expect("the move crosses to the driver")
         else {
             panic!("a command, not a prompt");
         };
-        let SessionCommand::Reconfigure {
-            overlay,
+        let SessionCommand::Mode {
+            mode,
+            stated,
             defaults: Some(defaults),
             defaults_hash: Some(hash),
-            rebuild,
-            generation: _,
+            ..
         } = command
         else {
-            panic!("the adoption is a reconfigure carrying the written defaults: {command:?}");
-        };
-        assert!(
-            !rebuild,
-            "the adoption asks for no rebuild — the mode command is the rebuild"
-        );
-        assert_eq!(
-            defaults.display.theme,
-            dch_config::DchConfig::default().display.theme,
-            "the written file's defaults ride whole"
-        );
-        assert!(
-            hash != 0,
-            "and the file's hash rides beside them, so the next resume never calls this \
-         session's own write a move: {hash}"
-        );
-        assert!(
-            !overlay.contains("runner.permission_mode"),
-            "a default states nothing on the session's layer: {overlay:?}"
-        );
-        let crate::queue::Submission::Command { command } =
-            rx.try_recv().expect("the move follows")
-        else {
-            panic!("a command, not a prompt");
-        };
-        let SessionCommand::Mode { mode, overlay } = command else {
-            panic!("the move is a mode command: {command:?}");
+            panic!("the move is a mode command carrying the written defaults: {command:?}");
         };
         assert_eq!(
             mode,
@@ -4158,12 +4624,22 @@ mod tests {
             "the loop is asked for the mode the file now defaults to"
         );
         assert!(
-            !overlay.contains("runner.permission_mode"),
-            "and the layer it commits states no mode: {overlay:?}"
+            !stated,
+            "and the delta states no mode on the session's layer"
+        );
+        assert_eq!(
+            defaults.runner.permission_mode,
+            dch_config::PermissionMode::ReadOnly,
+            "the written file's defaults ride with the move"
+        );
+        assert!(
+            hash != 0,
+            "and the file's hash rides beside them, so the next resume never calls this \
+             session's own write a move: {hash}"
         );
         assert!(
             rx.try_recv().is_err(),
-            "the adoption and the move are the whole command"
+            "the move is the whole command — no adoption rides ahead of the build"
         );
     }
 
@@ -4342,6 +4818,95 @@ mod tests {
         assert!(
             rebuild,
             "a construction field moved beside the keyed write asks for the rebuild"
+        );
+    }
+
+    #[test]
+    fn a_setg_validates_the_limit_pair_against_the_file_it_edits() {
+        // The session's cached defaults carry a 60 000 read ceiling; the
+        // file was hand-edited down to 49 152 since. A `/setg` of the cap
+        // is checked against the file, not the cache: 50 000 lands, where
+        // the cached figure would have refused it; 40 000 is refused by the
+        // document's own validation under the lock, naming the read
+        // ceiling the file carries, and the file is untouched.
+        let (_dir, file, target) = file_target("[runner]\nread_max_bytes = 49152\n");
+        let mut cached = dch_config::DchConfig::default();
+        cached.runner.read_max_bytes = 60_000;
+        cached.runner.max_tool_output_chars = 60_000;
+        let mut app = TuiApp::new(cached);
+        app.set_defaults_target(Some(target));
+        let out = command_output(&mut app, "/setg max_tool_output_chars 50000");
+        assert!(
+            out.contains("now your default"),
+            "the cap lands against the file's own read ceiling: {out:?}"
+        );
+        let written = std::fs::read_to_string(&file).expect("the file reads");
+        assert!(
+            written.contains("max_tool_output_chars = 50000"),
+            "the file carries it: {written}"
+        );
+        let out = command_output(&mut app, "/setg max_tool_output_chars 40000");
+        assert!(
+            out.contains("the file is untouched") && out.contains("read_max_bytes = 49152"),
+            "the document's own validation refuses a cap under the file's read ceiling, \
+             naming it: {out:?}"
+        );
+        let written = std::fs::read_to_string(&file).expect("the file reads");
+        assert!(
+            written.contains("max_tool_output_chars = 50000"),
+            "and the file still carries the earlier write: {written}"
+        );
+    }
+
+    #[test]
+    fn a_defaults_reload_rebuilds_for_a_change_outside_the_command_vocabulary() {
+        // The command vocabulary covers the scalar keys only; an MCP
+        // server edited into the file by hand moves nothing in it yet
+        // changes what a runner must be built with, so a `/setg` that
+        // reloads the file beside it asks for the rebuild. A hand edit
+        // that touches the display keys alone stays on the no-rebuild
+        // path. (A `[[models]]` entry would not do for the fixture: it
+        // re-selects `api.model`, a command key that already asks for the
+        // build.)
+        let (_dir, file, target) = file_target("[display]\nverbosity = \"normal\"\n");
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_defaults_target(Some(target));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.host.submit_tx = Some(tx);
+        std::fs::write(
+            &file,
+            "[display]\nverbosity = \"normal\"\ntheme = \"nord\"\n\
+             [[mcp.servers]]\nname = \"extra\"\ncommand = \"npx\"\n",
+        )
+        .expect("the hand edit since the launch");
+        command_output(&mut app, "/setg verbosity quiet");
+        let crate::queue::Submission::Command {
+            command: SessionCommand::Reconfigure { rebuild, .. },
+        } = rx.try_recv().expect("the setg crosses to the driver")
+        else {
+            panic!("a value command travels as a reconfigure")
+        };
+        assert!(
+            rebuild,
+            "an MCP server the reload brought in asks for the rebuild though no command key moved"
+        );
+        // The server stays: only the display keys move this time.
+        std::fs::write(
+            &file,
+            "[display]\nverbosity = \"quiet\"\ntheme = \"gruvbox\"\n\
+             [[mcp.servers]]\nname = \"extra\"\ncommand = \"npx\"\n",
+        )
+        .expect("a display-only hand edit");
+        command_output(&mut app, "/setg theme nord");
+        let crate::queue::Submission::Command {
+            command: SessionCommand::Reconfigure { rebuild, .. },
+        } = rx.try_recv().expect("the second setg crosses")
+        else {
+            panic!("a value command travels as a reconfigure")
+        };
+        assert!(
+            !rebuild,
+            "a reload that moved display keys alone asks for no rebuild"
         );
     }
 

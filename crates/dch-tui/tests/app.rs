@@ -14910,14 +14910,13 @@ fn an_unset_of_permission_mode_returns_to_the_default_and_touches_no_file() {
     else {
         panic!("a command, not a prompt");
     };
-    let dch_tui::SessionCommand::Mode { mode, overlay } = command else {
+    let dch_tui::SessionCommand::Mode { mode, stated, .. } = command else {
         panic!("a mode move: {command:?}");
     };
     assert_eq!(mode, dch_config::PermissionMode::Interactive);
-    assert_eq!(
-        overlay.get("runner.permission_mode"),
-        Some(&toml::Value::String("interactive".to_string())),
-        "the command carries the session's layer with the mode stated on it"
+    assert!(
+        stated,
+        "the command carries the delta with the mode stated on the session's layer"
     );
     app.run_command(Command::Unset {
         key: "permission_mode".to_string(),
@@ -14932,13 +14931,13 @@ fn an_unset_of_permission_mode_returns_to_the_default_and_touches_no_file() {
     else {
         panic!("a command, not a prompt");
     };
-    let dch_tui::SessionCommand::Mode { overlay, .. } = command else {
+    let dch_tui::SessionCommand::Mode { stated, .. } = command else {
         panic!("a mode move: {command:?}");
     };
     assert!(
-        !overlay.contains("runner.permission_mode"),
-        "and carries the layer with the key off — the driver commits that, so the \
-         save target records no mode the session un-made"
+        !stated,
+        "and carries the delta with the key off — the driver removes it, so the save \
+         target records no mode the session un-made"
     );
     assert!(
         !app.session_overlay().contains("runner.permission_mode"),

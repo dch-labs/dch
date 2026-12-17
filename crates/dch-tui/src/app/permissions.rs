@@ -367,11 +367,21 @@ impl TuiApp {
     /// names, a rebuild whose failure is the driver's to undo, from
     /// the loop's own config. Skipping any half of it leaves the
     /// display naming one mode while the gate enforces another. The
-    /// session's layer rides the command as the display holds it — the
-    /// mode stated on it by a `/mode`, the key taken off it by an `/unset
-    /// permission_mode` — and the driver commits that, never a key of
-    /// its own, so the save target records the choice the session made.
-    pub(crate) fn move_permission_mode_live(&mut self) {
+    /// command carries the move as a delta — whether the session's layer
+    /// states the mode after it, as a `/mode` does and an `/unset
+    /// permission_mode` does not — dated with the display's overlay count,
+    /// and the driver applies it to its own copy of the layer, so the
+    /// save target records the choice the session made and an edit keyed
+    /// for an ended session carries none of that session into the fresh
+    /// one. A `/setg` of the mode hands the written defaults over with the
+    /// move: the build under the new mode adopts them, and a build that
+    /// cannot stand leaves them unadopted. Answers whether the command
+    /// crossed to a loop.
+    pub(crate) fn move_permission_mode_live(
+        &mut self,
+        defaults: Option<Box<dch_config::DchConfig>>,
+        defaults_hash: Option<u64>,
+    ) -> bool {
         if let Some(cell) = self.permission.permission_mode_cell.as_ref() {
             *cell
                 .lock()
@@ -380,8 +390,11 @@ impl TuiApp {
         }
         self.send_command(SessionCommand::Mode {
             mode: self.config.runner.permission_mode,
-            overlay: self.config_state.overlay.clone(),
-        });
+            stated: self.config_state.overlay.contains("runner.permission_mode"),
+            generation: self.config_state.overlay_generation,
+            defaults,
+            defaults_hash,
+        })
     }
 
     /// Install the session's remembered-permission memory.

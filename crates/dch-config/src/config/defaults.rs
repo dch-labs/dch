@@ -1628,6 +1628,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     /// Whether an edit came back as the lock's own timed-out refusal.
     fn refused_by_the_lock(outcome: &Result<impl std::fmt::Debug, DchConfigError>) -> bool {
         matches!(
@@ -1636,6 +1637,7 @@ mod tests {
         )
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_held_lock_refuses_the_edit_instead_of_running_past_it() {
         // The lock's refusal is the edit's: a holder that never lets go

@@ -122,18 +122,14 @@ pub fn adopt_resumed_overlay(
     flags: &SessionOverlay,
     resumed: &SessionOverlay,
 ) -> Result<(SessionOverlay, Vec<String>), DchConfigError> {
-    // The whole set first: entries that are only valid together — a
-    // raised dispatch cap and a raised read ceiling, say — are retained
-    // untouched when the complete overlay resolves. Only a whole-set
-    // failure falls to the per-entry pass, which drops the refused
-    // entries one by one.
     if resolve(defaults, resumed, flags).is_ok() {
         return Ok((resumed.clone(), Vec::new()));
     }
     let mut adopted = SessionOverlay::new();
     let mut dropped = Vec::new();
     for (path, value) in resumed.entries() {
-        let candidate = SessionOverlay::new_with(path.as_str(), value.clone());
+        let mut candidate = adopted.clone();
+        candidate.set(path.as_str(), value.clone());
         if resolve(defaults, &candidate, flags).is_ok() {
             adopted.set(path.as_str(), value);
         } else {
@@ -406,6 +402,42 @@ mod tests {
         assert!(
             adopted.contains("display.colour"),
             "and the entry rides the layer, doing nothing: {adopted:?}"
+        );
+    }
+
+    #[test]
+    fn a_valid_pair_survives_the_recovery_that_drops_an_unrelated_entry() {
+        // The whole set fails on a preset this build no longer has; the
+        // per-entry pass used to try each entry alone, so the read ceiling
+        // was refused against the default cap and lost beside the cap it
+        // was raised with. Tried on top of the admitted set, the pair
+        // stands and only the preset is dropped, by name.
+        let mut defaults = DchConfig::default();
+        defaults.runner.max_tool_output_chars = 5_000;
+        defaults.runner.read_max_bytes = 4_000;
+        let mut resumed = SessionOverlay::new();
+        resumed.set("runner.max_tool_output_chars", toml::Value::Integer(10_000));
+        resumed.set("runner.read_max_bytes", toml::Value::Integer(6_000));
+        resumed.set(
+            "permissions.preset",
+            toml::Value::String("gone".to_string()),
+        );
+        let (adopted, dropped) = adopt_resumed_overlay(&defaults, &SessionOverlay::new(), &resumed)
+            .expect("the recovery answers");
+        assert_eq!(
+            dropped,
+            vec!["permissions.preset".to_string()],
+            "only the preset is dropped"
+        );
+        assert_eq!(
+            adopted.get("runner.max_tool_output_chars"),
+            Some(&toml::Value::Integer(10_000)),
+            "the raised cap stays"
+        );
+        assert_eq!(
+            adopted.get("runner.read_max_bytes"),
+            Some(&toml::Value::Integer(6_000)),
+            "and the read ceiling raised with it"
         );
     }
 

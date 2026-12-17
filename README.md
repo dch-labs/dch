@@ -552,8 +552,9 @@ Configuration resolves in layers, each winning over the one below:
    replaces both). Changes only by hand or by `/setg` and `/unsetg`, which
    edit one key in place, keep your comments and line endings (a file that
    mixes the two conventions takes its first line's), and validate before
-   writing, under a companion lock file so two `dch` sessions cannot lose
-   each other's edit.
+   writing, under a companion lock file — `flock(2)` on Unix, so two `dch`
+   sessions cannot lose each other's edit; where the kernel has no advisory
+   lock, the atomic staging is the only guard.
 3. **The session's own choices** — every `/set <key> <value>` (and
    `/preset`, `/model`) lands on the session's overlay, stored beside
    the transcript. A `/unset` drops one; a `/clear` drops them all but
@@ -692,11 +693,15 @@ log when `RUST_LOG` names none (an `http` sink, an `otlp` sink and a
 `langfuse` sink are built in the default build: the first posts its
 records as NDJSON to its URL, stripped of every class its `capture` line
 does not list; the second exports the run's spans and metrics over OTLP —
-its `capture` list deciding what content rides the spans (`prompts` and
+its `capture` list — narrowing the file's own `[telemetry] capture`, so a
+class the file does not list rides no sink — deciding what content rides
+the spans, at `detail = "full"` or `"trace"` alone (`prompts` and
 `responses` together the turn's input and reply as `input.value` and
 `output.value` — listed alone, neither leaves; `tool_io` a tool call's
-arguments and result; each scrubbed and cut as the file's records are,
-the raw `query` never sent) and whether the prompt rides the shared
+arguments and result; each cut as the file's records are, and scrubbed when
+`[security] redact_secrets` is on — a `/set redact_secrets` moves the
+spans' scrubbing at once, the file's at its next start — the raw `query`
+never sent) and whether the prompt rides the shared
 events every sink records, the file's among them; the third, the run as a
 Langfuse trace with its scores, filed under the session's id — a resumed
 session's runs beside the ones before it — metadata only,

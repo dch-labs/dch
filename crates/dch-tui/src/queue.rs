@@ -359,11 +359,14 @@ pub enum SessionCommand {
     /// carries, the conversation carried whole, everything else as it
     /// stood, and commits the session's layer as the display holds it
     /// after the move — a `/mode` states the mode on it, an `/unset
-    /// permission_mode` takes the key off — so the save target records
-    /// the choice the session made, or its absence. A rebuild that
-    /// fails is the driver's to undo: its `Err` arm restores the cell to
-    /// the mode the loop still runs under, keeps the layer it ran under,
-    /// and the notice says the loop kept its mode.
+    /// permission_mode` takes the key off — as a delta the driver applies
+    /// to its own copy of the layer, never the display's whole overlay: an
+    /// edit keyed for a session that has since ended carries nothing of
+    /// that session's into the fresh one. A rebuild that fails is the
+    /// driver's to undo: its `Err` arm restores the cell to the mode the
+    /// loop still runs under, keeps the layer it ran under, and the notice
+    /// says the loop kept its mode. A command dated before a change the
+    /// driver already made is refused as stale, the `Reconfigure` way.
     Mode {
         /// The mode the loop moves to.
         ///
@@ -371,13 +374,36 @@ pub enum SessionCommand {
         /// sends only a value the file would accept.
         mode: dch_config::PermissionMode,
 
-        /// The session's own layer as the display holds it after the move.
+        /// Whether the display's layer states the mode after the move.
         ///
-        /// Authoritative for the driver's copy of the layer: a `/mode`
-        /// names the mode on it and an `/unset permission_mode` leaves
-        /// the key off, and the driver commits exactly that, never a key
-        /// of its own.
-        overlay: dch_config::SessionOverlay,
+        /// The delta's one bit: `true` when a `/mode` named the mode on
+        /// the session's layer and the driver sets that key on its own
+        /// copy; `false` when an `/unset permission_mode` took the key
+        /// off and the driver removes it. Every other key of the layer is
+        /// the driver's own, untouched.
+        stated: bool,
+
+        /// The display's own overlay count when the command was keyed.
+        ///
+        /// Compared with the driver's, as a `Reconfigure`'s is: a command
+        /// dated before a rotation or a resume the driver already landed
+        /// belongs to the ended session and is refused, so the fresh
+        /// session's layer takes none of its keys.
+        generation: u64,
+
+        /// The defaults a `/setg` of the mode just wrote, when one did.
+        ///
+        /// `None` for a plain `/mode`. The loop's build under the new mode
+        /// resolves from them and adopts them — on the context and the
+        /// saver — only once it stands; a build that fails leaves the
+        /// session on the defaults it ran, the file keeping the write.
+        defaults: Option<Box<dch_config::DchConfig>>,
+
+        /// The written defaults file's hash, beside `defaults`.
+        ///
+        /// Adopted with the defaults on a standing build, so the session's
+        /// file never names defaults the loop did not run.
+        defaults_hash: Option<u64>,
     },
 
     /// Rebuild the runner on a different provider, carrying the
@@ -761,6 +787,32 @@ pub enum SessionUpdate {
         generation: u64,
     },
 
+    /// The configuration the loop actually runs on, for the display to hold too.
+    ///
+    /// Posted when the engine kept a configuration the display's own
+    /// layers do not resolve to — a clear or a rebuild that could not
+    /// stand left it on what it was built on — so the panel's `/config`
+    /// and its later resolves name what runs, not a configuration no
+    /// runner could be built from. Identity and recall are not touched.
+    RunningConfig {
+        /// The engine's configuration, whole, as the document the loader reads.
+        ///
+        /// Serialized from the running config and re-read through
+        /// [`DchConfig::from_toml_value`](dch_config::DchConfig::from_toml_value),
+        /// the loader's own validated entry, so the display holds the
+        /// config as it stands — the enforced mode included — and
+        /// repaints from it.
+        config: toml::Value,
+    },
+
+    /// A `/clear` the driver refused: the loop kept its history, the ended session stands.
+    ///
+    /// Sent when the rewind could not empty the loop, so the display stops
+    /// waiting for a fresh id: its pending flag drops and the prompts it
+    /// kept aside for the fresh session are let go, the recall lists never
+    /// having lost them.
+    ClearRefused,
+
     /// The driver committed the session's overlay; the saver holds it.
     ///
     /// Posted after a value command landed — with or without a rebuild —
@@ -776,6 +828,14 @@ pub enum SessionUpdate {
         /// so the driver can tell a snapshot built before this commit
         /// from one built after it.
         generation: u64,
+
+        /// The session whose saver committed.
+        ///
+        /// The display publishes only while it holds this session: a
+        /// verdict taken after the driver moved onto another session
+        /// publishes nothing, or the ended session's conversation would
+        /// be written under the new one's saver.
+        session_id: uuid::Uuid,
     },
 
     /// The permission mode now in force, moved without a `/mode` of

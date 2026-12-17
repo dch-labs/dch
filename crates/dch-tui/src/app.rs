@@ -511,16 +511,18 @@ pub struct TuiApp {
     /// after the rotation actually landed.
     pub(crate) pending_clear: bool,
 
-    /// Where the two recall lists stood when the pending `/clear` was submitted.
+    /// The prompts keyed behind a pending `/clear`, kept aside for the fresh session.
     ///
-    /// The editor's entry count and the shared cell's, in that order.
-    /// The rotation verdict drops exactly that head — the ended
-    /// conversation's recall — and keeps what was recorded after it: a
-    /// prompt keyed behind the `/clear` in the same burst belongs to the
-    /// fresh session, and emptying the lists at the verdict would lose
-    /// it. `None` when no clear is pending, and for a clear the panel
-    /// lands by itself, which empties the lists whole as before.
-    pub(crate) pending_clear_recall: Option<(usize, usize)>,
+    /// A prompt submitted while the rotation is pending is recorded on the
+    /// recall lists like any other — Up recalls it at once — and here,
+    /// outside them: the lists evict their oldest at the cap and drop a
+    /// consecutive duplicate, so a full list or a prompt that repeats the
+    /// ended conversation's last one would not survive the verdict's
+    /// emptying. When the fresh session lands, the lists are emptied and
+    /// this side list is replayed into them; when the rotation is refused,
+    /// it is dropped, the lists never having lost a thing. Empty whenever
+    /// no clear is pending.
+    pub(crate) pending_fresh_recall: Vec<String>,
 
     /// The composer's state: the editor, wrap geometry, and cache.
     ///
@@ -681,7 +683,7 @@ impl TuiApp {
             },
             composer_history: None,
             pending_clear: false,
-            pending_clear_recall: None,
+            pending_fresh_recall: Vec::new(),
             queue: QueueState::default(),
             questions: QuestionState::default(),
             completion: CompletionState::default(),
@@ -815,15 +817,9 @@ impl TuiApp {
                     self.pending_clear = false;
                     self.land_clear_on_the_panel();
                 }
-                // The driver's count is the authority, applied whatever the
-                // local flag did: a second rotation whose flag an earlier
-                // verdict consumed still moved it, and a panel one behind
-                // would have every later /set refused as stale.
                 self.config_state.overlay_generation = generation;
             }
             SessionUpdate::ModelName { overlay, .. } | SessionUpdate::Provider { overlay, .. } => {
-                // The driver's committed overlay replaces the panel's — the
-                // wire fields imply from the entry, they never pin.
                 self.set_session_overlay(overlay);
                 self.count_driver_overlay_change();
                 let _adopted = self.adopt_effective_config("model");
@@ -873,17 +869,33 @@ impl TuiApp {
                 }
                 let _adopted = self.adopt_effective_config("config");
                 self.apply_display_state();
-                // The rollback moved the driver's count past every snapshot
-                // dated before it; the panel's follows, so its next value
-                // command is dated after the restoration, not before.
                 self.config_state.overlay_generation = generation;
             }
-            SessionUpdate::OverlayCommitted { generation } => {
-                // The saver holds the committed overlay, and only a save writes
-                // it: published now, a session left idle exits with the
-                // accepted setting on disk.
+            SessionUpdate::ClearRefused => {
+                self.pending_clear = false;
+                self.pending_fresh_recall.clear();
+            }
+            SessionUpdate::RunningConfig { config } => {
+                match dch_config::DchConfig::from_toml_value(config) {
+                    Ok(config) => {
+                        self.config = config;
+                        self.apply_display_state();
+                    }
+                    Err(why) => self.post_notice(format!(
+                        "the loop kept its configuration, but the display could not re-read \
+                         it ({why}) — /config may show a value the loop does not run until \
+                         the next /set"
+                    )),
+                }
+            }
+            SessionUpdate::OverlayCommitted {
+                generation,
+                session_id,
+            } => {
                 self.config_state.overlay_generation = generation;
-                self.publish_transcript_now();
+                if self.host.session_id.as_deref() == Some(session_id.to_string().as_str()) {
+                    self.publish_transcript_now();
+                }
             }
             SessionUpdate::Notice { text } => self.post_notice(text),
             SessionUpdate::SessionCatalog { rows } => self.open_session_picker(rows),
@@ -2586,7 +2598,14 @@ impl TuiApp {
                 }
             } else {
                 match self.scroll.pin_identity {
-                    Some(identity) => self.bake.pin_row_after_rewrap(identity).unwrap_or(pin),
+                    Some(identity) => match self.bake.pin_row_after_rewrap(identity) {
+                        Some(row) => row,
+                        None if self.bake.pin_block_stands(identity) => {
+                            retained = Some(identity);
+                            pin
+                        }
+                        None => pin,
+                    },
                     None => {
                         match self
                             .scroll

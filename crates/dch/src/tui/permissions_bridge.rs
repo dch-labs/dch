@@ -179,6 +179,30 @@ pub(crate) fn reseed_config_rules_cell(
         .clone_from(&dch_loop::config_rules_at(config, preset));
 }
 
+/// Re-seed the config-rules cell from the configuration's join at `preset`, keeps its denies alone.
+///
+/// A damaged restore's re-seed: the target's own preset is the selection
+/// from the adoption on, and a deny that preset defines must reach the
+/// gate even while the verdict stands — so the cell takes the preset's
+/// rules with every allow dropped, the fail-closed posture the damage
+/// requires and the target's denies both. Tightening the outgoing cell
+/// alone would carry none of the target's denies, and the gate would read
+/// the previous session's rules under a config naming the target's.
+pub(crate) fn reseed_config_rules_cell_tightened(
+    cell: &std::sync::Arc<std::sync::Mutex<Vec<dch_permissions::Rule>>>,
+    config: &dch_config::DchConfig,
+    preset: Option<&str>,
+) {
+    cell.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone_from(
+            &dch_loop::config_rules_at(config, preset)
+                .into_iter()
+                .filter(|rule| rule.outcome != dch_permissions::PermissionOutcome::Allow)
+                .collect::<Vec<_>>(),
+        );
+}
+
 /// Fail a damaged permissions restore closed at startup, on every
 /// lever the session owns.
 ///

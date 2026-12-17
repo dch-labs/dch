@@ -111,6 +111,9 @@ impl TuiApp {
         if let Some(history) = &self.composer_history {
             history.push(text.to_string());
         }
+        if self.pending_clear {
+            self.pending_fresh_recall.push(text.to_string());
+        }
     }
 
     /// Tell the driver that the prompt `id` was corrected after it went out.
