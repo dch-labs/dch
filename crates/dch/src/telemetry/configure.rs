@@ -815,10 +815,11 @@ fn content_redactor(redaction: Redaction) -> Option<loopctl::tracing_spans::Cont
 /// time would otherwise stand for the rest of the process: spans exported
 /// after a flip to on would carry the secrets the recorder now scrubs, and
 /// a flip to off would keep scrubbing what the user asked to see. The
-/// switches are set from the handle's own policy and cap, so nothing else
-/// moves. The file recorder is not reached: its sinks took their redaction
-/// when they were built, and follow the launch value for the process's
-/// life. A disabled handle configured no switches, so none are touched.
+/// redactor and the cap are set from the handle's own figures; the capture
+/// switches are not touched, so an exporter's narrowing of them stands.
+/// The file recorder is not reached: its sinks took their redaction when
+/// they were built, and follow the launch value for the process's life. A
+/// disabled handle configured no switches, so none are touched.
 pub(crate) fn refresh_redaction(handle: &TelemetryHandle, redact: bool) {
     if !handle.is_on() {
         return;
@@ -828,7 +829,14 @@ pub(crate) fn refresh_redaction(handle: &TelemetryHandle, redact: bool) {
     } else {
         Redaction::Off
     };
-    set_content_switches(&handle.policy(), redaction, handle.max_field_bytes());
+    // The redactor and the cap alone: the capture switches stay as the
+    // sinks left them. An exporter narrows them when it is built — a
+    // sink whose `capture` list excludes a class turns that class's
+    // switch off — and resetting them from the recorder's global policy
+    // would turn the class back on, exporting content the sink excluded;
+    // scrubbing does not undo an exclusion.
+    loopctl::tracing_spans::set_content_max_bytes(handle.max_field_bytes());
+    loopctl::tracing_spans::set_content_redactor(content_redactor(redaction));
 }
 
 /// Build the Langfuse layer over `agent`, behind the native route's filter.
@@ -1667,6 +1675,52 @@ mod tests {
             install.swaps(),
             1,
             "rebuilt in the text shape just the same"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_runtime_redaction_refresh_leaves_the_capture_switches_as_the_sinks_left_them() {
+        // The refresh moves the redactor and the cap alone. An exporter
+        // narrows the capture switches when it is built — a sink whose
+        // capture list excludes a class turns that class off — and a
+        // refresh that reset them from the recorder's global policy would
+        // export the class the sink excluded. Here the narrowing stands in
+        // for the exporter's: with content capture on, the switches go off
+        // as a metadata-only sink would have them, and the refresh for a
+        // redaction change leaves them off while the redactor moves.
+        let _switch = crate::telemetry::test_support::lock_prompt_switch();
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = config_with(
+            "[telemetry]\ndetail = \"full\"\ncapture = [\"prompts\", \"responses\", \"tool_io\"]\n\
+             [[telemetry.sinks]]\ntype = \"file\"\n[security]\nredact_secrets = false\n",
+        );
+        let (handle, _install, _) =
+            configured_with_warnings(&config, &instance, &|_| Err(std::env::VarError::NotPresent));
+        assert!(
+            loopctl::tracing_spans::turn_content_capture()
+                && loopctl::tracing_spans::tool_content_capture(),
+            "the fixture: a content-capturing session turns both switches on"
+        );
+        loopctl::tracing_spans::set_turn_content_capture(false);
+        loopctl::tracing_spans::set_tool_content_capture(false);
+        refresh_redaction(&handle, true);
+        assert!(
+            !loopctl::tracing_spans::turn_content_capture()
+                && !loopctl::tracing_spans::tool_content_capture(),
+            "the refresh leaves the capture switches as the sinks left them"
+        );
+        let cap = loopctl::tracing_spans::content_max_bytes();
+        refresh_redaction(&handle, false);
+        assert_eq!(
+            loopctl::tracing_spans::content_max_bytes(),
+            handle.max_field_bytes(),
+            "the cap follows the handle: {cap} before"
+        );
+        assert!(
+            !loopctl::tracing_spans::turn_content_capture(),
+            "and the switches still stand"
         );
     }
 

@@ -8,6 +8,77 @@
 //! lives in this crate.
 pub use dch_config::fields::*;
 
+use dch_config::DchConfig;
+
+/// The running configuration with the display keys of `layered` on it.
+///
+/// The display's reconciliation of a running snapshot: the engine's
+/// configuration stands for everything a runner is built from, while the
+/// display keys — which the panel applies itself, and which a local edit
+/// accepted after the rollback may have moved — come from the panel's own
+/// resolved layers, so an accepted theme change stays on screen. A `layered`
+/// document that fails to serialize leaves the running configuration as it
+/// stands.
+pub(crate) fn with_display_keys_from(running: &mut DchConfig, layered: &DchConfig) {
+    let Ok(layered) = toml::Value::try_from(layered) else {
+        return;
+    };
+    let Ok(mut document) = toml::Value::try_from(&*running) else {
+        return;
+    };
+    for key in KEYS {
+        if !matches!(live(key), Some(Live::Display)) {
+            continue;
+        }
+        let Some(path) = path(key) else {
+            continue;
+        };
+        if let Some(value) = at_path(&layered, path) {
+            set_path(&mut document, path, value.clone());
+        }
+    }
+    if let Ok(reconciled) = DchConfig::from_toml_value(document) {
+        *running = reconciled;
+    }
+}
+
+/// The value at a dotted `path`, when every table on the way stands.
+///
+/// A segment naming nothing, or naming a value rather than a table, ends
+/// the walk with `None` — the caller leaves that key as the running config
+/// has it.
+fn at_path<'a>(document: &'a toml::Value, path: &str) -> Option<&'a toml::Value> {
+    let mut cursor = document;
+    for segment in path.split('.') {
+        cursor = cursor.get(segment)?;
+    }
+    Some(cursor)
+}
+
+/// Put `value` at a dotted `path`, creating the tables on the way.
+///
+/// A parent standing as something other than a table ends the walk with
+/// nothing set: the vocabulary's paths name tables all the way, so this is
+/// a document of a shape it does not know.
+fn set_path(document: &mut toml::Value, path: &str, value: toml::Value) {
+    let segments: Vec<&str> = path.split('.').collect();
+    let Some((leaf, parents)) = segments.split_last() else {
+        return;
+    };
+    let mut cursor = document;
+    for parent in parents {
+        let Some(table) = cursor.as_table_mut() else {
+            return;
+        };
+        cursor = table
+            .entry(parent.to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    }
+    if let Some(table) = cursor.as_table_mut() {
+        table.insert(leaf.to_string(), value);
+    }
+}
+
 /// Fold a typed theme spelling to the registry key the config stores.
 ///
 /// The palette registry is the terminal crate's, so the host validates the

@@ -258,6 +258,12 @@ pub(crate) async fn move_mode(
                 transcript.set_defaults_hash(defaults_hash);
             }
             settle_mode_cell_if_still(&context.lanes.mode_cell, mode, mode);
+            if config.api.model != context.config.api.model {
+                // The move may have changed the model — written defaults
+                // the build stood on name another — and the saver says so
+                // now, so a later resume resolves on the model that served.
+                transcript.relabel_model(&config.api.model);
+            }
             mode_moved(previous, mode, "user");
             *runner = built;
             context.state.adopt_runner_handles(
@@ -532,18 +538,20 @@ pub(crate) async fn apply_reconfigure(
     let previous_defaults = std::sync::Arc::clone(&context.defaults);
     let previous_hash = context.defaults_hash;
     let adopted_new_defaults = adopted.is_some();
-    if let Some(adopted) = adopted {
-        context.defaults = Arc::new(*adopted.config);
-        context.defaults_hash = Some(adopted.hash);
-        transcript.set_defaults_hash(Some(adopted.hash));
-    }
-    let stale = generation < context.state.overlay_generation.load(Ordering::SeqCst);
-    let overlay = if stale {
+    let live = context.state.overlay_generation.load(Ordering::SeqCst);
+    if generation < live {
+        // Stale before any adoption: the request's defaults are not the
+        // session's — the display, which took them on its side, is handed
+        // the ones the loop runs on back — and nothing of it commits: the
+        // file keeps its write, the session keeps its layers.
+        let kept_defaults = adopted_new_defaults
+            .then(|| restored_defaults_document(&context.defaults))
+            .flatten();
         if session_tx
             .send(SessionUpdate::ConfigRestored {
                 overlay: context.overlay.clone(),
-                defaults: None,
-                generation: context.state.overlay_generation.load(Ordering::SeqCst),
+                defaults: kept_defaults,
+                generation: live,
             })
             .is_err()
         {
@@ -555,10 +563,13 @@ pub(crate) async fn apply_reconfigure(
              values; run it again"
                 .to_string(),
         );
-        context.overlay.clone()
-    } else {
-        overlay
-    };
+        return;
+    }
+    if let Some(adopted) = adopted {
+        context.defaults = Arc::new(*adopted.config);
+        context.defaults_hash = Some(adopted.hash);
+        transcript.set_defaults_hash(Some(adopted.hash));
+    }
     let effective = match crate::headless::resolve(&context.defaults, &overlay, &context.flags) {
         Ok(effective) => effective,
         Err(err) => {
@@ -602,7 +613,13 @@ pub(crate) async fn apply_reconfigure(
         commit_running_config(context, config.clone());
         transcript.set_overlay(overlay.clone());
     };
-    if !rebuild {
+    // The installed runner's configuration decides, not the display's
+    // layers: a snapshot that asked for no build yet resolves to a
+    // different construction — a default the rotation adopted under a
+    // cleared override, or layers a clear left that no runner could be
+    // built from — is built before it commits, so no engine setting lands
+    // on a loop that does not run it.
+    if !rebuild && !dch_config::fields::runner_inputs_differ(&context.config, &effective) {
         commit(context, &overlay, &effective);
         announce_overlay_committed(session_tx, transcript, context);
         return;
@@ -730,7 +747,10 @@ fn restore_after_a_failed_build(
     transcript.set_defaults_hash(defaults_hash);
     context.overlay = overlay.clone();
     let generation = roll_back_generation(context);
-    carry_live_permission_mode(&mut context.config, &context.lanes.mode_cell);
+    // The mode stays the settled one: the shared cell may hold a mode the
+    // display flipped for a command still in flight, and a rollback that
+    // copied it would make the refused mode the baseline the next refusal
+    // restores.
     transcript.set_overlay(overlay.clone());
     if session_tx
         .send(SessionUpdate::ConfigRestored {
@@ -765,6 +785,41 @@ pub(crate) fn commit_running_config(context: &mut DriverContext, config: dch_con
             &context.lanes.telemetry,
             config.security.redact_secrets,
         );
+    }
+    let preset = config.permissions.preset.as_deref();
+    let rules_moved = dch_loop::config_rules_at(&context.config, preset)
+        != dch_loop::config_rules_at(&config, preset)
+        || context.config.permissions.preset != config.permissions.preset;
+    if rules_moved {
+        // A reload that changed the configured rules — a deny added to the
+        // file by hand, a preset re-selected — reaches the gate with the
+        // commit that names them, under the adoption guard, so the next
+        // dispatch enforces them; with damage standing, tightened, so the
+        // reload restores no configured allow.
+        let _held = context
+            .lanes
+            .adoption_guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut selection = context
+            .lanes
+            .preset_cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        selection.clone_from(&config.permissions.preset);
+        if context.lanes.memory.damage_standing() {
+            crate::tui::permissions_bridge::reseed_config_rules_cell_tightened(
+                &context.lanes.config_rules_cell,
+                &config,
+                preset,
+            );
+        } else {
+            crate::tui::permissions_bridge::reseed_config_rules_cell(
+                &context.lanes.config_rules_cell,
+                &config,
+                preset,
+            );
+        }
     }
     context.config = config;
 }
@@ -2528,6 +2583,7 @@ mod tests {
         // A build that stands adopts them.
         let mut written = dch_config::DchConfig::default();
         written.display.theme = "nord".to_string();
+        written.api.model = "written-model".to_string();
         let live = context.state.overlay_generation.load(Ordering::SeqCst);
         move_mode(
             &mut runner,
@@ -2553,6 +2609,19 @@ mod tests {
             "and the written file's defaults"
         );
         assert_eq!(
+            context.config.api.model, "written-model",
+            "the runner was built on the model the written file names"
+        );
+        assert_eq!(
+            transcript
+                .saver
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .model,
+            "written-model",
+            "and the saver was relabelled from it, so a later resume resolves on the model that served"
+        );
+        assert_eq!(
             transcript
                 .saver
                 .lock()
@@ -2560,6 +2629,361 @@ mod tests {
                 .defaults_hash,
             Some(0xBEEF),
             "stamped on the saver beside them"
+        );
+    }
+
+    /// A context parked on a saver under `dir`, with the given defaults and config.
+    fn parked_context(
+        dir: &std::path::Path,
+        config: dch_config::DchConfig,
+        defaults: dch_config::DchConfig,
+    ) -> (DriverContext, TranscriptHandle) {
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            uuid::Uuid::new_v4(),
+            "m".to_string(),
+            dir.to_path_buf(),
+        ));
+        let transcript = TranscriptWorker::spawn(Arc::clone(&saver)).0;
+        let context = DriverContext {
+            config,
+            defaults: Arc::new(defaults),
+            defaults_hash: Some(0xABCD),
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
+            workdir: std::path::PathBuf::from("."),
+            sessions_root: dir.to_path_buf(),
+            state: TuiObserverState::new().into_observer().1,
+            shutting_down: shutdown_flag(false),
+            lanes: InteractiveLanes::detached(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
+        };
+        transcript.set_defaults_hash(Some(0xABCD));
+        (context, transcript)
+    }
+
+    #[tokio::test]
+    async fn a_stale_reconfigure_hands_the_carried_defaults_back_and_adopts_nothing() {
+        // Dated before a change the driver already made, a reconfigure that
+        // carried written defaults is refused before any adoption: the
+        // context keeps its defaults and their hash, the saver's hash
+        // with them, the restore hands the running defaults back to the
+        // display, and nothing of the request commits — no overlay, no
+        // announce.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let runner = unreachable_runner().await;
+        let mut runner = runner;
+        let (mut context, transcript) = parked_context(
+            dir.path(),
+            unreachable_config(),
+            dch_config::DchConfig::default(),
+        );
+        let (session_tx, mut session_rx) = mpsc::unbounded_channel();
+        // A rotation landed: the driver's count moved past the snapshot's date.
+        context
+            .state
+            .overlay_generation
+            .fetch_add(1, Ordering::SeqCst);
+        let mut written = dch_config::DchConfig::default();
+        written.runner.max_turns = 9;
+        apply_reconfigure(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            &mut context,
+            OverlaySnapshot {
+                overlay: dch_config::SessionOverlay::new(),
+                generation: 0,
+            },
+            Some(AdoptedDefaults {
+                config: Box::new(written),
+                hash: 0xBEEF,
+            }),
+            false,
+        )
+        .await;
+        assert_eq!(
+            context.defaults_hash,
+            Some(0xABCD),
+            "a stale request's defaults are not the session's"
+        );
+        assert_eq!(
+            context.defaults.runner.max_turns,
+            dch_config::DchConfig::default().runner.max_turns,
+            "and the context still runs the defaults it ran"
+        );
+        assert_eq!(
+            transcript
+                .saver
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .defaults_hash,
+            Some(0xABCD),
+            "the saver's hash with them"
+        );
+        let mut restored = None;
+        let mut said = false;
+        let mut committed = false;
+        while let Ok(update) = session_rx.try_recv() {
+            match update {
+                SessionUpdate::ConfigRestored { defaults, .. } => restored = defaults,
+                SessionUpdate::Notice { text }
+                    if text.contains("the session changed under that command") =>
+                {
+                    said = true;
+                }
+                SessionUpdate::OverlayCommitted { .. } => committed = true,
+                _ => {}
+            }
+        }
+        assert!(said, "the refusal is said");
+        let restored = restored.expect("the restore carries the running defaults back");
+        let running = dch_config::DchConfig::from_toml_value(restored)
+            .expect("the restore's document is one the loader reads back");
+        assert_eq!(
+            running.runner.max_turns,
+            dch_config::DchConfig::default().runner.max_turns,
+            "and they are the ones the loop ran, not the written file's"
+        );
+        assert!(
+            !committed,
+            "nothing of the request committed, so the saver was not announced"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_that_asks_for_no_build_rebuilds_when_the_runner_would_run_differently() {
+        // The installed runner's configuration decides a display-only
+        // snapshot's fate. A default the rotation adopted under a cleared
+        // override moves the turn limit the runner holds: the driver builds
+        // before it commits, so the next run takes the new limit. And layers
+        // no runner can be built from are not committed either: the build is
+        // attempted, fails, and the engine keeps its own configuration.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let runner = unreachable_runner().await;
+        let mut runner = runner;
+        let mut built = unreachable_config();
+        built.runner.max_turns = 200;
+        let (mut context, transcript) = parked_context(dir.path(), built.clone(), built.clone());
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        let mut written = built.clone();
+        written.runner.max_turns = 50;
+        apply_reconfigure(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            &mut context,
+            OverlaySnapshot {
+                overlay: dch_config::SessionOverlay::new(),
+                generation: 0,
+            },
+            Some(AdoptedDefaults {
+                config: Box::new(written),
+                hash: 0xBEEF,
+            }),
+            false,
+        )
+        .await;
+        assert_eq!(
+            context.config.runner.max_turns, 50,
+            "the snapshot asked for no build, but the runner would have run 200: it was built"
+        );
+        assert_eq!(
+            context.defaults_hash,
+            Some(0xBEEF),
+            "and the written defaults were adopted by the standing build"
+        );
+
+        let mut unbuildable = built;
+        unbuildable.api.fallback_model = Some(String::new());
+        apply_reconfigure(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            &mut context,
+            OverlaySnapshot {
+                overlay: dch_config::SessionOverlay::new(),
+                generation: 0,
+            },
+            Some(AdoptedDefaults {
+                config: Box::new(unbuildable),
+                hash: 0xCAFE,
+            }),
+            false,
+        )
+        .await;
+        assert_eq!(
+            context.config.runner.max_turns, 50,
+            "layers no runner can be built from are not committed: the engine's configuration stays"
+        );
+        assert_eq!(
+            context.defaults_hash,
+            Some(0xBEEF),
+            "and the defaults with them"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_rebuild_keeps_the_settled_mode_not_the_pending_cell() {
+        // The display flipped the cell for a mode request still in flight
+        // when an unrelated rebuild fails. The rollback leaves the settled
+        // mode where it was — the one the engine runs — and when the mode
+        // command is then refused as stale, the cell settles to that mode,
+        // not to the one the refusal just rejected.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let runner = unreachable_runner().await;
+        let mut runner = runner;
+        let (mut context, transcript) = parked_context(
+            dir.path(),
+            unreachable_config(),
+            dch_config::DchConfig::default(),
+        );
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        let cell = Arc::clone(&context.lanes.mode_cell);
+        assert_eq!(
+            *cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            dch_config::PermissionMode::default(),
+            "the fixture: the settled mode is the default"
+        );
+        *cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            dch_config::PermissionMode::ReadOnly;
+        let mut overlay = context.overlay.clone();
+        overlay.set("api.fallback_model", toml::Value::String(String::new()));
+        apply_reconfigure(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            &mut context,
+            OverlaySnapshot {
+                overlay,
+                generation: 0,
+            },
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(
+            context.config.runner.permission_mode,
+            dch_config::PermissionMode::default(),
+            "the rollback kept the settled mode, not the cell's pending one"
+        );
+        move_mode(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            &mut context,
+            ModeMove {
+                mode: dch_config::PermissionMode::ReadOnly,
+                stated: true,
+                generation: 0,
+                defaults: None,
+                defaults_hash: None,
+            },
+        )
+        .await;
+        assert_eq!(
+            *cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            dch_config::PermissionMode::default(),
+            "the stale refusal settles the cell to the mode the loop runs, not the rejected one"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_commit_that_moves_the_configured_rules_reseeds_the_gate() {
+        // A reload that changed the configured rules reaches the gate with
+        // the commit that names them: a deny added to the file is in force
+        // at the next dispatch, healthy or damaged — and with damage
+        // standing, no configured allow comes back with it.
+        let mut defaults = unreachable_config();
+        defaults.permissions.rules = vec![dch_config::PermissionRuleConfig {
+            id: Some("deny-push".to_string()),
+            outcome: dch_config::PermissionRuleOutcome::Deny,
+            tool: None,
+            shell_prefix: Some("git push".to_string()),
+            path_glob: None,
+        }];
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let runner = unreachable_runner().await;
+        let mut runner = runner;
+        let (mut context, transcript) =
+            parked_context(dir.path(), unreachable_config(), defaults.clone());
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        apply_reconfigure(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            &mut context,
+            OverlaySnapshot {
+                overlay: dch_config::SessionOverlay::new(),
+                generation: 0,
+            },
+            Some(AdoptedDefaults {
+                config: Box::new(defaults),
+                hash: 0xBEEF,
+            }),
+            true,
+        )
+        .await;
+        let rules = context
+            .lanes
+            .config_rules_cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert!(
+            rules.iter().any(|rule| matches!(
+                rule,
+                dch_permissions::Rule {
+                    matcher: dch_permissions::Matcher::ShellPrefix(prefix),
+                    ..
+                } if prefix == "git push"
+            )),
+            "the reload's deny is in the gate: {rules:?}"
+        );
+
+        let mut with_allow = unreachable_config();
+        with_allow.permissions.rules = vec![dch_config::PermissionRuleConfig {
+            id: Some("allow-bash".to_string()),
+            outcome: dch_config::PermissionRuleOutcome::Allow,
+            tool: Some("Bash".to_string()),
+            shell_prefix: None,
+            path_glob: None,
+        }];
+        context.lanes.memory.adopt(Vec::new(), Vec::new(), true);
+        apply_reconfigure(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            &mut context,
+            OverlaySnapshot {
+                overlay: dch_config::SessionOverlay::new(),
+                generation: 0,
+            },
+            Some(AdoptedDefaults {
+                config: Box::new(with_allow),
+                hash: 0xCAFE,
+            }),
+            true,
+        )
+        .await;
+        let rules = context
+            .lanes
+            .config_rules_cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert!(
+            rules
+                .iter()
+                .all(|rule| rule.outcome != dch_permissions::PermissionOutcome::Allow),
+            "with damage standing the reload restores no configured allow: {rules:?}"
         );
     }
 
@@ -3688,7 +4112,7 @@ mod tests {
         );
         let (_display_tx, display_rx) = mpsc::unbounded_channel();
         app.set_session_requests(display_rx);
-        app.set_turn_end_hook(Box::new(move |conversation, machine| {
+        app.set_turn_end_hook(Box::new(move |_bound, conversation, machine| {
             hook_transcript.send(
                 conversation.to_vec(),
                 crate::session::SessionTokens::default(),
@@ -3752,7 +4176,7 @@ mod tests {
         app.set_submit_tx(submit_tx);
         let (_drain_tx, session_rx_for_app) = mpsc::unbounded_channel();
         app.set_session_requests(session_rx_for_app);
-        app.set_turn_end_hook(Box::new(move |conversation, machine| {
+        app.set_turn_end_hook(Box::new(move |_bound, conversation, machine| {
             hook_transcript.send(
                 conversation.to_vec(),
                 crate::session::SessionTokens::default(),

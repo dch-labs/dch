@@ -2051,7 +2051,7 @@ fn a_turn_end_hook_receives_the_graduated_reply() {
     let mut app = TuiApp::from_observer_state(config_with_theme("dracula"), kept);
     let snapshots: Arc<std::sync::Mutex<Snapshots>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = Arc::clone(&snapshots);
-    app.set_turn_end_hook(Box::new(move |conversation, machine| {
+    app.set_turn_end_hook(Box::new(move |_bound, conversation, machine| {
         snapshots_lock(&sink).push(conversation.to_vec());
         assert!(machine.is_none(), "no turn-end history rides this drain");
     }));
@@ -2107,7 +2107,7 @@ fn a_turn_end_hook_receives_the_newest_turn_end_history() {
     let mut app = TuiApp::from_observer_state(config_with_theme("dracula"), kept);
     let histories: Arc<std::sync::Mutex<Vec<usize>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = Arc::clone(&histories);
-    app.set_turn_end_hook(Box::new(move |_conversation, machine| {
+    app.set_turn_end_hook(Box::new(move |_bound, _conversation, machine| {
         let length = machine.map_or(usize::MAX, |history| history.len());
         sink.lock().expect("the sink lock").push(length);
     }));
@@ -2135,7 +2135,7 @@ fn a_history_without_display_events_still_fires_the_hook() {
     let mut app = TuiApp::from_observer_state(config_with_theme("dracula"), kept);
     let snapshots: Arc<std::sync::Mutex<Snapshots>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = Arc::clone(&snapshots);
-    app.set_turn_end_hook(Box::new(move |conversation, machine| {
+    app.set_turn_end_hook(Box::new(move |_bound, conversation, machine| {
         snapshots_lock(&sink).push(conversation.to_vec());
         assert!(machine.is_some(), "the history reaches the host");
     }));
@@ -2159,7 +2159,7 @@ fn a_turn_end_hook_fires_for_surfaced_errors() {
     let mut app = TuiApp::from_observer_state(config_with_theme("dracula"), kept);
     let snapshots: Arc<std::sync::Mutex<Snapshots>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = Arc::clone(&snapshots);
-    app.set_turn_end_hook(Box::new(move |conversation, machine| {
+    app.set_turn_end_hook(Box::new(move |_bound, conversation, machine| {
         snapshots_lock(&sink).push(conversation.to_vec());
         assert!(machine.is_none(), "no turn-end history rides this drain");
     }));
@@ -2289,7 +2289,7 @@ fn a_quiet_frame_does_not_fire_the_turn_end_hook() {
     let mut app = TuiApp::from_observer_state(config_with_theme("dracula"), kept.clone());
     let snapshots: Arc<std::sync::Mutex<Snapshots>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = Arc::clone(&snapshots);
-    app.set_turn_end_hook(Box::new(move |conversation, machine| {
+    app.set_turn_end_hook(Box::new(move |_bound, conversation, machine| {
         snapshots_lock(&sink).push(conversation.to_vec());
         assert!(machine.is_none(), "no turn-end history rides this drain");
     }));
@@ -5572,7 +5572,7 @@ fn a_tool_graduation_fires_the_turn_end_hook() {
     let mut app = TuiApp::from_observer_state(config_with_theme("dracula"), kept);
     let snapshots: Arc<std::sync::Mutex<Snapshots>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = Arc::clone(&snapshots);
-    app.set_turn_end_hook(Box::new(move |conversation, machine| {
+    app.set_turn_end_hook(Box::new(move |_bound, conversation, machine| {
         snapshots_lock(&sink).push(conversation.to_vec());
         assert!(machine.is_none(), "no turn-end history rides this drain");
     }));
@@ -12982,6 +12982,72 @@ fn a_click_folds_the_waiting_section_and_a_click_lifts_it() {
 }
 
 #[test]
+fn a_publication_queued_before_its_compaction_event_still_backfills_the_summary() {
+    // The observer queues a pass's event and then its turn-end
+    // publication, and a drain may run between the two: the publication is
+    // consumed while no notice owes its summary yet. Held for the pass, it
+    // settles the row when the event lands in a later drain — the way a
+    // manual pass's filing would — so an automatic pass keeps its summary
+    // too; the collapsed row stays one row until the expansion.
+    let (mut app, kept) = app_with_state();
+    let history: Vec<loopctl::message::Message> = vec![
+        loopctl::message::Message::user(
+            "## Conversation summary (compacted)\nThe session traced the freeze to the writer thread and fixed the \
+             lock order.\n",
+        ),
+        loopctl::message::Message::user("kept after the fold"),
+    ];
+    kept.turn_histories
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(dch_tui::TurnPublication {
+            passes: 1,
+            history: std::sync::Arc::new(history),
+        });
+    let before = render_to_buffer(&mut app, 80, 30);
+    let rows = row_texts(&before);
+    assert!(
+        rows.iter().all(|row| !row.contains("Compacted")),
+        "the fixture: the pass's event has not landed yet: {rows:?}"
+    );
+    drop(before);
+
+    kept.compactions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(dch_tui::CompactionEvent {
+            seq: 0,
+            pass: 1,
+            record: TuiMessage::Compacted {
+                tokens_before: 16_686,
+                tokens_after: 4_231,
+                reason: "threshold".to_string(),
+                evicted: 7,
+                duration_ms: 312,
+                compactor: Some("structured".to_string()),
+                compression_ratio: Some(3.9),
+                summary: None,
+                timestamp: chrono::Utc::now(),
+            },
+        });
+    let landed = render_to_buffer(&mut app, 80, 30);
+    let rows = row_texts(&landed);
+    let notice_row = rows
+        .iter()
+        .position(|row| row.contains("Compacted"))
+        .expect("the compaction row lands");
+    drop(landed);
+
+    click(&mut app, 10, u16::try_from(notice_row).unwrap_or(0));
+    let rows = rendered_rows(&mut app, 80, 30);
+    let flat: String = rows.join("\n");
+    assert!(
+        flat.contains("traced the freeze to the writer thread"),
+        "the publication held for the pass backfills onto the row: {flat}"
+    );
+}
+
+#[test]
 fn a_published_history_backfills_the_compaction_rows_summary() {
     // The pass's stats ride the event; its summary — the compacted
     // history's leading message — arrives only when the next turn end
@@ -13939,7 +14005,7 @@ fn flush_turn_end_hands_the_worker_the_whole_conversation() {
     }]);
     let seen: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
     let sink = Arc::clone(&seen);
-    app.set_turn_end_hook(Box::new(move |conversation, _machine| {
+    app.set_turn_end_hook(Box::new(move |_bound, conversation, _machine| {
         let texts: Vec<String> = conversation
             .iter()
             .filter_map(|message| match message {

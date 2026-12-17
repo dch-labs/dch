@@ -447,6 +447,7 @@ impl TuiApp {
     /// through the turn-end channel is dropped so it cannot linger.
     pub(crate) fn settle_compaction_summary(&mut self, publications: &[TurnPublication]) {
         if self.compaction_summary_owed.is_empty() {
+            self.hold_publications(publications);
             return;
         }
         let owed = self.compaction_summary_owed.clone();
@@ -456,6 +457,7 @@ impl TuiApp {
                 publications
                     .iter()
                     .rev()
+                    .chain(self.compaction_publications_held.iter().rev())
                     .find(|publication| publication.passes == pass)
                     .and_then(|publication| marked_compaction_summary(&publication.history))
             });
@@ -467,6 +469,31 @@ impl TuiApp {
         }
         self.compaction_summary_owed
             .retain(|(pass, _)| !settled.contains(pass));
+        self.compaction_publications_held
+            .retain(|publication| !settled.contains(&publication.passes));
+        self.hold_publications(publications);
+    }
+
+    /// Keep the publications no notice has answered yet, the newest few.
+    ///
+    /// A publication whose pass is owed here is not held: it was just
+    /// offered to the row and settled it or found no marked head, and a
+    /// filing that settles nothing is dropped so it cannot linger. The
+    /// rest wait for the pass they carry, bounded to the newest four so a
+    /// long idle stretch with no compaction cannot grow the list.
+    fn hold_publications(&mut self, publications: &[TurnPublication]) {
+        for publication in publications {
+            if self
+                .compaction_summary_owed
+                .iter()
+                .any(|(pass, _)| pass == &publication.passes)
+            {
+                continue;
+            }
+            self.compaction_publications_held.push(publication.clone());
+        }
+        let over = self.compaction_publications_held.len().saturating_sub(4);
+        self.compaction_publications_held.drain(..over);
     }
 
     /// Take the filing stamped for `pass`, when one is filed.

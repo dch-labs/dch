@@ -364,10 +364,13 @@ impl ComposerHistory {
     /// ([`clear`](Self::clear)). An unclaimed list is the opening
     /// session's; the move is what names it.
     pub fn claim(&self, session: uuid::Uuid) {
-        self.inner
+        let mut guard = self
+            .inner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .session = Some(session);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.session.is_none() {
+            guard.session = Some(session);
+        }
     }
 
     /// One body for both seeds: the claim, then the list, under one lock.
@@ -1383,6 +1386,30 @@ mod composer_history_tests {
         assert_eq!(clone.snapshot(), vec!["kept".to_string()], "handles share");
         clone.clear();
         assert!(cell.snapshot().is_empty(), "the clear is shared too");
+    }
+
+    #[test]
+    fn a_second_claim_leaves_an_owned_list_with_its_owner() {
+        // A move that arrives before the panel replaced the list must not
+        // relabel the owner's prompts as the new session's: only an unowned
+        // list is claimed, so a publish for the new session reads its own
+        // saved history, and the owner's publish still finds its list.
+        let cell = ComposerHistory::new();
+        cell.push("A's prompt".to_string());
+        let opening = uuid::Uuid::new_v4();
+        cell.claim(opening);
+        let second = uuid::Uuid::new_v4();
+        cell.claim(second);
+        assert_eq!(
+            cell.snapshot_for(second),
+            None,
+            "the second claim did not move the list to the new session"
+        );
+        assert_eq!(
+            cell.snapshot_for(opening),
+            Some(vec!["A's prompt".to_string()]),
+            "the owner keeps it"
+        );
     }
 
     #[test]

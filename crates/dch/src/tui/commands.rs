@@ -67,6 +67,10 @@ async fn rebuild_engine_under_the_fresh_id(
                     steering: runner.steering(),
                 })),
             );
+            // The fresh session runs the model its runner was built on;
+            // the saver, rotated under the ended session's model, says so
+            // now, so a later resume resolves on the model that served.
+            transcript.relabel_model(&context.config.api.model);
         }
         Err(err) => {
             // The runner and its configuration travel together: the engine
@@ -74,8 +78,10 @@ async fn rebuild_engine_under_the_fresh_id(
             // takes that configuration back — under the mode the gate
             // enforces now, the fresh session's default — and the next
             // value command rebuilds from what the loop actually runs.
-            let mut running = running;
-            super::rebuilds::carry_live_permission_mode(&mut running, &context.lanes.mode_cell);
+            // The configuration the engine still in place was built on,
+            // under the fresh session's settled mode — the one the
+            // rotation wrote to the cell, not the cell's current value,
+            // which a mode request in flight may have moved.
             super::rebuilds::commit_running_config(context, running);
             super::rebuilds::publish_running_config(session_tx, context);
             post_session_notice(
@@ -358,7 +364,7 @@ async fn land_session_clear<E: std::fmt::Display>(
 ) -> Option<dch_config::DchConfig> {
     let rotated = rewind_earned_fresh_session(&rewind);
     if rotated {
-        let running = context.config.clone();
+        let mut running = context.config.clone();
         transcript.reap_naming().await;
         let _adoption = context
             .lanes
@@ -426,6 +432,7 @@ async fn land_session_clear<E: std::fmt::Display>(
         }
         context.config = fresh;
         let default = context.config.runner.permission_mode;
+        running.runner.permission_mode = default;
         *context
             .lanes
             .mode_cell
@@ -510,6 +517,13 @@ mod tests {
             dir.path().to_path_buf(),
         ));
         let (transcript, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
+        // The fresh session builds on the defaults' model, and its saver —
+        // rotated under the ended session's — must come to say so.
+        let fresh_defaults = || {
+            let mut defaults = dch_config::DchConfig::default();
+            defaults.api.model = "fresh-model".to_string();
+            defaults
+        };
         let (_, state) = TuiObserverState::new().into_observer();
         let (submit_tx, submit_rx) = mpsc::unbounded_channel();
         let (session_tx, mut session_rx) = mpsc::unbounded_channel();
@@ -525,7 +539,7 @@ mod tests {
             submit_rx,
             DriverContext {
                 config: dch_config::DchConfig::default(),
-                defaults: Arc::new(dch_config::DchConfig::default()),
+                defaults: Arc::new(fresh_defaults()),
                 defaults_hash: None,
                 overlay: dch_config::SessionOverlay::new(),
                 flags: Arc::new(dch_config::SessionOverlay::new()),
@@ -565,6 +579,15 @@ mod tests {
         );
         worker.join();
         let _ = driver.await;
+        assert_eq!(
+            transcript
+                .saver
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .model(),
+            "fresh-model",
+            "the fresh session's saver names the model its runner was built on"
+        );
     }
 
     #[tokio::test]
@@ -921,6 +944,64 @@ mod tests {
             Some(&toml::Value::Integer(7)),
             "with the rest of the layer untouched"
         );
+    }
+
+    #[tokio::test]
+    async fn a_refused_resume_tells_the_display() {
+        // The target could not be loaded: the display is told with a typed
+        // verdict — it stops waiting for the adopted session and lets go of
+        // the prompts it kept aside — beside the notice naming the failure.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let mut runner = unreachable_runner().await;
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            uuid::Uuid::new_v4(),
+            "m".to_string(),
+            dir.path().to_path_buf(),
+        ));
+        let (transcript, worker) = TranscriptWorker::spawn(saver);
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (session_tx, mut session_rx) = mpsc::unbounded_channel();
+        let mut context = DriverContext {
+            config: unreachable_config(),
+            defaults: Arc::new(dch_config::DchConfig::default()),
+            defaults_hash: None,
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
+            workdir: std::path::PathBuf::from("."),
+            sessions_root: dir.path().to_path_buf(),
+            state,
+            shutting_down: shutdown_flag(false),
+            lanes: InteractiveLanes::detached(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
+        };
+        apply_session_command(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            SessionCommand::Resume {
+                id: "00000000-0000-0000-0000-000000000000".to_string(),
+            },
+            &mut context,
+        )
+        .await;
+        let mut refused = false;
+        let mut said = false;
+        while let Ok(update) = session_rx.try_recv() {
+            match update {
+                SessionUpdate::ResumeRefused => refused = true,
+                SessionUpdate::Notice { text } if text.contains("could not be loaded") => {
+                    said = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            refused && said,
+            "the typed refusal and the notice both reach the display"
+        );
+        worker.join();
     }
 
     #[tokio::test]
@@ -3919,9 +4000,10 @@ mod tests {
     #[tokio::test]
     async fn a_model_switch_then_clear_files_the_fresh_session_under_the_live_model() {
         // Two commands in sequence: the rename the loop accepts updates the
-        // driver's live configuration, and the clear's rotated saver records
-        // that model — not the launch-time one — so the fresh session's
-        // envelope names the loop that actually writes it.
+        // driver's live configuration; the clear rotates the saver under it
+        // and then drops the override, and the fresh runner is built on the
+        // defaults' model — the saver is relabelled from that runner, so the
+        // fresh session's envelope names the loop that actually writes it.
         let dir = tempfile::tempdir().expect("transcript tempdir");
         let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
             uuid::Uuid::new_v4(),
@@ -4008,8 +4090,9 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_eq!(
-            saving.model, "renamed-model",
-            "the rotated saver records the live loop's model"
+            saving.model, "test-model",
+            "the saver names the loop that actually writes the fresh session: the clear dropped \
+             the switch's override, so the fresh runner was built on the defaults' model"
         );
     }
 

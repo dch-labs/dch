@@ -60,7 +60,7 @@ use crate::cells::str_width;
 use crate::events::InputQuiesce;
 use crate::guidance::Guidance;
 use crate::message::{ActiveTool, ContentBlock, TokenCounts, TuiMessage};
-use crate::observer::{CompactionEvent, HealthNotice, TuiObserverState};
+use crate::observer::{CompactionEvent, HealthNotice, TuiObserverState, TurnPublication};
 use crate::queue::{ResumedTokens, SessionUpdate, Submission};
 use crate::splash;
 use crate::theme::Theme;
@@ -94,8 +94,11 @@ mod tests;
 /// publication, so the hook sees `None` there and the host re-reads
 /// the engine's state at its own resolution — persisting both
 /// halves without reaching into display state.
-type TurnEndHook =
-    Box<dyn Fn(&[TuiMessage], Option<&Arc<Vec<loopctl::message::Message>>>) + Send + Sync>;
+type TurnEndHook = Box<
+    dyn Fn(Option<uuid::Uuid>, &[TuiMessage], Option<&Arc<Vec<loopctl::message::Message>>>)
+        + Send
+        + Sync,
+>;
 
 /// The host's wiring and the session's identity: the lanes the
 /// driver installed, the session's id the status bar shows, and the
@@ -524,6 +527,26 @@ pub struct TuiApp {
     /// no clear is pending.
     pub(crate) pending_fresh_recall: Vec<String>,
 
+    /// Whether a live `/resume` is waiting for the driver's verdict.
+    ///
+    /// Set when the command is sent; consumed when the adopted session or
+    /// the refusal lands. While it stands, a submitted prompt is the
+    /// resumed session's — the driver takes it under the adopted id once
+    /// the resume lands — and is kept in [`pending_fresh_recall`](Self::pending_fresh_recall)
+    /// beside the lists, to be replayed into the resumed session's recall
+    /// at the verdict, or let go at the refusal.
+    pub(crate) pending_resume: bool,
+
+    /// The turn-end publications no compaction notice has answered yet.
+    ///
+    /// A publication is consumed by the drain that takes it, but the
+    /// compaction event it carries the summary for may land in a later
+    /// drain — the observer queues the two in order, and a drain may run
+    /// between them. Unmatched publications wait here, the newest few,
+    /// and settle the notice when it lands; a matched one is dropped as
+    /// before.
+    compaction_publications_held: Vec<TurnPublication>,
+
     /// The composer's state: the editor, wrap geometry, and cache.
     ///
     /// See [`ComposerState`].
@@ -684,6 +707,8 @@ impl TuiApp {
             composer_history: None,
             pending_clear: false,
             pending_fresh_recall: Vec::new(),
+            pending_resume: false,
+            compaction_publications_held: Vec::new(),
             queue: QueueState::default(),
             questions: QuestionState::default(),
             completion: CompletionState::default(),
@@ -823,7 +848,12 @@ impl TuiApp {
                 self.set_session_overlay(overlay);
                 self.count_driver_overlay_change();
                 let _adopted = self.adopt_effective_config("model");
-                self.publish_transcript_now();
+                let session = self
+                    .host
+                    .session_id
+                    .as_deref()
+                    .and_then(|id| uuid::Uuid::parse_str(id).ok());
+                self.publish_transcript_for(session);
             }
             SessionUpdate::Resumed {
                 id,
@@ -844,6 +874,13 @@ impl TuiApp {
                     match uuid::Uuid::parse_str(&id) {
                         Ok(session) => cell.replace_session(session, history),
                         Err(_) => cell.replace(history),
+                    }
+                }
+                self.pending_resume = false;
+                for prompt in std::mem::take(&mut self.pending_fresh_recall) {
+                    self.composer.input.record(prompt.clone());
+                    if let Some(history) = &self.composer_history {
+                        history.push(prompt);
                     }
                 }
                 self.adopt_resumed_session(id, transcript, tokens);
@@ -871,13 +908,24 @@ impl TuiApp {
                 self.apply_display_state();
                 self.config_state.overlay_generation = generation;
             }
+            SessionUpdate::ResumeRefused => {
+                self.pending_resume = false;
+                self.pending_fresh_recall.clear();
+            }
             SessionUpdate::ClearRefused => {
                 self.pending_clear = false;
                 self.pending_fresh_recall.clear();
             }
             SessionUpdate::RunningConfig { config } => {
                 match dch_config::DchConfig::from_toml_value(config) {
-                    Ok(config) => {
+                    Ok(mut config) => {
+                        if let Ok(layered) = dch_config::resolve(
+                            &self.config_state.defaults,
+                            &self.config_state.overlay,
+                            &self.config_state.flags,
+                        ) {
+                            crate::config_fields::with_display_keys_from(&mut config, &layered);
+                        }
                         self.config = config;
                         self.apply_display_state();
                     }
@@ -894,7 +942,9 @@ impl TuiApp {
             } => {
                 self.config_state.overlay_generation = generation;
                 if self.host.session_id.as_deref() == Some(session_id.to_string().as_str()) {
-                    self.publish_transcript_now();
+                    // Bound to the committing session at the writer too: the
+                    // display may still show it while the saver has moved on.
+                    self.publish_transcript_for(Some(session_id));
                 }
             }
             SessionUpdate::Notice { text } => self.post_notice(text),
@@ -972,6 +1022,7 @@ impl TuiApp {
         tokens: ResumedTokens,
     ) {
         self.compaction_summary_owed.clear();
+        self.compaction_publications_held.clear();
         self.plan.latest_todos.clear();
         self.plan.todo_section_changes.clear();
         self.replace_conversation_with(transcript, BakeCause::Resume);
@@ -1221,7 +1272,7 @@ impl TuiApp {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
-            hook(&self.conversation, machine.as_ref());
+            hook(None, &self.conversation, machine.as_ref());
         }
     }
 
@@ -1523,7 +1574,16 @@ impl TuiApp {
     /// same hook a turn end does, with the conversation as it stands
     /// and the engine's last committed history, so session.json is
     /// rewritten under the new label at once.
-    fn publish_transcript_now(&mut self) {
+    ///
+    /// Persist the standing transcript for `session`, or for whichever session stands.
+    ///
+    /// `Some(session)` binds the publish to the session that committed the
+    /// change the publish answers — a commit's acknowledgement, a model
+    /// verdict — so the writer drops it if a resume moved the saver onto
+    /// another session in the meantime; `None` publishes for the session in
+    /// place, as a turn end does. The hook receives the binding beside the
+    /// conversation and the machine history.
+    fn publish_transcript_for(&mut self, session: Option<uuid::Uuid>) {
         let machine = self
             .state
             .machine_history
@@ -1531,7 +1591,7 @@ impl TuiApp {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         if let Some(hook) = &self.host.turn_end_hook {
-            hook(&self.conversation, machine.as_ref());
+            hook(session, &self.conversation, machine.as_ref());
         }
     }
 
@@ -2940,6 +3000,8 @@ impl TuiApp {
         if owed {
             self.compaction_summary_owed.push((pass, index));
         }
+        let held = std::mem::take(&mut self.compaction_publications_held);
+        self.settle_compaction_summary(&held);
     }
 
     /// Take what the observer finished since the last frame.
@@ -3107,7 +3169,7 @@ impl TuiApp {
         if (turn_ended || first_prompt)
             && let Some(hook) = &self.host.turn_end_hook
         {
-            hook(&self.conversation, machine_history.as_ref());
+            hook(None, &self.conversation, machine_history.as_ref());
         }
     }
 

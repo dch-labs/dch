@@ -1338,7 +1338,7 @@ mod tests {
         let mut app = TuiApp::new(dch_config::DchConfig::default());
         let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let sink = Arc::clone(&fired);
-        app.set_turn_end_hook(Box::new(move |_, _| {
+        app.set_turn_end_hook(Box::new(move |_, _, _| {
             sink.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }));
         app.apply_session_update(SessionUpdate::ModelName {

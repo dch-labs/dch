@@ -164,10 +164,51 @@ impl TranscriptHandle {
         messages: Vec<TuiMessage>,
         tokens: crate::session::SessionTokens,
     ) -> bool {
+        self.send_inner(None, messages, tokens)
+    }
+
+    /// Publish the display half for the session that committed it, or not at all.
+    ///
+    /// The verdict-bound form of [`send`](Self::send): a commit's
+    /// acknowledgement names the session whose saver held the commit, and the
+    /// panel takes the acknowledgement whenever it drains the lane — which
+    /// may be after a resume moved the saver onto another session. The
+    /// destination is checked under the lock that pins it: with the saver
+    /// no longer on `session`, nothing is published (`false`) — the
+    /// conversation would have been written under a session that never held
+    /// it — and a publish for the session still in place proceeds as
+    /// [`send`](Self::send).
+    pub(crate) fn send_bound(
+        &self,
+        session: uuid::Uuid,
+        messages: Vec<TuiMessage>,
+        tokens: crate::session::SessionTokens,
+    ) -> bool {
+        self.send_inner(Some(session), messages, tokens)
+    }
+
+    /// The one publish body, for any session or for the one named.
+    ///
+    /// With `bound` naming a session, the destination is checked first,
+    /// under the lock that pins the saver: a saver that has moved onto
+    /// another session takes nothing (`false`). Everything after is the
+    /// same for both forms — the opening row, the composer history of the
+    /// session in place, the queue the writer drains.
+    fn send_inner(
+        &self,
+        bound: Option<uuid::Uuid>,
+        messages: Vec<TuiMessage>,
+        tokens: crate::session::SessionTokens,
+    ) -> bool {
         let saver_cell = self
             .saver
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(session) = bound
+            && saver_cell.session_id() != session
+        {
+            return false;
+        }
         if !self.opened.load(Ordering::SeqCst) {
             if !messages
                 .iter()
@@ -215,11 +256,36 @@ impl TranscriptHandle {
     /// never held back by this half or vice versa. A closed target
     /// takes none: with no prompt behind it, the history is no
     /// session's record either.
-    pub(crate) fn send_machine(&self, mut machine: MachineSnapshot) {
+    pub(crate) fn send_machine(&self, machine: MachineSnapshot) {
+        self.send_machine_inner(None, machine);
+    }
+
+    /// Publish one machine-history snapshot for the session that committed it, or not at all.
+    ///
+    /// [`send_bound`](Self::send_bound) for the engine's half: with the saver
+    /// moved off `session`, the snapshot is dropped — the two halves of one
+    /// commit share a destination, and neither follows a session it was
+    /// never committed under.
+    pub(crate) fn send_machine_bound(&self, session: uuid::Uuid, machine: MachineSnapshot) {
+        self.send_machine_inner(Some(session), machine);
+    }
+
+    /// The one machine-publish body, for any session or for the one named.
+    ///
+    /// With `bound` naming a session, a saver that has moved onto another
+    /// one takes nothing; the snapshot then carries no saver and is dropped
+    /// before the queue. Otherwise the saver in place is pinned onto the
+    /// snapshot and the writer persists it under that session's sibling file.
+    fn send_machine_inner(&self, bound: Option<uuid::Uuid>, mut machine: MachineSnapshot) {
         let saver_cell = self
             .saver
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(session) = bound
+            && saver_cell.session_id() != session
+        {
+            return;
+        }
         if !self.opened.load(Ordering::SeqCst) {
             return;
         }
@@ -1193,6 +1259,59 @@ mod tests {
             compactions: 0,
             saver: None,
         }
+    }
+
+    #[test]
+    fn a_bound_publish_skips_once_the_saver_moved() {
+        // A commit's acknowledgement names the session whose saver held the
+        // commit; the display takes it whenever it drains the lane, which may
+        // be after a resume moved the saver onto another session. Bound to
+        // the committing session, the writer publishes nothing once the
+        // saver has moved — the conversation would have landed under a
+        // session that never held it — and publishes as usual for the
+        // session still in place; an unbound publish, a turn end's, follows
+        // the saver wherever it stands.
+        let (saver, _dir, id) = worker_saver();
+        let (handle, _worker) = TranscriptWorker::spawn(Arc::clone(&saver));
+        let user = |text: &str| TuiMessage::User {
+            text: text.to_string(),
+            timestamp: chrono::Utc::now(),
+            steered: false,
+            unsent: false,
+        };
+        assert!(
+            handle.send(
+                vec![user("the turn")],
+                crate::session::SessionTokens::default()
+            ),
+            "the first prompt opens the target"
+        );
+        let fresh = handle.rotate("worker-model");
+        let fresh = uuid::Uuid::parse_str(&fresh).expect("the rotation answers an id");
+        assert_ne!(fresh, id, "the saver moved onto the fresh session");
+        assert!(
+            !handle.send_bound(
+                id,
+                vec![user("A's late row")],
+                crate::session::SessionTokens::default()
+            ),
+            "a publish bound to the session the saver left is dropped"
+        );
+        assert!(
+            handle.send_bound(
+                fresh,
+                vec![user("the fresh session's row")],
+                crate::session::SessionTokens::default()
+            ),
+            "and one bound to the session in place proceeds"
+        );
+        assert!(
+            handle.send(
+                vec![user("a turn end")],
+                crate::session::SessionTokens::default()
+            ),
+            "an unbound publish follows the saver"
+        );
     }
 
     #[test]

@@ -221,6 +221,73 @@ pub fn path(key: &str) -> Option<&'static str> {
     })
 }
 
+/// Whether two effective configs differ in what a runner is built from.
+///
+/// The comparison behind every rebuild decision, on the display's side and
+/// the driver's: the two configs are compared as documents with every key
+/// that does not reach runner construction taken out — the display keys,
+/// which the panel applies itself, the keys that apply at the next launch,
+/// which no rebuild can move, and the permission mode, which the gate reads
+/// from its shared cell on every dispatch. What remains is the construction
+/// keys and everything the command vocabulary does not cover, so a model
+/// profile, an MCP server or a role override edited by hand counts, and a
+/// hand edit of the mouse or log settings does not. Documents that fail to
+/// serialize count as differing: no config of this loader's own making fails
+/// to, and a missed rebuild is the costlier error.
+#[must_use]
+pub fn runner_inputs_differ(previous: &DchConfig, next: &DchConfig) -> bool {
+    match (runner_inputs_of(previous), runner_inputs_of(next)) {
+        (Some(before), Some(after)) => before != after,
+        (None, _) | (_, None) => true,
+    }
+}
+
+/// The config as a document with every key outside runner construction removed.
+///
+/// The form [`runner_inputs_differ`] compares: serialized whole, then every
+/// key whose class is not `Rebuild` taken out by its dotted path, so what
+/// remains is exactly what a runner is built from. `None` when the config
+/// does not serialize, which no config of this loader's own making fails
+/// to; the comparison then reads the pair as differing.
+fn runner_inputs_of(config: &DchConfig) -> Option<toml::Value> {
+    let mut document = toml::Value::try_from(config).ok()?;
+    for key in KEYS {
+        if !matches!(live(key), Some(Live::Rebuild))
+            && let Some(path) = path(key)
+        {
+            remove_dotted(&mut document, path);
+        }
+    }
+    Some(document)
+}
+
+/// Take the leaf at a dotted `path` out of a document.
+///
+/// Walks the parent tables by name and removes the leaf from the one that
+/// holds it; a parent missing on the way, or one that is not a table,
+/// ends the walk with nothing removed. The tables along the way stay,
+/// emptied or not — both documents of a comparison are stripped the same
+/// way, so an emptied table on one side has its twin on the other.
+fn remove_dotted(document: &mut toml::Value, path: &str) {
+    let segments: Vec<&str> = path.split('.').collect();
+    let Some((leaf, parents)) = segments.split_last() else {
+        return;
+    };
+    let mut cursor = document;
+    for parent in parents {
+        let Some(next) = cursor.get_mut(parent) else {
+            return;
+        };
+        if !next.is_table() {
+            return;
+        }
+        cursor = next;
+    }
+    if let toml::Value::Table(table) = cursor {
+        table.remove(*leaf);
+    }
+}
+
 /// The fixed values a key accepts, as completion offers them.
 ///
 /// Enum keys spell their variants and boolean keys spell their two
@@ -763,6 +830,41 @@ mod tests {
         assert!(
             parse_value(&defaults, "diff_palette", "Soft").is_err(),
             "a display-cased palette spelling is refused, not folded"
+        );
+    }
+
+    #[test]
+    fn runner_inputs_ignore_the_keys_no_rebuild_can_move() {
+        // The comparison keeps what a runner is built from: a display key,
+        // a next-launch key and the permission mode move nothing, while a
+        // construction key and a table the vocabulary does not cover do.
+        let before = DchConfig::default();
+        let mut after = DchConfig::default();
+        after.display.theme = "nord".to_string();
+        after.display.mouse_capture = !before.display.mouse_capture;
+        after.telemetry.json_logs = !before.telemetry.json_logs;
+        after.runner.permission_mode = PermissionMode::ReadOnly;
+        assert!(
+            !runner_inputs_differ(&before, &after),
+            "display, next-launch and mode keys are not runner inputs"
+        );
+        after.runner.max_turns = before.runner.max_turns.saturating_add(1);
+        assert!(
+            runner_inputs_differ(&before, &after),
+            "a construction key is"
+        );
+        let before = DchConfig::default();
+        let mut after = DchConfig::default();
+        after.mcp.servers.push(crate::config::mcp::McpServerConfig {
+            name: "extra".to_string(),
+            command: "npx".to_string(),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            tools: None,
+        });
+        assert!(
+            runner_inputs_differ(&before, &after),
+            "and so is a table the command vocabulary does not cover"
         );
     }
 

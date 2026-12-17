@@ -111,7 +111,7 @@ impl TuiApp {
         if let Some(history) = &self.composer_history {
             history.push(text.to_string());
         }
-        if self.pending_clear {
+        if self.pending_clear || self.pending_resume {
             self.pending_fresh_recall.push(text.to_string());
         }
     }

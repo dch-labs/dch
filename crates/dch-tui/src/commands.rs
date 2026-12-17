@@ -1158,14 +1158,15 @@ fn set_argument_candidates(tail: &str, sources: CompletionSources<'_>) -> Vec<St
 /// The one shape every value position offers: prefix matches lead,
 /// containing matches follow, and a fragment already typed complete is
 /// dropped so a repeated `Tab` offers the rest rather than repeating
-/// itself. Case-insensitive, so a differently-cased fragment still
-/// finds its candidates, while the value is offered in its own
-/// spelling.
+/// itself — dropped only when typed exactly as the value stands, so a
+/// differently-cased fragment still finds its candidate and lands the
+/// spelling the command selects by: `/preset rust` offers `Rust`.
+/// Case-insensitive, so a differently-cased fragment still finds its
+/// candidates, while the value is offered in its own spelling.
 fn ranked_from_pool(pool: &[String], argument: &str) -> Vec<String> {
-    let exact = argument.to_lowercase();
     let mut ranked: Vec<(MatchRank, &String)> = pool
         .iter()
-        .filter(|candidate| candidate.to_lowercase() != exact)
+        .filter(|candidate| candidate.as_str() != argument)
         .filter_map(|candidate| match_rank(candidate, argument).map(|rank| (rank, candidate)))
         .collect();
     ranked.sort_by_key(|&(rank, _)| rank);
@@ -1796,7 +1797,14 @@ mod tests {
             complete("/model gpt", sources()),
             vec!["gpt-4o".to_string(), "gpt-4o-mini".to_string()]
         );
-        assert_eq!(complete("/theme nord", sources()), Vec::<String>::new());
+        // A value typed complete in its own spelling is dropped; typed
+        // complete only by case it is offered, in the registry's spelling.
+        assert_eq!(complete("/theme Nord", sources()), Vec::<String>::new());
+        assert_eq!(
+            complete("/theme nord", sources()),
+            vec!["Nord".to_string()],
+            "a case-missed fragment lands the exact key"
+        );
         assert_eq!(complete("/theme no", sources()), vec!["Nord".to_string()]);
         assert!(complete("/set ve", sources()).contains(&"verbosity".to_string()));
     }

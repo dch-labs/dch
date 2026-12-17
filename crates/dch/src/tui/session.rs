@@ -1129,10 +1129,18 @@ fn install_turn_end_hook(
     let hook_tokens = Arc::clone(&state.tokens);
     let hook_state = state.clone();
     let memory = memory.clone();
-    app.set_turn_end_hook(Box::new(move |conversation, machine| {
+    app.set_turn_end_hook(Box::new(move |bound, conversation, machine| {
         let was_opened = transcript_handle.is_opened();
-        let published =
-            transcript_handle.send(conversation.to_vec(), snapshot_tokens(&hook_tokens));
+        let published = match bound {
+            // A verdict-bound publish answers the session that committed;
+            // the writer drops it once the saver has moved on.
+            Some(session) => transcript_handle.send_bound(
+                session,
+                conversation.to_vec(),
+                snapshot_tokens(&hook_tokens),
+            ),
+            None => transcript_handle.send(conversation.to_vec(), snapshot_tokens(&hook_tokens)),
+        };
         if published && !was_opened && memory.stands_to_write() {
             memory.persist_now();
         }
@@ -1145,12 +1153,16 @@ fn install_turn_end_hook(
         });
         if let Some(history) = history {
             let compactions = recorded_compactions(conversation);
-            transcript_handle.send_machine(MachineSnapshot {
+            let snapshot = MachineSnapshot {
                 messages: filtered_machine_history(&history),
                 saved_at: chrono::Utc::now(),
                 compactions,
                 saver: None,
-            });
+            };
+            match bound {
+                Some(session) => transcript_handle.send_machine_bound(session, snapshot),
+                None => transcript_handle.send_machine(snapshot),
+            }
         }
     }));
 }
@@ -1561,6 +1573,19 @@ fn resumed_session_update(
     }
 }
 
+/// Tell the display a resume was refused: the current session stands.
+///
+/// Sent on every refusal of a live resume — a target that cannot be
+/// loaded, settings that no longer resolve, a runner that cannot be built
+/// — so the display stops waiting for the adopted session and lets go of
+/// the prompts it kept aside for it, the current recall never having lost
+/// them.
+fn refuse_resume(session_tx: &mpsc::UnboundedSender<SessionUpdate>) {
+    if session_tx.send(SessionUpdate::ResumeRefused).is_err() {
+        tracing::warn!("the refused resume landed but the display is gone");
+    }
+}
+
 /// The live resume: adopt a saved session's history, file, and display.
 ///
 /// The driver alone can load: it parses the id, reads the saved pair
@@ -1591,12 +1616,14 @@ pub(crate) async fn resume_into_session(
     let Some((target, outcome)) =
         load_resumable_session(&id, transcript, &context.sessions_root, session_tx)
     else {
+        refuse_resume(session_tx);
         return false;
     };
     let resumed_history = outcome.history.clone();
     let (config, adopted_overlay) = match resumed_run_config(context, &outcome, session_tx) {
         Ok(pieces) => pieces,
         Err(err) => {
+            refuse_resume(session_tx);
             post_session_notice(
                 session_tx,
                 format!(
@@ -1639,6 +1666,7 @@ pub(crate) async fn resume_into_session(
     )
     .await
     else {
+        refuse_resume(session_tx);
         return false;
     };
     restore.commit();

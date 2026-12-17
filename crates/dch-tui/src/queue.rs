@@ -813,6 +813,14 @@ pub enum SessionUpdate {
     /// having lost them.
     ClearRefused,
 
+    /// A live `/resume` the driver refused: the current session stands.
+    ///
+    /// Sent when the target could not be loaded, its settings no longer
+    /// resolve, or no runner could be built from it, so the display stops
+    /// waiting for the adopted session and drops the prompts it kept aside
+    /// for it — the current recall lists never having lost them.
+    ResumeRefused,
+
     /// The driver committed the session's overlay; the saver holds it.
     ///
     /// Posted after a value command landed — with or without a rebuild —

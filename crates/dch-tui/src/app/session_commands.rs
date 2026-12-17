@@ -690,11 +690,9 @@ impl TuiApp {
                 config_fields::live(path),
                 Some(config_fields::Live::Rebuild)
             )
-        }) || (reload && differs_beyond_display_keys(&previous, &self.config));
+        }) || (reload
+            && config_fields::runner_inputs_differ(&previous, &self.config));
         if moved.contains(&"permission_mode") {
-            // The defaults ride the move: the loop's build under the new
-            // mode adopts them on success and leaves them unadopted on
-            // failure, so the session never holds a file its layers refused.
             let sent = self.move_permission_mode_live(defaults.map(Box::new), defaults_hash);
             return Ok(if sent {
                 ReconfigureOutcome::Sent { rebuild: true }
@@ -836,14 +834,14 @@ impl TuiApp {
                     self.defaults_written_but_session_kept(&why);
                     return;
                 }
-                if kept {
-                    self.post_notice(format!(
-                        "{key} = {echoed} — now your default; this session keeps its own {shown}"
-                    ));
-                } else if flagged {
+                if flagged {
                     self.post_notice(format!(
                         "{key} = {echoed} — now your default; this session keeps the launch \
                          flag's value"
+                    ));
+                } else if kept {
+                    self.post_notice(format!(
+                        "{key} = {echoed} — now your default; this session keeps its own {shown}"
                     ));
                 } else {
                     self.post_notice(format!(
@@ -884,7 +882,11 @@ impl TuiApp {
         };
         match dch_config::remove_default(target.source.as_deref(), &target.dir, path) {
             Ok((written, removed)) => {
-                if !removed {
+                let differs = toml::Value::try_from(&self.config_state.defaults)
+                    .ok()
+                    .zip(toml::Value::try_from(&written.config).ok())
+                    .is_some_and(|(live, file)| live != file);
+                if !removed && !differs {
                     self.post_notice(format!("{key} has no default in your file to drop"));
                     return;
                 }
@@ -897,16 +899,26 @@ impl TuiApp {
                     self.defaults_written_but_session_kept(&why);
                     return;
                 }
-                let shown = Self::shown_value(key, &self.config);
-                if self.config_state.overlay.contains(path) {
+                if !removed {
                     self.post_notice(format!(
-                        "{key} dropped — this session keeps its own {shown} (put it back \
-                         with /setg {key} <value>)"
+                        "{key} has no default in your file to drop; this session follows the \
+                         file as it stands"
                     ));
-                } else if self.config_state.flags.contains(path) {
+                    return;
+                }
+                let shown = Self::shown_value(key, &self.config);
+                // The launch flag outranks the session's own choice, so it
+                // is named first: a stored override under a flag is not the
+                // value in effect.
+                if self.config_state.flags.contains(path) {
                     self.post_notice(format!(
                         "{key} dropped — this session keeps the launch flag's value (put \
                          it back with /setg {key} <value>)"
+                    ));
+                } else if self.config_state.overlay.contains(path) {
+                    self.post_notice(format!(
+                        "{key} dropped — this session keeps its own {shown} (put it back \
+                         with /setg {key} <value>)"
                     ));
                 } else {
                     self.post_notice(format!(
@@ -1055,6 +1067,10 @@ impl TuiApp {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
         self.send_command(SessionCommand::Resume { id });
+        // The resumed session takes the prompts keyed behind the command;
+        // they are kept aside for its recall until the verdict lands.
+        self.pending_resume = true;
+        self.pending_fresh_recall.clear();
         self.post_notice("resuming the session…".to_string());
     }
 
@@ -1572,15 +1588,8 @@ impl TuiApp {
         ) {
             self.config = effective;
         }
-        // The fresh session renders its own layers: a display override
-        // the rotation dropped leaves the screen with it, not only the
-        // config — /config may say `dch` while the palette still shows
-        // the ended session's until this re-apply.
         self.apply_display_state();
-        // The ended conversation's recall leaves whole, and the prompts
-        // keyed behind the clear — the fresh session's own, kept aside
-        // since the lists may have evicted or de-duplicated them — are
-        // replayed into the empty lists through the same push.
+        self.pending_resume = false;
         self.composer.input.clear_history();
         if let Some(history) = &self.composer_history {
             history.clear();
@@ -1924,62 +1933,6 @@ pub(crate) enum ReconfigureOutcome {
     /// Nothing crosses to any loop: the session stores the value, and a
     /// loop that is started later reads it.
     NotSent,
-}
-
-/// Whether two effective configs differ anywhere outside the display keys.
-///
-/// A defaults file is read back whole, and the command vocabulary covers
-/// only its scalar keys: a model profile, an MCP server or a role override
-/// edited by hand moves nothing in `KEYS` yet changes what a runner must be
-/// built with. The two configs are compared as documents with every
-/// display key's path removed, so a pure display edit stays on the
-/// no-rebuild path and anything else asks for the build. Documents that do
-/// not serialize count as differing: no config of this loader's own making
-/// fails to, and a missed rebuild is the costlier error.
-fn differs_beyond_display_keys(previous: &DchConfig, next: &DchConfig) -> bool {
-    let strip = |config: &DchConfig| {
-        toml::Value::try_from(config).ok().map(|mut document| {
-            for key in config_fields::KEYS {
-                if matches!(config_fields::live(key), Some(config_fields::Live::Display))
-                    && let Some(path) = config_fields::path(key)
-                {
-                    remove_dotted(&mut document, path);
-                }
-            }
-            document
-        })
-    };
-    match (strip(previous), strip(next)) {
-        (Some(before), Some(after)) => before != after,
-        (None, _) | (_, None) => true,
-    }
-}
-
-/// Take the leaf at a dotted `path` out of a document.
-///
-/// Walks the parent tables by name and removes the leaf from the one that
-/// holds it; a parent missing on the way, or one that is not a table,
-/// ends the walk with nothing removed. The tables along the way stay,
-/// emptied or not — both documents of a comparison are stripped the same
-/// way, so an emptied table on one side has its twin on the other.
-fn remove_dotted(document: &mut toml::Value, path: &str) {
-    let segments: Vec<&str> = path.split('.').collect();
-    let Some((leaf, parents)) = segments.split_last() else {
-        return;
-    };
-    let mut cursor = document;
-    for parent in parents {
-        let Some(next) = cursor.get_mut(parent) else {
-            return;
-        };
-        if !next.is_table() {
-            return;
-        }
-        cursor = next;
-    }
-    if let toml::Value::Table(table) = cursor {
-        table.remove(*leaf);
-    }
 }
 
 /// The defaults file the default-changing commands write.
@@ -4148,15 +4101,238 @@ mod tests {
     }
 
     #[test]
-    fn a_running_config_verdict_holds_what_the_loop_runs_and_repaints_from_it() {
+    fn a_running_config_verdict_keeps_a_display_edit_accepted_after_the_rollback() {
+        // The restore landed, then the user's /set theme nord was accepted
+        // and applied, and the older running snapshot arrives last: its
+        // construction fields stand — the engine runs them — while the
+        // display keys follow the panel's own layers, so the accepted theme
+        // stays on screen instead of the snapshot's older one.
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        let rolled_back_to = app.theme.name;
+        command_output(&mut app, "/set theme nord");
+        let nord = Theme::by_name("nord").expect("nord is a palette").name;
+        assert_eq!(app.theme.name, nord, "the fixture: the edit is applied");
+        let mut running = dch_config::DchConfig::default();
+        running.api.fallback_model = None;
+        let document = toml::Value::try_from(&running).expect("the running config serializes");
+        app.apply_session_update(SessionUpdate::RunningConfig { config: document });
+        assert_eq!(
+            app.theme.name, nord,
+            "an accepted display edit outlives the older snapshot (it would have rolled back to \
+             {rolled_back_to})"
+        );
+        assert_eq!(
+            app.config.api.fallback_model, None,
+            "and the engine's configuration stands for everything a runner is built from"
+        );
+    }
+
+    #[test]
+    fn the_setg_and_unsetg_notices_name_the_launch_flag_before_the_session_override() {
+        // Launched with --theme dch, the session stored nord: the flag keeps
+        // dch in effect. A /setg and an /unsetg of the theme both name the
+        // launch flag as the value in effect — the stored override is not
+        // what runs — and leave the stored choice where it is.
+        let (_dir, _file, target) = file_target("[display]\ntheme = \"dch\"\n");
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_defaults_target(Some(target));
+        app.config_state
+            .flags
+            .set("display.theme", toml::Value::String("dch".to_string()));
+        command_output(&mut app, "/set theme nord");
+        assert!(
+            app.config_state.overlay.contains("display.theme"),
+            "the fixture: the session stored its own choice"
+        );
+        let out = command_output(&mut app, "/setg theme gruvbox_dark");
+        assert!(
+            out.contains("keeps the launch flag's value") && !out.contains("keeps its own"),
+            "the /setg notice names the flag as what runs: {out:?}"
+        );
+        let out = command_output(&mut app, "/unsetg theme");
+        assert!(
+            out.contains("keeps the launch flag's value") && !out.contains("keeps its own"),
+            "and so does the /unsetg notice: {out:?}"
+        );
+        assert!(
+            app.config_state.overlay.contains("display.theme"),
+            "the stored session choice stands"
+        );
+    }
+
+    #[test]
+    fn an_unsetg_of_an_absent_key_reconciles_the_session_with_the_file() {
+        // The file never carried the key, but the session's defaults are
+        // not the file's — a live adoption the loop refused, a hand edit.
+        // The retry lands the file's defaults on the session instead of
+        // stopping at the no-op; with the session already on the file's
+        // defaults, the no-op writes nothing and sends nothing.
+        let (_dir, _file, target) = file_target("[display]\ntheme = \"nord\"\n");
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_defaults_target(Some(target));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.host.submit_tx = Some(tx);
+        assert_eq!(
+            app.config_state.defaults.display.theme, "dch",
+            "the fixture: the session's defaults differ from the file's"
+        );
+        let out = command_output(&mut app, "/unsetg verbosity");
+        assert!(
+            out.contains("no default in your file to drop; this session follows the file"),
+            "the no-op on the file is a reconciliation of the session: {out:?}"
+        );
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Ok(crate::queue::Submission::Command {
+                    command: SessionCommand::Reconfigure { .. }
+                })
+            ),
+            "the file's defaults cross to the loop"
+        );
+        assert_eq!(
+            app.config_state.defaults.display.theme, "nord",
+            "and the session adopted them"
+        );
+
+        let (_dir, _file, same) = file_target("[display]\ntheme = \"dch\"\n");
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_defaults_target(Some(same));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.host.submit_tx = Some(tx);
+        let out = command_output(&mut app, "/unsetg verbosity");
+        assert!(
+            out.contains("has no default in your file to drop")
+                && !out.contains("follows the file"),
+            "with the session on the file's defaults, the no-op says only that: {out:?}"
+        );
+        assert!(rx.try_recv().is_err(), "and sends nothing");
+    }
+
+    #[test]
+    fn a_setg_of_a_next_launch_key_asks_for_no_rebuild() {
+        // A setting that applies at the next launch is no runner input: a
+        // /setg that reloads the file with the mouse setting changed beside
+        // the keyed display write commits without a build, which could not
+        // move it anyway.
+        let (_dir, file, target) = file_target("[display]\nverbosity = \"normal\"\n");
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_defaults_target(Some(target));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.host.submit_tx = Some(tx);
+        std::fs::write(
+            &file,
+            "[display]\nverbosity = \"normal\"\nmouse_capture = false\n",
+        )
+        .expect("the hand edit since the launch");
+        assert!(
+            app.config.display.mouse_capture,
+            "the fixture: the launch had the mouse on"
+        );
+        command_output(&mut app, "/setg verbosity quiet");
+        let crate::queue::Submission::Command {
+            command: SessionCommand::Reconfigure { rebuild, .. },
+        } = rx.try_recv().expect("the setg crosses to the driver")
+        else {
+            panic!("a value command travels as a reconfigure")
+        };
+        assert!(!rebuild, "a next-launch setting asks for no rebuild");
+        assert!(
+            !app.config.display.mouse_capture,
+            "though the reload adopted it"
+        );
+    }
+
+    #[test]
+    fn a_prompt_keyed_behind_a_resume_joins_the_resumed_session_s_recall() {
+        // /resume for B, then a prompt before the verdict: the driver takes
+        // it under B once the resume lands, and the verdict's re-seed of the
+        // recall lists would drop it. Kept aside, it is replayed onto B's
+        // history on both lists, as a prompt keyed after the verdict would
+        // have been recorded.
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_composer_history(crate::input::ComposerHistory::new());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
+        app.submit_text("the current session's prompt".to_string());
+        let crate::queue::Submission::Run { .. } = rx.try_recv().expect("the prompt crosses")
+        else {
+            panic!("a prompt")
+        };
+        app.run_command(Command::Resume {
+            target: Some("11111111-1111-1111-1111-111111111111".to_string()),
+        });
+        let crate::queue::Submission::Command {
+            command: SessionCommand::Resume { .. },
+        } = rx.try_recv().expect("the resume crosses")
+        else {
+            panic!("a resume travels as a command")
+        };
+        assert!(app.pending_resume, "the fixture: the resume is pending");
+        app.submit_text("keyed behind the resume".to_string());
+        app.apply_session_update(SessionUpdate::Resumed {
+            id: "11111111-1111-1111-1111-111111111111".to_string(),
+            transcript: Vec::new(),
+            tokens: crate::queue::ResumedTokens {
+                cumulative_input: 0,
+                cumulative_output: 0,
+                last_input: 0,
+                context_tokens: 0,
+            },
+            permission_mode: dch_config::PermissionMode::default(),
+            overlay: dch_config::SessionOverlay::new(),
+            history: vec!["B's earlier prompt".to_string()],
+        });
+        assert_eq!(
+            app.session_history(),
+            Some(vec![
+                "B's earlier prompt".to_string(),
+                "keyed behind the resume".to_string()
+            ]),
+            "the resumed session's recall carries the prompt it took"
+        );
+        assert!(!app.pending_resume, "and the pending flag is consumed");
+    }
+
+    #[test]
+    fn a_refused_resume_leaves_the_recall_whole_and_drops_the_side_list() {
+        // The driver could not adopt the target: the current session stands,
+        // its recall — the prompt keyed behind the resume included, recorded
+        // on it all along — untouched, and the side list held for the resumed
+        // session is let go with the pending flag.
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_composer_history(crate::input::ComposerHistory::new());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
+        app.run_command(Command::Resume {
+            target: Some("11111111-1111-1111-1111-111111111111".to_string()),
+        });
+        let _ = rx.try_recv();
+        app.submit_text("keyed behind the refused resume".to_string());
+        assert!(app.pending_resume, "the fixture: the resume is pending");
+        app.apply_session_update(SessionUpdate::ResumeRefused);
+        assert!(!app.pending_resume, "the pending flag drops");
+        assert!(
+            app.pending_fresh_recall.is_empty(),
+            "and the side list is let go"
+        );
+        assert_eq!(
+            app.session_history(),
+            Some(vec!["keyed behind the refused resume".to_string()]),
+            "the current session's recall keeps the prompt"
+        );
+    }
+
+    #[test]
+    fn a_running_config_verdict_holds_what_the_loop_runs() {
         // The engine kept a configuration the panel's layers do not resolve
         // to: the verdict's document is re-read through the loader and held
-        // as the effective config — the retained fallback included — and
-        // the display's own state follows it, the palette with it.
+        // as the effective config — the retained fallback included — while
+        // the display keys follow the panel's own layers, which still apply.
         let mut config = dch_config::DchConfig::default();
         config.display.theme = "dch".to_string();
         let mut app = TuiApp::new(config);
-        let opened_on = app.theme.name;
+        let layered = app.theme.name;
         let mut running = dch_config::DchConfig::default();
         running.display.theme = "nord".to_string();
         running.api.fallback_model = None;
@@ -4167,9 +4343,14 @@ mod tests {
             "the effective config is the engine's, retained fallback included"
         );
         assert_eq!(
+            app.theme.name, layered,
+            "the display keys follow the panel's own layers, not the snapshot's"
+        );
+        command_output(&mut app, "/set theme nord");
+        assert_eq!(
             app.theme.name,
             Theme::by_name("nord").expect("nord is a palette").name,
-            "and the display repainted from it: opened on {opened_on}"
+            "and the panel's layers still apply on top"
         );
     }
 
@@ -4180,14 +4361,21 @@ mod tests {
         // to publish now, so a session left idle — no later turn, an exit
         // that skips the flush — still has the accepted setting on disk.
         // The verdict names the session that committed, and the display
-        // publishes only while it holds that session: a verdict taken after
-        // the driver moved onto another session publishes nothing, or the
-        // ended session's conversation would be written under the new one.
+        // publishes only while it holds that session — and hands the
+        // binding to the writer, which drops the publish if the saver has
+        // moved on meanwhile. A verdict taken after the driver moved onto
+        // another session publishes nothing.
         let mut app = TuiApp::new(dch_config::DchConfig::default());
         let published = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bindings = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = std::sync::Arc::clone(&published);
-        app.set_turn_end_hook(Box::new(move |_conversation, _machine| {
+        let bound_seen = std::sync::Arc::clone(&bindings);
+        app.set_turn_end_hook(Box::new(move |bound, _conversation, _machine| {
             seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            bound_seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(bound);
         }));
         let committed = uuid::Uuid::new_v4();
         app.host.session_id = Some(uuid::Uuid::new_v4().to_string());
@@ -4215,8 +4403,24 @@ mod tests {
             "the commit publishes the transcript, once, for its own session"
         );
         assert_eq!(
-            app.config_state.overlay_generation, 3,
-            "and the panel's snapshots are dated from the driver's count"
+            *bindings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![Some(committed)],
+            "and hands the writer the committing session, so the publish is dropped if the \
+             saver moved on"
+        );
+        app.apply_session_update(SessionUpdate::ModelName {
+            name: "other-model".to_string(),
+            overlay: dch_config::SessionOverlay::new(),
+        });
+        assert_eq!(
+            bindings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .last(),
+            Some(&Some(committed)),
+            "a model verdict publishes bound to the session the display holds"
         );
     }
 

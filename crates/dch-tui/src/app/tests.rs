@@ -2064,6 +2064,44 @@ fn tab_completes_a_command_name_from_its_prefix() {
 }
 
 #[test]
+fn tab_offers_a_preset_whose_case_the_typing_missed() {
+    // Preset names are exact keys — `/preset rust` is refused for a preset
+    // named `Rust` — so completion is what lands the spelling: a fragment
+    // equal to the name only by case is still offered, in the name's own
+    // spelling, while the name typed exactly is dropped so a repeated Tab
+    // offers the rest.
+    let mut config = dch_config::DchConfig::default();
+    config.permissions.presets.insert(
+        "Rust".to_string(),
+        dch_permissions::Preset { rules: Vec::new() },
+    );
+    let mut app = TuiApp::new(config);
+    app.composer.input.set_text("/preset rust".to_string());
+    assert!(app.complete_command_line(false));
+    assert_eq!(
+        app.composer.input.text(),
+        "/preset Rust",
+        "the differently-cased fragment lands the exact key"
+    );
+    app.composer.input.set_text("/preset ru".to_string());
+    assert!(app.complete_command_line(false));
+    assert_eq!(app.composer.input.text(), "/preset Rust");
+    let mut config = dch_config::DchConfig::default();
+    config.permissions.presets.insert(
+        "Rust".to_string(),
+        dch_permissions::Preset { rules: Vec::new() },
+    );
+    let mut app = TuiApp::new(config);
+    app.composer.input.set_text("/preset Rust".to_string());
+    let _ = app.complete_command_line(false);
+    assert_eq!(
+        app.composer.input.text(),
+        "/preset Rust",
+        "the name typed exactly is dropped from the pool: the line stands, nothing is offered"
+    );
+}
+
+#[test]
 fn tab_completes_a_preset_name_with_spaces_over_the_whole_argument() {
     // A preset may be named with spaces, and its name is the whole
     // argument: Tab on `/preset rust d` offers `rust dev` and the line
@@ -2418,7 +2456,7 @@ fn the_first_prompt_row_fires_the_save_hook() {
     let mut subject = TuiApp::new(dch_config::DchConfig::default());
     let fired = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let sink = std::sync::Arc::clone(&fired);
-    subject.set_turn_end_hook(Box::new(move |_, _| {
+    subject.set_turn_end_hook(Box::new(move |_, _, _| {
         sink.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }));
     for text in ["the first prompt", "the second prompt"] {
