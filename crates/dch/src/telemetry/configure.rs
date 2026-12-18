@@ -542,6 +542,8 @@ pub(crate) fn configure_with(
             arm_exporters(
                 install,
                 &handle,
+                &agent,
+                &store,
                 exporter_layer,
                 langfuse_built,
                 &mut extra_layers,
@@ -609,10 +611,10 @@ fn metrics_hooks() -> MetricsHooks {
 fn arm_exporters(
     install: &TracingInstall,
     handle: &TelemetryHandle,
+    agent: &Arc<MetricsObserver>,
+    registry: &Arc<MetricsRegistry>,
     exporter: Option<export::SharedOtel>,
     #[cfg(feature = "telemetry-langfuse")] langfuse: Option<LangfuseBuilt>,
-    // The Langfuse sink's place in a build without the feature: nothing
-    // ever stands in it.
     #[cfg(not(feature = "telemetry-langfuse"))] langfuse: Option<()>,
     layers: &mut ExportLayers,
 ) {
@@ -639,10 +641,10 @@ fn arm_exporters(
     }
     #[cfg(feature = "telemetry-otel")]
     if let Some(exporter) = exporter {
-        arm_exporter(install, handle, exporter);
+        arm_exporter(install, handle, agent, registry, exporter);
     }
     #[cfg(not(feature = "telemetry-otel"))]
-    let _ = (install, exporter);
+    let _ = (install, exporter, agent, registry);
     #[cfg(feature = "telemetry-langfuse")]
     if let Some(built) = langfuse {
         arm_langfuse(handle, built, layers);
@@ -657,11 +659,44 @@ fn arm_exporters(
 /// before it shuts the one layer left down, once — a second flush finds
 /// nothing to do.
 #[cfg(feature = "telemetry-otel")]
-fn arm_exporter(install: &TracingInstall, handle: &TelemetryHandle, exporter: export::SharedOtel) {
+fn arm_exporter(
+    install: &TracingInstall,
+    handle: &TelemetryHandle,
+    agent: &Arc<MetricsObserver>,
+    registry: &Arc<MetricsRegistry>,
+    exporter: export::SharedOtel,
+) {
+    let agent = Arc::clone(agent);
+    let registry = Arc::clone(registry);
+    let push = |agent: &MetricsObserver, registry: &MetricsRegistry| {
+        if let Err(error) = loopctl_otel::export_metrics(Some(&agent.snapshot()), registry) {
+            tracing::debug!(target: "dch::telemetry", "the metrics push failed: {error}");
+        }
+    };
+    let periodic = tokio::runtime::Handle::try_current().ok().map(|runtime| {
+        let agent = Arc::clone(&agent);
+        let registry = Arc::clone(&registry);
+        runtime.spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                push(&agent, &registry);
+            }
+        })
+    });
+    let periodic = Mutex::new(periodic.map(|task| task.abort_handle()));
     let flushed = Mutex::new(Some(exporter.clone()));
     let slot = install.otel_handle();
     install.set_otel(Some(exporter));
     handle.set_export_flush(Arc::new(move |_bound| {
+        if let Some(abort) = periodic
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            abort.abort();
+        }
         if slot.modify(|slot| *slot = None).is_err() {
             tracing::debug!(target: "dch::telemetry", "the exporter's slot is gone before its flush");
         }
@@ -669,7 +704,14 @@ fn arm_exporter(install: &TracingInstall, handle: &TelemetryHandle, exporter: ex
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        taken.map_or(Ok(()), export::SharedOtel::shut_down)
+        let mut result = Ok(());
+        if let Some(shared) = taken {
+            if let Err(error) = loopctl_otel::export_metrics(Some(&agent.snapshot()), &registry) {
+                tracing::debug!(target: "dch::telemetry", "the final metrics push failed: {error}");
+            }
+            result = shared.shut_down();
+        }
+        result
     }));
 }
 
@@ -2778,12 +2820,15 @@ mod tests {
         let otlp = otlp.expect("the otlp table is the exporter's");
         let policy = SinkOptions::Otlp(otlp.clone()).policy(&options.policy);
         let (agent, store) = metrics_hooks();
-        let exporter = export::build(&otlp, &policy, agent, store).expect("the exporter builds");
+        let exporter = export::build(&otlp, &policy, Arc::clone(&agent), Arc::clone(&store))
+            .expect("the exporter builds");
         let install = TracingInstall::detached(false, None);
         let mut layers = ExportLayers::new();
         arm_exporters(
             &install,
             &TelemetryHandle::disabled(),
+            &agent,
+            &store,
             Some(exporter),
             None,
             &mut layers,

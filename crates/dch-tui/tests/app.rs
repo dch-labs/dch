@@ -2051,7 +2051,7 @@ fn a_turn_end_hook_receives_the_graduated_reply() {
     let mut app = TuiApp::from_observer_state(config_with_theme("dracula"), kept);
     let snapshots: Arc<std::sync::Mutex<Snapshots>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = Arc::clone(&snapshots);
-    app.set_turn_end_hook(Box::new(move |_bound, conversation, machine| {
+    app.set_turn_end_hook(Box::new(move |conversation, machine| {
         snapshots_lock(&sink).push(conversation.to_vec());
         assert!(machine.is_none(), "no turn-end history rides this drain");
     }));
@@ -2107,7 +2107,7 @@ fn a_turn_end_hook_receives_the_newest_turn_end_history() {
     let mut app = TuiApp::from_observer_state(config_with_theme("dracula"), kept);
     let histories: Arc<std::sync::Mutex<Vec<usize>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = Arc::clone(&histories);
-    app.set_turn_end_hook(Box::new(move |_bound, _conversation, machine| {
+    app.set_turn_end_hook(Box::new(move |_conversation, machine| {
         let length = machine.map_or(usize::MAX, |history| history.len());
         sink.lock().expect("the sink lock").push(length);
     }));
@@ -2135,7 +2135,7 @@ fn a_history_without_display_events_still_fires_the_hook() {
     let mut app = TuiApp::from_observer_state(config_with_theme("dracula"), kept);
     let snapshots: Arc<std::sync::Mutex<Snapshots>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = Arc::clone(&snapshots);
-    app.set_turn_end_hook(Box::new(move |_bound, conversation, machine| {
+    app.set_turn_end_hook(Box::new(move |conversation, machine| {
         snapshots_lock(&sink).push(conversation.to_vec());
         assert!(machine.is_some(), "the history reaches the host");
     }));
@@ -2159,7 +2159,7 @@ fn a_turn_end_hook_fires_for_surfaced_errors() {
     let mut app = TuiApp::from_observer_state(config_with_theme("dracula"), kept);
     let snapshots: Arc<std::sync::Mutex<Snapshots>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = Arc::clone(&snapshots);
-    app.set_turn_end_hook(Box::new(move |_bound, conversation, machine| {
+    app.set_turn_end_hook(Box::new(move |conversation, machine| {
         snapshots_lock(&sink).push(conversation.to_vec());
         assert!(machine.is_none(), "no turn-end history rides this drain");
     }));
@@ -2289,7 +2289,7 @@ fn a_quiet_frame_does_not_fire_the_turn_end_hook() {
     let mut app = TuiApp::from_observer_state(config_with_theme("dracula"), kept.clone());
     let snapshots: Arc<std::sync::Mutex<Snapshots>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = Arc::clone(&snapshots);
-    app.set_turn_end_hook(Box::new(move |_bound, conversation, machine| {
+    app.set_turn_end_hook(Box::new(move |conversation, machine| {
         snapshots_lock(&sink).push(conversation.to_vec());
         assert!(machine.is_none(), "no turn-end history rides this drain");
     }));
@@ -5572,7 +5572,7 @@ fn a_tool_graduation_fires_the_turn_end_hook() {
     let mut app = TuiApp::from_observer_state(config_with_theme("dracula"), kept);
     let snapshots: Arc<std::sync::Mutex<Snapshots>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = Arc::clone(&snapshots);
-    app.set_turn_end_hook(Box::new(move |_bound, conversation, machine| {
+    app.set_turn_end_hook(Box::new(move |conversation, machine| {
         snapshots_lock(&sink).push(conversation.to_vec());
         assert!(machine.is_none(), "no turn-end history rides this drain");
     }));
@@ -14005,7 +14005,7 @@ fn flush_turn_end_hands_the_worker_the_whole_conversation() {
     }]);
     let seen: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
     let sink = Arc::clone(&seen);
-    app.set_turn_end_hook(Box::new(move |_bound, conversation, _machine| {
+    app.set_turn_end_hook(Box::new(move |conversation, _machine| {
         let texts: Vec<String> = conversation
             .iter()
             .filter_map(|message| match message {

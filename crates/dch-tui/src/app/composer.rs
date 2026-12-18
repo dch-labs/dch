@@ -72,7 +72,7 @@ impl TuiApp {
             self.queue.handed = None;
             let id = self.push_queued(text.clone());
             if self.host.send_queued_id(id) {
-                self.record_prompt(&text);
+                self.recall_prompt(&text);
                 if was_empty && a_hop_away {
                     self.queue.handed = Some(id);
                 }
@@ -99,20 +99,36 @@ impl TuiApp {
         self.scroll.scroll_to_bottom();
     }
 
-    /// Record one sent prompt on the recall list and the shared cell.
+    /// Recall one keyed prompt on the editor, and keep it aside while a session change is pending.
     ///
-    /// The app's recording path: the editor recalls from its own list,
-    /// and the session file carries the shared cell's — one prompt, both
-    /// holders, recorded at the moment the prompt left. Commands, refused
-    /// sends, and queue corrections never reach here, which is what
-    /// keeps the recall list "the prompts actually sent".
-    pub(crate) fn record_prompt(&mut self, text: &str) {
+    /// The moment a prompt leaves the composer — submitted to the driver's
+    /// queue, or delivered as guidance — the editor recalls it, and a
+    /// prompt keyed behind a `/clear` or a `/resume` is kept aside for the
+    /// session the change brings. The shared cell the saver reads is not
+    /// written here for a queued prompt: it takes the prompt when the
+    /// driver's claim lands it as a row
+    /// ([`land_sent_prompt`](Self::land_sent_prompt)), so a prompt dropped
+    /// from the waiting queue is never saved as one the session sent.
+    pub(crate) fn recall_prompt(&mut self, text: &str) {
         self.composer.input.record(text.to_string());
-        if let Some(history) = &self.composer_history {
-            history.push(text.to_string());
-        }
         if self.pending_clear || self.pending_resume {
             self.pending_fresh_recall.push(text.to_string());
+        }
+    }
+
+    /// Record one prompt the model has on both holders: the editor and the shared cell.
+    ///
+    /// For a prompt that is the model's the moment it leaves — guidance
+    /// accepted into a running turn, or a prompt typed into a session with
+    /// no driver to claim it — the session file carries it from the same
+    /// moment the editor recalls it. Commands, refused sends, and queue
+    /// corrections never reach here, which is what keeps the recall list
+    /// "the prompts actually sent"; a queued prompt's cell entry waits for
+    /// its claim, as [`recall_prompt`](Self::recall_prompt) says.
+    pub(crate) fn record_prompt(&mut self, text: &str) {
+        self.recall_prompt(text);
+        if let Some(history) = &self.composer_history {
+            history.push(text.to_string());
         }
     }
 
@@ -704,10 +720,10 @@ mod tests {
 
     #[test]
     fn submit_records_prompts_and_never_commands_or_refused_sends() {
-        // The recording rule, end to end through the app: a prompt the
-        // driver takes records on both holders; a prompt nothing takes
-        // (the driver gone) records nothing; a command line records
-        // nothing, whatever it spells.
+        // The recording rule, end to end through the app: a queued prompt
+        // is the editor's from the keystroke and the saver's from the
+        // driver's claim; a prompt nothing takes (the driver gone) records
+        // nothing; a command line records nothing, whatever it spells.
         let mut app = TuiApp::new(dch_config::DchConfig::default());
         app.set_composer_history(crate::input::ComposerHistory::new());
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -715,14 +731,23 @@ mod tests {
         app.submit_text("the prompt that left".to_string());
         assert!(
             app.composer.input.has_history(),
-            "a prompt the driver took is recallable"
+            "a queued prompt is recallable from the keystroke"
         );
         assert_eq!(
             app.composer_history
                 .as_ref()
                 .map(crate::input::ComposerHistory::snapshot),
+            Some(vec![]),
+            "and the shared cell waits: a queued prompt is not yet one the session sent"
+        );
+        app.state.push_sent("the prompt that left".to_string());
+        app.drain_shared_state();
+        assert_eq!(
+            app.composer_history
+                .as_ref()
+                .map(crate::input::ComposerHistory::snapshot),
             Some(vec!["the prompt that left".to_string()]),
-            "and the shared cell carries it for the saver"
+            "the claim lands the row, and the shared cell carries it for the saver"
         );
 
         // A command line, known or not, is never a prompt.

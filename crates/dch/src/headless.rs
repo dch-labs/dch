@@ -664,7 +664,7 @@ async fn flush_and_drop_recorder(
     install: &crate::telemetry::TracingInstall,
     telemetry: crate::telemetry::Recorder,
 ) {
-    crate::telemetry::flush_exporters(&telemetry.handle, std::time::Duration::from_secs(2)).await;
+    crate::telemetry::flush_exporters(&telemetry.handle, std::time::Duration::from_secs(8)).await;
     tokio::task::spawn_blocking(move || drop(telemetry))
         .await
         .ok();

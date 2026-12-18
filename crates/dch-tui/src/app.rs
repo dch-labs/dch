@@ -94,11 +94,8 @@ mod tests;
 /// publication, so the hook sees `None` there and the host re-reads
 /// the engine's state at its own resolution — persisting both
 /// halves without reaching into display state.
-type TurnEndHook = Box<
-    dyn Fn(Option<uuid::Uuid>, &[TuiMessage], Option<&Arc<Vec<loopctl::message::Message>>>)
-        + Send
-        + Sync,
->;
+type TurnEndHook =
+    Box<dyn Fn(&[TuiMessage], Option<&Arc<Vec<loopctl::message::Message>>>) + Send + Sync>;
 
 /// The host's wiring and the session's identity: the lanes the
 /// driver installed, the session's id the status bar shows, and the
@@ -848,12 +845,6 @@ impl TuiApp {
                 self.set_session_overlay(overlay);
                 self.count_driver_overlay_change();
                 let _adopted = self.adopt_effective_config("model");
-                let session = self
-                    .host
-                    .session_id
-                    .as_deref()
-                    .and_then(|id| uuid::Uuid::parse_str(id).ok());
-                self.publish_transcript_for(session);
             }
             SessionUpdate::Resumed {
                 id,
@@ -936,16 +927,8 @@ impl TuiApp {
                     )),
                 }
             }
-            SessionUpdate::OverlayCommitted {
-                generation,
-                session_id,
-            } => {
+            SessionUpdate::OverlayCommitted { generation } => {
                 self.config_state.overlay_generation = generation;
-                if self.host.session_id.as_deref() == Some(session_id.to_string().as_str()) {
-                    // Bound to the committing session at the writer too: the
-                    // display may still show it while the saver has moved on.
-                    self.publish_transcript_for(Some(session_id));
-                }
             }
             SessionUpdate::Notice { text } => self.post_notice(text),
             SessionUpdate::SessionCatalog { rows } => self.open_session_picker(rows),
@@ -998,17 +981,20 @@ impl TuiApp {
         }
     }
 
-    /// Adopt a session the driver loaded: transcript, queue, and counters.
+    /// Adopt a session the driver loaded: transcript and counters.
     ///
     /// The display half of a live resume: the driver rebuilt the loop on
     /// the saved machine history and moved the save target onto the
     /// session's own file; this replaces what is shown with the loaded
-    /// conversation — the same seeding a launch resume performs — empties
-    /// the waiting queue (those prompts belonged to the conversation that
-    /// just ended), releases the summary debts the replaced conversation
-    /// still owed (their indexes name rows the replacement removes), and
-    /// restores the session's token accounting so the counters continue
-    /// the saved session's story instead of restarting at zero. The
+    /// conversation — the same seeding a launch resume performs — releases
+    /// the summary debts the replaced conversation still owed (their
+    /// indexes name rows the replacement removes), and restores the
+    /// session's token accounting so the counters continue the saved
+    /// session's story instead of restarting at zero. The waiting queue is
+    /// left as it stands: the ended conversation's prompts left it when
+    /// the resume was sent, and the prompts keyed behind the command
+    /// belong to the resumed session — the driver has not claimed them
+    /// yet, and a queue emptied here would take them unclaimed. The
     /// session-scoped mode override dies with the conversation it was
     /// recorded against: the adopted session's own mode stands, and
     /// `/unset permission_mode` in it must not resurrect the previous
@@ -1026,12 +1012,6 @@ impl TuiApp {
         self.plan.latest_todos.clear();
         self.plan.todo_section_changes.clear();
         self.replace_conversation_with(transcript, BakeCause::Resume);
-        self.queue.handed = None;
-        self.state
-            .queued
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
         {
             let mut counts = self
                 .state
@@ -1272,7 +1252,7 @@ impl TuiApp {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
-            hook(None, &self.conversation, machine.as_ref());
+            hook(&self.conversation, machine.as_ref());
         }
     }
 
@@ -1563,36 +1543,6 @@ impl TuiApp {
             Verbosity::Verbose => Verbosity::Quiet,
         };
         self.set_verbosity(next);
-    }
-
-    /// Persist the standing transcript right now, out of band.
-    ///
-    /// The turn-end hook is the save path of record, but a model
-    /// switch changes the envelope's model field the moment it lands
-    /// — the saver's relabel is already in — and the file should say
-    /// so immediately, not at whatever turn ends next. This fires the
-    /// same hook a turn end does, with the conversation as it stands
-    /// and the engine's last committed history, so session.json is
-    /// rewritten under the new label at once.
-    ///
-    /// Persist the standing transcript for `session`, or for whichever session stands.
-    ///
-    /// `Some(session)` binds the publish to the session that committed the
-    /// change the publish answers — a commit's acknowledgement, a model
-    /// verdict — so the writer drops it if a resume moved the saver onto
-    /// another session in the meantime; `None` publishes for the session in
-    /// place, as a turn end does. The hook receives the binding beside the
-    /// conversation and the machine history.
-    fn publish_transcript_for(&mut self, session: Option<uuid::Uuid>) {
-        let machine = self
-            .state
-            .machine_history
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(hook) = &self.host.turn_end_hook {
-            hook(session, &self.conversation, machine.as_ref());
-        }
     }
 
     /// Install the callback fired when a turn ends.
@@ -2617,7 +2567,13 @@ impl TuiApp {
     /// ([`PinIdentity`]) — and mapped onto the rebaked rows, where its row
     /// index alone would name a different line. A switch across Quiet moves
     /// the thinking sections' rows the same way at an unchanged width, and
-    /// is mapped the same way ([`ScrollPosture::rows_remapped`]).
+    /// is mapped the same way ([`ScrollPosture::rows_remapped`]). A pin on a
+    /// thinking section Quiet hides is kept as that section's identity on
+    /// every same-width frame while the section still exists and the reader
+    /// has not moved — the frames after the switch alike — so the way back
+    /// lands where the reader left it; a scroll of the reader's own, in a
+    /// frame that paints the section, names the row it lands on as the new
+    /// pin.
     fn settle_scroll_offset(&mut self, total_lines: usize, viewport: usize) {
         let width = usize::from(self.bake.conversation_cache_width);
         // Read whatever the posture: a view following the tail now and
@@ -2641,6 +2597,9 @@ impl TuiApp {
                 .saturating_sub(left_above);
             let mut retained = None;
             let pin = if width == self.scroll.settled_width && !switched {
+                if !reader_moved {
+                    retained = self.hidden_pin_still_standing();
+                }
                 pin
             } else if reader_moved {
                 let layout = self.scroll.settled_layout.as_deref();
@@ -2651,6 +2610,10 @@ impl TuiApp {
                         Some(row) => {
                             retained = Some(identity);
                             row
+                        }
+                        None if self.bake.pin_block_stands(identity) => {
+                            retained = Some(identity);
+                            pin
                         }
                         None => pin,
                     },
@@ -2709,6 +2672,23 @@ impl TuiApp {
         }
         self.pacing.last_layout_lines = total_lines;
         self.pacing.last_layout_viewport = viewport;
+    }
+
+    /// The view's pinned identity while the block it names stands hidden.
+    ///
+    /// A pin on a block the frame does not paint — a thinking section under
+    /// Quiet — maps to no row, so the row at the pin belongs to whatever the
+    /// frame shows beneath it. While the block still exists the identity is
+    /// the reader's own choice and is kept for it: naming the fallback row
+    /// instead would carry the view to that row the moment the block returned.
+    /// A pin whose block paints again, or whose block is gone, answers
+    /// `None`, and the settle reads the row at the pin as it does for any
+    /// other.
+    fn hidden_pin_still_standing(&self) -> Option<PinIdentity> {
+        self.scroll.pin_identity.filter(|identity| {
+            self.bake.pin_row_after_rewrap(*identity).is_none()
+                && self.bake.pin_block_stands(*identity)
+        })
     }
 
     /// The row the settle and [`pinned_row`](Self::pinned_row) move the pin
@@ -3169,16 +3149,19 @@ impl TuiApp {
         if (turn_ended || first_prompt)
             && let Some(hook) = &self.host.turn_end_hook
         {
-            hook(None, &self.conversation, machine_history.as_ref());
+            hook(&self.conversation, machine_history.as_ref());
         }
     }
 
     /// Land a sent prompt's row, and say whether it is the conversation's
     /// first.
     ///
-    /// The row joins the conversation, and the plan a non-steered prompt
-    /// interrupts is retired. The answer is `true` when no user row stood
-    /// before it: the first prompt is the save point that opens the session.
+    /// The row joins the conversation, the shared recall takes the prompt
+    /// with it — the driver's claim is what makes a queued prompt one the
+    /// session sent, so the saver's list follows the row and never the
+    /// keystroke — and the plan a non-steered prompt interrupts is retired.
+    /// The answer is `true` when no user row stood before it: the first
+    /// prompt is the save point that opens the session.
     fn land_sent_prompt(
         &mut self,
         text: String,
@@ -3189,6 +3172,9 @@ impl TuiApp {
             .conversation
             .iter()
             .any(|message| matches!(message, TuiMessage::User { .. }));
+        if let Some(history) = &self.composer_history {
+            history.push(text.clone());
+        }
         self.push_message(TuiMessage::User {
             text,
             timestamp: now,

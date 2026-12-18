@@ -21,8 +21,9 @@ use super::transcript::{MachineSnapshot, TranscriptHandle};
 /// returns to the running mode only while it still holds the requested
 /// one, the display's layers are handed back with the driver's count — and
 /// the running defaults beside them when the move carried written ones,
-/// since the display adopted those on its side — the running mode is told,
-/// and the notice says to run the command again.
+/// since the display adopted those on its side — the configuration the
+/// retained runner was built on is published behind them, the running mode
+/// is told, and the notice says to run the command again.
 fn refuse_stale_mode_move(
     session_tx: &mpsc::UnboundedSender<SessionUpdate>,
     context: &DriverContext,
@@ -45,6 +46,7 @@ fn refuse_stale_mode_move(
     {
         tracing::warn!("the stale move's restore landed but the display is gone");
     }
+    publish_running_config(session_tx, context);
     if session_tx
         .send(SessionUpdate::PermissionMode { mode: running })
         .is_err()
@@ -250,18 +252,15 @@ pub(crate) async fn move_mode(
                 let _recorded = built.record_resumed_read(&path).await;
             }
             context.lanes.attach(&built);
+            let window = built.context_window();
+            context.state.context_window.store(window, Ordering::SeqCst);
             if let Some(written) = defaults {
-                // The build stood on the written defaults: they are the
-                // session's from here, on the context and the saver alike.
                 context.defaults = Arc::new(*written);
                 context.defaults_hash = defaults_hash;
                 transcript.set_defaults_hash(defaults_hash);
             }
             settle_mode_cell_if_still(&context.lanes.mode_cell, mode, mode);
             if config.api.model != context.config.api.model {
-                // The move may have changed the model — written defaults
-                // the build stood on name another — and the saver says so
-                // now, so a later resume resolves on the model that served.
                 transcript.relabel_model(&config.api.model);
             }
             mode_moved(previous, mode, "user");
@@ -293,8 +292,6 @@ pub(crate) async fn move_mode(
                 context.config.runner.permission_mode,
             );
             let generation = roll_back_generation(context);
-            // The written defaults are not adopted: the display, which took
-            // them on its side, is handed the ones the loop runs on back.
             let kept_defaults = defaults
                 .is_some()
                 .then(|| restored_defaults_document(&context.defaults))
@@ -434,6 +431,7 @@ pub(crate) async fn switch_model(
                 .fetch_add(1, Ordering::SeqCst);
             transcript.set_overlay(context.overlay.clone());
             transcript.relabel_model(&name);
+            transcript.persist_metadata();
             post_session_notice(
                 session_tx,
                 format!("switched to {name} — context window {window} tokens"),
@@ -498,9 +496,9 @@ pub(crate) struct AdoptedDefaults {
 
     /// The hash of the written file's text.
     ///
-    /// Stamped into the context and the saver together with the
-    /// config, so the session's next save says the defaults it was
-    /// saved against are the file as written.
+    /// Stamped into the context together with the config, and on the saver
+    /// only by the commit that adopts them: a candidate hash stays off the
+    /// session's record while the runner is still being built on it.
     pub(crate) hash: u64,
 }
 
@@ -514,13 +512,20 @@ pub(crate) struct AdoptedDefaults {
 /// the changed key is construction-class, rebuilds the runner on the
 /// resolved config with the conversation carried. A failed rebuild is the
 /// `/mode` pattern's: the previous overlay is restored, the saver keeps it,
-/// and the notice says the loop kept its config.
+/// and the notice says the loop kept its config. The written defaults' hash
+/// reaches the saver only with the commit, the builds and the commit-free
+/// ones alike: while the runner is being built the saver still names the
+/// defaults the loop runs, so a save pinned meanwhile cannot say otherwise.
 ///
 /// The snapshot is dated. One older than the driver's last own overlay
 /// change — a switch, a resume, a rotation the display has not taken in
 /// — contributes no overlay: the driver keeps its own and tells the
 /// display, which re-syncs from it, while the command's defaults and its
-/// rebuild ask still land against the driver's layers.
+/// rebuild ask still land against the driver's layers. The layers handed
+/// back may be ones no runner could be built from — a clear the engine
+/// refused — so the configuration the retained runner runs on is published
+/// behind them, and the display does not re-resolve the unbuildable ones
+/// over it.
 pub(crate) async fn apply_reconfigure(
     runner: &mut dch_loop::Runner,
     transcript: &TranscriptHandle,
@@ -540,10 +545,6 @@ pub(crate) async fn apply_reconfigure(
     let adopted_new_defaults = adopted.is_some();
     let live = context.state.overlay_generation.load(Ordering::SeqCst);
     if generation < live {
-        // Stale before any adoption: the request's defaults are not the
-        // session's — the display, which took them on its side, is handed
-        // the ones the loop runs on back — and nothing of it commits: the
-        // file keeps its write, the session keeps its layers.
         let kept_defaults = adopted_new_defaults
             .then(|| restored_defaults_document(&context.defaults))
             .flatten();
@@ -557,6 +558,7 @@ pub(crate) async fn apply_reconfigure(
         {
             tracing::warn!("the stale snapshot's restore landed but the display is gone");
         }
+        publish_running_config(session_tx, context);
         post_session_notice(
             session_tx,
             "the session changed under that command — it was not applied to this session's \
@@ -568,14 +570,12 @@ pub(crate) async fn apply_reconfigure(
     if let Some(adopted) = adopted {
         context.defaults = Arc::new(*adopted.config);
         context.defaults_hash = Some(adopted.hash);
-        transcript.set_defaults_hash(Some(adopted.hash));
     }
     let effective = match crate::headless::resolve(&context.defaults, &overlay, &context.flags) {
         Ok(effective) => effective,
         Err(err) => {
             context.defaults = previous_defaults;
             context.defaults_hash = previous_hash;
-            transcript.set_defaults_hash(previous_hash);
             context.overlay = previous_overlay.clone();
             let generation = roll_back_generation(context);
             if session_tx
@@ -600,10 +600,6 @@ pub(crate) async fn apply_reconfigure(
     let commit = |context: &mut DriverContext,
                   overlay: &dch_config::SessionOverlay,
                   config: &dch_config::DchConfig| {
-        // The cell outranks the layers: a damaged permissions restore
-        // fails closed into the cell alone, so a commit that re-resolved
-        // past it would drop the enforcement the restore exists for.
-        // A model the layers moved is the saver's model from here on.
         let mut config = config.clone();
         carry_live_permission_mode(&mut config, &context.lanes.mode_cell);
         if config.api.model != context.config.api.model {
@@ -612,13 +608,10 @@ pub(crate) async fn apply_reconfigure(
         context.overlay = overlay.clone();
         commit_running_config(context, config.clone());
         transcript.set_overlay(overlay.clone());
+        if adopted_new_defaults {
+            transcript.set_defaults_hash(context.defaults_hash);
+        }
     };
-    // The installed runner's configuration decides, not the display's
-    // layers: a snapshot that asked for no build yet resolves to a
-    // different construction — a default the rotation adopted under a
-    // cleared override, or layers a clear left that no runner could be
-    // built from — is built before it commits, so no engine setting lands
-    // on a loop that does not run it.
     if !rebuild && !dch_config::fields::runner_inputs_differ(&context.config, &effective) {
         commit(context, &overlay, &effective);
         announce_overlay_committed(session_tx, transcript, context);
@@ -658,10 +651,6 @@ pub(crate) async fn apply_reconfigure(
                     steering: runner.steering(),
                 })),
             );
-            // The commit carries the settled mode the rebuild built on —
-            // `effective` names the layered preference, but the gate may
-            // have moved it before the build; the loop runs what the
-            // config above carries.
             commit(context, &overlay, &config);
             announce_overlay_committed(session_tx, transcript, context);
             post_session_notice(
@@ -687,7 +676,7 @@ pub(crate) async fn apply_reconfigure(
 /// The layers a still-running engine was built on.
 ///
 /// What a failed build hands back to the context: the defaults it ran
-/// under, the hash the saver stamped for them, and the session's overlay.
+/// under, the hash recorded for them, and the session's overlay.
 struct RunningLayers {
     /// The defaults the running engine resolved from.
     ///
@@ -699,8 +688,8 @@ struct RunningLayers {
     /// The hash of the defaults file the running defaults came from.
     ///
     /// `None` when no file was recorded for them. Restored on the
-    /// context and stamped on the saver beside the defaults, so the
-    /// session's file never names defaults the loop did not run.
+    /// context beside the defaults; the saver keeps it throughout, since
+    /// a candidate hash reaches the saver only with a commit.
     defaults_hash: Option<u64>,
 
     /// The session's own layer the running engine resolved with.
@@ -716,8 +705,10 @@ struct RunningLayers {
 /// A rebuild that could not stand leaves the old runner in place, so the
 /// context takes back the defaults, the hash and the overlay it ran under:
 /// the written defaults stay saved — the file landed — but the running
-/// session keeps the ones from the last successful build, on the context
-/// and the saver alike, as the resolution refusal restores them.
+/// session keeps the ones from the last successful build. The saver keeps
+/// the same layers untouched — the candidate hash never reached it — and
+/// its overlay is set back to the running one, which the commit alone
+/// would have moved.
 /// `context.config` stays exactly the configuration the still-running
 /// engine was built on — it is not re-resolved, since the restored layers
 /// may be ones no runner can be built from, and a later `/mode` must clone
@@ -744,13 +735,8 @@ fn restore_after_a_failed_build(
     } = running;
     context.defaults = defaults;
     context.defaults_hash = defaults_hash;
-    transcript.set_defaults_hash(defaults_hash);
     context.overlay = overlay.clone();
     let generation = roll_back_generation(context);
-    // The mode stays the settled one: the shared cell may hold a mode the
-    // display flipped for a command still in flight, and a rollback that
-    // copied it would make the refused mode the baseline the next refusal
-    // restores.
     transcript.set_overlay(overlay.clone());
     if session_tx
         .send(SessionUpdate::ConfigRestored {
@@ -791,11 +777,6 @@ pub(crate) fn commit_running_config(context: &mut DriverContext, config: dch_con
         != dch_loop::config_rules_at(&config, preset)
         || context.config.permissions.preset != config.permissions.preset;
     if rules_moved {
-        // A reload that changed the configured rules — a deny added to the
-        // file by hand, a preset re-selected — reaches the gate with the
-        // commit that names them, under the adoption guard, so the next
-        // dispatch enforces them; with damage standing, tightened, so the
-        // reload restores no configured allow.
         let _held = context
             .lanes
             .adoption_guard
@@ -824,21 +805,23 @@ pub(crate) fn commit_running_config(context: &mut DriverContext, config: dch_con
     context.config = config;
 }
 
-/// Tell the display the saver holds the committed overlay, so it publishes now.
+/// Queue the committed envelope for the saver's session, and tell the display it holds.
 ///
-/// The commit paths' last step: the saver's overlay changed, and only a
-/// save writes it to disk — a session left idle exits without one, which
-/// would lose an accepted setting. The count is the driver's own, for the
-/// display to date its next snapshot from.
+/// The commit paths' last step: the saver's envelope changed, and only a
+/// save writes it to disk — a session left idle exits without a publish,
+/// which would lose an accepted setting. The driver queues that save
+/// itself, so it does not depend on the display draining the lane before a
+/// resume moves the saver onto another session. The count is the driver's
+/// own, for the display to date its next snapshot from.
 fn announce_overlay_committed(
     session_tx: &mpsc::UnboundedSender<SessionUpdate>,
     transcript: &TranscriptHandle,
     context: &DriverContext,
 ) {
+    transcript.persist_metadata();
     if session_tx
         .send(SessionUpdate::OverlayCommitted {
             generation: context.state.overlay_generation.load(Ordering::SeqCst),
-            session_id: transcript.current_session_id(),
         })
         .is_err()
     {
@@ -1022,9 +1005,6 @@ pub(crate) async fn switch_provider(
             let window = built.context_window();
             provider_changed(
                 &previous_family,
-                // The built configuration's family, not the protocol the
-                // switch named: the selected profile's own api type can
-                // replace it, and the runner is built on that.
                 &family(config.api.api_type),
                 &config.api.model,
                 dch_loop::base_url_host(&config.api.base_url).as_deref(),
@@ -1045,6 +1025,7 @@ pub(crate) async fn switch_provider(
                 .fetch_add(1, Ordering::SeqCst);
             transcript.set_overlay(context.overlay.clone());
             transcript.relabel_model(&config.api.model);
+            transcript.persist_metadata();
             post_session_notice(
                 session_tx,
                 format!(
@@ -2523,6 +2504,7 @@ mod tests {
             },
         };
         transcript.set_defaults_hash(Some(0xABCD));
+        let window_before = context.state.context_window.load(Ordering::SeqCst);
         let mut written = dch_config::DchConfig::default();
         written.api.fallback_model = Some(String::new());
         move_mode(
@@ -2543,6 +2525,11 @@ mod tests {
             context.defaults_hash,
             Some(0xABCD),
             "a build that could not stand adopts neither the written defaults nor their hash"
+        );
+        assert_eq!(
+            context.state.context_window.load(Ordering::SeqCst),
+            window_before,
+            "and leaves the context bar on the window of the runner it kept"
         );
         assert_eq!(
             context.defaults.api.fallback_model, None,
@@ -2584,6 +2571,7 @@ mod tests {
         let mut written = dch_config::DchConfig::default();
         written.display.theme = "nord".to_string();
         written.api.model = "written-model".to_string();
+        written.api.context_window = Some(128_000);
         let live = context.state.overlay_generation.load(Ordering::SeqCst);
         move_mode(
             &mut runner,
@@ -2611,6 +2599,16 @@ mod tests {
         assert_eq!(
             context.config.api.model, "written-model",
             "the runner was built on the model the written file names"
+        );
+        assert_eq!(
+            context.state.context_window.load(Ordering::SeqCst),
+            128_000,
+            "the context bar reads the window the file named, as the rebuilt runner holds it"
+        );
+        assert_eq!(
+            runner.context_window(),
+            128_000,
+            "which is the installed runner's own"
         );
         assert_eq!(
             transcript
@@ -2725,6 +2723,7 @@ mod tests {
         let mut restored = None;
         let mut said = false;
         let mut committed = false;
+        let mut running = None;
         while let Ok(update) = session_rx.try_recv() {
             match update {
                 SessionUpdate::ConfigRestored { defaults, .. } => restored = defaults,
@@ -2734,11 +2733,20 @@ mod tests {
                     said = true;
                 }
                 SessionUpdate::OverlayCommitted { .. } => committed = true,
+                SessionUpdate::RunningConfig { config } => running = Some(config),
                 _ => {}
             }
         }
         assert!(said, "the refusal is said");
         let restored = restored.expect("the restore carries the running defaults back");
+        let running_config =
+            running.expect("the refusal publishes the configuration the retained runner runs on");
+        let running_config = dch_config::DchConfig::from_toml_value(running_config)
+            .expect("the published document is one the loader reads back");
+        assert_eq!(
+            running_config.api.base_url, "http://127.0.0.1:1",
+            "and it is the retained runner's own, which the restored layers do not resolve to"
+        );
         let running = dch_config::DchConfig::from_toml_value(restored)
             .expect("the restore's document is one the loader reads back");
         assert_eq!(
@@ -2749,6 +2757,252 @@ mod tests {
         assert!(
             !committed,
             "nothing of the request committed, so the saver was not announced"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stale_mode_move_hands_the_running_configuration_back_with_the_layers() {
+        // A /mode dated before a change the driver already made is refused
+        // whole: the layers go back with the driver's count, the mode the
+        // loop runs is told, and the configuration the retained runner was
+        // built on is published behind them — the restored layers may be
+        // ones no runner can be built from, and the display must not
+        // re-resolve them over the one that runs. Nothing of the move
+        // commits.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let runner = unreachable_runner().await;
+        let mut runner = runner;
+        let (mut context, transcript) = parked_context(
+            dir.path(),
+            unreachable_config(),
+            dch_config::DchConfig::default(),
+        );
+        let (session_tx, mut session_rx) = mpsc::unbounded_channel();
+        let overlay_before = context.overlay.clone();
+        context
+            .state
+            .overlay_generation
+            .fetch_add(1, Ordering::SeqCst);
+        move_mode(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            &mut context,
+            ModeMove {
+                mode: dch_config::PermissionMode::ReadOnly,
+                stated: true,
+                generation: 0,
+                defaults: None,
+                defaults_hash: None,
+            },
+        )
+        .await;
+        let mut running = None;
+        let mut committed = false;
+        let mut told = false;
+        while let Ok(update) = session_rx.try_recv() {
+            match update {
+                SessionUpdate::RunningConfig { config } => running = Some(config),
+                SessionUpdate::OverlayCommitted { .. } => committed = true,
+                SessionUpdate::PermissionMode { mode } => {
+                    told = mode == context.config.runner.permission_mode;
+                }
+                _ => {}
+            }
+        }
+        let running =
+            running.expect("the refusal publishes the configuration the retained runner runs on");
+        let running = dch_config::DchConfig::from_toml_value(running)
+            .expect("the published document is one the loader reads back");
+        assert_eq!(
+            running.api.base_url, "http://127.0.0.1:1",
+            "and it is the retained runner's own, which the restored layers do not resolve to"
+        );
+        assert!(told, "the mode the loop runs is told beside it");
+        assert!(
+            !committed,
+            "nothing of the refused move commits, so the saver was not announced"
+        );
+        assert_eq!(
+            context.overlay.get("runner.permission_mode"),
+            overlay_before.get("runner.permission_mode"),
+            "the refused mode never lands on the session's layer"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_commit_puts_the_accepted_setting_on_disk_without_a_publish() {
+        // A display-only /set commits without a build, and no display ever
+        // publishes for it — the session is left idle, or a resume moves the
+        // saver before the verdict is drained. The commit itself queues the
+        // envelope: the writer lands the session's turn beneath the accepted
+        // overlay, and the file says what the session chose.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let id = uuid::Uuid::new_v4();
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            id,
+            "m".to_string(),
+            dir.path().to_path_buf(),
+        ));
+        let (transcript, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
+        assert!(
+            transcript.send(
+                vec![TuiMessage::User {
+                    text: "the turn before the setting".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    steered: false,
+                    unsent: false,
+                }],
+                crate::session::SessionTokens::default(),
+            ),
+            "the session's turn is published"
+        );
+        let runner = unreachable_runner().await;
+        let mut runner = runner;
+        let running = unreachable_config();
+        let (mut context, _) = parked_context(dir.path(), running.clone(), running.clone());
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        let mut themed = dch_config::SessionOverlay::new();
+        themed.set("display.theme", toml::Value::String("nord".to_string()));
+        apply_reconfigure(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            &mut context,
+            OverlaySnapshot {
+                overlay: themed,
+                generation: 0,
+            },
+            None,
+            false,
+        )
+        .await;
+        worker.join();
+        let loaded = crate::session::load_with_meta_in(id, dir.path())
+            .expect("the file stands with the committed envelope");
+        assert_eq!(
+            loaded.messages.len(),
+            1,
+            "the conversation is the turn that was published"
+        );
+        assert_eq!(
+            loaded.overlay.get("display.theme"),
+            Some(&toml::Value::String("nord".to_string())),
+            "and the file carries the accepted setting, with no display publish for it"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_candidate_defaults_hash_reaches_the_saver_only_with_the_commit() {
+        // The written defaults' hash is a candidate until the configuration
+        // commits. A resolution that refuses and a build that cannot stand
+        // both leave the saver naming the defaults the loop still runs —
+        // a save pinned meanwhile cannot say the session ran on the written
+        // file — and only the commit, a rebuild's or a commit-free one,
+        // stamps the written file's hash.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let runner = unreachable_runner().await;
+        let mut runner = runner;
+        let (mut context, transcript) = parked_context(
+            dir.path(),
+            unreachable_config(),
+            dch_config::DchConfig::default(),
+        );
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        let saver_hash = |transcript: &TranscriptHandle| {
+            transcript
+                .saver
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .defaults_hash
+        };
+
+        let mut refused = dch_config::DchConfig::default();
+        refused.runner.read_max_bytes = 65_537;
+        apply_reconfigure(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            &mut context,
+            OverlaySnapshot {
+                overlay: dch_config::SessionOverlay::new(),
+                generation: 0,
+            },
+            Some(AdoptedDefaults {
+                config: Box::new(refused),
+                hash: 0xBEEF,
+            }),
+            false,
+        )
+        .await;
+        assert_eq!(
+            saver_hash(&transcript),
+            Some(0xABCD),
+            "a resolution that refuses leaves the saver on the hash of the defaults the loop runs"
+        );
+        assert_eq!(
+            context.defaults_hash,
+            Some(0xABCD),
+            "and the context with it"
+        );
+
+        let mut unbuilt = dch_config::DchConfig::default();
+        unbuilt.api.fallback_model = Some(String::new());
+        let mut breaking = dch_config::SessionOverlay::new();
+        breaking.set("runner.max_turns", toml::Value::Integer(7));
+        let live = context.state.overlay_generation.load(Ordering::SeqCst);
+        apply_reconfigure(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            &mut context,
+            OverlaySnapshot {
+                overlay: breaking,
+                generation: live,
+            },
+            Some(AdoptedDefaults {
+                config: Box::new(unbuilt),
+                hash: 0xBEEF,
+            }),
+            true,
+        )
+        .await;
+        assert_eq!(
+            saver_hash(&transcript),
+            Some(0xABCD),
+            "a build that cannot stand never moved the saver's hash to the candidate"
+        );
+        assert_eq!(context.defaults_hash, Some(0xABCD), "or the context's");
+
+        let mut written = unreachable_config();
+        written.display.theme = "nord".to_string();
+        let mut themed = dch_config::SessionOverlay::new();
+        themed.set("display.theme", toml::Value::String("nord".to_string()));
+        let live = context.state.overlay_generation.load(Ordering::SeqCst);
+        apply_reconfigure(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            &mut context,
+            OverlaySnapshot {
+                overlay: themed,
+                generation: live,
+            },
+            Some(AdoptedDefaults {
+                config: Box::new(written),
+                hash: 0xBEEF,
+            }),
+            false,
+        )
+        .await;
+        assert_eq!(
+            saver_hash(&transcript),
+            Some(0xBEEF),
+            "the commit that adopts the written defaults stamps their hash on the saver"
+        );
+        assert_eq!(
+            context.config.api.base_url, "http://127.0.0.1:1",
+            "and a written file naming the running construction commits without a build"
         );
     }
 
@@ -3995,6 +4249,26 @@ mod tests {
         let _ = driver.await;
     }
 
+    fn write_the_opening_turn(transcript: &TranscriptHandle, saver: &crate::session::SessionSaver) {
+        assert!(
+            transcript.send(
+                vec![TuiMessage::User {
+                    text: "the opening prompt".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    steered: false,
+                    unsent: false,
+                }],
+                crate::session::SessionTokens::default(),
+            ),
+            "the opening prompt opens the session and publishes its turn"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !saver.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(saver.exists(), "the fixture: the opening turn is on disk");
+    }
+
     #[tokio::test]
     async fn a_model_command_rebuilds_on_the_profile_and_writes_the_file() {
         // A `/model` is a rebuild, not a rename, and this is the whole
@@ -4002,7 +4276,9 @@ mod tests {
         // back built on the selected entry — its context window is the
         // new model's own figure, the one the bar and the compaction
         // threshold read — and session.json is rewritten at once under
-        // the new name, verified by loading the file the writer left.
+        // the new name by the switch's own metadata save, before any
+        // display handles the verdict, verified by loading the file the
+        // writer left; the display's half of the verdict publishes nothing.
         let dir = tempfile::tempdir().expect("sessions tempdir");
         let id = uuid::Uuid::new_v4();
         let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
@@ -4011,9 +4287,7 @@ mod tests {
             dir.path().to_path_buf(),
         ));
         let (transcript, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
-        // The session stands: a prompt already opened it.
-        transcript.mark_opened();
-        let hook_transcript = transcript.clone();
+        write_the_opening_turn(&transcript, &saver);
 
         let config = dch_config::DchConfig {
             models: vec![dch_config::ModelProfile {
@@ -4094,11 +4368,23 @@ mod tests {
             123_456,
             "the rebuilt engine carries the selected profile's window — the figure the bar shows and the compaction threshold reads"
         );
+        // The relabel is the driver's to persist: the metadata save the
+        // switch queued has rewritten the standing file before any display
+        // handled the verdict.
+        worker.join();
+        let model = crate::session::load_with_meta_in(id, dir.path())
+            .expect("the file the writer left")
+            .model;
+        assert_eq!(
+            model, "wide-model",
+            "session.json names the switched model, read off disk"
+        );
+
         // The display half of the loop: the same wiring run_tui_session
         // installs — the save hook on the app, the session channel in —
         // and the verdict applied the way the run loop applies it. The
-        // publish the verdict carries is what writes the file; nothing
-        // else in this flow saves.
+        // verdict publishes nothing: the hook does not fire, so no live
+        // history or totals are read for a switch that already saved.
         let mut app = dch_tui::TuiApp::from_observer_state(
             dch_config::DchConfig {
                 models: vec![dch_config::ModelProfile {
@@ -4112,28 +4398,16 @@ mod tests {
         );
         let (_display_tx, display_rx) = mpsc::unbounded_channel();
         app.set_session_requests(display_rx);
-        app.set_turn_end_hook(Box::new(move |_bound, conversation, machine| {
-            hook_transcript.send(
-                conversation.to_vec(),
-                crate::session::SessionTokens::default(),
-            );
-            if let Some(machine) = machine {
-                hook_transcript.send_machine(MachineSnapshot {
-                    messages: filtered_machine_history(&Arc::new(machine.to_vec())),
-                    saved_at: chrono::Utc::now(),
-                    compactions: 0,
-                    saver: None,
-                });
-            }
+        let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&fired);
+        app.set_turn_end_hook(Box::new(move |_conversation, _machine| {
+            counted.fetch_add(1, Ordering::SeqCst);
         }));
         app.apply_session_update(update);
-        worker.join();
-        let model = crate::session::load_with_meta_in(id, dir.path())
-            .expect("the file the writer left")
-            .model;
         assert_eq!(
-            model, "wide-model",
-            "session.json names the switched model, read off disk"
+            fired.load(Ordering::SeqCst),
+            0,
+            "a model verdict is no cue to publish the live transcript"
         );
     }
 
@@ -4142,10 +4416,11 @@ mod tests {
         // The full production path, no shortcuts: the app types the
         // command through its own key handling — parse, the profile
         // match, the send — the driver rebuilds the engine on the
-        // selected entry and relabels the saver, the verdict travels
-        // back and the display publishes the save, the writer drains,
-        // and the test reads session.json off disk and the shared
-        // window. This is the path a user's `/model` actually takes.
+        // selected entry and relabels the saver, the switch's own
+        // metadata save rewrites the standing file while the verdict
+        // travels back to a display that publishes nothing for it, the
+        // writer drains, and the test reads session.json off disk and
+        // the shared window. This is the path a user's `/model` takes.
         let dir = tempfile::tempdir().expect("sessions tempdir");
         let id = uuid::Uuid::new_v4();
         let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
@@ -4154,8 +4429,7 @@ mod tests {
             dir.path().to_path_buf(),
         ));
         let (transcript, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
-        // The session stands: a prompt already opened it.
-        transcript.mark_opened();
+        write_the_opening_turn(&transcript, &saver);
         let hook_transcript = transcript.clone();
 
         let config = dch_config::DchConfig {
@@ -4176,7 +4450,7 @@ mod tests {
         app.set_submit_tx(submit_tx);
         let (_drain_tx, session_rx_for_app) = mpsc::unbounded_channel();
         app.set_session_requests(session_rx_for_app);
-        app.set_turn_end_hook(Box::new(move |_bound, conversation, machine| {
+        app.set_turn_end_hook(Box::new(move |conversation, machine| {
             hook_transcript.send(
                 conversation.to_vec(),
                 crate::session::SessionTokens::default(),

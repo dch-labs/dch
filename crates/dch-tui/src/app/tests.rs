@@ -2456,7 +2456,7 @@ fn the_first_prompt_row_fires_the_save_hook() {
     let mut subject = TuiApp::new(dch_config::DchConfig::default());
     let fired = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let sink = std::sync::Arc::clone(&fired);
-    subject.set_turn_end_hook(Box::new(move |_, _, _| {
+    subject.set_turn_end_hook(Box::new(move |_, _| {
         sink.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }));
     for text in ["the first prompt", "the second prompt"] {
@@ -6278,6 +6278,121 @@ fn a_detached_view_keeps_its_top_row_when_quiet_removes_the_thinking_above_it() 
         Some(answer_line.as_str()),
         "the way back has no thinking line to note, so the switch carries the \
          pin's identity down past the restored rows: {:?}",
+        top_text(&app)
+    );
+}
+
+#[test]
+fn a_detached_view_keeps_its_thinking_pin_across_a_second_quiet_frame() {
+    // The first Quiet frame keeps the pin on a hidden thinking section and
+    // shows the answer beneath it. A second same-width frame has no switch
+    // to note, and used to name the answer it showed as the pin; the way
+    // back to Normal then opened on the answer. The section's identity
+    // stands on every Quiet frame while the reader has not moved.
+    let mut app = app();
+    app.push_message(TuiMessage::Assistant {
+        blocks: vec![
+            ContentBlock::Thinking {
+                text: "first thought\n\nsecond thought".to_string(),
+                redacted: false,
+                duration_ms: 1_200,
+            },
+            ContentBlock::Text {
+                text: "the answer below the summary".to_string(),
+            },
+        ],
+        timestamp: chrono::Utc::now(),
+        duration_ms: None,
+    });
+    push_plain_rows(&mut app, "trailing row", 40);
+    app.expansion.expanded_thinking.insert("m0b0".to_string());
+    let mut pane =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 22)).expect("terminal");
+    pane.draw(|frame| app.render(frame)).expect("first draw");
+    let summary_start = app.bake.message_units[0][0][0];
+    let summary_line = app.bake.conversation_cache[summary_start].to_string();
+    assert!(
+        summary_line.contains("Thinking"),
+        "the summary's row is where the indexes say: {summary_line:?}"
+    );
+    seat_the_pin_at(&mut app, summary_start, &mut pane);
+    app.set_verbosity(dch_config::Verbosity::Quiet);
+    pane.draw(|frame| app.render(frame))
+        .expect("the quiet draw");
+    pane.draw(|frame| app.render(frame))
+        .expect("a second quiet frame, same width, no scroll");
+    app.set_verbosity(dch_config::Verbosity::Normal);
+    pane.draw(|frame| app.render(frame))
+        .expect("the normal draw");
+    assert!(
+        !app.scroll.stick.follows(),
+        "and the way back leaves it detached too"
+    );
+    assert_eq!(
+        top_text(&app).as_deref(),
+        Some(summary_line.as_str()),
+        "the pin's identity stood through the second Quiet frame: {:?}",
+        top_text(&app)
+    );
+}
+
+#[test]
+fn a_detached_view_wheeled_onto_a_thinking_header_keeps_it_through_quiet() {
+    // Seated on a thinking section's second row, the reader wheels one
+    // notch up onto its header and switches to Quiet before the next draw:
+    // the header the notch asked for is hidden by then, and the frame
+    // shows the answer where it stood. The header's identity is kept for
+    // the reader, and the way back to Normal opens on the header.
+    let mut app = app();
+    app.push_message(TuiMessage::Assistant {
+        blocks: vec![
+            ContentBlock::Thinking {
+                text: "first thought\n\nsecond thought".to_string(),
+                redacted: false,
+                duration_ms: 1_200,
+            },
+            ContentBlock::Text {
+                text: "the answer below the summary".to_string(),
+            },
+        ],
+        timestamp: chrono::Utc::now(),
+        duration_ms: None,
+    });
+    push_plain_rows(&mut app, "trailing row", 40);
+    app.expansion.expanded_thinking.insert("m0b0".to_string());
+    let mut pane =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 22)).expect("terminal");
+    pane.draw(|frame| app.render(frame)).expect("first draw");
+    let summary_start = app.bake.message_units[0][0][0];
+    let summary_line = app.bake.conversation_cache[summary_start].to_string();
+    assert!(
+        summary_line.contains("Thinking"),
+        "the summary's row is where the indexes say: {summary_line:?}"
+    );
+    assert!(
+        app.bake
+            .block_rows("m0b0", None)
+            .contains(&(summary_start + 1)),
+        "the fixture: the row under the header is the section's own: {:?}",
+        app.bake.block_rows("m0b0", None)
+    );
+    seat_the_pin_at(&mut app, summary_start + 1, &mut pane);
+    app.scroll_the_wheel(true);
+    app.set_verbosity(dch_config::Verbosity::Quiet);
+    pane.draw(|frame| app.render(frame))
+        .expect("the notch and the switch land in one frame");
+    assert!(
+        !app.scroll.stick.follows(),
+        "the switch leaves a detached view detached"
+    );
+    app.set_verbosity(dch_config::Verbosity::Normal);
+    pane.draw(|frame| app.render(frame))
+        .expect("the normal draw");
+    assert_eq!(
+        top_text(&app).as_deref(),
+        Some(summary_line.as_str()),
+        "the way back opens on the header the reader wheeled onto, not on the answer Quiet \
+         showed in its place: {:?}",
         top_text(&app)
     );
 }

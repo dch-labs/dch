@@ -140,6 +140,14 @@ dch --resume 01234567-89ab-cdef-0123-456789abcdef   # in the TUI
 dch "keep going" --resume 01234567-89ab-cdef-0123-456789abcdef
 ```
 
+A session file carries the settings and the prompt recall this version
+gave it. An older `dch` can still resume such a file — the format is
+the same — but re-saves it without what it does not know: from that save
+on the file holds neither the session's own settings nor its recall, and
+the next launch of this version reads nothing back. Before running an
+older binary against a session store this version has written, keep a
+copy of the store, or keep the older binary on a store of its own.
+
 Continue the most recently saved session — the `--resume` id hunt,
 skipped:
 

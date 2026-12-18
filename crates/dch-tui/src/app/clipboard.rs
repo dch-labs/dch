@@ -1330,15 +1330,18 @@ mod tests {
         );
     }
     #[test]
-    fn a_model_verdict_persists_the_transcript_at_once() {
-        // The switch changes the envelope's model the moment it lands
-        // — the saver is already relabeled on the driver's half — so
-        // the display fires the save hook immediately: session.json
-        // names the new model without waiting for a turn to end.
+    fn a_model_verdict_publishes_no_live_transcript() {
+        // The switch changes the envelope's model the moment it lands, and
+        // the saver is already relabeled on the driver's half — with the
+        // switch's own metadata save queued beside it, so session.json
+        // names the new model without the display. The display's verdict
+        // only carries the model into its config: the save hook does not
+        // fire, and no live history or totals are read for a verdict that
+        // may land after a resume moved the saver.
         let mut app = TuiApp::new(dch_config::DchConfig::default());
         let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let sink = Arc::clone(&fired);
-        app.set_turn_end_hook(Box::new(move |_, _, _| {
+        app.set_turn_end_hook(Box::new(move |_, _| {
             sink.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }));
         app.apply_session_update(SessionUpdate::ModelName {
@@ -1354,8 +1357,8 @@ mod tests {
         });
         assert_eq!(
             fired.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "the verdict publishes a save at once, not at the next turn end"
+            0,
+            "the verdict publishes nothing: the switch's save is the driver's own"
         );
         assert_eq!(
             app.config.api.model, "switched-model",
@@ -1400,6 +1403,76 @@ mod tests {
             landed,
             "the copy rode the newly configured command, not the one the \
              session started with"
+        );
+    }
+
+    #[test]
+    fn an_unset_clipboard_command_survives_an_older_running_snapshot() {
+        // The session stated a copy command; the user unset it, and the
+        // restore landed — then the older running snapshot, taken while the
+        // command stood, arrives last. The snapshot's construction fields
+        // stand, but its display keys follow the layers, which no longer
+        // state a command: the next copy does not ride the unset command.
+        let target = tempfile::NamedTempFile::new().expect("the copy target");
+        let path = target.path().to_string_lossy().into_owned();
+        let mut app = app();
+        let command = format!("cat > '{path}'");
+        let mut stated = dch_config::SessionOverlay::new();
+        stated.set("display.copy_command", toml::Value::String(command.clone()));
+        app.apply_session_update(crate::queue::SessionUpdate::ConfigRestored {
+            overlay: stated,
+            defaults: None,
+            generation: 0,
+        });
+        app.push_message(TuiMessage::Assistant {
+            blocks: vec![ContentBlock::Text {
+                text: "the answer".to_string(),
+            }],
+            timestamp: chrono::Utc::now(),
+            duration_ms: None,
+        });
+        let _ = command_output(&mut app, "/copy");
+        let mut landed = false;
+        for _ in 0..40 {
+            app.drain_shared_state();
+            if std::fs::read_to_string(&path)
+                .unwrap_or_default()
+                .contains("the answer")
+            {
+                landed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            landed,
+            "the fixture: while the layers state the command, the copy rides it"
+        );
+
+        std::fs::write(&path, "").expect("the target empties");
+        app.apply_session_update(crate::queue::SessionUpdate::ConfigRestored {
+            overlay: dch_config::SessionOverlay::new(),
+            defaults: None,
+            generation: 1,
+        });
+        let mut running = dch_config::DchConfig::default();
+        running.display.copy_command = Some(command);
+        let document = toml::Value::try_from(&running).expect("the running config serializes");
+        app.apply_session_update(crate::queue::SessionUpdate::RunningConfig { config: document });
+        assert_eq!(
+            app.config.display.copy_command, None,
+            "the layers' unset command stands over the snapshot's older one"
+        );
+        let _ = command_output(&mut app, "/copy");
+        for _ in 0..40 {
+            app.drain_shared_state();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap_or_default()
+                .contains("the answer"),
+            "the copy after the unset did not ride the command the snapshot still named"
         );
     }
 

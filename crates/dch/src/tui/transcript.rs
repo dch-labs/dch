@@ -115,6 +115,19 @@ pub(crate) struct TranscriptHandle {
     /// claims is the panel's not-yet-replaced list, and the publish
     /// falls back to the target's own.
     history_cell: Arc<std::sync::Mutex<Option<dch_tui::ComposerHistory>>>,
+
+    /// Whether the save target's envelope moved since a publish or a
+    /// metadata save last carried it.
+    ///
+    /// Raised by every stamp on the saver that changes it — the model, the
+    /// title, the mode, the overlay, the defaults hash — and lowered under
+    /// the same lock by the publish that pins the saver into a snapshot and
+    /// by the metadata save that queues the envelope alone. What it guards
+    /// is a setting the session accepted reaching the file without a
+    /// publish of the panel's: a session left idle keeps it, and a
+    /// transition off the session writes it before the target moves.
+    /// Shared by every clone, and read or written only under the saver lock.
+    metadata_unsaved: Arc<AtomicBool>,
 }
 
 impl Clone for TranscriptHandle {
@@ -133,6 +146,7 @@ impl Clone for TranscriptHandle {
             naming_task: Arc::clone(&self.naming_task),
             opened: Arc::clone(&self.opened),
             history_cell: Arc::clone(&self.history_cell),
+            metadata_unsaved: Arc::clone(&self.metadata_unsaved),
         }
     }
 }
@@ -159,44 +173,11 @@ impl TranscriptHandle {
     /// while it is unclaimed or claimed for the target, and a cell a
     /// resume has not yet re-seeded — the target moved first, the
     /// panel's arm lands after — leaves the target's own list standing.
+    /// The saver the snapshot pins carries the envelope as it stands at
+    /// the publish, so whatever was stamped on it before is written with
+    /// the transcript and needs no metadata save of its own.
     pub(crate) fn send(
         &self,
-        messages: Vec<TuiMessage>,
-        tokens: crate::session::SessionTokens,
-    ) -> bool {
-        self.send_inner(None, messages, tokens)
-    }
-
-    /// Publish the display half for the session that committed it, or not at all.
-    ///
-    /// The verdict-bound form of [`send`](Self::send): a commit's
-    /// acknowledgement names the session whose saver held the commit, and the
-    /// panel takes the acknowledgement whenever it drains the lane — which
-    /// may be after a resume moved the saver onto another session. The
-    /// destination is checked under the lock that pins it: with the saver
-    /// no longer on `session`, nothing is published (`false`) — the
-    /// conversation would have been written under a session that never held
-    /// it — and a publish for the session still in place proceeds as
-    /// [`send`](Self::send).
-    pub(crate) fn send_bound(
-        &self,
-        session: uuid::Uuid,
-        messages: Vec<TuiMessage>,
-        tokens: crate::session::SessionTokens,
-    ) -> bool {
-        self.send_inner(Some(session), messages, tokens)
-    }
-
-    /// The one publish body, for any session or for the one named.
-    ///
-    /// With `bound` naming a session, the destination is checked first,
-    /// under the lock that pins the saver: a saver that has moved onto
-    /// another session takes nothing (`false`). Everything after is the
-    /// same for both forms — the opening row, the composer history of the
-    /// session in place, the queue the writer drains.
-    fn send_inner(
-        &self,
-        bound: Option<uuid::Uuid>,
         messages: Vec<TuiMessage>,
         tokens: crate::session::SessionTokens,
     ) -> bool {
@@ -204,11 +185,6 @@ impl TranscriptHandle {
             .saver
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(session) = bound
-            && saver_cell.session_id() != session
-        {
-            return false;
-        }
         if !self.opened.load(Ordering::SeqCst) {
             if !messages
                 .iter()
@@ -218,21 +194,10 @@ impl TranscriptHandle {
             }
             self.opened.store(true, Ordering::SeqCst);
         }
-        let mut saver = saver_cell.clone();
+        let saver = saver_cell.clone();
+        self.metadata_unsaved.store(false, Ordering::SeqCst);
         drop(saver_cell);
-        if let Some(cell) = self
-            .history_cell
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-        {
-            let id = saver.session_id();
-            let model = saver.model.clone();
-            let history = cell
-                .snapshot_for(id)
-                .unwrap_or_else(|| saver.history().to_vec());
-            saver = Arc::new(saver.with_identity(id, model).with_history(history));
-        }
+        let saver = self.with_history_from_cell(&saver);
         let mut pending = self
             .pending
             .lock()
@@ -248,6 +213,72 @@ impl TranscriptHandle {
         true
     }
 
+    /// Queue the save target's envelope for its session, when it moved since a save last carried it.
+    ///
+    /// The driver's own metadata save, and the answer to a commit the
+    /// panel may publish too late: a setting the session accepted is on
+    /// its way to the file the moment the commit stands, whichever task
+    /// drains the session lane and whenever. Answers whether anything was
+    /// queued — a stamp that left the envelope as it was queues nothing —
+    /// and a session whose file does not stand writes nothing when the
+    /// writer arrives at it.
+    pub(crate) fn persist_metadata(&self) -> bool {
+        let saver_cell = self
+            .saver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.pin_metadata(&saver_cell)
+    }
+
+    /// Queue one save of the saver's envelope alone, under the saver lock the caller holds.
+    ///
+    /// The unsaved mark is lowered first, in the same hold the stamps
+    /// raise it, so a stamp landing after this call raises it again and
+    /// earns its own save. The envelope rides to the writer however the
+    /// session's content stands: a transcript still waiting for the writer
+    /// takes the new envelope and keeps its content, and otherwise the
+    /// writer writes the envelope over the file as it stands. The composer
+    /// history is read from the panel's cell as a publish reads it, so the
+    /// file's recall never regresses to a list older than the one it holds.
+    fn pin_metadata(&self, saver: &Arc<crate::session::SessionSaver>) -> bool {
+        if !self.metadata_unsaved.swap(false, Ordering::SeqCst) {
+            return false;
+        }
+        let saver = self.with_history_from_cell(saver);
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pending.push_metadata(saver);
+        drop(pending);
+        self.signal.notify_one();
+        true
+    }
+
+    /// The saver with the composer history the panel's cell holds for its session.
+    ///
+    /// The list a publish and a metadata save alike stamp onto the saver
+    /// they queue: the panel's cell answers while it is unclaimed or
+    /// claimed for the saver's session, and otherwise the saver's own list
+    /// stands — a cell a resume has not yet re-seeded is the ended
+    /// session's, and the target's own recall rides instead.
+    fn with_history_from_cell(
+        &self,
+        saver: &Arc<crate::session::SessionSaver>,
+    ) -> Arc<crate::session::SessionSaver> {
+        let id = saver.session_id();
+        let model = saver.model.clone();
+        let history = {
+            let cell = self
+                .history_cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cell.as_ref().and_then(|cell| cell.snapshot_for(id))
+        };
+        let history = history.unwrap_or_else(|| saver.history().to_vec());
+        Arc::new(saver.with_identity(id, model).with_history(history))
+    }
+
     /// Publish one machine-history snapshot for the writer.
     ///
     /// Same per-session replacement as [`send`](Self::send), for the
@@ -257,40 +288,30 @@ impl TranscriptHandle {
     /// takes none: with no prompt behind it, the history is no
     /// session's record either.
     pub(crate) fn send_machine(&self, machine: MachineSnapshot) {
-        self.send_machine_inner(None, machine);
-    }
-
-    /// Publish one machine-history snapshot for the session that committed it, or not at all.
-    ///
-    /// [`send_bound`](Self::send_bound) for the engine's half: with the saver
-    /// moved off `session`, the snapshot is dropped — the two halves of one
-    /// commit share a destination, and neither follows a session it was
-    /// never committed under.
-    pub(crate) fn send_machine_bound(&self, session: uuid::Uuid, machine: MachineSnapshot) {
-        self.send_machine_inner(Some(session), machine);
-    }
-
-    /// The one machine-publish body, for any session or for the one named.
-    ///
-    /// With `bound` naming a session, a saver that has moved onto another
-    /// one takes nothing; the snapshot then carries no saver and is dropped
-    /// before the queue. Otherwise the saver in place is pinned onto the
-    /// snapshot and the writer persists it under that session's sibling file.
-    fn send_machine_inner(&self, bound: Option<uuid::Uuid>, mut machine: MachineSnapshot) {
         let saver_cell = self
             .saver
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(session) = bound
-            && saver_cell.session_id() != session
-        {
-            return;
-        }
         if !self.opened.load(Ordering::SeqCst) {
             return;
         }
-        machine.saver = Some(saver_cell.clone());
+        let saver = saver_cell.clone();
         drop(saver_cell);
+        self.queue_machine(machine, saver);
+    }
+
+    /// Put one machine-history snapshot in the writer's queue under the saver it was pinned to.
+    ///
+    /// The pin is the destination: the writer persists the snapshot under
+    /// that saver's session whatever the cell holds by the time it is
+    /// taken, so a rotation or a retarget between the publish and the
+    /// write cannot redirect it.
+    fn queue_machine(
+        &self,
+        mut machine: MachineSnapshot,
+        saver: Arc<crate::session::SessionSaver>,
+    ) {
+        machine.saver = Some(saver);
         let mut pending = self
             .pending
             .lock()
@@ -311,7 +332,11 @@ impl TranscriptHandle {
     /// machine half older than the display half it would pair with is
     /// left out, the same staleness judgment the disk path applies.
     /// Snapshots the writer has taken and is writing stay visible
-    /// here until their write lands.
+    /// here until their write lands. The envelope read beside the
+    /// content — the model, the overlay, the hash, the mode, the title,
+    /// the recall — is the newest known for the session: a metadata save
+    /// still waiting names it, and otherwise the published snapshot's own
+    /// saver does.
     pub(crate) fn latest_queued_for(&self, id: uuid::Uuid) -> Option<QueuedForResume> {
         let pending = self
             .pending
@@ -321,14 +346,22 @@ impl TranscriptHandle {
             .display
             .iter()
             .rev()
-            .find(|waiting| waiting.saver.session_id() == id)
+            .find_map(|waiting| published_for(id, waiting))
             .or_else(|| {
                 pending
                     .in_flight_display
                     .iter()
                     .rev()
-                    .find(|waiting| waiting.saver.session_id() == id)
+                    .find_map(|waiting| published_for(id, waiting))
             })?;
+        let envelope = pending
+            .display
+            .iter()
+            .rev()
+            .find_map(|waiting| match waiting {
+                WaitingDisplay::Metadata(saver) if saver.session_id() == id => Some(saver.as_ref()),
+                _ => None,
+            });
         let machine = pending
             .machine
             .iter()
@@ -346,17 +379,18 @@ impl TranscriptHandle {
                     waiting.compactions,
                 )
             });
+        let saver = envelope.unwrap_or(display.saver.as_ref());
         Some(QueuedForResume {
             messages: display.messages.clone(),
             tokens: display.tokens,
             machine,
-            model: display.saver.model().to_string(),
-            permission_mode: display.saver.permission_mode(),
+            model: saver.model().to_string(),
+            permission_mode: saver.permission_mode(),
             saved_at: display.saved_at,
-            title: display.saver.title().map(str::to_string),
-            overlay: display.saver.overlay.clone(),
-            history: display.saver.history.clone(),
-            defaults_hash: display.saver.defaults_hash,
+            title: saver.title().map(str::to_string),
+            overlay: saver.overlay.clone(),
+            history: saver.history.clone(),
+            defaults_hash: saver.defaults_hash,
         })
     }
 
@@ -375,6 +409,7 @@ impl TranscriptHandle {
             naming_task: Arc::new(std::sync::Mutex::new(None)),
             opened: Arc::new(AtomicBool::new(false)),
             history_cell: Arc::new(std::sync::Mutex::new(None)),
+            metadata_unsaved: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -391,8 +426,11 @@ impl TranscriptHandle {
             .saver
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let moved = saver.model != model;
         let id = saver.session_id();
-        *saver = Arc::new(saver.with_identity(id, model.to_string()));
+        self.swap_saver(&mut saver, moved, |held| {
+            held.with_identity(id, model.to_string())
+        });
     }
 
     /// Move the writer's save target to a brand-new session, returning its id.
@@ -409,15 +447,19 @@ impl TranscriptHandle {
     /// drops any permission-mode override — a fresh session runs the
     /// configuration's default, and stands closed as a launch's does:
     /// nothing is written under it until its own first prompt opens it
-    /// ([`send`](Self::send)). Returns the new session id
-    /// as the status bar renders it, so the driver can publish it to the
-    /// display.
+    /// ([`send`](Self::send)). Before the target moves, the ended
+    /// session's envelope is queued for its own file whenever a stamp
+    /// moved it since its last save ([`pin_metadata`](Self::pin_metadata)),
+    /// so an accepted setting does not depend on a later publish to reach
+    /// the file. Returns the new session id as the status bar renders it,
+    /// so the driver can publish it to the display.
     pub(crate) fn rotate(&self, model: &str) -> String {
         let mut saver = self
             .saver
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.hold_history_to(saver.session_id());
+        self.pin_metadata(&saver);
         let fresh = saver
             .with_identity(uuid::Uuid::new_v4(), model.to_string())
             .with_title(None)
@@ -425,6 +467,7 @@ impl TranscriptHandle {
             .with_history(Vec::new());
         let id = fresh.session_id().to_string();
         *saver = Arc::new(fresh);
+        self.metadata_unsaved.store(false, Ordering::SeqCst);
         self.opened.store(false, Ordering::SeqCst);
         id
     }
@@ -441,9 +484,13 @@ impl TranscriptHandle {
     /// permission-mode override rides along — `None` when it never
     /// carried one, dropping whatever the ended session had. The
     /// adopted session's file already stands, so the swap opens the
-    /// target: the writes that follow land from the start. Returns
-    /// the id as the status bar renders it, so the driver can publish
-    /// it to the display.
+    /// target: the writes that follow land from the start. Before the
+    /// target moves, the ended session's envelope is queued for its own
+    /// file whenever a stamp moved it since its last save
+    /// ([`pin_metadata`](Self::pin_metadata)): a setting that committed in
+    /// it is written whether or not the display has published for it.
+    /// Returns the id as the status bar renders it, so the driver can
+    /// publish it to the display.
     pub(crate) fn retarget(
         &self,
         id: uuid::Uuid,
@@ -458,6 +505,7 @@ impl TranscriptHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.hold_history_to(saver.session_id());
+        self.pin_metadata(&saver);
         *saver = Arc::new(
             saver
                 .with_identity(id, model.to_string())
@@ -466,6 +514,7 @@ impl TranscriptHandle {
                 .with_overlay(overlay)
                 .with_history(history),
         );
+        self.metadata_unsaved.store(false, Ordering::SeqCst);
         self.opened.store(true, Ordering::SeqCst);
         id.to_string()
     }
@@ -610,8 +659,8 @@ impl TranscriptHandle {
         if saver.session_id() != id {
             return;
         }
-        let model = saver.model.clone();
-        *saver = Arc::new(saver.with_identity(id, model).with_title(Some(title)));
+        let moved = saver.title() != Some(title.as_str());
+        self.swap_saver(&mut saver, moved, |held| held.with_title(Some(title)));
     }
 
     /// Record the session's permission-mode override on the save target.
@@ -627,9 +676,8 @@ impl TranscriptHandle {
             .saver
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let id = saver.session_id();
-        let model = saver.model.clone();
-        *saver = Arc::new(saver.with_identity(id, model).with_permission_mode(mode));
+        let moved = saver.permission_mode != mode;
+        self.swap_saver(&mut saver, moved, |held| held.with_permission_mode(mode));
     }
 
     /// Record the session's configuration overlay on the save target.
@@ -648,9 +696,8 @@ impl TranscriptHandle {
             .saver
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let id = saver.session_id();
-        let model = saver.model.clone();
-        *saver = Arc::new(saver.with_identity(id, model).with_overlay(overlay));
+        let moved = saver.overlay != overlay;
+        self.swap_saver(&mut saver, moved, |held| held.with_overlay(overlay));
     }
 
     /// Record the defaults file's hash on the save target.
@@ -669,13 +716,33 @@ impl TranscriptHandle {
             .saver
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let id = saver.session_id();
-        let model = saver.model.clone();
-        *saver = Arc::new(
-            saver
-                .with_identity(id, model)
-                .with_defaults_hash(defaults_hash),
-        );
+        let moved = saver.defaults_hash != defaults_hash;
+        self.swap_saver(&mut saver, moved, |held| {
+            held.with_defaults_hash(defaults_hash)
+        });
+    }
+
+    /// Swap the save target to the saver `restamp` builds from it, noting whether the envelope moved.
+    ///
+    /// The one body of the five stamps — the model, the title, the mode,
+    /// the overlay and the defaults hash: the caller holds the saver lock
+    /// and says whether its stamp changes the envelope, the target takes
+    /// the restamped saver, and the unsaved mark rises only when something
+    /// actually moved. A stamp that lands the value already held queues no
+    /// metadata save, so a rollback restoring what never left costs
+    /// nothing.
+    fn swap_saver(
+        &self,
+        saver: &mut std::sync::MutexGuard<'_, Arc<crate::session::SessionSaver>>,
+        moved: bool,
+        restamp: impl FnOnce(crate::session::SessionSaver) -> crate::session::SessionSaver,
+    ) {
+        let held = &**saver;
+        let copy = held.with_identity(held.session_id(), held.model().to_string());
+        **saver = Arc::new(restamp(copy));
+        if moved {
+            self.metadata_unsaved.store(true, Ordering::SeqCst);
+        }
     }
 
     /// Keep the panel's composer history with the session it was recorded under.
@@ -802,6 +869,46 @@ pub(crate) fn recorded_compactions(conversation: &[dch_tui::TuiMessage]) -> u32 
     .unwrap_or(u32::MAX)
 }
 
+/// What one waiting display save carries: a published transcript, or the
+/// saver's envelope alone.
+///
+/// The two ways a session's file is written. A published snapshot carries
+/// the conversation and its accounting beneath the saver it pinned; a
+/// metadata save carries the saver alone and no content of its own — the
+/// writer restamps a transcript of the session still waiting ahead of it,
+/// or writes the envelope over the file as it stands — so a setting the
+/// session accepted reaches the file without a transcript publish, and
+/// never beneath another session's history or totals.
+#[derive(Clone)]
+enum WaitingDisplay {
+    /// A transcript the hook published, beneath the saver it pinned.
+    ///
+    /// The content and the envelope together, both as they stood at the
+    /// publish: the writer persists the one under the other, unchanged.
+    Published(TranscriptSnapshot),
+
+    /// The saver's envelope alone, for the session it targets.
+    ///
+    /// No content of its own. The writer writes it over whatever the
+    /// session's file holds once every transcript queued ahead of it has
+    /// landed, so the file ends in the newest content under the newest
+    /// envelope; a session whose file does not stand is left alone.
+    Metadata(Arc<crate::session::SessionSaver>),
+}
+
+impl WaitingDisplay {
+    /// The session this save is destined for.
+    ///
+    /// Read off the pinned saver in both arms — the one identity the
+    /// queue's newest-wins rule and the writer's aim share.
+    fn session_id(&self) -> uuid::Uuid {
+        match self {
+            Self::Published(snapshot) => snapshot.saver.session_id(),
+            Self::Metadata(saver) => saver.session_id(),
+        }
+    }
+}
+
 /// The writer's pending halves, newest-wins per session identity.
 ///
 /// Display and machine snapshots arrive from different tasks on
@@ -818,12 +925,13 @@ pub(crate) fn recorded_compactions(conversation: &[dch_tui::TuiMessage]) -> u32 
 /// write has not reached yet.
 #[derive(Default)]
 struct PendingSaves {
-    /// Display snapshots waiting to persist, newest per session.
+    /// Display saves waiting to persist, newest per session.
     ///
-    /// One entry per waiting session identity: the session's own next
-    /// publish replaces it, a swap in identity appends. Bounded by the
-    /// sessions a swap strands while the writer stalls.
-    display: Vec<TranscriptSnapshot>,
+    /// One entry per waiting session identity — a published transcript or
+    /// the envelope alone: the session's own next publish or metadata save
+    /// replaces it, a swap in identity appends. Bounded by the sessions a
+    /// swap strands while the writer stalls.
+    display: Vec<WaitingDisplay>,
 
     /// Machine-history snapshots waiting to persist, newest per session.
     ///
@@ -831,12 +939,12 @@ struct PendingSaves {
     /// never block each other.
     machine: Vec<MachineSnapshot>,
 
-    /// Display snapshots the writer has taken and is writing.
+    /// Display saves the writer has taken and is writing.
     ///
     /// Held here — not in a local — so a resume read between the take
     /// and the write still sees the newest queued state instead of
     /// falling back to the file the write has not reached yet.
-    in_flight_display: Vec<TranscriptSnapshot>,
+    in_flight_display: Vec<WaitingDisplay>,
 
     /// Machine snapshots the writer has taken and is writing.
     ///
@@ -863,12 +971,35 @@ impl PendingSaves {
     /// persists only the newest transcript of a session — while an
     /// entry pinned to another identity stays queued beside it, so a
     /// rotation or retarget cannot silently drop the outgoing
-    /// session's last turn.
+    /// session's last turn. A metadata save waiting for the session goes
+    /// with what it replaces: the publish pinned the saver as it stood,
+    /// the envelope included.
     fn push_display(&mut self, snapshot: TranscriptSnapshot) {
         let id = snapshot.saver.session_id();
-        self.display
-            .retain(|waiting| waiting.saver.session_id() != id);
-        self.display.push(snapshot);
+        self.display.retain(|waiting| waiting.session_id() != id);
+        self.display.push(WaitingDisplay::Published(snapshot));
+    }
+
+    /// Queue one metadata save, or restamp the transcript waiting for its session.
+    ///
+    /// A transcript of the session still waiting for the writer already
+    /// holds the newest content, so it takes the new envelope in place and
+    /// keeps its place in the queue. Otherwise the envelope queues on its
+    /// own — behind any transcript of the session the writer already holds
+    /// in flight, which lands first — replacing a metadata save waiting for
+    /// the same session.
+    fn push_metadata(&mut self, saver: Arc<crate::session::SessionSaver>) {
+        let id = saver.session_id();
+        if let Some(WaitingDisplay::Published(waiting)) = self
+            .display
+            .iter_mut()
+            .find(|waiting| waiting.session_id() == id)
+        {
+            waiting.saver = saver;
+            return;
+        }
+        self.display.retain(|waiting| waiting.session_id() != id);
+        self.display.push(WaitingDisplay::Metadata(saver));
     }
 
     /// Queue one machine snapshot, newest-wins within its session.
@@ -886,6 +1017,18 @@ impl PendingSaves {
         self.machine
             .retain(|waiting| waiting.saver.as_ref().map(|pinned| pinned.session_id()) != Some(id));
         self.machine.push(snapshot);
+    }
+}
+
+/// The published transcript a waiting display save carries, for `id` alone.
+///
+/// The resume read's filter over the waiting and the in-flight halves: a
+/// published snapshot of the session answers, a metadata save names no
+/// content and answers `None`, and a save of another session is passed over.
+fn published_for(id: uuid::Uuid, waiting: &WaitingDisplay) -> Option<&TranscriptSnapshot> {
+    match waiting {
+        WaitingDisplay::Published(snapshot) if snapshot.saver.session_id() == id => Some(snapshot),
+        _ => None,
     }
 }
 
@@ -1116,12 +1259,19 @@ impl TranscriptWorker {
                     if display.is_none() && machine.is_none() {
                         break;
                     }
-                    if let Some(snapshot) = display {
-                        if let Err(err) = snapshot.saver.save_at(
-                            &snapshot.messages,
-                            snapshot.tokens,
-                            snapshot.saved_at,
-                        ) {
+                    if let Some(waiting) = display {
+                        let written: Result<(), Box<dyn std::error::Error>> = match waiting {
+                            WaitingDisplay::Published(snapshot) => snapshot.saver.save_at(
+                                &snapshot.messages,
+                                snapshot.tokens,
+                                snapshot.saved_at,
+                            ),
+                            WaitingDisplay::Metadata(saver) => saver
+                                .rewrite_metadata()
+                                .map(|_| ())
+                                .map_err(std::convert::Into::into),
+                        };
+                        if let Err(err) = written {
                             tracing::warn!(error = %err, "session transcript could not be saved");
                         }
                         let mut guard = thread_pending
@@ -1171,6 +1321,7 @@ impl TranscriptWorker {
                 naming_task: Arc::new(std::sync::Mutex::new(None)),
                 opened: Arc::new(AtomicBool::new(false)),
                 history_cell: Arc::new(std::sync::Mutex::new(None)),
+                metadata_unsaved: Arc::new(AtomicBool::new(false)),
             },
             TranscriptWorker {
                 pending: worker_pending,
@@ -1262,58 +1413,137 @@ mod tests {
     }
 
     #[test]
-    fn a_bound_publish_skips_once_the_saver_moved() {
-        // A commit's acknowledgement names the session whose saver held the
-        // commit; the display takes it whenever it drains the lane, which may
-        // be after a resume moved the saver onto another session. Bound to
-        // the committing session, the writer publishes nothing once the
-        // saver has moved — the conversation would have landed under a
-        // session that never held it — and publishes as usual for the
-        // session still in place; an unbound publish, a turn end's, follows
-        // the saver wherever it stands.
-        let (saver, _dir, id) = worker_saver();
-        let (handle, _worker) = TranscriptWorker::spawn(Arc::clone(&saver));
-        let user = |text: &str| TuiMessage::User {
-            text: text.to_string(),
-            timestamp: chrono::Utc::now(),
-            steered: false,
-            unsent: false,
-        };
+    fn a_metadata_save_writes_the_envelope_over_the_file_as_it_stands() {
+        // A turn is published and written, and the session then accepts a
+        // setting that changes only the saver's envelope. The metadata save
+        // writes that envelope over the file as it stands: the conversation
+        // and the totals stay what the publish wrote, beneath the accepted
+        // overlay — with no transcript published for the setting at all.
+        let (saver, dir, id) = worker_saver();
+        let (handle, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
         assert!(
             handle.send(
                 vec![user("the turn")],
-                crate::session::SessionTokens::default()
+                crate::session::SessionTokens {
+                    cumulative_input: 11,
+                    ..crate::session::SessionTokens::default()
+                },
             ),
             "the first prompt opens the target"
         );
-        let fresh = handle.rotate("worker-model");
-        let fresh = uuid::Uuid::parse_str(&fresh).expect("the rotation answers an id");
-        assert_ne!(fresh, id, "the saver moved onto the fresh session");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !saver.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(saver.exists(), "the fixture: the published turn is on disk");
+        let mut overlay = dch_config::SessionOverlay::new();
+        overlay.set("display.theme", toml::Value::String("nord".to_string()));
+        handle.set_overlay(overlay.clone());
         assert!(
-            !handle.send_bound(
-                id,
-                vec![user("A's late row")],
-                crate::session::SessionTokens::default()
-            ),
-            "a publish bound to the session the saver left is dropped"
+            handle.persist_metadata(),
+            "a moved envelope queues its save"
         );
-        assert!(
-            handle.send_bound(
-                fresh,
-                vec![user("the fresh session's row")],
-                crate::session::SessionTokens::default()
-            ),
-            "and one bound to the session in place proceeds"
+        worker.join();
+        let loaded =
+            crate::session::load_with_meta_in(id, dir.path()).expect("the file reads back");
+        assert_eq!(
+            loaded.messages.len(),
+            1,
+            "the conversation is the one the publish wrote"
         );
-        assert!(
-            handle.send(
-                vec![user("a turn end")],
-                crate::session::SessionTokens::default()
-            ),
-            "an unbound publish follows the saver"
-        );
+        assert_eq!(loaded.tokens.cumulative_input, 11, "and the totals with it");
+        assert_eq!(loaded.overlay, overlay, "beneath the accepted envelope");
     }
 
+    #[test]
+    fn a_move_off_the_session_queues_its_unsaved_envelope_for_its_own_file() {
+        // A setting is stamped on session A's saver, and the target moves
+        // onto B while A's turn still waits for the writer — a stalled
+        // writer stands in for a display that has not drained the commit.
+        // The move itself queues A's envelope: A's waiting save carries the
+        // accepted overlay beside its turn, and nothing is queued under B,
+        // whose file does not stand.
+        let (saver, _dir, a) = worker_saver();
+        let handle = TranscriptHandle::handle_without_writer(saver);
+        assert!(
+            handle.send(
+                vec![user("A's turn")],
+                crate::session::SessionTokens::default(),
+            ),
+            "the first prompt opens A"
+        );
+        let mut overlay = dch_config::SessionOverlay::new();
+        overlay.set("display.theme", toml::Value::String("nord".to_string()));
+        handle.set_overlay(overlay.clone());
+        let b = uuid::Uuid::new_v4();
+        handle.retarget(
+            b,
+            "worker-model",
+            None,
+            None,
+            dch_config::SessionOverlay::new(),
+            Vec::new(),
+        );
+        let pending = handle
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(
+            pending.display.len(),
+            1,
+            "one save waits, for the session that left: {:?}",
+            pending
+                .display
+                .iter()
+                .map(WaitingDisplay::session_id)
+                .collect::<Vec<_>>()
+        );
+        let WaitingDisplay::Published(waiting) = &pending.display[0] else {
+            panic!("the waiting save is A's published turn, not an envelope alone")
+        };
+        assert_eq!(waiting.saver.session_id(), a, "and it is A's own");
+        assert_eq!(
+            waiting.saver.overlay(),
+            &overlay,
+            "beneath the envelope stamped on A before the move"
+        );
+        assert_eq!(
+            waiting.messages.len(),
+            1,
+            "with the turn the publish carried, not another session's content"
+        );
+    }
+    #[test]
+    fn an_unmoved_envelope_queues_no_metadata_save() {
+        // The metadata save is owed by a stamp that moved the envelope and
+        // by nothing else: a saver as it stands owes none, a stamp landing
+        // the value already held owes none, and the save that carries a
+        // moved envelope settles the debt — a second call queues nothing.
+        let (saver, _dir, _id) = worker_saver();
+        let (handle, worker) = TranscriptWorker::spawn(saver);
+        assert!(
+            !handle.persist_metadata(),
+            "an envelope nothing moved owes no save"
+        );
+        let mut overlay = dch_config::SessionOverlay::new();
+        overlay.set("display.theme", toml::Value::String("nord".to_string()));
+        handle.set_overlay(overlay.clone());
+        handle.set_overlay(overlay.clone());
+        assert!(
+            handle.persist_metadata(),
+            "the stamp that moved the envelope is carried once"
+        );
+        assert!(
+            !handle.persist_metadata(),
+            "and the debt it settled is not owed again"
+        );
+        handle.set_overlay(overlay);
+        assert!(
+            !handle.persist_metadata(),
+            "nor by a stamp that lands the value already held"
+        );
+        worker.join();
+    }
     #[test]
     fn an_empty_snapshot_writes_no_session_file() {
         // A launch publishes its conversation before any prompt is sent,
@@ -1650,7 +1880,6 @@ mod tests {
             .display
             .first()
             .expect("the published snapshot waits in the slot")
-            .saver
             .session_id();
         drop(pending);
         assert_eq!(
@@ -1730,7 +1959,7 @@ mod tests {
         let display_ids: Vec<uuid::Uuid> = pending
             .display
             .iter()
-            .map(|waiting| waiting.saver.session_id())
+            .map(WaitingDisplay::session_id)
             .collect();
         let machine_ids: Vec<uuid::Uuid> = pending
             .machine
@@ -2288,13 +2517,12 @@ mod tests {
                 .pending
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            pending
-                .display
-                .last()
-                .expect("a snapshot waits")
-                .saver
-                .history()
-                .to_vec()
+            match pending.display.last() {
+                Some(WaitingDisplay::Published(snapshot)) => snapshot.saver.history().to_vec(),
+                Some(WaitingDisplay::Metadata(_)) | None => {
+                    panic!("a published snapshot waits in the slot")
+                }
+            }
         };
         assert!(
             handle.send(

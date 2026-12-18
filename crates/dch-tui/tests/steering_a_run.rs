@@ -374,7 +374,7 @@ fn steering_a_prompt_out_for_editing_retires_its_slot() {
     assert_eq!(
         app.session_history(),
         Some(vec!["first waiting".to_string()]),
-        "recorded once — at its submission — never again as guidance"
+        "recorded once — when the run took it — and never twice"
     );
     rows(&mut app, 80, 12);
     assert_eq!(
@@ -583,11 +583,17 @@ fn a_blank_draft_from_an_edit_leaves_the_waiting_prompt_waiting() {
 #[test]
 fn s_guides_a_prompt_that_is_already_waiting() {
     let (mut app, kept, mut rx, guidance) = app_steerable();
+    app.set_composer_history(dch_tui::input::ComposerHistory::new());
     running(&kept, true);
     guidance.live.store(true, Ordering::SeqCst);
     // Both prompts went the patient way: Enter, queued, waiting their turn.
     submit(&mut app, "check the tests");
     submit(&mut app, "then the docs");
+    assert_eq!(
+        app.session_history(),
+        Some(vec![]),
+        "a waiting prompt is not yet one the session sent: the saver's list waits"
+    );
 
     press(&mut app, &ctrl(KeyCode::Char('w')));
     press(&mut app, &plain(KeyCode::Char('s')));
@@ -618,6 +624,12 @@ fn s_guides_a_prompt_that_is_already_waiting() {
     assert!(
         rx.try_recv().is_err(),
         "exactly two submissions are in flight: guiding does not add a third"
+    );
+    assert_eq!(
+        app.session_history(),
+        Some(vec!["check the tests".to_string()]),
+        "and the saver's list took the guided words when the run did — the \
+         one still waiting left no trace on it"
     );
 }
 

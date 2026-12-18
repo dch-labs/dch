@@ -460,6 +460,9 @@ impl TuiApp {
     /// no confirmation here because there is nothing to lose that
     /// cannot be retyped — the entry is on screen at the press, and it
     /// is the only way to unload an entry a blank save refuses to empty.
+    /// The saver's recall never held the entry: a queued prompt reaches
+    /// the shared cell when the driver claims it, and a dropped one is
+    /// never claimed.
     fn drop_queue_entry(&mut self, id: u64) {
         if self.remove_queued(id).is_none() {
             self.post_notice("the prompt left the queue — the confirmation stood down".to_string());
@@ -674,14 +677,10 @@ impl TuiApp {
         };
         self.composer.input.clear();
         if retired_slot {
-            self.deliver_guidance_literal(text);
+            if self.deliver_guidance_literal(text.clone()) {
+                self.record_prompt(&text);
+            }
         } else if self.deliver_guidance(text.clone()) {
-            // Accepted as guidance, the words left for the model: recorded
-            // on both holders as a sent prompt is, so Up recalls them and
-            // the session file carries them across a resume. A retired
-            // queue entry was recorded when it was submitted; a text the
-            // run would not take falls back to the submit path, which
-            // records its own.
             self.record_prompt(&text);
         }
         true
@@ -743,7 +742,9 @@ impl TuiApp {
     ///
     /// Refused while nothing is running. Guidance is advice for a turn, and
     /// a session between turns has no turn to advise; the prompt stays
-    /// where it is, in order, rather than being fired into a gap.
+    /// where it is, in order, rather than being fired into a gap. Accepted,
+    /// the words are recorded on both holders as a sent prompt is: the
+    /// prompt was only recalled while it waited in the queue.
     pub(crate) fn steer_queued(&mut self, id: u64) {
         if !self.state.agent_running.load(Ordering::SeqCst) {
             self.post_notice(
@@ -759,7 +760,9 @@ impl TuiApp {
         };
         self.clamp_queue_view();
         self.release_queue_if_empty();
-        self.deliver_guidance_literal(text);
+        if self.deliver_guidance_literal(text.clone()) {
+            self.record_prompt(&text);
+        }
     }
 
     /// Hand `text` to the run in flight, or send it as a turn —
@@ -772,7 +775,13 @@ impl TuiApp {
     /// words is delivered as those words, not dispatched as the
     /// command it happens to spell. The composer's own submissions
     /// still parse commands; this path never does.
-    fn deliver_guidance_literal(&mut self, text: String) {
+    ///
+    /// Answers whether the run took the words as guidance. A caller whose
+    /// text came out of the waiting queue records it on both holders when
+    /// it did — the entry was only recalled while it waited — and
+    /// otherwise leaves the record to the claim of the turn the words
+    /// became.
+    fn deliver_guidance_literal(&mut self, text: String) -> bool {
         let steered = self
             .state
             .steering
@@ -788,9 +797,10 @@ impl TuiApp {
         if steered {
             self.state.push_steered(text);
             self.scroll.scroll_to_bottom();
-            return;
+            return true;
         }
         self.submit_literal(text);
+        false
     }
 
     /// Send a text as a prompt without command parsing.
@@ -1437,16 +1447,84 @@ mod tests {
     }
 
     #[test]
-    fn a_resume_drops_the_waiting_queue_before_the_send() {
+    fn a_prompt_dropped_from_the_queue_never_reaches_the_saved_recall() {
+        // A queued prompt is the editor's to recall from the keystroke,
+        // but the saver's list takes it only when the driver's claim lands
+        // its row. Dropped from the waiting queue it is never claimed: the
+        // shared cell never carries it, and the prompt claimed after it
+        // stands there alone — while the editor's own recall still offers
+        // the dropped one.
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_composer_history(crate::input::ComposerHistory::new());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
+        app.submit_text("dropped while waiting".to_string());
+        let crate::queue::Submission::Run { id: dropped } =
+            rx.try_recv().expect("the prompt crosses")
+        else {
+            panic!("a prompt travels as a run")
+        };
+        app.drop_queue_entry(dropped);
+        assert_eq!(app.queued_len(), 0, "the fixture: the entry left the queue");
+        assert_eq!(
+            app.session_history(),
+            Some(vec![]),
+            "a prompt dropped from the queue never reaches the saver's list"
+        );
+        app.submit_text("claimed after it".to_string());
+        let crate::queue::Submission::Run { id: claimed } =
+            rx.try_recv().expect("the second prompt crosses")
+        else {
+            panic!("a prompt travels as a run")
+        };
+        app.state.push_sent("claimed after it".to_string());
+        let _ = app.remove_queued(claimed);
+        app.drain_shared_state();
+        assert_eq!(
+            app.session_history(),
+            Some(vec!["claimed after it".to_string()]),
+            "the claim lands the row, and the saver's list holds that prompt alone"
+        );
+        app.composer.input.handle_key(
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Up,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+            80,
+        );
+        assert_eq!(
+            app.composer.input.text(),
+            "claimed after it",
+            "and the editor's own recall starts on the claimed prompt"
+        );
+        app.composer.input.handle_key(
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Up,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+            80,
+        );
+        assert_eq!(
+            app.composer.input.text(),
+            "dropped while waiting",
+            "and still offers the dropped one, which the saver never took"
+        );
+    }
+
+    #[test]
+    fn a_resume_drops_the_waiting_queue_once_the_send_is_taken() {
         let mut app = TuiApp::new(dch_config::DchConfig::default());
         // A prompt waiting in the queue belongs to the conversation being
-        // left; the resume drops it before the send so the driver's next
-        // claim cannot race the resumed session's first turn.
+        // left; once the driver has taken the resume it is dropped, so
+        // the driver's next claim cannot race the resumed session's first
+        // turn.
         app.state
             .queued
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push("a waiting prompt".to_string());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
         let id = uuid::Uuid::new_v4().to_string();
         let out = command_output(&mut app, &format!("/resume {id}"));
         assert!(out.contains("resuming the session…"), "got {out:?}");
@@ -1461,23 +1539,52 @@ mod tests {
     }
 
     #[test]
-    fn a_resumed_session_re_seeds_the_transcript_and_empties_the_queue() {
+    fn a_resumed_session_re_seeds_the_transcript_and_keeps_the_prompts_keyed_behind_it() {
         // The display half of the live swap: what arrives over the session
-        // channel replaces the conversation wholesale, drops the prompts
-        // waiting for the ended one, and restores the counters to the
-        // saved session's accounting.
+        // channel replaces the conversation wholesale and restores the
+        // counters to the saved session's accounting. The prompts keyed
+        // behind the resume stay in the shared queue under the ids the
+        // driver was handed: it has not claimed them when the verdict
+        // lands, and the queue is where its next claim reads — the ended
+        // conversation's own prompts left it when the resume was sent.
         let mut app = TuiApp::new(dch_config::DchConfig::default());
         app.seed_messages(vec![TuiMessage::System {
             text: "the old conversation".to_string(),
             timestamp: chrono::Utc::now(),
         }]);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
         app.state
             .queued
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push("waiting on the old session".to_string());
+        let id = "11111111-1111-1111-1111-111111111111".to_string();
+        app.run_command(crate::commands::Command::Resume {
+            target: Some(id.clone()),
+        });
+        let _ = rx.try_recv();
+        assert!(
+            app.state
+                .queued
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "the ended conversation's prompts leave with the send"
+        );
+        app.submit_text("keyed behind the resume".to_string());
+        let crate::queue::Submission::Run { id: prompt_id } =
+            rx.try_recv().expect("the prompt crosses")
+        else {
+            panic!("a prompt travels as a run")
+        };
+        assert_eq!(
+            app.queue.handed,
+            Some(prompt_id),
+            "the fixture: the prompt is handed to the driver a channel hop away"
+        );
         app.apply_session_update(crate::queue::SessionUpdate::Resumed {
-            id: "resumed-id".to_string(),
+            id,
             transcript: vec![TuiMessage::System {
                 text: "the resumed conversation".to_string(),
                 timestamp: chrono::Utc::now(),
@@ -1505,15 +1612,28 @@ mod tests {
             vec!["the resumed conversation".to_string()],
             "the loaded transcript is the conversation now"
         );
-        assert!(
-            app.state
+        {
+            let queue = app
+                .state
                 .queued
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_empty(),
-            "prompts waiting for the ended conversation do not survive"
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(
+                queue.get(0).map(|entry| (entry.id, entry.text.as_str())),
+                Some((prompt_id, "keyed behind the resume")),
+                "the prompt keyed behind the resume is still queued under the id the driver \
+                 holds, for its next claim"
+            );
+        }
+        assert_eq!(
+            app.queue.handed,
+            Some(prompt_id),
+            "and still handed: the claim that is a channel hop away hides its row until it lands"
         );
-        assert_eq!(app.host.session_id.as_deref(), Some("resumed-id"));
+        assert_eq!(
+            app.host.session_id.as_deref(),
+            Some("11111111-1111-1111-1111-111111111111")
+        );
         let (cumulative_input, context_tokens) = {
             let counts = app
                 .state

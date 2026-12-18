@@ -824,11 +824,12 @@ pub enum SessionUpdate {
     /// The driver committed the session's overlay; the saver holds it.
     ///
     /// Posted after a value command landed — with or without a rebuild —
-    /// so the display publishes the transcript at once: the committed
-    /// overlay rides the saver from the next save on, and a session left
-    /// idle exits without another save, which would lose the accepted
-    /// setting. The count is the driver's own, for the display to date
-    /// its snapshots from.
+    /// so the display dates its next snapshot from the commit: the count
+    /// is the driver's own. The committed envelope needs nothing from the
+    /// display to reach the file — the driver queued its save with the
+    /// commit — so no transcript is published on this verdict, and no
+    /// live history or total is read under a session a resume may have
+    /// left.
     OverlayCommitted {
         /// The driver's own overlay count at the commit.
         ///
@@ -836,14 +837,6 @@ pub enum SessionUpdate {
         /// so the driver can tell a snapshot built before this commit
         /// from one built after it.
         generation: u64,
-
-        /// The session whose saver committed.
-        ///
-        /// The display publishes only while it holds this session: a
-        /// verdict taken after the driver moved onto another session
-        /// publishes nothing, or the ended session's conversation would
-        /// be written under the new one's saver.
-        session_id: uuid::Uuid,
     },
 
     /// The permission mode now in force, moved without a `/mode` of

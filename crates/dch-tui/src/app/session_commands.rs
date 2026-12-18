@@ -725,6 +725,18 @@ impl TuiApp {
         ));
     }
 
+    /// Say that a default the file never carried is still not one this session's layers resolve against.
+    ///
+    /// The `/unsetg` refusal on a file the command left as it stood: the
+    /// key was absent, so nothing was written, and the notice says only
+    /// that the session keeps its values against the file's own defaults.
+    fn defaults_unchanged_but_session_kept(&mut self, key: &str, why: &dch_config::DchConfigError) {
+        self.post_notice(format!(
+            "{key} has no default in your file to drop; the file is unchanged, and this session \
+             keeps its values — the layers no longer resolve ({why})"
+        ));
+    }
+
     /// Drop the session override on `key`, back to the default.
     ///
     /// The key leaves the session's overlay, and the effective config is
@@ -896,7 +908,11 @@ impl TuiApp {
                     Some(written.config),
                     Some(written.defaults_hash),
                 ) {
-                    self.defaults_written_but_session_kept(&why);
+                    if removed {
+                        self.defaults_written_but_session_kept(&why);
+                    } else {
+                        self.defaults_unchanged_but_session_kept(key, &why);
+                    }
                     return;
                 }
                 if !removed {
@@ -1039,10 +1055,16 @@ impl TuiApp {
     /// the save target onto its file. What the screen shows comes back
     /// over the session channel, seeded from the loaded transcript.
     /// The send is refused while a run holds the agent, like every
-    /// conversation-moving command, and the waiting prompts drop before
-    /// it leaves: they belong to the conversation being left, and a
-    /// claim the driver already took must not race the resumed
-    /// session's first turn.
+    /// conversation-moving command, and while another session change is
+    /// pending: two transitions keyed before either verdict would replace
+    /// the recall lists twice over and lose the prompt keyed behind the
+    /// first. Only a send the driver took moves the panel: the waiting
+    /// prompts then drop — they belong to the conversation being left, and
+    /// a claim the driver already took must not race the resumed
+    /// session's first turn — and the prompts keyed behind the command
+    /// are kept aside for the resumed session's recall until the verdict
+    /// lands. A refused send leaves the queue, the pending state and the
+    /// refusal it posted exactly as they stand.
     fn resume_command(&mut self, target: Option<String>) {
         let Some(id) = target else {
             self.post_notice("which session? /resume <id> — the id is printed on exit".to_string());
@@ -1060,15 +1082,19 @@ impl TuiApp {
             );
             return;
         }
+        if self.pending_clear || self.pending_resume {
+            self.post_notice("a session change is pending — wait for it to land".to_string());
+            return;
+        }
+        if !self.send_command(SessionCommand::Resume { id }) {
+            return;
+        }
         self.queue.handed = None;
         self.state
             .queued
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
-        self.send_command(SessionCommand::Resume { id });
-        // The resumed session takes the prompts keyed behind the command;
-        // they are kept aside for its recall until the verdict lands.
         self.pending_resume = true;
         self.pending_fresh_recall.clear();
         self.post_notice("resuming the session…".to_string());
@@ -1525,7 +1551,9 @@ impl TuiApp {
     /// debts the compacted rows still owe are the app's half and clear on
     /// the spot; the loop rewind and the fresh save target are the
     /// driver's, asked for by the command sent beside it. Refused while a
-    /// run is in flight.
+    /// run is in flight, and while another session change is pending: a
+    /// clear keyed behind a resume would land its verdict on a panel still
+    /// waiting for another, and drop the prompts that resume kept aside.
     pub(crate) fn clear_command(&mut self) {
         if self.state.agent_running.load(Ordering::SeqCst) {
             self.post_notice(
@@ -1538,6 +1566,10 @@ impl TuiApp {
             // first verdict would reset the boundary the verdict is matched
             // to, and the prompts keyed behind the first would be lost.
             self.post_notice("a rotation is pending — wait for the fresh session".to_string());
+            return;
+        }
+        if self.pending_resume {
+            self.post_notice("a resume is pending — wait for it to land".to_string());
             return;
         }
         self.permission
@@ -1589,7 +1621,6 @@ impl TuiApp {
             self.config = effective;
         }
         self.apply_display_state();
-        self.pending_resume = false;
         self.composer.input.clear_history();
         if let Some(history) = &self.composer_history {
             history.clear();
@@ -4026,7 +4057,9 @@ mod tests {
         app.set_submit_tx(tx);
         for n in 0..cap {
             app.submit_text(format!("old prompt {n}"));
+            app.state.push_sent(format!("old prompt {n}"));
         }
+        app.drain_shared_state();
         assert_eq!(
             app.session_history().map(|list| list.len()),
             Some(cap),
@@ -4081,8 +4114,12 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         app.set_submit_tx(tx);
         app.submit_text("the ended session's prompt".to_string());
+        app.state
+            .push_sent("the ended session's prompt".to_string());
         app.run_command(Command::Clear);
         app.submit_text("keyed behind the clear".to_string());
+        app.state.push_sent("keyed behind the clear".to_string());
+        app.drain_shared_state();
         assert!(app.pending_clear, "the fixture: the rotation is pending");
         app.apply_session_update(SessionUpdate::ClearRefused);
         assert!(!app.pending_clear, "the pending flag drops");
@@ -4210,6 +4247,43 @@ mod tests {
     }
 
     #[test]
+    fn an_unsetg_of_an_absent_key_the_session_cannot_adopt_never_says_the_file_was_written() {
+        // The file never carried the output cap, so the drop writes
+        // nothing; the session's own defaults raised it, and a read bound
+        // stated against that raise cannot resolve against the file's own
+        // cap. The refusal names the session's kept values and the file
+        // standing as it was — never a write.
+        let (_dir, file, target) = file_target("[display]\ntheme = \"nord\"\n");
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_defaults_target(Some(target));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        app.host.submit_tx = Some(tx);
+        app.config_state.defaults.runner.max_tool_output_chars = 200_000;
+        app.config_state
+            .overlay
+            .set("runner.read_max_bytes", toml::Value::Integer(100_000));
+        let before = std::fs::read_to_string(&file).expect("the file reads");
+        let out = command_output(&mut app, "/unsetg max_tool_output_chars");
+        assert!(
+            out.contains("the file is unchanged") && out.contains("this session keeps its values"),
+            "the refusal names the unchanged file beside the kept session: {out:?}"
+        );
+        assert!(
+            !out.contains("written to the defaults file"),
+            "a file the command never wrote is not said to be written: {out:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("the file reads again"),
+            before,
+            "and the file stands as it was"
+        );
+        assert_eq!(
+            app.config_state.defaults.runner.max_tool_output_chars, 200_000,
+            "the session keeps the defaults it ran on"
+        );
+    }
+
+    #[test]
     fn a_setg_of_a_next_launch_key_asks_for_no_rebuild() {
         // A setting that applies at the next launch is no runner input: a
         // /setg that reloads the file with the mouse setting changed beside
@@ -4309,6 +4383,9 @@ mod tests {
         });
         let _ = rx.try_recv();
         app.submit_text("keyed behind the refused resume".to_string());
+        app.state
+            .push_sent("keyed behind the refused resume".to_string());
+        app.drain_shared_state();
         assert!(app.pending_resume, "the fixture: the resume is pending");
         app.apply_session_update(SessionUpdate::ResumeRefused);
         assert!(!app.pending_resume, "the pending flag drops");
@@ -4324,23 +4401,232 @@ mod tests {
     }
 
     #[test]
+    fn a_resume_no_loop_can_take_arms_no_pending_state() {
+        // A standalone panel has no channel to send on: the refusal stands
+        // as the only notice, nothing waits for a verdict that cannot
+        // come, and the next prompt records on the current session's
+        // recall rather than on a side list no verdict would replay.
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_composer_history(crate::input::ComposerHistory::new());
+        app.run_command(Command::Resume {
+            target: Some("11111111-1111-1111-1111-111111111111".to_string()),
+        });
+        let out = app
+            .transient_notice
+            .as_ref()
+            .expect("the refusal answers")
+            .0
+            .clone();
+        assert!(
+            out.contains("no agent loop to command"),
+            "the send's refusal stands, not a progress notice over it: {out:?}"
+        );
+        assert!(!app.pending_resume, "no verdict is waited for");
+        assert!(
+            app.pending_fresh_recall.is_empty(),
+            "and the side list is never armed"
+        );
+        app.submit_text("keyed after the refused resume".to_string());
+        assert_eq!(
+            app.session_history(),
+            Some(vec!["keyed after the refused resume".to_string()]),
+            "the prompt records on the current session's recall"
+        );
+        assert!(app.pending_fresh_recall.is_empty(), "and on no side list");
+    }
+
+    #[test]
+    fn a_resume_a_gone_driver_refuses_keeps_the_waiting_prompts() {
+        // The driver left between a prompt and the command: the send is
+        // refused, and the waiting prompt is not dropped for a resume that
+        // never leaves.
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_composer_history(crate::input::ComposerHistory::new());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
+        app.submit_text("waiting on the driver".to_string());
+        assert_eq!(app.queued_len(), 1, "the fixture: a prompt waits");
+        drop(rx);
+        app.run_command(Command::Resume {
+            target: Some("11111111-1111-1111-1111-111111111111".to_string()),
+        });
+        let out = app
+            .transient_notice
+            .as_ref()
+            .expect("the refusal answers")
+            .0
+            .clone();
+        assert!(
+            out.contains("the driver has gone"),
+            "the send's refusal stands: {out:?}"
+        );
+        assert_eq!(
+            app.queued_len(),
+            1,
+            "the waiting prompt stays in the queue for the session that keeps it"
+        );
+        assert!(!app.pending_resume, "and no verdict is waited for");
+    }
+
+    #[test]
+    fn a_second_session_change_while_one_is_pending_is_refused() {
+        // One transition at a time, across the two commands: a second
+        // /resume, a /clear behind a /resume and a /resume behind a
+        // /clear are each refused and send nothing. Two resumes keyed
+        // before either verdict would replace both recall lists again
+        // under the second, and the prompt keyed behind the first would
+        // run in the resumed session with no row of recall to show for it.
+        let first = "11111111-1111-1111-1111-111111111111".to_string();
+        let second = "22222222-2222-2222-2222-222222222222".to_string();
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_composer_history(crate::input::ComposerHistory::new());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
+        app.run_command(Command::Resume {
+            target: Some(first.clone()),
+        });
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Ok(crate::queue::Submission::Command {
+                    command: SessionCommand::Resume { .. }
+                })
+            ),
+            "the first resume crosses"
+        );
+        app.submit_text("keyed behind the resume".to_string());
+        let _ = rx.try_recv();
+        app.run_command(Command::Resume {
+            target: Some(second.clone()),
+        });
+        let out = app
+            .transient_notice
+            .as_ref()
+            .expect("the refusal answers")
+            .0
+            .clone();
+        assert!(
+            out.contains("a session change is pending"),
+            "the second resume is refused: {out:?}"
+        );
+        app.run_command(Command::Clear);
+        let out = app
+            .transient_notice
+            .as_ref()
+            .expect("the refusal answers")
+            .0
+            .clone();
+        assert!(
+            out.contains("a resume is pending"),
+            "and a clear behind the resume: {out:?}"
+        );
+        assert!(rx.try_recv().is_err(), "neither refusal sends anything");
+        app.apply_session_update(SessionUpdate::Resumed {
+            id: first,
+            transcript: Vec::new(),
+            tokens: crate::queue::ResumedTokens {
+                cumulative_input: 0,
+                cumulative_output: 0,
+                last_input: 0,
+                context_tokens: 0,
+            },
+            permission_mode: dch_config::PermissionMode::default(),
+            overlay: dch_config::SessionOverlay::new(),
+            history: vec!["the resumed session's earlier prompt".to_string()],
+        });
+        assert_eq!(
+            app.session_history(),
+            Some(vec![
+                "the resumed session's earlier prompt".to_string(),
+                "keyed behind the resume".to_string()
+            ]),
+            "the one verdict keeps the prompt keyed behind the one resume"
+        );
+        assert!(!app.pending_resume, "and the pending flag is consumed");
+
+        app.run_command(Command::Clear);
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Ok(crate::queue::Submission::Command {
+                    command: SessionCommand::Clear
+                })
+            ),
+            "a clear keyed after the verdict crosses"
+        );
+        app.run_command(Command::Resume {
+            target: Some(second),
+        });
+        let out = app
+            .transient_notice
+            .as_ref()
+            .expect("the refusal answers")
+            .0
+            .clone();
+        assert!(
+            out.contains("a session change is pending"),
+            "and a resume behind the clear: {out:?}"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "the refusal behind the clear sends nothing"
+        );
+    }
+
+    #[test]
+    fn a_stale_refusal_keeps_the_retained_running_configuration_visible() {
+        // The loop kept a configuration the panel's layers do not resolve
+        // to, and a command keyed before that is refused as stale: the
+        // restore hands the layers back, and the running configuration the
+        // refusal publishes behind them keeps the retained one on display —
+        // /config does not show the blank fallback of layers no runner could
+        // be built from.
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        let mut running = dch_config::DchConfig::default();
+        running.api.fallback_model = Some("the retained runner's fallback".to_string());
+        let document = toml::Value::try_from(&running).expect("the running config serializes");
+        app.apply_session_update(SessionUpdate::RunningConfig {
+            config: document.clone(),
+        });
+        app.apply_session_update(SessionUpdate::ConfigRestored {
+            overlay: dch_config::SessionOverlay::new(),
+            defaults: None,
+            generation: 1,
+        });
+        app.apply_session_update(SessionUpdate::RunningConfig { config: document });
+        assert_eq!(
+            app.config.api.fallback_model,
+            Some("the retained runner's fallback".to_string()),
+            "the refusal's running configuration stands over the restored layers' resolution"
+        );
+    }
+
+    #[test]
     fn a_running_config_verdict_holds_what_the_loop_runs() {
         // The engine kept a configuration the panel's layers do not resolve
-        // to: the verdict's document is re-read through the loader and held
-        // as the effective config — the retained fallback included — while
+        // to — one that names no fallback model and a shorter turn budget
+        // than the layers the panel holds state: the verdict's document is
+        // re-read through the loader and held as the effective config, while
         // the display keys follow the panel's own layers, which still apply.
         let mut config = dch_config::DchConfig::default();
         config.display.theme = "dch".to_string();
+        config.api.fallback_model = Some("the layers' own fallback".to_string());
         let mut app = TuiApp::new(config);
         let layered = app.theme.name;
         let mut running = dch_config::DchConfig::default();
         running.display.theme = "nord".to_string();
         running.api.fallback_model = None;
+        running.runner.max_turns = 77;
         let document = toml::Value::try_from(&running).expect("the running config serializes");
         app.apply_session_update(SessionUpdate::RunningConfig { config: document });
         assert_eq!(
             app.config.api.fallback_model, None,
-            "the effective config is the engine's, retained fallback included"
+            "the effective config is the engine's — the retained absence of a fallback, not the \
+             layers' own"
+        );
+        assert_eq!(
+            app.config.runner.max_turns, 77,
+            "and every construction field with it"
         );
         assert_eq!(
             app.theme.name, layered,
@@ -4355,75 +4641,45 @@ mod tests {
     }
 
     #[test]
-    fn an_overlay_commit_verdict_publishes_only_for_the_session_that_committed() {
-        // A value command that landed changes the saver and nothing else the
-        // display can see; the driver's commit verdict is the display's cue
-        // to publish now, so a session left idle — no later turn, an exit
-        // that skips the flush — still has the accepted setting on disk.
-        // The verdict names the session that committed, and the display
-        // publishes only while it holds that session — and hands the
-        // binding to the writer, which drops the publish if the saver has
-        // moved on meanwhile. A verdict taken after the driver moved onto
-        // another session publishes nothing.
+    fn an_overlay_commit_verdict_publishes_no_live_history() {
+        // A value command that landed changed the saver's envelope, and the
+        // driver queued its save with the commit. The display's part in the
+        // verdict is to re-date its snapshots from the driver's count and
+        // nothing else: the turn-end hook — the path that reads the live
+        // conversation, the counters and the machine history — does not
+        // fire for it, whichever session the display holds, so no verdict
+        // taken after a resume moved the saver can carry the resumed
+        // session's history or totals under the session that committed.
         let mut app = TuiApp::new(dch_config::DchConfig::default());
         let published = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let bindings = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = std::sync::Arc::clone(&published);
-        let bound_seen = std::sync::Arc::clone(&bindings);
-        app.set_turn_end_hook(Box::new(move |bound, _conversation, _machine| {
+        app.set_turn_end_hook(Box::new(move |_conversation, _machine| {
             seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            bound_seen
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(bound);
         }));
-        let committed = uuid::Uuid::new_v4();
+        app.apply_session_update(SessionUpdate::OverlayCommitted { generation: 2 });
         app.host.session_id = Some(uuid::Uuid::new_v4().to_string());
-        app.apply_session_update(SessionUpdate::OverlayCommitted {
-            generation: 2,
-            session_id: committed,
+        app.apply_session_update(SessionUpdate::OverlayCommitted { generation: 3 });
+        assert_eq!(
+            app.config_state.overlay_generation, 3,
+            "the verdict re-dates the panel's snapshots from the driver's count"
+        );
+        assert_eq!(
+            published.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "and publishes nothing: the committed envelope is the driver's to save"
+        );
+        app.apply_session_update(SessionUpdate::Provider {
+            model: "other-model".to_string(),
+            overlay: dch_config::SessionOverlay::new(),
+            base_url: "https://base.example".to_string(),
+            api_type: "openai".to_string(),
         });
         assert_eq!(
             published.load(std::sync::atomic::Ordering::SeqCst),
             0,
-            "a verdict for a session the display no longer holds publishes nothing"
-        );
-        assert_eq!(
-            app.config_state.overlay_generation, 2,
-            "and still re-dates the panel's snapshots from the driver's count"
-        );
-        app.host.session_id = Some(committed.to_string());
-        app.apply_session_update(SessionUpdate::OverlayCommitted {
-            generation: 3,
-            session_id: committed,
-        });
-        assert_eq!(
-            published.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "the commit publishes the transcript, once, for its own session"
-        );
-        assert_eq!(
-            *bindings
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-            vec![Some(committed)],
-            "and hands the writer the committing session, so the publish is dropped if the \
-             saver moved on"
-        );
-        app.apply_session_update(SessionUpdate::ModelName {
-            name: "other-model".to_string(),
-            overlay: dch_config::SessionOverlay::new(),
-        });
-        assert_eq!(
-            bindings
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .last(),
-            Some(&Some(committed)),
-            "a model verdict publishes bound to the session the display holds"
+            "and a provider verdict publishes no live history either"
         );
     }
-
     #[test]
     fn a_reconfigure_is_dated_with_the_driver_changes_the_panel_took_in() {
         // The stamp is the panel's own count of the verdicts, resumes, and

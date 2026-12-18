@@ -3379,13 +3379,22 @@ mod tests {
         config.permissions.presets.insert(
             "p2".to_string(),
             dch_permissions::Preset {
-                rules: vec![dch_config::PermissionRuleConfig {
-                    id: Some("no-push".to_string()),
-                    outcome: dch_config::PermissionRuleOutcome::Deny,
-                    tool: None,
-                    shell_prefix: Some("git push".to_string()),
-                    path_glob: None,
-                }],
+                rules: vec![
+                    dch_config::PermissionRuleConfig {
+                        id: Some("no-push".to_string()),
+                        outcome: dch_config::PermissionRuleOutcome::Deny,
+                        tool: None,
+                        shell_prefix: Some("git push".to_string()),
+                        path_glob: None,
+                    },
+                    dch_config::PermissionRuleConfig {
+                        id: Some("p2-allow".to_string()),
+                        outcome: dch_config::PermissionRuleOutcome::Allow,
+                        tool: None,
+                        shell_prefix: Some("cargo test".to_string()),
+                        path_glob: None,
+                    },
+                ],
             },
         );
         let mut live_overlay = dch_config::SessionOverlay::new();
@@ -3567,6 +3576,12 @@ mod tests {
         assert_eq!(
             rules, tightened,
             "the gate carries the target preset's rules with every allow dropped"
+        );
+        assert!(
+            rules
+                .iter()
+                .all(|rule| rule.outcome != dch_permissions::PermissionOutcome::Allow),
+            "and no allow of the target preset stands over the damage verdict: {rules:?}"
         );
         assert!(
             rules.iter().any(|rule| matches!(

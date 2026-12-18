@@ -16,9 +16,11 @@ use dch_config::DchConfig;
 /// configuration stands for everything a runner is built from, while the
 /// display keys — which the panel applies itself, and which a local edit
 /// accepted after the rollback may have moved — come from the panel's own
-/// resolved layers, so an accepted theme change stays on screen. A `layered`
-/// document that fails to serialize leaves the running configuration as it
-/// stands.
+/// resolved layers, so an accepted theme change stays on screen. A display
+/// value the layers no longer state — an optional one the user dropped —
+/// leaves the running configuration with them: kept, the snapshot would
+/// reinstall what the layers just unset. A `layered` document that fails to
+/// serialize leaves the running configuration as it stands.
 pub(crate) fn with_display_keys_from(running: &mut DchConfig, layered: &DchConfig) {
     let Ok(layered) = toml::Value::try_from(layered) else {
         return;
@@ -33,8 +35,9 @@ pub(crate) fn with_display_keys_from(running: &mut DchConfig, layered: &DchConfi
         let Some(path) = path(key) else {
             continue;
         };
-        if let Some(value) = at_path(&layered, path) {
-            set_path(&mut document, path, value.clone());
+        match at_path(&layered, path) {
+            Some(value) => set_path(&mut document, path, value.clone()),
+            None => remove_path(&mut document, path),
         }
     }
     if let Ok(reconciled) = DchConfig::from_toml_value(document) {
@@ -76,6 +79,32 @@ fn set_path(document: &mut toml::Value, path: &str, value: toml::Value) {
     }
     if let Some(table) = cursor.as_table_mut() {
         table.insert(leaf.to_string(), value);
+    }
+}
+
+/// Take the value at a dotted `path` out of the document, when every table on the way stands.
+///
+/// A segment naming nothing ends the walk with nothing removed — the
+/// document already lacks the leaf — and so does a parent standing as
+/// something other than a table: the vocabulary's paths name tables all the
+/// way, and a document of another shape is left as it is.
+fn remove_path(document: &mut toml::Value, path: &str) {
+    let segments: Vec<&str> = path.split('.').collect();
+    let Some((leaf, parents)) = segments.split_last() else {
+        return;
+    };
+    let mut cursor = document;
+    for parent in parents {
+        let Some(table) = cursor.as_table_mut() else {
+            return;
+        };
+        match table.get_mut(*parent) {
+            Some(next) => cursor = next,
+            None => return,
+        }
+    }
+    if let Some(table) = cursor.as_table_mut() {
+        table.remove(*leaf);
     }
 }
 
@@ -135,6 +164,35 @@ mod tests {
                 && refused.contains("not-a-theme")
                 && refused.contains("/themes"),
             "the refusal names the field, the word, and the listing: {refused}"
+        );
+    }
+
+    #[test]
+    fn an_unset_display_value_leaves_the_running_snapshot_with_the_layers() {
+        // The layers dropped an optional display value the running
+        // snapshot still carries: the merge takes the leaf out with them,
+        // so the panel does not reinstall a clipboard command the user
+        // just unset. A value the layers still state is copied as before,
+        // and a construction field stands untouched.
+        let mut running = DchConfig::default();
+        running.display.copy_command = Some("wl-copy".to_string());
+        running.display.theme = "nord".to_string();
+        running.runner.max_turns = 77;
+        let mut layered = DchConfig::default();
+        layered.display.copy_command = None;
+        layered.display.theme = "dch".to_string();
+        with_display_keys_from(&mut running, &layered);
+        assert_eq!(
+            running.display.copy_command, None,
+            "the command the layers no longer state leaves the snapshot"
+        );
+        assert_eq!(
+            running.display.theme, "dch",
+            "a display value the layers state is copied"
+        );
+        assert_eq!(
+            running.runner.max_turns, 77,
+            "and a construction field stands as the engine runs it"
         );
     }
 

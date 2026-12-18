@@ -909,9 +909,6 @@ impl SessionSaver {
         tokens: SessionTokens,
         saved_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<(), SessionError> {
-        let path = self.session_path();
-        let dir = path.parent().unwrap_or(Path::new("."));
-        std::fs::create_dir_all(dir)?;
         let stored = StoredSession {
             format: FORMAT.to_string(),
             session_id: self.session_id,
@@ -926,7 +923,59 @@ impl SessionSaver {
             history: self.history.clone(),
             defaults_hash: self.defaults_hash,
         };
-        let json = serde_json::to_string_pretty(&stored)?;
+        self.write_stored(&stored)
+    }
+
+    /// Write this saver's envelope over the session's file as it stands.
+    ///
+    /// The metadata save: a fact the session accepted — its overlay, its
+    /// defaults hash, its mode, its model, its title, its recall and its
+    /// working directory — reaches the file without a transcript publish,
+    /// so the conversation and the totals on disk are read back as they
+    /// are and rewritten unchanged beneath the envelope this saver holds
+    /// now. A session whose file does not stand — closed, never opened by
+    /// a prompt — has no record to carry an envelope, and nothing is
+    /// written for it.
+    ///
+    /// # Errors
+    ///
+    /// An absent file is no error and answers `Ok(false)`. A file that
+    /// cannot be read or parsed, and a write that cannot land, fail as
+    /// every save does — typed through a [`SessionError`].
+    pub(crate) fn rewrite_metadata(&self) -> Result<bool, SessionError> {
+        let path = self.session_path();
+        let mut stored = match load_envelope(&path, self.session_id, &self.base_dir) {
+            Ok(stored) => stored,
+            Err(SessionError::NotFound(_)) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        stored.model.clone_from(&self.model);
+        stored.workdir.clone_from(&self.workdir);
+        stored.title.clone_from(&self.title);
+        stored.permission_mode = self.permission_mode;
+        stored.config.clone_from(&self.overlay);
+        stored.history.clone_from(&self.history);
+        stored.defaults_hash = self.defaults_hash;
+        self.write_stored(&stored)?;
+        Ok(true)
+    }
+
+    /// Land one stored envelope on disk, whole and atomically.
+    ///
+    /// The write every save shares: the document is serialized, staged in
+    /// a temporary file beside the target, synced, and renamed over the
+    /// target in one step — a crash mid-write leaves the previous good file
+    /// standing, and no reader sees a half-written one.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the directory or file cannot be created, written, synced
+    /// or renamed — typed through a [`SessionError`].
+    fn write_stored(&self, stored: &StoredSession) -> Result<(), SessionError> {
+        let path = self.session_path();
+        let dir = path.parent().unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir)?;
+        let json = serde_json::to_string_pretty(stored)?;
         let mut temp = tempfile::NamedTempFile::new_in(dir)?;
         std::io::Write::write_all(&mut temp, json.as_bytes())?;
         std::fs::File::sync_all(temp.as_file())?;

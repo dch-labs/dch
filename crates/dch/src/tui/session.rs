@@ -1119,7 +1119,11 @@ pub(crate) async fn tear_down_driver_bounded(driver: tokio::task::JoinHandle<()>
 /// trailing error rows re-stamp the display half after the engine
 /// half's own publish, and without a re-stamp beside them the pair
 /// rule would read the engine half stale and the next resume would
-/// derive from the display transcript instead of adopting.
+/// pair as it stands is written then. A settings commit is no publish of
+/// this hook's: its envelope reaches the file through the saver's own
+/// metadata save, with no live history or totals read for it, so a
+/// verdict taken after a resume moved the saver can never carry the
+/// resumed session's counters under the ended one.
 fn install_turn_end_hook(
     app: &mut TuiApp,
     state: &dch_tui::TuiObserverState,
@@ -1129,18 +1133,10 @@ fn install_turn_end_hook(
     let hook_tokens = Arc::clone(&state.tokens);
     let hook_state = state.clone();
     let memory = memory.clone();
-    app.set_turn_end_hook(Box::new(move |bound, conversation, machine| {
+    app.set_turn_end_hook(Box::new(move |conversation, machine| {
         let was_opened = transcript_handle.is_opened();
-        let published = match bound {
-            // A verdict-bound publish answers the session that committed;
-            // the writer drops it once the saver has moved on.
-            Some(session) => transcript_handle.send_bound(
-                session,
-                conversation.to_vec(),
-                snapshot_tokens(&hook_tokens),
-            ),
-            None => transcript_handle.send(conversation.to_vec(), snapshot_tokens(&hook_tokens)),
-        };
+        let published =
+            transcript_handle.send(conversation.to_vec(), snapshot_tokens(&hook_tokens));
         if published && !was_opened && memory.stands_to_write() {
             memory.persist_now();
         }
@@ -1159,10 +1155,7 @@ fn install_turn_end_hook(
                 compactions,
                 saver: None,
             };
-            match bound {
-                Some(session) => transcript_handle.send_machine_bound(session, snapshot),
-                None => transcript_handle.send_machine(snapshot),
-            }
+            transcript_handle.send_machine(snapshot);
         }
     }));
 }

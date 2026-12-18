@@ -4896,8 +4896,8 @@ mod langfuse {
             "the run completes against a silent server"
         );
         assert!(
-            started.elapsed() < Duration::from_secs(12),
-            "the flush's bound and the drop's end the wait: {:?}",
+            started.elapsed() < Duration::from_secs(20),
+            "the flush's bound (8 s against a silent collector) and the drop's end the wait: {:?}",
             started.elapsed()
         );
         assert!(
@@ -4912,8 +4912,10 @@ mod langfuse {
         assert_eq!(
             said,
             vec![
-                "the langfuse exporter did not flush within 2s",
-                "the langfuse exporter's shutdown did not finish within 2s",
+                // The flush runs to its (now 8 s) bound and says so once; the
+                // guard's shutdown then finishes inside its own, so no second
+                // line follows.
+                "the langfuse exporter did not flush within 8s",
             ],
             "each wait that outlived its bound, said once, under the langfuse name: {failed:#?}"
         );
