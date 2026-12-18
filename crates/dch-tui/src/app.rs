@@ -511,18 +511,34 @@ pub struct TuiApp {
     /// after the rotation actually landed.
     pub(crate) pending_clear: bool,
 
-    /// The prompts keyed behind a pending `/clear`, kept aside for the fresh session.
+    /// The prompts keyed behind a pending `/clear` or `/resume`, kept for the editor's recall.
     ///
-    /// A prompt submitted while the rotation is pending is recorded on the
+    /// A prompt submitted while the change is pending is recorded on the
     /// recall lists like any other — Up recalls it at once — and here,
-    /// outside them: the lists evict their oldest at the cap and drop a
-    /// consecutive duplicate, so a full list or a prompt that repeats the
-    /// ended conversation's last one would not survive the verdict's
-    /// emptying. When the fresh session lands, the lists are emptied and
-    /// this side list is replayed into them; when the rotation is refused,
-    /// it is dropped, the lists never having lost a thing. Empty whenever
-    /// no clear is pending.
-    pub(crate) pending_fresh_recall: Vec<String>,
+    /// keyed by its queue id: the lists evict their oldest at the cap and
+    /// drop a consecutive duplicate, so a full list or a prompt that repeats
+    /// the ended conversation's last one would not survive the verdict's
+    /// re-seed. When the verdict lands, the editor is re-seeded and this
+    /// side list is replayed into it alone — the shared cell takes each
+    /// prompt from the driver's claim, never from here — and an edit saved
+    /// while the prompt waited rewrites its entry, so the editor recalls
+    /// the wording the run received. When the change is refused, the list is
+    /// dropped, the editor never having lost a thing. Empty whenever no
+    /// change is pending.
+    pub(crate) pending_fresh_recall: Vec<(u64, String)>,
+
+    /// Claims the driver made for a session whose verdict has not landed yet.
+    ///
+    /// A claim names the session the driver's save target stood on when it
+    /// was made, and the shared recall takes it only once the panel holds
+    /// that session: before a `/resume`'s or a `/clear`'s verdict the cell
+    /// is still the outgoing session's, and a claim written there would be
+    /// lost to the re-seed or filed under a session that never sent it. The
+    /// claim waits here, in claim order, and is recorded when the verdict
+    /// that names its session lands
+    /// ([`land_held_claims`](Self::land_held_claims)). A claim for a session
+    /// the panel already holds never comes here.
+    pending_claims: Vec<(uuid::Uuid, String)>,
 
     /// Whether a live `/resume` is waiting for the driver's verdict.
     ///
@@ -530,8 +546,8 @@ pub struct TuiApp {
     /// the refusal lands. While it stands, a submitted prompt is the
     /// resumed session's — the driver takes it under the adopted id once
     /// the resume lands — and is kept in [`pending_fresh_recall`](Self::pending_fresh_recall)
-    /// beside the lists, to be replayed into the resumed session's recall
-    /// at the verdict, or let go at the refusal.
+    /// for the editor's re-seed, to be replayed into the resumed session's
+    /// recall at the verdict, or let go at the refusal.
     pub(crate) pending_resume: bool,
 
     /// The turn-end publications no compaction notice has answered yet.
@@ -704,6 +720,7 @@ impl TuiApp {
             composer_history: None,
             pending_clear: false,
             pending_fresh_recall: Vec::new(),
+            pending_claims: Vec::new(),
             pending_resume: false,
             compaction_publications_held: Vec::new(),
             queue: QueueState::default(),
@@ -834,10 +851,13 @@ impl TuiApp {
                 cleared,
                 generation,
             } => {
-                self.host.session_id = Some(id);
+                self.host.session_id = Some(id.clone());
                 if cleared {
                     self.pending_clear = false;
                     self.land_clear_on_the_panel();
+                }
+                if let Ok(session) = uuid::Uuid::parse_str(&id) {
+                    self.land_held_claims(session);
                 }
                 self.config_state.overlay_generation = generation;
             }
@@ -860,21 +880,22 @@ impl TuiApp {
                 self.apply_display_state();
                 self.config.runner.permission_mode = permission_mode;
                 self.count_driver_overlay_change();
+                let session = uuid::Uuid::parse_str(&id);
                 self.composer.input.set_history(history.clone());
                 if let Some(cell) = &self.composer_history {
-                    match uuid::Uuid::parse_str(&id) {
+                    match session {
                         Ok(session) => cell.replace_session(session, history),
                         Err(_) => cell.replace(history),
                     }
                 }
                 self.pending_resume = false;
-                for prompt in std::mem::take(&mut self.pending_fresh_recall) {
-                    self.composer.input.record(prompt.clone());
-                    if let Some(history) = &self.composer_history {
-                        history.push(prompt);
-                    }
+                for (_, prompt) in std::mem::take(&mut self.pending_fresh_recall) {
+                    self.composer.input.record(prompt);
                 }
                 self.adopt_resumed_session(id, transcript, tokens);
+                if let Ok(session) = session {
+                    self.land_held_claims(session);
+                }
             }
             SessionUpdate::PermissionMode { mode } => {
                 self.config.runner.permission_mode = mode;
@@ -3044,7 +3065,12 @@ impl TuiApp {
         turn_ended |= machine_history.is_some();
         for graduation in graduations {
             match graduation {
-                Graduation::Sent { text, steered, seq } => {
+                Graduation::Sent {
+                    text,
+                    steered,
+                    session,
+                    seq,
+                } => {
                     // Whatever the pass queued before this claim lands
                     // first: the prompt was waiting behind it.
                     let before = pending_compactions
@@ -3054,7 +3080,7 @@ impl TuiApp {
                     for event in pending_compactions.drain(..before) {
                         self.land_compaction_event(event);
                     }
-                    first_prompt |= self.land_sent_prompt(text, steered, now);
+                    first_prompt |= self.land_sent_prompt(text, steered, session, now);
                 }
                 Graduation::Reply { text, thinking } => {
                     let mut blocks = Vec::new();
@@ -3156,25 +3182,26 @@ impl TuiApp {
     /// Land a sent prompt's row, and say whether it is the conversation's
     /// first.
     ///
-    /// The row joins the conversation, the shared recall takes the prompt
+    /// The row joins the conversation, and the shared recall takes the prompt
     /// with it — the driver's claim is what makes a queued prompt one the
     /// session sent, so the saver's list follows the row and never the
-    /// keystroke — and the plan a non-steered prompt interrupts is retired.
-    /// The answer is `true` when no user row stood before it: the first
-    /// prompt is the save point that opens the session.
+    /// keystroke — under the session the claim names
+    /// ([`record_claim`](Self::record_claim)), never under whichever the
+    /// panel happens to hold. The plan a non-steered prompt interrupts is
+    /// retired. The answer is `true` when no user row stood before it: the
+    /// first prompt is the save point that opens the session.
     fn land_sent_prompt(
         &mut self,
         text: String,
         steered: bool,
+        session: Option<uuid::Uuid>,
         now: chrono::DateTime<chrono::Utc>,
     ) -> bool {
         let first = !self
             .conversation
             .iter()
             .any(|message| matches!(message, TuiMessage::User { .. }));
-        if let Some(history) = &self.composer_history {
-            history.push(text.clone());
-        }
+        self.record_claim(session, &text);
         self.push_message(TuiMessage::User {
             text,
             timestamp: now,
@@ -3186,6 +3213,57 @@ impl TuiApp {
         }
         self.plan.plan_interrupted = false;
         first
+    }
+
+    /// Record one claim on the shared recall, under the session that made it.
+    ///
+    /// A claim the panel's session answers is recorded at once. One that
+    /// names a session the panel does not yet hold — the target of a
+    /// `/resume`, the fresh id of a `/clear`, claimed in the window before
+    /// the verdict landed — waits in [`pending_claims`](Self::pending_claims)
+    /// for that verdict, since the cell it would land in is still the
+    /// outgoing session's. A steer names no session: the run it rides is the
+    /// panel's own, and the row records where the panel stands.
+    fn record_claim(&mut self, session: Option<uuid::Uuid>, text: &str) {
+        if let Some(session) = session
+            && !self.holds_session(session)
+        {
+            self.pending_claims.push((session, text.to_string()));
+            return;
+        }
+        if let Some(history) = &self.composer_history {
+            history.push(text.to_string());
+        }
+    }
+
+    /// Whether `session` is the one the panel holds.
+    ///
+    /// Read off the id the last verdict or the launch named; an id that is
+    /// no uuid, and a panel no host has named a session for, hold nothing.
+    fn holds_session(&self, session: uuid::Uuid) -> bool {
+        self.host
+            .session_id
+            .as_deref()
+            .is_some_and(|held| uuid::Uuid::parse_str(held) == Ok(session))
+    }
+
+    /// Record the claims that waited for `session`, now that the panel holds it.
+    ///
+    /// Called after the verdict's own half of the cell — the `/clear`'s
+    /// emptying or the resume's re-seed — so a waiting claim lands on the
+    /// session's list as it stands, in claim order, through the same push
+    /// every claim takes. A claim for another session keeps waiting for
+    /// the verdict that names it.
+    fn land_held_claims(&mut self, session: uuid::Uuid) {
+        for (claimed, text) in std::mem::take(&mut self.pending_claims) {
+            if claimed == session {
+                if let Some(history) = &self.composer_history {
+                    history.push(text);
+                }
+            } else {
+                self.pending_claims.push((claimed, text));
+            }
+        }
     }
 
     /// Flatten the conversation into styled lines for the given width.

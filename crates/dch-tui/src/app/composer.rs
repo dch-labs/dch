@@ -72,7 +72,7 @@ impl TuiApp {
             self.queue.handed = None;
             let id = self.push_queued(text.clone());
             if self.host.send_queued_id(id) {
-                self.recall_prompt(&text);
+                self.recall_prompt(id, &text);
                 if was_empty && a_hop_away {
                     self.queue.handed = Some(id);
                 }
@@ -102,33 +102,64 @@ impl TuiApp {
     /// Recall one keyed prompt on the editor, and keep it aside while a session change is pending.
     ///
     /// The moment a prompt leaves the composer — submitted to the driver's
-    /// queue, or delivered as guidance — the editor recalls it, and a
-    /// prompt keyed behind a `/clear` or a `/resume` is kept aside for the
-    /// session the change brings. The shared cell the saver reads is not
-    /// written here for a queued prompt: it takes the prompt when the
-    /// driver's claim lands it as a row
+    /// queue under `id` — the editor recalls it, and a prompt keyed behind a
+    /// `/clear` or a `/resume` is kept aside, under that id, for the session
+    /// the change brings. The shared cell the saver reads is not written here:
+    /// it takes the prompt when the driver's claim lands it as a row
     /// ([`land_sent_prompt`](Self::land_sent_prompt)), so a prompt dropped
-    /// from the waiting queue is never saved as one the session sent.
-    pub(crate) fn recall_prompt(&mut self, text: &str) {
+    /// from the waiting queue is never saved as one the session sent, and the
+    /// edit that changed its wording is what the claim records.
+    pub(crate) fn recall_prompt(&mut self, id: u64, text: &str) {
         self.composer.input.record(text.to_string());
         if self.pending_clear || self.pending_resume {
-            self.pending_fresh_recall.push(text.to_string());
+            self.pending_fresh_recall.push((id, text.to_string()));
         }
     }
 
     /// Record one prompt the model has on both holders: the editor and the shared cell.
     ///
-    /// For a prompt that is the model's the moment it leaves — guidance
-    /// accepted into a running turn, or a prompt typed into a session with
-    /// no driver to claim it — the session file carries it from the same
-    /// moment the editor recalls it. Commands, refused sends, and queue
-    /// corrections never reach here, which is what keeps the recall list
-    /// "the prompts actually sent"; a queued prompt's cell entry waits for
-    /// its claim, as [`recall_prompt`](Self::recall_prompt) says.
+    /// For a prompt that is the model's the moment it leaves — a prompt
+    /// typed into a session with no driver to claim it — the session file
+    /// carries it from the same moment the editor recalls it. Commands,
+    /// refused sends, queue corrections, and accepted guidance never reach
+    /// here, which is what keeps the recall list "the prompts actually
+    /// sent": a queued prompt's cell entry waits for its claim, as
+    /// [`recall_prompt`](Self::recall_prompt) says, and a steer's for the
+    /// boundary that reads it, as [`recall_guidance`](Self::recall_guidance)
+    /// says. Nothing here rides the side list: a prompt with no queue id
+    /// was sent on the session the panel holds, not on one a verdict will
+    /// bring.
     pub(crate) fn record_prompt(&mut self, text: &str) {
-        self.recall_prompt(text);
+        self.composer.input.record(text.to_string());
         if let Some(history) = &self.composer_history {
             history.push(text.to_string());
+        }
+    }
+
+    /// Recall accepted guidance on the editor, and leave the shared record to the run.
+    ///
+    /// The editor recalls a steer from the moment the run takes it, as it
+    /// recalls a queued prompt from its keystroke. The shared cell waits for
+    /// the turn boundary that reads the words: the steered row it graduates
+    /// lands through [`land_sent_prompt`](Self::land_sent_prompt), the one
+    /// writer of the saver's list, so two steers read in one turn are
+    /// recorded once each and a steer the run ends without reading — handed
+    /// back to the queue unsent — leaves no entry behind.
+    pub(crate) fn recall_guidance(&mut self, text: &str) {
+        self.composer.input.record(text.to_string());
+    }
+
+    /// Rewrite the side list's entry for the prompt `id`, with the edit that replaced its words.
+    ///
+    /// A prompt keyed behind a pending change and edited while it waits: the
+    /// entry is the one the verdict replays into the editor, and it has to
+    /// carry the wording the claim will read — the original beside it would
+    /// recall a prompt the session never sent.
+    pub(crate) fn rekey_pending_recall(&mut self, id: u64, text: &str) {
+        for (queued, kept) in &mut self.pending_fresh_recall {
+            if *queued == id {
+                *kept = text.to_string();
+            }
         }
     }
 
@@ -725,6 +756,8 @@ mod tests {
         // driver's claim; a prompt nothing takes (the driver gone) records
         // nothing; a command line records nothing, whatever it spells.
         let mut app = TuiApp::new(dch_config::DchConfig::default());
+        let held = uuid::Uuid::new_v4();
+        app.set_session_id(held.to_string());
         app.set_composer_history(crate::input::ComposerHistory::new());
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         app.set_submit_tx(tx);
@@ -740,7 +773,8 @@ mod tests {
             Some(vec![]),
             "and the shared cell waits: a queued prompt is not yet one the session sent"
         );
-        app.state.push_sent("the prompt that left".to_string());
+        app.state
+            .push_sent(held, "the prompt that left".to_string());
         app.drain_shared_state();
         assert_eq!(
             app.composer_history

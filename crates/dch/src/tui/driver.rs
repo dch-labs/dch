@@ -353,6 +353,17 @@ async fn apply_command_and_retire_boundary(
     }
 }
 
+/// Publish a claim's echo under the session the save target names.
+///
+/// Called at the claim, the one sender of an unsteered prompt: the session
+/// is read here and not earlier, so a `/resume` or a `/clear` the loop
+/// applied ahead of the claim is the one the echo names.
+fn publish_claim_echo(context: &DriverContext, transcript: &TranscriptHandle, text: &str) {
+    context
+        .state
+        .push_sent(transcript.current_session_id(), text.to_string());
+}
+
 /// Cut a correction's superseded turn when the claim still names it.
 ///
 /// The claim taken here is the driver's whole correction state: a
@@ -500,7 +511,7 @@ pub(crate) async fn run_driver_loop(
         let naming_prompt = crate::messages::naming_subject(&runner.committed_history(), &text);
         name_session_if_owed(&transcript, &context, &naming_prompt);
         context.state.mark_run_started();
-        context.state.push_sent(text.clone());
+        publish_claim_echo(&context, &transcript, &text);
         context
             .state
             .cancel_signal
@@ -2703,16 +2714,12 @@ mod tests {
         queue_prompt(&state, &tx, "first prompt");
         queue_prompt(&state, &tx, "second prompt");
         drop(tx);
+        let transcript = parked_transcript();
+        let session = transcript.current_session_id();
 
         tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            drive_submissions(
-                runner,
-                rx,
-                state.clone(),
-                shutdown_flag(false),
-                parked_transcript(),
-            ),
+            drive_submissions(runner, rx, state.clone(), shutdown_flag(false), transcript),
         )
         .await
         .expect("two refused runs settle without hanging");
@@ -2724,6 +2731,23 @@ mod tests {
              echoes what the driver published, so a second publish would put \
              the same prompt in the transcript twice, and once is what the \
              model was actually given"
+        );
+        let echoes = state
+            .graduations
+            .lock()
+            .expect("graduation lock")
+            .iter()
+            .filter_map(|graduation| match graduation {
+                dch_tui::observer::Graduation::Sent { session, .. } => *session,
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            echoes,
+            vec![session, session],
+            "each echo names the session the save target stood on when the claim \
+             was made, so the display's shared recall records it under that \
+             session and no other"
         );
     }
 

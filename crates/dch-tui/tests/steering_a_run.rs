@@ -328,7 +328,7 @@ fn a_refused_offer_takes_the_ordinary_path_instead() {
 
 #[test]
 fn a_steered_prompt_is_recallable_like_any_submission() {
-    let (mut app, kept, _rx, guidance) = app_steerable();
+    let (mut app, kept, _rx, guidance, observer) = app_steerable_with_observer();
     app.set_composer_history(dch_tui::input::ComposerHistory::new());
     running(&kept, true);
     guidance.live.store(true, Ordering::SeqCst);
@@ -343,14 +343,24 @@ fn a_steered_prompt_is_recallable_like_any_submission() {
     );
     assert_eq!(
         app.session_history(),
+        Some(vec![]),
+        "and the shared cell waits: the words are the run's to read before the \
+         saver's list takes them"
+    );
+
+    boundary(&observer);
+    rows(&mut app, 80, 12);
+    assert_eq!(
+        app.session_history(),
         Some(vec!["use the staging branch".to_string()]),
-        "and the shared cell carries it for the saver — a resume recalls it too"
+        "the boundary that reads the words records them for the saver — a resume \
+         recalls them too"
     );
 }
 
 #[test]
 fn steering_a_prompt_out_for_editing_retires_its_slot() {
-    let (mut app, kept, _rx, guidance) = app_steerable();
+    let (mut app, kept, _rx, guidance, observer) = app_steerable_with_observer();
     app.set_composer_history(dch_tui::input::ComposerHistory::new());
     running(&kept, true);
     guidance.live.store(true, Ordering::SeqCst);
@@ -373,8 +383,9 @@ fn steering_a_prompt_out_for_editing_retires_its_slot() {
     );
     assert_eq!(
         app.session_history(),
-        Some(vec!["first waiting".to_string()]),
-        "recorded once — when the run took it — and never twice"
+        Some(vec![]),
+        "the shared cell waits for the run to read the words — acceptance is \
+         not reading"
     );
     rows(&mut app, 80, 12);
     assert_eq!(
@@ -382,6 +393,13 @@ fn steering_a_prompt_out_for_editing_retires_its_slot() {
         ["first waiting"],
         "the steered words wait at the edge like any steer — the \
          transcript row comes when the turn reads them"
+    );
+    boundary(&observer);
+    rows(&mut app, 80, 12);
+    assert_eq!(
+        app.session_history(),
+        Some(vec!["first waiting".to_string()]),
+        "recorded once — when the run read it — and never twice"
     );
 }
 
@@ -582,7 +600,7 @@ fn a_blank_draft_from_an_edit_leaves_the_waiting_prompt_waiting() {
 
 #[test]
 fn s_guides_a_prompt_that_is_already_waiting() {
-    let (mut app, kept, mut rx, guidance) = app_steerable();
+    let (mut app, kept, mut rx, guidance, observer) = app_steerable_with_observer();
     app.set_composer_history(dch_tui::input::ComposerHistory::new());
     running(&kept, true);
     guidance.live.store(true, Ordering::SeqCst);
@@ -627,9 +645,54 @@ fn s_guides_a_prompt_that_is_already_waiting() {
     );
     assert_eq!(
         app.session_history(),
+        Some(vec![]),
+        "and the saver's list still waits: the run took the words, the turn \
+         has not read them"
+    );
+    boundary(&observer);
+    rows(&mut app, 80, 12);
+    assert_eq!(
+        app.session_history(),
         Some(vec!["check the tests".to_string()]),
-        "and the saver's list took the guided words when the run did — the \
-         one still waiting left no trace on it"
+        "the boundary that read them records them once — the one still \
+         waiting left no trace on it"
+    );
+}
+
+#[test]
+fn two_steers_accepted_in_one_turn_are_recorded_once_each_when_it_reads_them() {
+    // Two distinct drafts steered into the same turn before its boundary.
+    // The saver's list takes each when the boundary reads them, once: an
+    // acceptance-time record beside the boundary's own would stand them
+    // beside themselves, and the consecutive-duplicate rule has nothing to
+    // collapse in `G, H, G, H`.
+    let (mut app, kept, _rx, guidance, observer) = app_steerable_with_observer();
+    app.set_composer_history(dch_tui::input::ComposerHistory::new());
+    running(&kept, true);
+    guidance.live.store(true, Ordering::SeqCst);
+
+    steer(&mut app, "guide the first way");
+    steer(&mut app, "guide the second way");
+
+    assert_eq!(
+        *guidance.offered.lock().unwrap(),
+        ["guide the first way", "guide the second way"],
+        "the run took both"
+    );
+    assert_eq!(
+        app.session_history(),
+        Some(vec![]),
+        "and the saver's list holds neither until the turn reads them"
+    );
+    boundary(&observer);
+    rows(&mut app, 80, 12);
+    assert_eq!(
+        app.session_history(),
+        Some(vec![
+            "guide the first way".to_string(),
+            "guide the second way".to_string()
+        ]),
+        "read together, recorded together — once each"
     );
 }
 
@@ -1098,9 +1161,11 @@ fn the_waiting_steer_pins_just_above_the_running_turns_timer() {
 fn an_unread_steer_returns_to_the_waiting_section_and_leaves_the_pin() {
     // The run ended before any boundary read the words: the pin held
     // them at the edge, and the return hands them to the waiting
-    // section — the pin empties with the return, and the transcript
-    // never held a row for words the model never met.
+    // section — the pin empties with the return, the transcript
+    // never held a row for words the model never met, and the saver's
+    // list never held an entry.
     let (mut app, kept, mut rx, guidance) = app_steerable();
+    app.set_composer_history(dch_tui::input::ComposerHistory::new());
     running(&kept, true);
     guidance.live.store(true, Ordering::SeqCst);
     steer(&mut app, "wrong direction entirely");
@@ -1129,6 +1194,12 @@ fn an_unread_steer_returns_to_the_waiting_section_and_leaves_the_pin() {
     assert!(
         user_rows(&app).is_empty(),
         "the transcript never held the row: the model never read the words"
+    );
+    assert_eq!(
+        app.session_history(),
+        Some(vec![]),
+        "and the saver's list never held the entry: unsent words are no \
+         session's recall"
     );
     assert!(
         frame.iter().any(|row| row.contains("never read")),

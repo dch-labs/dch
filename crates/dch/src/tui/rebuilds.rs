@@ -429,9 +429,7 @@ pub(crate) async fn switch_model(
                 .state
                 .overlay_generation
                 .fetch_add(1, Ordering::SeqCst);
-            transcript.set_overlay(context.overlay.clone());
-            transcript.relabel_model(&name);
-            transcript.persist_metadata();
+            transcript.commit_model_switch(context.overlay.clone(), &name);
             post_session_notice(
                 session_tx,
                 format!("switched to {name} — context window {window} tokens"),
@@ -4368,16 +4366,22 @@ mod tests {
             123_456,
             "the rebuilt engine carries the selected profile's window — the figure the bar shows and the compaction threshold reads"
         );
-        // The relabel is the driver's to persist: the metadata save the
-        // switch queued has rewritten the standing file before any display
-        // handled the verdict.
+        // The stamps are the driver's to persist: the metadata save the
+        // switch queued — both stamps and the save under the one lock — has
+        // rewritten the standing file before any display handled the
+        // verdict, and the file carries the layer beside the model.
         worker.join();
-        let model = crate::session::load_with_meta_in(id, dir.path())
-            .expect("the file the writer left")
-            .model;
+        let written =
+            crate::session::load_with_meta_in(id, dir.path()).expect("the file the writer left");
         assert_eq!(
-            model, "wide-model",
+            written.model, "wide-model",
             "session.json names the switched model, read off disk"
+        );
+        assert_eq!(
+            written.overlay.get("api.model"),
+            Some(&toml::Value::String("wide-model".to_string())),
+            "and the session's layer carries the switch beside it: one locked section, both \
+             stamps on the file"
         );
 
         // The display half of the loop: the same wiring run_tui_session

@@ -5,7 +5,9 @@ use crate::cells::for_display;
 
 use super::TuiApp;
 use super::caches::BakeCause;
-use super::copies::copy_via_transports;
+use super::clipboard::CopyState;
+#[cfg(test)]
+use super::copies::TransportFactory;
 
 use super::keys::key_survives_the_sheet;
 use crate::cells::{prefix_within, str_width};
@@ -983,22 +985,30 @@ impl TuiApp {
             }
             "copy_command" => {
                 let copy_command = self.config.display.copy_command.clone();
-                let outcomes = Arc::clone(&self.copy.copy_outcomes);
-                let attempts = Arc::clone(&self.copy.copy_attempts);
                 let wake = Arc::clone(&self.state.render_notify);
-                self.set_selection_copier(Box::new(move |attempt, text| {
-                    copy_via_transports(
-                        copy_command.as_deref(),
-                        attempt,
-                        text,
-                        &attempts,
-                        &outcomes,
-                        &wake,
-                    )
-                }));
+                let copier = CopyState::copier(
+                    &self.copy.transports,
+                    copy_command,
+                    &self.copy.copy_outcomes,
+                    &self.copy.copy_attempts,
+                    wake,
+                );
+                self.set_selection_copier(copier);
             }
             _ => {}
         }
+    }
+
+    /// Build every copy's transports through `factory`.
+    ///
+    /// The pin's entrance to the copier's chain: the factory replaces the
+    /// environment's, and the current copier is rebuilt over it at once, so
+    /// the very next copy — and every one a later `/set copy_command` or
+    /// verdict rebuilds — goes through the factory's chain.
+    #[cfg(test)]
+    pub(in crate::app) fn set_transport_factory(&mut self, factory: TransportFactory) {
+        self.copy.transports = factory;
+        self.apply_live_config("copy_command");
     }
 
     /// Push every display-classed value into the panel state that reads
@@ -1603,7 +1613,11 @@ impl TuiApp {
     /// standing with its recall list and its layers intact. The rotation
     /// is a driver-side change to the overlay, so it is counted as one:
     /// a value command keyed before the confirmation carries an older
-    /// count and is not adopted over the fresh session's layers.
+    /// count and is not adopted over the fresh session's layers. The
+    /// prompts keyed behind the clear are replayed into the editor's
+    /// recall alone: the shared cell takes each from the driver's claim,
+    /// so a prompt dropped while it waited is never saved as one the
+    /// fresh session sent.
     pub(crate) fn land_clear_on_the_panel(&mut self) {
         self.count_driver_overlay_change();
         let live_preset = self.config_state.overlay.get("permissions.preset").cloned();
@@ -1625,11 +1639,8 @@ impl TuiApp {
         if let Some(history) = &self.composer_history {
             history.clear();
         }
-        for prompt in std::mem::take(&mut self.pending_fresh_recall) {
-            self.composer.input.record(prompt.clone());
-            if let Some(history) = &self.composer_history {
-                history.push(prompt);
-            }
+        for (_, prompt) in std::mem::take(&mut self.pending_fresh_recall) {
+            self.composer.input.record(prompt);
         }
     }
 
@@ -3950,10 +3961,13 @@ mod tests {
         // before the rotation's verdict lands, and it is the fresh
         // session's. The verdict drops the ended conversation's recall —
         // the head that stood when the clear was submitted — and keeps the
-        // tail, on both holders; the editor's next Up recalls the fresh
-        // session's prompt. A refused rotation lands no verdict, so the
-        // old history stands whole in that case.
+        // tail, on the editor alone; the shared cell takes the prompt when
+        // the driver's claim lands its row. The editor's next Up recalls
+        // the fresh session's prompt. A refused rotation lands no verdict,
+        // so the old history stands whole in that case.
         let mut app = TuiApp::new(dch_config::DchConfig::default());
+        let ended = uuid::Uuid::new_v4();
+        app.set_session_id(ended.to_string());
         app.set_composer_history(crate::input::ComposerHistory::new());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         app.set_submit_tx(tx);
@@ -3962,6 +3976,8 @@ mod tests {
             matches!(rx.try_recv(), Ok(crate::queue::Submission::Run { .. })),
             "the first prompt crosses"
         );
+        app.state
+            .push_sent(ended, "the ended conversation's prompt".to_string());
         app.run_command(Command::Clear);
         let crate::queue::Submission::Command {
             command: SessionCommand::Clear,
@@ -3974,15 +3990,17 @@ mod tests {
             matches!(rx.try_recv(), Ok(crate::queue::Submission::Run { .. })),
             "the prompt crosses behind the clear"
         );
+        let fresh = uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222")
+            .expect("the verdict names a session");
         app.apply_session_update(SessionUpdate::SessionId {
-            id: "22222222-2222-2222-2222-222222222222".to_string(),
+            id: fresh.to_string(),
             cleared: true,
             generation: 1,
         });
         assert_eq!(
             app.session_history(),
-            Some(vec!["the fresh session's prompt".to_string()]),
-            "the shared cell keeps the fresh session's prompt for the saver"
+            Some(vec![]),
+            "the verdict writes nothing to the shared cell: the claim is the one writer"
         );
         app.composer
             .input
@@ -3991,6 +4009,15 @@ mod tests {
             app.composer.input.text(),
             "the fresh session's prompt",
             "and the editor's own recall starts on it"
+        );
+        app.composer.input.set_text(String::new());
+        app.state
+            .push_sent(fresh, "the fresh session's prompt".to_string());
+        app.drain_shared_state();
+        assert_eq!(
+            app.session_history(),
+            Some(vec!["the fresh session's prompt".to_string()]),
+            "the shared cell takes the fresh session's prompt from its claim"
         );
     }
 
@@ -4030,11 +4057,20 @@ mod tests {
             "and sends nothing: one rotation at a time"
         );
         app.submit_text("the fresh session's prompt".to_string());
+        assert!(
+            matches!(rx.try_recv(), Ok(crate::queue::Submission::Run { .. })),
+            "the prompt crosses behind the first clear"
+        );
+        let fresh = uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222")
+            .expect("the verdict names a session");
         app.apply_session_update(SessionUpdate::SessionId {
-            id: "22222222-2222-2222-2222-222222222222".to_string(),
+            id: fresh.to_string(),
             cleared: true,
             generation: 1,
         });
+        app.state
+            .push_sent(fresh, "the fresh session's prompt".to_string());
+        app.drain_shared_state();
         assert_eq!(
             app.session_history(),
             Some(vec!["the fresh session's prompt".to_string()]),
@@ -4048,16 +4084,19 @@ mod tests {
         // The recall lists evict their oldest at the cap, so a list filled
         // to it keeps its length while the prompt keyed behind the clear
         // pushes an old one out — a boundary taken by length would cut the
-        // wrong entry. Kept aside, the prompt is replayed whatever the
-        // lists did meanwhile.
+        // wrong entry. Kept aside, the prompt is replayed into the editor
+        // whatever the list did meanwhile, and the claim records it on the
+        // fresh session's cell.
         let mut app = TuiApp::new(dch_config::DchConfig::default());
         let cap = crate::input::InputHistory::max_entries();
+        let ended = uuid::Uuid::new_v4();
+        app.set_session_id(ended.to_string());
         app.set_composer_history(crate::input::ComposerHistory::new());
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         app.set_submit_tx(tx);
         for n in 0..cap {
             app.submit_text(format!("old prompt {n}"));
-            app.state.push_sent(format!("old prompt {n}"));
+            app.state.push_sent(ended, format!("old prompt {n}"));
         }
         app.drain_shared_state();
         assert_eq!(
@@ -4067,11 +4106,25 @@ mod tests {
         );
         app.run_command(Command::Clear);
         app.submit_text("the fresh session's prompt".to_string());
+        let fresh = uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222")
+            .expect("the verdict names a session");
         app.apply_session_update(SessionUpdate::SessionId {
-            id: "22222222-2222-2222-2222-222222222222".to_string(),
+            id: fresh.to_string(),
             cleared: true,
             generation: 1,
         });
+        app.composer
+            .input
+            .handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 80);
+        assert_eq!(
+            app.composer.input.text(),
+            "the fresh session's prompt",
+            "the editor recalls the prompt whatever its list evicted"
+        );
+        app.composer.input.set_text(String::new());
+        app.state
+            .push_sent(fresh, "the fresh session's prompt".to_string());
+        app.drain_shared_state();
         assert_eq!(
             app.session_history(),
             Some(vec!["the fresh session's prompt".to_string()]),
@@ -4083,23 +4136,40 @@ mod tests {
     fn a_prompt_repeating_the_ended_session_s_last_survives_the_clear() {
         // The lists drop a consecutive duplicate, so a prompt that repeats
         // the ended conversation's last one is never recorded on the fresh
-        // side — kept aside, it is replayed at the verdict all the same.
+        // side — kept aside, it is replayed into the editor at the verdict
+        // all the same, and the claim records it on the fresh cell.
         let mut app = TuiApp::new(dch_config::DchConfig::default());
+        let ended = uuid::Uuid::new_v4();
+        app.set_session_id(ended.to_string());
         app.set_composer_history(crate::input::ComposerHistory::new());
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         app.set_submit_tx(tx);
         app.submit_text("again".to_string());
+        app.state.push_sent(ended, "again".to_string());
         app.run_command(Command::Clear);
         app.submit_text("again".to_string());
+        let fresh = uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222")
+            .expect("the verdict names a session");
         app.apply_session_update(SessionUpdate::SessionId {
-            id: "22222222-2222-2222-2222-222222222222".to_string(),
+            id: fresh.to_string(),
             cleared: true,
             generation: 1,
         });
+        app.composer
+            .input
+            .handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 80);
+        assert_eq!(
+            app.composer.input.text(),
+            "again",
+            "the editor recalls the prompt the de-duplication never recorded"
+        );
+        app.composer.input.set_text(String::new());
+        app.state.push_sent(fresh, "again".to_string());
+        app.drain_shared_state();
         assert_eq!(
             app.session_history(),
             Some(vec!["again".to_string()]),
-            "the fresh session's recall carries the prompt the de-duplication never recorded"
+            "the fresh session's recall carries the prompt from its claim"
         );
     }
 
@@ -4110,15 +4180,18 @@ mod tests {
         // on them all along — and the side list held for a fresh session
         // that never came is dropped with the pending flag.
         let mut app = TuiApp::new(dch_config::DchConfig::default());
+        let held = uuid::Uuid::new_v4();
+        app.set_session_id(held.to_string());
         app.set_composer_history(crate::input::ComposerHistory::new());
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         app.set_submit_tx(tx);
         app.submit_text("the ended session's prompt".to_string());
         app.state
-            .push_sent("the ended session's prompt".to_string());
+            .push_sent(held, "the ended session's prompt".to_string());
         app.run_command(Command::Clear);
         app.submit_text("keyed behind the clear".to_string());
-        app.state.push_sent("keyed behind the clear".to_string());
+        app.state
+            .push_sent(held, "keyed behind the clear".to_string());
         app.drain_shared_state();
         assert!(app.pending_clear, "the fixture: the rotation is pending");
         app.apply_session_update(SessionUpdate::ClearRefused);
@@ -4321,10 +4394,12 @@ mod tests {
     fn a_prompt_keyed_behind_a_resume_joins_the_resumed_session_s_recall() {
         // /resume for B, then a prompt before the verdict: the driver takes
         // it under B once the resume lands, and the verdict's re-seed of the
-        // recall lists would drop it. Kept aside, it is replayed onto B's
-        // history on both lists, as a prompt keyed after the verdict would
-        // have been recorded.
+        // recall would drop it. Kept aside, it is replayed into the editor
+        // on the verdict, and the claim records it on B's cell — as a prompt
+        // keyed after the verdict would have been.
         let mut app = TuiApp::new(dch_config::DchConfig::default());
+        let held = uuid::Uuid::new_v4();
+        app.set_session_id(held.to_string());
         app.set_composer_history(crate::input::ComposerHistory::new());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         app.set_submit_tx(tx);
@@ -4333,6 +4408,8 @@ mod tests {
         else {
             panic!("a prompt")
         };
+        app.state
+            .push_sent(held, "the current session's prompt".to_string());
         app.run_command(Command::Resume {
             target: Some("11111111-1111-1111-1111-111111111111".to_string()),
         });
@@ -4344,8 +4421,128 @@ mod tests {
         };
         assert!(app.pending_resume, "the fixture: the resume is pending");
         app.submit_text("keyed behind the resume".to_string());
+        assert!(
+            matches!(rx.try_recv(), Ok(crate::queue::Submission::Run { .. })),
+            "the prompt crosses behind the resume"
+        );
+        let resumed = uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111")
+            .expect("the verdict names a session");
         app.apply_session_update(SessionUpdate::Resumed {
-            id: "11111111-1111-1111-1111-111111111111".to_string(),
+            id: resumed.to_string(),
+            transcript: Vec::new(),
+            tokens: crate::queue::ResumedTokens {
+                cumulative_input: 0,
+                cumulative_output: 0,
+                last_input: 0,
+                context_tokens: 0,
+            },
+            permission_mode: dch_config::PermissionMode::default(),
+            overlay: dch_config::SessionOverlay::new(),
+            history: vec!["B's earlier prompt".to_string()],
+        });
+        assert_eq!(
+            app.session_history(),
+            Some(vec!["B's earlier prompt".to_string()]),
+            "the verdict re-seeds the cell with B's own history and writes nothing of the \
+             side list: the claim is the one writer"
+        );
+        app.composer
+            .input
+            .handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 80);
+        assert_eq!(
+            app.composer.input.text(),
+            "keyed behind the resume",
+            "the editor recalls the prompt behind B's own history"
+        );
+        app.composer.input.set_text(String::new());
+        app.state
+            .push_sent(resumed, "keyed behind the resume".to_string());
+        app.drain_shared_state();
+        assert_eq!(
+            app.session_history(),
+            Some(vec![
+                "B's earlier prompt".to_string(),
+                "keyed behind the resume".to_string()
+            ]),
+            "the resumed session's recall carries the prompt it took, once"
+        );
+        assert!(!app.pending_resume, "and the pending flag is consumed");
+    }
+
+    #[test]
+    fn a_claim_that_precedes_the_resume_verdict_waits_for_it_and_carries_the_edit() {
+        // /resume for B is pending and a prompt is keyed behind it, then
+        // edited while it waits. The driver adopts B, sends the verdict, and
+        // claims the prompt — in its edited wording — before the panel takes
+        // the verdict. The claim names B, which the panel does not hold yet:
+        // it waits rather than joining the outgoing session's cell, and lands
+        // on B's list when the verdict does, once and edited. The side list
+        // carried the edit in the entry's place, so the editor's recall is
+        // the wording the run received — never the original beside it.
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        let held = uuid::Uuid::new_v4();
+        app.set_session_id(held.to_string());
+        app.set_composer_history(crate::input::ComposerHistory::new());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
+        app.submit_text("the current session's prompt".to_string());
+        let _ = rx.try_recv();
+        app.state
+            .push_sent(held, "the current session's prompt".to_string());
+        app.run_command(Command::Resume {
+            target: Some("11111111-1111-1111-1111-111111111111".to_string()),
+        });
+        let _ = rx.try_recv();
+        assert!(app.pending_resume, "the fixture: the resume is pending");
+        app.state
+            .agent_running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        app.submit_text("keyed behind the resume".to_string());
+        let crate::queue::Submission::Run { id } = rx.try_recv().expect("the prompt crosses")
+        else {
+            panic!("a prompt travels as a run")
+        };
+        let key = |code: KeyCode, modifiers: KeyModifiers| {
+            crossterm::event::Event::Key(KeyEvent::new(code, modifiers))
+        };
+        assert!(
+            app.handle_event(&key(KeyCode::Char('w'), KeyModifiers::CONTROL)),
+            "the waiting section takes the keys"
+        );
+        assert!(
+            app.handle_event(&key(KeyCode::Char('e'), KeyModifiers::NONE)),
+            "and the prompt lifts into the composer"
+        );
+        assert_eq!(
+            app.composer.input.text(),
+            "keyed behind the resume",
+            "the fixture: the edit stands open on the prompt"
+        );
+        app.composer
+            .input
+            .set_text("the edited wording".to_string());
+        assert!(
+            app.handle_event(&key(KeyCode::Enter, KeyModifiers::NONE)),
+            "and the edit saves into its slot"
+        );
+        assert_eq!(
+            app.pending_fresh_recall,
+            vec![(id, "the edited wording".to_string())],
+            "the edit rewrites the side list's entry in place"
+        );
+        let resumed = uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111")
+            .expect("the verdict names a session");
+        app.state
+            .push_sent(resumed, "the edited wording".to_string());
+        app.drain_shared_state();
+        assert_eq!(
+            app.session_history(),
+            Some(vec!["the current session's prompt".to_string()]),
+            "the claim waits: the outgoing cell takes nothing for a session the panel \
+             does not hold"
+        );
+        app.apply_session_update(SessionUpdate::Resumed {
+            id: resumed.to_string(),
             transcript: Vec::new(),
             tokens: crate::queue::ResumedTokens {
                 cumulative_input: 0,
@@ -4361,11 +4558,239 @@ mod tests {
             app.session_history(),
             Some(vec![
                 "B's earlier prompt".to_string(),
-                "keyed behind the resume".to_string()
+                "the edited wording".to_string()
             ]),
-            "the resumed session's recall carries the prompt it took"
+            "the waiting claim lands on B's list at the verdict, once and edited"
         );
-        assert!(!app.pending_resume, "and the pending flag is consumed");
+        app.composer
+            .input
+            .handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 80);
+        assert_eq!(
+            app.composer.input.text(),
+            "the edited wording",
+            "the editor recalls the wording the run received"
+        );
+        app.composer
+            .input
+            .handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 80);
+        assert_eq!(
+            app.composer.input.text(),
+            "B's earlier prompt",
+            "and not the original beside it: the side list carried the edit in its place"
+        );
+        app.composer.input.set_text(String::new());
+    }
+
+    #[test]
+    fn a_claim_that_precedes_the_clear_verdict_waits_for_it() {
+        // /clear is pending and a prompt is keyed behind it; the driver
+        // rotates, publishes the fresh id, and claims the prompt before the
+        // panel takes the verdict. The claim names the fresh session, which
+        // the panel does not hold while the ended one's cell stands — a
+        // claim written there would be emptied with it. It waits, and lands
+        // on the fresh list after the verdict's emptying.
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        let ended = uuid::Uuid::new_v4();
+        app.set_session_id(ended.to_string());
+        app.set_composer_history(crate::input::ComposerHistory::new());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
+        app.submit_text("the ended conversation's prompt".to_string());
+        let _ = rx.try_recv();
+        app.state
+            .push_sent(ended, "the ended conversation's prompt".to_string());
+        app.run_command(Command::Clear);
+        let _ = rx.try_recv();
+        app.submit_text("keyed behind the clear".to_string());
+        let _ = rx.try_recv();
+        let fresh = uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222")
+            .expect("the verdict names a session");
+        app.state
+            .push_sent(fresh, "keyed behind the clear".to_string());
+        app.drain_shared_state();
+        assert_eq!(
+            app.session_history(),
+            Some(vec!["the ended conversation's prompt".to_string()]),
+            "the ended cell takes no claim for the fresh session"
+        );
+        app.apply_session_update(SessionUpdate::SessionId {
+            id: fresh.to_string(),
+            cleared: true,
+            generation: 1,
+        });
+        assert_eq!(
+            app.session_history(),
+            Some(vec!["keyed behind the clear".to_string()]),
+            "the waiting claim lands on the fresh list once the verdict emptied it"
+        );
+    }
+
+    #[test]
+    fn a_verdict_replays_the_side_list_into_the_editor_alone_and_the_claims_fill_the_cell() {
+        // Two prompts keyed behind a /clear and a third dropped while it
+        // waited. The verdict re-seeds the editor from the side list — the
+        // dropped one too, offered as it would be with no change pending —
+        // and writes nothing to the shared cell; the claims that follow
+        // record the two once each, where the verdict's own replay would have
+        // stood them beside themselves. The dropped prompt is never claimed
+        // and never saved.
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        let held = uuid::Uuid::new_v4();
+        app.set_session_id(held.to_string());
+        app.set_composer_history(crate::input::ComposerHistory::new());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
+        app.run_command(Command::Clear);
+        let _ = rx.try_recv();
+        let mut dropped = None;
+        for text in [
+            "first behind the clear",
+            "second behind the clear",
+            "dropped behind the clear",
+        ] {
+            app.submit_text(text.to_string());
+            let crate::queue::Submission::Run { id } = rx.try_recv().expect("the prompt crosses")
+            else {
+                panic!("a prompt travels as a run")
+            };
+            if text.starts_with("dropped") {
+                dropped = Some(id);
+            }
+        }
+        assert!(
+            app.remove_queued(dropped.expect("the dropped prompt's id"))
+                .is_some(),
+            "the fixture: the dropped prompt leaves the queue"
+        );
+        let fresh = uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222")
+            .expect("the verdict names a session");
+        app.apply_session_update(SessionUpdate::SessionId {
+            id: fresh.to_string(),
+            cleared: true,
+            generation: 1,
+        });
+        assert_eq!(
+            app.session_history(),
+            Some(vec![]),
+            "the verdict writes nothing to the shared cell"
+        );
+        let mut recalled = Vec::new();
+        for _ in 0..3 {
+            app.composer
+                .input
+                .handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 80);
+            recalled.push(app.composer.input.text().to_string());
+        }
+        assert_eq!(
+            recalled,
+            vec![
+                "dropped behind the clear",
+                "second behind the clear",
+                "first behind the clear"
+            ],
+            "the editor recalls the side list newest first, the dropped prompt among them"
+        );
+        app.composer.input.set_text(String::new());
+        for text in ["first behind the clear", "second behind the clear"] {
+            app.state.push_sent(fresh, text.to_string());
+        }
+        app.drain_shared_state();
+        assert_eq!(
+            app.session_history(),
+            Some(vec![
+                "first behind the clear".to_string(),
+                "second behind the clear".to_string()
+            ]),
+            "each claim records once, and the dropped prompt never"
+        );
+    }
+
+    #[test]
+    fn a_resume_verdict_replays_the_side_list_into_the_editor_alone_and_the_claims_fill_the_cell() {
+        // The same contract on a resume: two prompts keyed behind /resume
+        // and one dropped while it waited. The verdict re-seeds the editor
+        // with the target's history and the side list, and the shared cell
+        // takes the target's history alone until the claims land.
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        let held = uuid::Uuid::new_v4();
+        app.set_session_id(held.to_string());
+        app.set_composer_history(crate::input::ComposerHistory::new());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
+        app.run_command(Command::Resume {
+            target: Some("11111111-1111-1111-1111-111111111111".to_string()),
+        });
+        let _ = rx.try_recv();
+        let mut dropped = None;
+        for text in [
+            "first behind the resume",
+            "second behind the resume",
+            "dropped behind the resume",
+        ] {
+            app.submit_text(text.to_string());
+            let crate::queue::Submission::Run { id } = rx.try_recv().expect("the prompt crosses")
+            else {
+                panic!("a prompt travels as a run")
+            };
+            if text.starts_with("dropped") {
+                dropped = Some(id);
+            }
+        }
+        assert!(
+            app.remove_queued(dropped.expect("the dropped prompt's id"))
+                .is_some(),
+            "the fixture: the dropped prompt leaves the queue"
+        );
+        let resumed = uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111")
+            .expect("the verdict names a session");
+        app.apply_session_update(SessionUpdate::Resumed {
+            id: resumed.to_string(),
+            transcript: Vec::new(),
+            tokens: crate::queue::ResumedTokens {
+                cumulative_input: 0,
+                cumulative_output: 0,
+                last_input: 0,
+                context_tokens: 0,
+            },
+            permission_mode: dch_config::PermissionMode::default(),
+            overlay: dch_config::SessionOverlay::new(),
+            history: vec!["B's earlier prompt".to_string()],
+        });
+        assert_eq!(
+            app.session_history(),
+            Some(vec!["B's earlier prompt".to_string()]),
+            "the verdict writes the target's history and nothing of the side list"
+        );
+        let mut recalled = Vec::new();
+        for _ in 0..3 {
+            app.composer
+                .input
+                .handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 80);
+            recalled.push(app.composer.input.text().to_string());
+        }
+        assert_eq!(
+            recalled,
+            vec![
+                "dropped behind the resume",
+                "second behind the resume",
+                "first behind the resume"
+            ],
+            "the editor recalls the side list newest first over B's own history"
+        );
+        app.composer.input.set_text(String::new());
+        for text in ["first behind the resume", "second behind the resume"] {
+            app.state.push_sent(resumed, text.to_string());
+        }
+        app.drain_shared_state();
+        assert_eq!(
+            app.session_history(),
+            Some(vec![
+                "B's earlier prompt".to_string(),
+                "first behind the resume".to_string(),
+                "second behind the resume".to_string()
+            ]),
+            "each claim records once on B's history, and the dropped prompt never"
+        );
     }
 
     #[test]
@@ -4375,6 +4800,8 @@ mod tests {
         // on it all along — untouched, and the side list held for the resumed
         // session is let go with the pending flag.
         let mut app = TuiApp::new(dch_config::DchConfig::default());
+        let held = uuid::Uuid::new_v4();
+        app.set_session_id(held.to_string());
         app.set_composer_history(crate::input::ComposerHistory::new());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         app.set_submit_tx(tx);
@@ -4384,7 +4811,7 @@ mod tests {
         let _ = rx.try_recv();
         app.submit_text("keyed behind the refused resume".to_string());
         app.state
-            .push_sent("keyed behind the refused resume".to_string());
+            .push_sent(held, "keyed behind the refused resume".to_string());
         app.drain_shared_state();
         assert!(app.pending_resume, "the fixture: the resume is pending");
         app.apply_session_update(SessionUpdate::ResumeRefused);
@@ -4521,6 +4948,7 @@ mod tests {
             "and a clear behind the resume: {out:?}"
         );
         assert!(rx.try_recv().is_err(), "neither refusal sends anything");
+        let resumed = uuid::Uuid::parse_str(&first).expect("the verdict names a session");
         app.apply_session_update(SessionUpdate::Resumed {
             id: first,
             transcript: Vec::new(),
@@ -4534,13 +4962,25 @@ mod tests {
             overlay: dch_config::SessionOverlay::new(),
             history: vec!["the resumed session's earlier prompt".to_string()],
         });
+        app.composer
+            .input
+            .handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 80);
+        assert_eq!(
+            app.composer.input.text(),
+            "keyed behind the resume",
+            "the one verdict replays the prompt keyed behind the one resume into the editor"
+        );
+        app.composer.input.set_text(String::new());
+        app.state
+            .push_sent(resumed, "keyed behind the resume".to_string());
+        app.drain_shared_state();
         assert_eq!(
             app.session_history(),
             Some(vec![
                 "the resumed session's earlier prompt".to_string(),
                 "keyed behind the resume".to_string()
             ]),
-            "the one verdict keeps the prompt keyed behind the one resume"
+            "and the claim records it on the resumed cell once"
         );
         assert!(!app.pending_resume, "and the pending flag is consumed");
 
@@ -4892,6 +5332,7 @@ mod tests {
                 seq: 0,
                 text: "the instant prompt".to_string(),
                 steered: false,
+                session: None,
             });
         subject.exit_command();
         assert_eq!(

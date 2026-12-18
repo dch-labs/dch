@@ -2,7 +2,7 @@
 //! walks in order, their process bounds, and the verdicts each
 //! attempt reports.
 
-use super::copies::copy_via_transports;
+use super::copies::{TransportFactory, Transports, copy_through};
 use super::selection::take_locked;
 use ratatui::text::Line;
 use std::sync::Arc;
@@ -158,6 +158,14 @@ pub(crate) struct CopyState {
     /// spent news about a copy the user has already walked past, so
     /// the drain drops it instead of overwriting a newer copy.
     pub(crate) posted_copy_attempt: u64,
+
+    /// The builder every copier of this state reads a copy's transports from.
+    ///
+    /// Production names the environment's chain; a pin names a recording
+    /// one. Read at each copy for the command the copier was built with,
+    /// so the construction's copier and a live rebuild's go through the
+    /// same factory.
+    pub(super) transports: TransportFactory,
 }
 
 impl CopyState {
@@ -167,28 +175,49 @@ impl CopyState {
     /// and shared with the closure, and the wake the background
     /// transports ping arrives with them — so a copy scheduled
     /// through the seam and the verdict drained by the frame read the
-    /// same state however often the seam itself is later replaced.
+    /// same state however often the seam itself is later replaced. The
+    /// chain is the environment's, built per copy by
+    /// [`Self::copier`].
     pub(crate) fn new(custom: Option<String>, wake: Arc<event_listener::Event>) -> Self {
         let copy_outcomes: CopyOutcomes = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let copier_outcomes = Arc::clone(&copy_outcomes);
         let copy_attempts = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let copier_attempts = Arc::clone(&copy_attempts);
-        let copier: SelectionCopier = Box::new(move |attempt, text| {
-            copy_via_transports(
-                custom.as_deref(),
-                attempt,
-                text,
-                &copier_attempts,
-                &copier_outcomes,
-                &wake,
-            )
-        });
+        let transports: TransportFactory = Arc::new(Transports::from_environment);
+        let copier = Self::copier(&transports, custom, &copy_outcomes, &copy_attempts, wake);
         Self {
             copier,
             copy_outcomes,
             copy_attempts,
             posted_copy_attempt: 0,
+            transports,
         }
+    }
+
+    /// The copier that hands each copy to the factory's chain for `custom`.
+    ///
+    /// One builder for the construction's copier and the live rebuild's: the
+    /// factory is asked for the chain at the copy, under the command the
+    /// copier was built with, and the verdict's slot, the attempt counter,
+    /// and the wake ride beside it.
+    pub(in crate::app) fn copier(
+        transports: &TransportFactory,
+        custom: Option<String>,
+        outcomes: &CopyOutcomes,
+        attempts: &Arc<std::sync::atomic::AtomicU64>,
+        wake: Arc<event_listener::Event>,
+    ) -> SelectionCopier {
+        let transports = Arc::clone(transports);
+        let outcomes = Arc::clone(outcomes);
+        let attempts = Arc::clone(attempts);
+        Box::new(move |attempt, text| {
+            copy_through(
+                transports(custom.as_deref()),
+                attempt,
+                text,
+                &attempts,
+                &outcomes,
+                &wake,
+            )
+        })
     }
 
     /// Take the newest verdict a frame may still post, if one stands.
@@ -641,6 +670,19 @@ pub(crate) static NO_LINES: [Line<'static>; 0] = [];
 mod tests {
 
     use super::*;
+
+    /// A factory recording the command each copy was offered, over a chain that writes nothing.
+    fn recording_transports(
+        offered: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    ) -> TransportFactory {
+        Arc::new(move |custom| {
+            offered
+                .lock()
+                .expect("the recorder")
+                .push(custom.map(str::to_string));
+            Transports::for_pin(Box::new(|_, _, _| true))
+        })
+    }
 
     #[cfg(unix)]
     #[test]
@@ -1371,13 +1413,14 @@ mod tests {
         // The copier closes over the configured command at
         // construction; the live arm rebuilds it, so a mid-session
         // /set copy_command routes the very next copy through the new
-        // command — pinned with a real shell writing the copied text.
-        let target = tempfile::NamedTempFile::new().expect("the copy target");
-        let path = target.path().to_string_lossy().into_owned();
+        // command — read off the transport factory the chain is built
+        // through, which writes nothing to the developer's clipboard.
+        let offered = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
         let mut app = app();
+        app.set_transport_factory(recording_transports(Arc::clone(&offered)));
         app.run_command(Command::Set {
             key: "copy_command".to_string(),
-            value: format!("cat > '{path}'"),
+            value: "cat > /dev/null".to_string(),
         });
         app.push_message(TuiMessage::Assistant {
             blocks: vec![ContentBlock::Text {
@@ -1387,20 +1430,9 @@ mod tests {
             duration_ms: None,
         });
         let _ = command_output(&mut app, "/copy");
-        let mut landed = false;
-        for _ in 0..40 {
-            app.drain_shared_state();
-            if std::fs::read_to_string(&path)
-                .unwrap_or_default()
-                .contains("the answer")
-            {
-                landed = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        assert!(
-            landed,
+        assert_eq!(
+            *offered.lock().expect("the recorder"),
+            vec![Some("cat > /dev/null".to_string())],
             "the copy rode the newly configured command, not the one the \
              session started with"
         );
@@ -1413,10 +1445,12 @@ mod tests {
         // command stood, arrives last. The snapshot's construction fields
         // stand, but its display keys follow the layers, which no longer
         // state a command: the next copy does not ride the unset command.
-        let target = tempfile::NamedTempFile::new().expect("the copy target");
-        let path = target.path().to_string_lossy().into_owned();
+        // The transport factory records the command each copy was offered
+        // and writes nothing to the developer's clipboard.
+        let offered = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
         let mut app = app();
-        let command = format!("cat > '{path}'");
+        app.set_transport_factory(recording_transports(Arc::clone(&offered)));
+        let command = "cat > /dev/null".to_string();
         let mut stated = dch_config::SessionOverlay::new();
         stated.set("display.copy_command", toml::Value::String(command.clone()));
         app.apply_session_update(crate::queue::SessionUpdate::ConfigRestored {
@@ -1432,31 +1466,19 @@ mod tests {
             duration_ms: None,
         });
         let _ = command_output(&mut app, "/copy");
-        let mut landed = false;
-        for _ in 0..40 {
-            app.drain_shared_state();
-            if std::fs::read_to_string(&path)
-                .unwrap_or_default()
-                .contains("the answer")
-            {
-                landed = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(
-            landed,
+        assert_eq!(
+            *offered.lock().expect("the recorder"),
+            vec![Some(command.clone())],
             "the fixture: while the layers state the command, the copy rides it"
         );
 
-        std::fs::write(&path, "").expect("the target empties");
         app.apply_session_update(crate::queue::SessionUpdate::ConfigRestored {
             overlay: dch_config::SessionOverlay::new(),
             defaults: None,
             generation: 1,
         });
         let mut running = dch_config::DchConfig::default();
-        running.display.copy_command = Some(command);
+        running.display.copy_command = Some(command.clone());
         let document = toml::Value::try_from(&running).expect("the running config serializes");
         app.apply_session_update(crate::queue::SessionUpdate::RunningConfig { config: document });
         assert_eq!(
@@ -1464,15 +1486,11 @@ mod tests {
             "the layers' unset command stands over the snapshot's older one"
         );
         let _ = command_output(&mut app, "/copy");
-        for _ in 0..40 {
-            app.drain_shared_state();
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(
-            !std::fs::read_to_string(&path)
-                .unwrap_or_default()
-                .contains("the answer"),
-            "the copy after the unset did not ride the command the snapshot still named"
+        assert_eq!(
+            *offered.lock().expect("the recorder"),
+            vec![Some(command), None],
+            "the copy after the unset was offered no custom command, though the snapshot \
+             still named one"
         );
     }
 

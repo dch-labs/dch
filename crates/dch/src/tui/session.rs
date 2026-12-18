@@ -1274,25 +1274,23 @@ fn git_branch(workdir: &Path) -> Option<String> {
     detached.then(|| head.chars().take(7).collect())
 }
 
-/// Fold the identity's newest queued snapshots into a loaded resume.
+/// Fold the identity's newest queued state into a loaded resume.
 ///
-/// A snapshot still waiting on the writer is newer than the file it
-/// will become: the adopted outcome reads the queued display, totals,
-/// and machine history — compaction count included — instead of the
-/// stale file contents, so the resumed runner cannot step back over
-/// a publish the stalled writer has not flushed yet. The queued
-/// state's own model, permission mode, and recorded name ride with
-/// it — each is newer than the file's record whenever the queued
-/// snapshot exists — and a launch-flag-named mode still outranks the
-/// queued one. The session's own layer, recall, and defaults hash
-/// ride the same way: values the running session held when the
-/// snapshot published are newer than what a stalled writer flushed.
+/// The envelope — model, permission mode, recorded name, layer, recall,
+/// defaults hash — rides the adoption whenever the save lane holds any
+/// queued state of the session: each is newer than the file's record, and
+/// a commit whose transcript the writer already drained reaches the resume
+/// through the metadata save it queued. A transcript still waiting on the
+/// writer is newer than the file it will become too, and the adopted
+/// outcome then reads the queued display, totals, and machine history —
+/// compaction count included — instead of the stale file contents, so the
+/// resumed runner cannot step back over a publish the stalled writer has
+/// not flushed yet; with none waiting, the file's content stands under the
+/// queued envelope. A launch-flag-named mode still outranks the queued one.
 fn adopt_queued_snapshots(
     outcome: &mut crate::resume::ResumeOutcome,
     queued: crate::tui::transcript::QueuedForResume,
 ) {
-    outcome.messages = queued.messages;
-    outcome.tokens = queued.tokens;
     outcome.model = queued.model;
     outcome.permission_mode = queued.permission_mode;
     outcome.overlay = queued.overlay;
@@ -1301,7 +1299,12 @@ fn adopt_queued_snapshots(
     if queued.title.is_some() {
         outcome.title = queued.title;
     }
-    if let Some((machine, compactions)) = queued.machine {
+    let Some(transcript) = queued.transcript else {
+        return;
+    };
+    outcome.messages = transcript.messages;
+    outcome.tokens = transcript.tokens;
+    if let Some((machine, compactions)) = transcript.machine {
         outcome.machine = Some(
             std::sync::Arc::try_unwrap(machine).unwrap_or_else(|shared| shared.as_ref().clone()),
         );
@@ -1364,10 +1367,13 @@ fn adopt_resumed_permission_mode(
 ///
 /// The reading half of the mid-session resume: an id that is not one,
 /// a file that will not load — each posts its notice and comes back
-/// `None`, leaving the loop's decision to the caller. A session with
-/// a newer queued snapshot than the file's own adopts it first, so
-/// the pair the resume works from is the freshest the save lane ever
-/// settled, never the file alone.
+/// `None`, leaving the loop's decision to the caller. The session's
+/// newest queued state is folded over the file's: a transcript still
+/// waiting on the writer is adopted in place of the stale file, and the
+/// envelope of any queued save — a commit the writer has not landed —
+/// over the file's own, whatever the writer's timing. The disk machine
+/// snapshot is judged stale against the queued transcript's stamp when
+/// one waits, and against the file's own when none does.
 fn load_resumable_session(
     id: &str,
     transcript: &TranscriptHandle,
@@ -1382,7 +1388,10 @@ fn load_resumable_session(
         return None;
     };
     let queued = transcript.latest_queued_for(target);
-    let machine_floor = queued.as_ref().map(|waiting| waiting.saved_at);
+    let machine_floor = queued
+        .as_ref()
+        .and_then(|queued| queued.transcript.as_ref())
+        .map(|transcript| transcript.saved_at);
     let Ok(mut outcome) =
         crate::resume::load_for_resume_in_with_floor(target, sessions_root, machine_floor)
     else {
@@ -1814,12 +1823,14 @@ mod tests {
         let mut queued_overlay = dch_config::SessionOverlay::new();
         queued_overlay.set("display.theme", toml::Value::String("nord".to_string()));
         let queued = crate::tui::transcript::QueuedForResume {
-            messages: Vec::new(),
-            tokens: crate::session::SessionTokens::default(),
-            machine: None,
+            transcript: Some(crate::tui::transcript::QueuedTranscript {
+                messages: Vec::new(),
+                tokens: crate::session::SessionTokens::default(),
+                machine: None,
+                saved_at: chrono::Utc::now(),
+            }),
             model: "fresh".to_string(),
             permission_mode: None,
-            saved_at: chrono::Utc::now(),
             title: None,
             overlay: queued_overlay,
             history: vec!["the queued prompt".to_string()],
@@ -1843,6 +1854,67 @@ mod tests {
             outcome.defaults_hash,
             Some(2),
             "the queued defaults hash rides the adoption"
+        );
+    }
+
+    #[test]
+    fn a_live_resume_adopts_a_commit_the_writer_has_not_landed() {
+        // The session's file stands under the old model and layer. The
+        // session then accepted a new overlay and model after its transcript
+        // had drained, so the commit queued a metadata save alone. A resume
+        // read that needed a published transcript would load the file's
+        // envelope and reinstall the old theme and model. The save reaches
+        // the resume on its own: the file's content under the committed
+        // envelope, whatever the writer's timing.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let id = uuid::Uuid::new_v4();
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            id,
+            "the file's model".to_string(),
+            dir.path().to_path_buf(),
+        ));
+        let (handle, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
+        handle.send(
+            vec![dch_tui::TuiMessage::User {
+                text: "the saved turn".to_string(),
+                timestamp: chrono::Utc::now(),
+                steered: false,
+                unsent: false,
+            }],
+            crate::session::SessionTokens::default(),
+        );
+        worker.join();
+        let handle = TranscriptHandle::handle_without_writer(saver);
+        let mut committed = dch_config::SessionOverlay::new();
+        committed.set("display.theme", toml::Value::String("nord".to_string()));
+        handle.set_overlay(committed);
+        handle.relabel_model("the committed model");
+        assert!(
+            handle.persist_metadata(),
+            "the fixture: the commit's save waits"
+        );
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_, outcome) = load_resumable_session(&id.to_string(), &handle, dir.path(), &tx)
+            .expect("the file loads");
+        assert_eq!(
+            outcome.model, "the committed model",
+            "the resume adopts the committed model, not the file's older one"
+        );
+        assert_eq!(
+            outcome
+                .overlay
+                .get("display.theme")
+                .and_then(toml::Value::as_str),
+            Some("nord"),
+            "and the committed layer — no old theme rides back"
+        );
+        assert!(
+            outcome
+                .messages
+                .iter()
+                .any(|message| matches!(message, dch_tui::TuiMessage::User { text, .. } if text == "the saved turn")),
+            "the file's content stands under it: no transcript waits, so nothing replaces it"
         );
     }
 

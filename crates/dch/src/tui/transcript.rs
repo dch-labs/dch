@@ -176,6 +176,15 @@ impl TranscriptHandle {
     /// The saver the snapshot pins carries the envelope as it stands at
     /// the publish, so whatever was stamped on it before is written with
     /// the transcript and needs no metadata save of its own.
+    ///
+    /// The saver lock is held until the snapshot is queued: the saver the
+    /// publish pins, the mark it clears, and the slot its snapshot takes are
+    /// one step against a stamp. Released between the pin and the queue, a
+    /// commit's [`set_overlay`](Self::set_overlay) and
+    /// [`persist_metadata`](Self::persist_metadata) could land in the gap —
+    /// queue the envelope for the session, and clear the mark — and the
+    /// publish would then replace that save with its older saver, the
+    /// accepted setting gone from the queue with nothing owed.
     pub(crate) fn send(
         &self,
         messages: Vec<TuiMessage>,
@@ -196,7 +205,6 @@ impl TranscriptHandle {
         }
         let saver = saver_cell.clone();
         self.metadata_unsaved.store(false, Ordering::SeqCst);
-        drop(saver_cell);
         let saver = self.with_history_from_cell(&saver);
         let mut pending = self
             .pending
@@ -209,6 +217,7 @@ impl TranscriptHandle {
             saver,
         });
         drop(pending);
+        drop(saver_cell);
         self.signal.notify_one();
         true
     }
@@ -321,72 +330,74 @@ impl TranscriptHandle {
         self.signal.notify_one();
     }
 
-    /// The newest snapshots queued for `id`, display and machine.
+    /// The newest queued state of `id`: its envelope, and the transcript when one waits.
     ///
-    /// A live resume reads the target's latest published state through
-    /// here before falling back to disk: a snapshot still waiting on
-    /// the writer is newer than the file it will become, and resuming
-    /// from the stale file would replace it. The read clones and
-    /// leaves the queue untouched — the writer still persists what it
-    /// holds while the resumed runner builds on the newer content. A
-    /// machine half older than the display half it would pair with is
-    /// left out, the same staleness judgment the disk path applies.
-    /// Snapshots the writer has taken and is writing stay visible
-    /// here until their write lands. The envelope read beside the
-    /// content — the model, the overlay, the hash, the mode, the title,
-    /// the recall — is the newest known for the session: a metadata save
-    /// still waiting names it, and otherwise the published snapshot's own
-    /// saver does.
+    /// A live resume reads the target's latest queued state through here
+    /// before falling back to disk: a snapshot still waiting on the writer
+    /// is newer than the file it will become, and resuming from the stale
+    /// file would replace it. The envelope — the model, the overlay, the
+    /// hash, the mode, the title, the recall — is read on its own, off the
+    /// newest display save of the session in either half: a metadata save
+    /// still waiting names it, a published snapshot's saver does, and a
+    /// commit whose transcript the writer already drained still reaches the
+    /// resume through the save it queued. The published transcript is the
+    /// newest of either half when one stands, and `None` when none does —
+    /// the file's content is then the freshest, and the resume keeps it
+    /// under the queued envelope. The read clones and leaves the queue
+    /// untouched — the writer still persists what it holds while the
+    /// resumed runner builds on the newer content. A machine half older
+    /// than the display half it would pair with is left out, the same
+    /// staleness judgment the disk path applies. Snapshots the writer has
+    /// taken and is writing stay visible here until their write lands.
     pub(crate) fn latest_queued_for(&self, id: uuid::Uuid) -> Option<QueuedForResume> {
         let pending = self
             .pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let display = pending
+        let envelope = pending
             .display
             .iter()
             .rev()
-            .find_map(|waiting| published_for(id, waiting))
+            .find(|waiting| waiting.session_id() == id)
             .or_else(|| {
                 pending
                     .in_flight_display
                     .iter()
                     .rev()
-                    .find_map(|waiting| published_for(id, waiting))
+                    .find(|waiting| waiting.session_id() == id)
             })?;
-        let envelope = pending
-            .display
-            .iter()
-            .rev()
-            .find_map(|waiting| match waiting {
-                WaitingDisplay::Metadata(saver) if saver.session_id() == id => Some(saver.as_ref()),
-                _ => None,
-            });
-        let machine = pending
-            .machine
-            .iter()
-            .rev()
-            .find(|waiting| waiting.saver.as_ref().map(|pinned| pinned.session_id()) == Some(id))
-            .or_else(|| {
-                pending.in_flight_machine.iter().rev().find(|waiting| {
-                    waiting.saver.as_ref().map(|pinned| pinned.session_id()) == Some(id)
-                })
-            })
-            .filter(|waiting| waiting.saved_at >= display.saved_at)
-            .map(|waiting| {
-                (
-                    std::sync::Arc::clone(&waiting.messages),
-                    waiting.compactions,
-                )
-            });
-        let saver = envelope.unwrap_or(display.saver.as_ref());
-        Some(QueuedForResume {
+        let saver = match envelope {
+            WaitingDisplay::Published(snapshot) => snapshot.saver.as_ref(),
+            WaitingDisplay::Metadata(saver) => saver.as_ref(),
+        };
+        let transcript = newest_published(&pending, id).map(|display| QueuedTranscript {
             messages: display.messages.clone(),
             tokens: display.tokens,
-            machine,
+            machine: pending
+                .machine
+                .iter()
+                .rev()
+                .find(|waiting| {
+                    waiting.saver.as_ref().map(|pinned| pinned.session_id()) == Some(id)
+                })
+                .or_else(|| {
+                    pending.in_flight_machine.iter().rev().find(|waiting| {
+                        waiting.saver.as_ref().map(|pinned| pinned.session_id()) == Some(id)
+                    })
+                })
+                .filter(|waiting| waiting.saved_at >= display.saved_at)
+                .map(|waiting| {
+                    (
+                        std::sync::Arc::clone(&waiting.messages),
+                        waiting.compactions,
+                    )
+                }),
+            saved_at: display.saved_at,
+        });
+        Some(QueuedForResume {
+            transcript,
             model: saver.model().to_string(),
             permission_mode: saver.permission_mode(),
-            saved_at: display.saved_at,
             title: saver.title().map(str::to_string),
             overlay: saver.overlay.clone(),
             history: saver.history.clone(),
@@ -722,6 +733,35 @@ impl TranscriptHandle {
         });
     }
 
+    /// Apply a model switch's stamps and queue its metadata save under one hold of the saver lock.
+    ///
+    /// The switch's three steps — the overlay the session's layer takes,
+    /// the model the envelope is relabelled to, and the save that carries
+    /// both to the file — are one locked section: no publish pins a saver
+    /// between the stamps, so none reaches the queue or the file carrying
+    /// one stamp and lacking the other, and the save that closes the
+    /// section restamps a transcript of the session still waiting or queues
+    /// the envelope on its own. Answers whether anything was queued, as
+    /// [`persist_metadata`](Self::persist_metadata) does: a switch that
+    /// lands the values already held queues nothing.
+    pub(crate) fn commit_model_switch(
+        &self,
+        overlay: dch_config::SessionOverlay,
+        model: &str,
+    ) -> bool {
+        let mut saver = self
+            .saver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let overlay_moved = saver.overlay != overlay;
+        let model_moved = saver.model != model;
+        self.swap_saver(&mut saver, overlay_moved, |held| held.with_overlay(overlay));
+        self.swap_saver(&mut saver, model_moved, |held| {
+            held.with_identity(held.session_id(), model.to_string())
+        });
+        self.pin_metadata(&saver)
+    }
+
     /// Swap the save target to the saver `restamp` builds from it, noting whether the envelope moved.
     ///
     /// The one body of the five stamps — the model, the title, the mode,
@@ -1032,12 +1072,89 @@ fn published_for(id: uuid::Uuid, waiting: &WaitingDisplay) -> Option<&Transcript
     }
 }
 
-/// The newest queued halves of one session, read for a live resume.
+/// The newest published transcript of `id`, waiting or in flight.
 ///
-/// A resume that is about to adopt an identity reads these before it
-/// trusts the file on disk: a snapshot still waiting on the writer is
-/// newer than the file it will become.
+/// The waiting half is read first: the writer takes from it to the in-flight
+/// half, so what still waits is never older than what is being written.
+fn newest_published(pending: &PendingSaves, id: uuid::Uuid) -> Option<&TranscriptSnapshot> {
+    pending
+        .display
+        .iter()
+        .rev()
+        .find_map(|waiting| published_for(id, waiting))
+        .or_else(|| {
+            pending
+                .in_flight_display
+                .iter()
+                .rev()
+                .find_map(|waiting| published_for(id, waiting))
+        })
+}
+
+/// The newest queued state of one session, read for a live resume.
+///
+/// A resume that is about to adopt an identity reads this before it
+/// trusts the file on disk: the envelope is newer than the file's whenever
+/// a commit queued a save the writer has not landed, and a transcript still
+/// waiting on the writer is newer than the file it will become.
 pub(crate) struct QueuedForResume {
+    /// The published transcript of the newest waiting publish, when one stands.
+    ///
+    /// `None` once the writer has drained every transcript of the session:
+    /// the file's content is then the freshest there is, and the resume
+    /// keeps it under the envelope read here.
+    pub(crate) transcript: Option<QueuedTranscript>,
+
+    /// The model the queued state was saved under.
+    ///
+    /// Read from the newest saver of the session: a relabel that landed
+    /// after the last save reached the disk is newer than the file's own
+    /// record, and the adoption trusts the newer one.
+    pub(crate) model: String,
+    /// The session's own layer as the queued state carried it.
+    ///
+    /// Read from the newest saver: the `/set` choices the session held
+    /// when the save was queued are newer than the file's stored layer
+    /// whenever the writer stalled, and a resume that adopts them
+    /// continues under the values the session actually ran.
+    pub(crate) overlay: dch_config::SessionOverlay,
+    /// The composer recall the queued state carried.
+    ///
+    /// The session's own prompts as the newest saver held them — newer
+    /// than the file's whenever the writer stalled, for the same
+    /// reason the layer is.
+    pub(crate) history: Vec<String>,
+    /// The defaults hash the queued state carried.
+    ///
+    /// A `/setg` that landed after the file's last write made the
+    /// running session newer than the file; the adoption takes the
+    /// hash with the rest, so the resumed session's next save says
+    /// what it was saved against.
+    pub(crate) defaults_hash: Option<u64>,
+
+    /// The permission-mode override the queued state carried.
+    ///
+    /// `None` leaves the file's own record standing; a recorded mode
+    /// is what the conversation actually ran under when the save was
+    /// queued.
+    pub(crate) permission_mode: Option<dch_config::PermissionMode>,
+
+    /// The session's recorded name in the newest saver.
+    ///
+    /// Read from the newest saver: a naming answer that landed between
+    /// the disk write and the save is newer than the file's own
+    /// record, and the adoption carries it instead of leaving the
+    /// resumed session untitled.
+    pub(crate) title: Option<String>,
+}
+
+/// The published content a resume reads from the queue: the transcript and its accounting.
+///
+/// What one publish handed the writer, newer than the file until its write
+/// lands. The machine half rides with the display it was published beside,
+/// judged fresh against it; the stamp is the boundary the disk machine is
+/// re-judged against once this transcript becomes the adopted truth.
+pub(crate) struct QueuedTranscript {
     /// The display transcript at the newest waiting publish.
     ///
     /// Verbatim as the hook published it, ordered as rendered — the
@@ -1061,54 +1178,11 @@ pub(crate) struct QueuedForResume {
     /// tells.
     pub(crate) machine: Option<(std::sync::Arc<Vec<loopctl::message::Message>>, u32)>,
 
-    /// The model the queued state was published under.
-    ///
-    /// Read from the pinned saver: a relabel that landed between the
-    /// disk write and this publish is newer than the file's own
-    /// record, and the adoption trusts the newer one.
-    pub(crate) model: String,
-    /// The session's own layer as the queued state carried it.
-    ///
-    /// Read from the pinned saver: the `/set` choices the display held
-    /// when the snapshot published are newer than the file's stored
-    /// layer whenever the writer stalled, and a resume that adopts the
-    /// queued conversation must adopt its layer with it — the next
-    /// save would otherwise write the older file's layer over the
-    /// values the session actually ran.
-    pub(crate) overlay: dch_config::SessionOverlay,
-    /// The composer recall the queued state carried.
-    ///
-    /// The session's own prompts as the pinned saver held them — newer
-    /// than the file's whenever the writer stalled, for the same
-    /// reason the layer is.
-    pub(crate) history: Vec<String>,
-    /// The defaults hash the queued state carried.
-    ///
-    /// A `/setg` that landed after the file's last write made the
-    /// running session newer than the file; the adoption takes the
-    /// hash with the rest, so the resumed session's next save says
-    /// what it was saved against.
-    pub(crate) defaults_hash: Option<u64>,
-
-    /// The permission-mode override the queued state carried.
-    ///
-    /// `None` leaves the file's own record standing; a recorded mode
-    /// is what the conversation actually ran under at publish time.
-    pub(crate) permission_mode: Option<dch_config::PermissionMode>,
-
-    /// The publish moment of the newest waiting display.
+    /// The publish moment of the transcript.
     ///
     /// The freshness boundary the disk machine snapshot is re-judged
-    /// against once the queued display becomes the adopted truth.
+    /// against once this transcript becomes the adopted truth.
     pub(crate) saved_at: chrono::DateTime<chrono::Utc>,
-
-    /// The session's recorded name at the newest waiting publish.
-    ///
-    /// Read from the pinned saver: a naming answer that landed between
-    /// the disk write and this publish is newer than the file's own
-    /// record, and the adoption carries it instead of leaving the
-    /// resumed session untitled.
-    pub(crate) title: Option<String>,
 }
 
 /// The single writer thread that persists turn-end snapshots.
@@ -2044,8 +2118,12 @@ mod tests {
         let ended = handle
             .latest_queued_for(first)
             .expect("the ended session's snapshot waits");
+        let ended_transcript = ended
+            .transcript
+            .as_ref()
+            .expect("the ended session's publish waits or is being written");
         assert!(
-            format!("{:?}", ended.messages).contains("the ended session's last turn"),
+            format!("{:?}", ended_transcript.messages).contains("the ended session's last turn"),
             "the read reaches the newest publish of the identity asked for"
         );
         assert_eq!(
@@ -2054,18 +2132,22 @@ mod tests {
             "the pinned saver's recorded name rides with the queued state"
         );
         assert!(
-            matches!(&ended.machine, Some((history, 3)) if format!("{history:?}").contains("the engine's history")),
+            matches!(&ended_transcript.machine, Some((history, 3)) if format!("{history:?}").contains("the engine's history")),
             "the machine half rides with its own compaction count"
         );
         let fresh = handle
             .latest_queued_for(rotated_id)
             .expect("the fresh session's snapshot waits");
+        let fresh_transcript = fresh
+            .transcript
+            .as_ref()
+            .expect("the fresh session's publish waits");
         assert!(
-            format!("{:?}", fresh.messages).contains("the fresh session's opening"),
+            format!("{:?}", fresh_transcript.messages).contains("the fresh session's opening"),
             "the fresh identity reads its own opening, not the ended one"
         );
         assert!(
-            fresh.machine.is_none(),
+            fresh_transcript.machine.is_none(),
             "a machine half older than the display it would pair with is judged \
              stale — the resume's derive walk covers the difference"
         );
@@ -2102,13 +2184,286 @@ mod tests {
             .latest_queued_for(first)
             .expect("the taken snapshot stays visible while its write runs");
         assert!(
-            format!("{:?}", in_flight.messages).contains("the ended session's last turn"),
+            format!(
+                "{:?}",
+                in_flight
+                    .transcript
+                    .as_ref()
+                    .expect("the taken publish stays visible")
+                    .messages
+            )
+            .contains("the ended session's last turn"),
             "the in-flight half answers the identity's read"
         );
         assert!(
             handle.latest_queued_for(uuid::Uuid::new_v4()).is_none(),
             "a stranger's identity still reads nothing from the in-flight half"
         );
+    }
+
+    #[test]
+    fn a_commit_whose_transcript_the_writer_drained_still_reaches_the_resume() {
+        // The transcript was written and the metadata save a later commit
+        // queued still waits: no published snapshot remains in either half,
+        // and a read that stopped at the transcript would answer nothing and
+        // leave the resume on the file's older model and layer. The envelope
+        // answers on its own, with no transcript beside it, so the resume
+        // keeps the file's content under the committed overlay and model.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let id = uuid::Uuid::new_v4();
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            id,
+            "the file's model".to_string(),
+            dir.path().to_path_buf(),
+        ));
+        let handle = TranscriptHandle::handle_without_writer(saver);
+        handle.send(
+            vec![user("the written turn")],
+            crate::session::SessionTokens::default(),
+        );
+        {
+            let mut pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.display.clear();
+        }
+        let mut committed = dch_config::SessionOverlay::new();
+        committed.set("display.theme", toml::Value::String("nord".to_string()));
+        handle.set_overlay(committed);
+        handle.relabel_model("the committed model");
+        assert!(
+            handle.persist_metadata(),
+            "the fixture: the commit's save is queued"
+        );
+
+        let queued = handle
+            .latest_queued_for(id)
+            .expect("the queued envelope answers with no transcript beside it");
+        assert!(
+            queued.transcript.is_none(),
+            "nothing published remains in either half: the file's content stands"
+        );
+        assert_eq!(
+            queued.model, "the committed model",
+            "the commit's model reaches the resume ahead of the file's"
+        );
+        assert_eq!(
+            queued.overlay.get("display.theme"),
+            Some(&toml::Value::String("nord".to_string())),
+            "and so does its layer"
+        );
+    }
+
+    #[test]
+    fn a_metadata_save_the_writer_took_names_the_envelope_of_a_transcript_in_flight() {
+        // A transcript the writer took and is writing, and behind it a
+        // metadata save the writer took too: both are in flight, and the
+        // save is the newer envelope. The read follows the save into the
+        // in-flight half rather than stopping at the transcript's older
+        // saver, and the transcript is still read for its content.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let id = uuid::Uuid::new_v4();
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            id,
+            "the file's model".to_string(),
+            dir.path().to_path_buf(),
+        ));
+        let handle = TranscriptHandle::handle_without_writer(saver);
+        handle.send(
+            vec![user("the written turn")],
+            crate::session::SessionTokens::default(),
+        );
+        let take_waiting = |handle: &TranscriptHandle| {
+            let mut pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let drained = std::mem::take(&mut pending.display);
+            pending.in_flight_display.extend(drained);
+        };
+        take_waiting(&handle);
+        let mut committed = dch_config::SessionOverlay::new();
+        committed.set("display.theme", toml::Value::String("nord".to_string()));
+        handle.set_overlay(committed);
+        handle.relabel_model("the committed model");
+        assert!(
+            handle.persist_metadata(),
+            "the fixture: the save queues behind the transcript"
+        );
+        take_waiting(&handle);
+
+        let queued = handle
+            .latest_queued_for(id)
+            .expect("the in-flight halves answer the identity's read");
+        let transcript = queued
+            .transcript
+            .as_ref()
+            .expect("the transcript in flight is still read for its content");
+        assert!(
+            format!("{:?}", transcript.messages).contains("the written turn"),
+            "the transcript's content rides the read"
+        );
+        assert_eq!(
+            queued.model, "the committed model",
+            "and the envelope is the save's, not the transcript's older saver"
+        );
+        assert_eq!(
+            queued.overlay.get("display.theme"),
+            Some(&toml::Value::String("nord".to_string())),
+            "the committed layer rides it"
+        );
+    }
+
+    #[test]
+    fn a_model_switch_stamps_its_layer_and_model_and_queues_one_save() {
+        // The switch's stamps and its save are one locked section: with a
+        // transcript waiting, the save restamps it in place with both
+        // stamps and the mark comes down; with none waiting, the envelope
+        // queues on its own carrying both; and a switch landing the values
+        // already held queues nothing.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let id = uuid::Uuid::new_v4();
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            id,
+            "the first model".to_string(),
+            dir.path().to_path_buf(),
+        ));
+        let handle = TranscriptHandle::handle_without_writer(saver);
+        handle.send(
+            vec![user("the turn")],
+            crate::session::SessionTokens::default(),
+        );
+        let mut switched = dch_config::SessionOverlay::new();
+        switched.set(
+            "api.model",
+            toml::Value::String("the second model".to_string()),
+        );
+        assert!(
+            handle.commit_model_switch(switched.clone(), "the second model"),
+            "the switch queues its save over the waiting transcript"
+        );
+        {
+            let pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let [WaitingDisplay::Published(waiting)] = pending.display.as_slice() else {
+                panic!("one entry waits, the transcript restamped in place")
+            };
+            assert_eq!(
+                waiting.saver.model(),
+                "the second model",
+                "the model is stamped on it"
+            );
+            assert_eq!(
+                waiting.saver.overlay.get("api.model"),
+                Some(&toml::Value::String("the second model".to_string())),
+                "and so is the layer"
+            );
+        }
+        assert!(
+            !handle.metadata_unsaved.load(Ordering::SeqCst),
+            "the mark comes down with the save"
+        );
+
+        handle.rotate("the second model");
+        let fresh = handle.current_session_id();
+        let mut moved = switched.clone();
+        moved.set("display.theme", toml::Value::String("nord".to_string()));
+        assert!(
+            handle.commit_model_switch(moved.clone(), "the third model"),
+            "with no transcript waiting, the envelope queues on its own"
+        );
+        {
+            let pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(WaitingDisplay::Metadata(queued)) = pending
+                .display
+                .iter()
+                .find(|waiting| waiting.session_id() == fresh)
+            else {
+                panic!("the fresh session's save waits as the envelope alone")
+            };
+            assert_eq!(queued.model(), "the third model");
+            assert_eq!(
+                queued.overlay.get("display.theme"),
+                Some(&toml::Value::String("nord".to_string()))
+            );
+        }
+        assert!(
+            !handle.commit_model_switch(moved, "the third model"),
+            "a switch landing the values already held queues nothing"
+        );
+    }
+
+    #[test]
+    fn a_publish_holds_the_saver_lock_through_the_queue() {
+        // The window a publish's early release opened: the publish pinned
+        // its saver and cleared the mark, a commit stamped the overlay and
+        // queued its save, and the publish then queued its older saver over
+        // that save — the accepted setting gone from the queue with the mark
+        // clear. Held through the queue, the pin and the slot are one step
+        // against the stamps: whichever lands first, the waiting entry
+        // carries the stamped overlay and nothing stands owed. The window
+        // sits between the pin and the queue and cannot be forced from a
+        // test, so a bounded stress loop races a publish against a commit
+        // on fresh writer-less handles and reads every round's entry.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        for _ in 0..4_000 {
+            let id = uuid::Uuid::new_v4();
+            let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+                id,
+                "m".to_string(),
+                dir.path().to_path_buf(),
+            ));
+            let handle = TranscriptHandle::handle_without_writer(saver);
+            let mut committed = dch_config::SessionOverlay::new();
+            committed.set("display.theme", toml::Value::String("nord".to_string()));
+            let publisher = {
+                let handle = handle.clone();
+                std::thread::spawn(move || {
+                    handle.send(
+                        vec![user("the turn")],
+                        crate::session::SessionTokens::default(),
+                    );
+                })
+            };
+            let stamper = {
+                let handle = handle.clone();
+                std::thread::spawn(move || {
+                    handle.set_overlay(committed);
+                    handle.persist_metadata();
+                })
+            };
+            let _ = publisher.join();
+            let _ = stamper.join();
+            let pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let theme = pending
+                .display
+                .iter()
+                .find(|waiting| waiting.session_id() == id)
+                .map(|waiting| match waiting {
+                    WaitingDisplay::Published(snapshot) => {
+                        snapshot.saver.overlay.get("display.theme").cloned()
+                    }
+                    WaitingDisplay::Metadata(saver) => saver.overlay.get("display.theme").cloned(),
+                });
+            assert_eq!(
+                theme,
+                Some(Some(toml::Value::String("nord".to_string()))),
+                "the session's waiting entry carries the stamped overlay, whatever the order"
+            );
+            assert!(
+                !handle.metadata_unsaved.load(Ordering::SeqCst),
+                "and nothing stands owed: the entry is the commit's or the publish carried it"
+            );
+        }
     }
 
     #[test]

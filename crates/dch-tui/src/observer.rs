@@ -296,6 +296,16 @@ pub enum Graduation {
         /// the boundary the plan retires at.
         steered: bool,
 
+        /// The session the driver's save target named when the claim was made.
+        ///
+        /// The shared recall records the claim under that session and no
+        /// other: while the panel holds a different one — a `/resume` or a
+        /// `/clear` whose verdict has not landed — the claim waits for the
+        /// verdict rather than joining the outgoing session's list. `None`
+        /// for a steer, which the turn-start cue graduates on the run the
+        /// panel already holds the session of.
+        session: Option<uuid::Uuid>,
+
         /// The draw this prompt took from
         /// [`event_seq`](TuiObserverState::event_seq) as it was queued:
         /// the display lands before it every compaction row queued
@@ -1169,18 +1179,20 @@ impl TuiObserverState {
     /// every save taken after it.
     ///
     /// The mode driver calls it at a claim, the one sender of an
-    /// unsteered prompt; a steering offer the display lands on a run
-    /// already going goes through [`push_steered`](Self::push_steered)
-    /// instead, so the two writers never meet. Survives
+    /// unsteered prompt, with the session its save target names at that
+    /// moment; a steering offer the display lands on a run already going
+    /// goes through [`push_steered`](Self::push_steered) instead, so the
+    /// two writers never meet. Survives
     /// [`reset`](TuiObserver::reset) — a prompt sent while a run was
     /// being torn down still has a row owed to it.
-    pub fn push_sent(&self, text: String) {
+    pub fn push_sent(&self, session: uuid::Uuid, text: String) {
         let seq = self
             .event_seq
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         recover(&self.graduations).push(Graduation::Sent {
             text,
             steered: false,
+            session: Some(session),
             seq,
         });
         self.render_notify.notify(1);
@@ -1635,6 +1647,7 @@ impl LoopObserver for TuiObserver {
             graduations.push(Graduation::Sent {
                 text,
                 steered: true,
+                session: None,
                 seq,
             });
         }
@@ -1789,6 +1802,7 @@ mod tests {
             vec![Graduation::Sent {
                 text: "read this at the boundary".to_string(),
                 steered: true,
+                session: None,
                 seq: 0,
             }],
             "the boundary that read the words owes the transcript its row"
@@ -1932,12 +1946,20 @@ mod tests {
         // queued before it: each prompt takes the next number off the
         // shared counter as it is queued, never the same one twice.
         let (_observer, state) = TuiObserverState::new().into_observer();
-        state.push_sent("first".to_string());
-        state.push_sent("second".to_string());
+        let session = uuid::Uuid::new_v4();
+        state.push_sent(session, "first".to_string());
+        state.push_sent(session, "second".to_string());
         let graduations = state
             .graduations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            graduations.iter().all(|graduation| matches!(
+                graduation,
+                Graduation::Sent { session: Some(held), .. } if *held == session
+            )),
+            "each claim carries the session it was made under: {graduations:?}"
+        );
         let draws: Vec<u64> = graduations
             .iter()
             .filter_map(|graduation| match graduation {

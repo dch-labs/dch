@@ -12163,6 +12163,7 @@ fn a_mid_run_steer_keeps_the_plan_standing() {
             seq: 0,
             text: "steered into the run".to_string(),
             steered: true,
+            session: None,
         });
     let terminal = render_to_buffer(&mut app, 80, 30);
     let flat: String = row_texts(&terminal).join("\n");
@@ -12184,6 +12185,7 @@ fn a_mid_run_steer_keeps_the_plan_standing() {
             seq: 0,
             text: "the next prompt".to_string(),
             steered: false,
+            session: None,
         });
     let terminal = render_to_buffer(&mut app, 80, 30);
     let flat: String = row_texts(&terminal).join("\n");
@@ -12211,6 +12213,7 @@ fn a_mid_run_steer_keeps_the_plan_standing() {
             seq: 0,
             text: "the prompt after".to_string(),
             steered: false,
+            session: None,
         });
     let terminal = render_to_buffer(&mut app, 80, 30);
     let flat: String = row_texts(&terminal).join("\n");
@@ -12263,6 +12266,7 @@ fn an_interrupted_run_s_plan_survives_the_next_claim() {
             seq: 0,
             text: "resume".to_string(),
             steered: false,
+            session: None,
         });
     let terminal = render_to_buffer(&mut app, 80, 30);
     let flat: String = row_texts(&terminal).join("\n");
@@ -12293,6 +12297,7 @@ fn an_interrupted_run_s_plan_survives_the_next_claim() {
             seq: 0,
             text: "the prompt after".to_string(),
             steered: false,
+            session: None,
         });
     let terminal = render_to_buffer(&mut app, 80, 30);
     let flat: String = row_texts(&terminal).join("\n");
@@ -12320,6 +12325,7 @@ fn an_interrupted_run_s_plan_survives_the_next_claim() {
             seq: 0,
             text: "the last prompt".to_string(),
             steered: false,
+            session: None,
         });
     let terminal = render_to_buffer(&mut app, 80, 30);
     let flat: String = row_texts(&terminal).join("\n");
@@ -12378,6 +12384,7 @@ fn a_plan_stands_past_claims_until_its_work_is_finished() {
             seq: 0,
             text: "the next prompt".to_string(),
             steered: false,
+            session: None,
         });
     let terminal = render_to_buffer(&mut app, 80, 30);
     let flat: String = row_texts(&terminal).join("\n");
@@ -12406,6 +12413,7 @@ fn a_plan_stands_past_claims_until_its_work_is_finished() {
             seq: 0,
             text: "the prompt after".to_string(),
             steered: false,
+            session: None,
         });
     let terminal = render_to_buffer(&mut app, 80, 30);
     let flat: String = row_texts(&terminal).join("\n");

@@ -132,42 +132,6 @@ pub(in crate::app) fn copy_verdict_notice(verdict: CopyVerdict) -> &'static str 
     }
 }
 
-/// Hand `text` to every clipboard transport the environment offers.
-///
-/// The terminal-side OSC 52 escape runs inline — one buffered write —
-/// and every process transport moves to a background task bounded by
-/// one shared kill deadline, so a hanging helper or a child that
-/// never reads its stdin cannot freeze input and rendering. The
-/// transports' jobs run through the ordered lane: each takes its
-/// turn under the process-wide write lock, a turn granted after a
-/// newer copy has started is declined outright, and a copy already
-/// superseded before it queues never runs — a slow older helper
-/// cannot land its text over a newer copy's transport delivery; an
-/// escape-only copy made after the helper was dropped writes outside
-/// the lane and stands on its own. The caller-stamped `attempt` rides
-/// onto the verdict unchanged. The transports' verdict lands as a
-/// follow-up notice through the render wake this pings; until then
-/// the returned escape result is all the caller can honestly claim.
-/// Failures stay silent per attempt: a copy that cannot be delivered
-/// is a nuisance, not an error worth interrupting a session for.
-pub(in crate::app) fn copy_via_transports(
-    custom: Option<&str>,
-    attempt: u64,
-    text: &str,
-    attempts: &Arc<std::sync::atomic::AtomicU64>,
-    outcomes: &CopyOutcomes,
-    wake: &Arc<event_listener::Event>,
-) -> CopyAnswer {
-    copy_through(
-        Transports::from_environment(custom),
-        attempt,
-        text,
-        attempts,
-        outcomes,
-        wake,
-    )
-}
-
 /// One copy's helper chain, run for the attempt `id` under its fence.
 ///
 /// Handed the attempt's id, the counter it is fenced by, and the text;
@@ -207,7 +171,7 @@ impl Transports {
     ///
     /// The escape, the configured command, and the host's transports as the
     /// environment names them, run in order under the attempt's fence.
-    fn from_environment(custom: Option<&str>) -> Self {
+    pub(in crate::app) fn from_environment(custom: Option<&str>) -> Self {
         let commands = transport_commands(configured_copy_command(custom));
         let scheduled = !commands.is_empty() || cfg!(target_os = "macos");
         Self {
@@ -234,10 +198,38 @@ impl Transports {
     }
 }
 
-/// [`copy_via_transports`] over a chain the caller names.
+/// The chain builder a copy state's copier reads: the configured command in, the transports out.
 ///
-/// The production path names the environment's chain; a pin names its own,
-/// and the job count and the settle run the same for both.
+/// Production names [`Transports::from_environment`] — the escape, the
+/// configured command, and the host's transports. A pin names its own: one
+/// that records the command each copy was offered and answers a chain
+/// writing nothing to the developer's terminal or clipboard, so a test of
+/// the configured command's routing reads the command off the recorder
+/// instead of off the clipboard.
+pub(in crate::app) type TransportFactory = Arc<dyn Fn(Option<&str>) -> Transports + Send + Sync>;
+
+/// Hand `text` to every transport in the chain, under the attempt's fence.
+///
+/// The terminal-side OSC 52 escape runs inline — one buffered write —
+/// and every process transport moves to a background task bounded by
+/// one shared kill deadline, so a hanging helper or a child that
+/// never reads its stdin cannot freeze input and rendering. The
+/// transports' jobs run through the ordered lane: each takes its
+/// turn under the process-wide write lock, a turn granted after a
+/// newer copy has started is declined outright, and a copy already
+/// superseded before it queues never runs — a slow older helper
+/// cannot land its text over a newer copy's transport delivery; an
+/// escape-only copy made after the helper was dropped writes outside
+/// the lane and stands on its own. The caller-stamped `attempt` rides
+/// onto the verdict unchanged. The transports' verdict lands as a
+/// follow-up notice through the render wake this pings; until then
+/// the returned escape result is all the caller can honestly claim.
+/// Failures stay silent per attempt: a copy that cannot be delivered
+/// is a nuisance, not an error worth interrupting a session for.
+///
+/// The chain is the caller's: the copy state's copier names the
+/// environment's through its [`TransportFactory`], and a pin names its own,
+/// the job count and the settle running the same for both.
 pub(in crate::app) fn copy_through(
     transports: Transports,
     attempt: u64,

@@ -423,6 +423,7 @@ impl TuiApp {
         }
         self.composer.input.clear();
         if self.replace_queued(id, text.clone()) {
+            self.rekey_pending_recall(id, &text);
             if let Some(index) = self.queued_index_of(id) {
                 self.queue.queue_view = index;
             }
@@ -660,7 +661,9 @@ impl TuiApp {
     /// The transcript itself records it only when the model reads it
     /// — the row waits pinned just above the timer until the boundary
     /// that drains it — so the send and the record are two moments,
-    /// and both are the sender's own.
+    /// and the shared recall follows the record: the editor recalls
+    /// the words at the acceptance, and the saver's list takes them
+    /// when the boundary's row lands.
     pub(crate) fn steer_now(&mut self) -> bool {
         if self.composer.input.text().trim().is_empty() {
             return true;
@@ -678,10 +681,10 @@ impl TuiApp {
         self.composer.input.clear();
         if retired_slot {
             if self.deliver_guidance_literal(text.clone()) {
-                self.record_prompt(&text);
+                self.recall_guidance(&text);
             }
         } else if self.deliver_guidance(text.clone()) {
-            self.record_prompt(&text);
+            self.recall_guidance(&text);
         }
         true
     }
@@ -699,12 +702,10 @@ impl TuiApp {
     /// hands the text to the waiting section instead. Refused, it
     /// takes the ordinary path.
     ///
-    /// Recording on recall stays with the callers: a prompt that arrives
-    /// out of the queue was already recorded when it was submitted, and
-    /// saying it twice would list it twice. The answer says whether the
-    /// run took the text — `true` when it did, `false` when the ordinary
-    /// path took it and records it itself — so the composer's entrance
-    /// records exactly the guidance that left.
+    /// Recording on recall stays with the callers, and the answer says
+    /// whose it is: `true` when the run took the text, and the caller
+    /// recalls the guidance on the editor; `false` when the ordinary path
+    /// took it, which records the prompt itself.
     fn deliver_guidance(&mut self, text: String) -> bool {
         let steered = self
             .state
@@ -743,8 +744,9 @@ impl TuiApp {
     /// Refused while nothing is running. Guidance is advice for a turn, and
     /// a session between turns has no turn to advise; the prompt stays
     /// where it is, in order, rather than being fired into a gap. Accepted,
-    /// the words are recorded on both holders as a sent prompt is: the
-    /// prompt was only recalled while it waited in the queue.
+    /// the editor recalls the words as a sent prompt's, and the saver's
+    /// list takes them when the boundary's row lands — the shared record
+    /// follows the run's reading, never the acceptance.
     pub(crate) fn steer_queued(&mut self, id: u64) {
         if !self.state.agent_running.load(Ordering::SeqCst) {
             self.post_notice(
@@ -761,7 +763,7 @@ impl TuiApp {
         self.clamp_queue_view();
         self.release_queue_if_empty();
         if self.deliver_guidance_literal(text.clone()) {
-            self.record_prompt(&text);
+            self.recall_guidance(&text);
         }
     }
 
@@ -777,10 +779,10 @@ impl TuiApp {
     /// still parse commands; this path never does.
     ///
     /// Answers whether the run took the words as guidance. A caller whose
-    /// text came out of the waiting queue records it on both holders when
-    /// it did — the entry was only recalled while it waited — and
-    /// otherwise leaves the record to the claim of the turn the words
-    /// became.
+    /// text came out of the waiting queue recalls it on the editor when it
+    /// did — the entry was only recalled at its keystroke — and otherwise
+    /// leaves the record to the claim of the turn the words became; the
+    /// shared record waits for the boundary either way.
     fn deliver_guidance_literal(&mut self, text: String) -> bool {
         let steered = self
             .state
@@ -1455,6 +1457,8 @@ mod tests {
         // stands there alone — while the editor's own recall still offers
         // the dropped one.
         let mut app = TuiApp::new(dch_config::DchConfig::default());
+        let held = uuid::Uuid::new_v4();
+        app.set_session_id(held.to_string());
         app.set_composer_history(crate::input::ComposerHistory::new());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         app.set_submit_tx(tx);
@@ -1477,7 +1481,7 @@ mod tests {
         else {
             panic!("a prompt travels as a run")
         };
-        app.state.push_sent("claimed after it".to_string());
+        app.state.push_sent(held, "claimed after it".to_string());
         let _ = app.remove_queued(claimed);
         app.drain_shared_state();
         assert_eq!(

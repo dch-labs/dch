@@ -24,6 +24,8 @@ use dch_config::{
     CaptureConfig, DchConfig, DetailConfig, LangfuseTracesConfig, MetricsModeConfig,
     ProtocolConfig, SinkConfig,
 };
+#[cfg(feature = "telemetry-otel")]
+use dch_telemetry::ExportFlush;
 #[cfg(feature = "telemetry-http")]
 use dch_telemetry::HttpSink;
 use dch_telemetry::config::{
@@ -657,7 +659,8 @@ fn arm_exporters(
 ///
 /// A clone of the layer stays with the flush, which empties the slot
 /// before it shuts the one layer left down, once — a second flush finds
-/// nothing to do.
+/// nothing to do. The metrics pushes — the periodic task's and the
+/// flush's final one — go through [`arm_metrics_push`], one gate for both.
 #[cfg(feature = "telemetry-otel")]
 fn arm_exporter(
     install: &TracingInstall,
@@ -668,28 +671,92 @@ fn arm_exporter(
 ) {
     let agent = Arc::clone(agent);
     let registry = Arc::clone(registry);
-    let push = |agent: &MetricsObserver, registry: &MetricsRegistry| {
-        if let Err(error) = loopctl_otel::export_metrics(Some(&agent.snapshot()), registry) {
+    let push: MetricsPush = Arc::new(move || {
+        if let Err(error) = loopctl_otel::export_metrics(Some(&agent.snapshot()), &registry) {
             tracing::debug!(target: "dch::telemetry", "the metrics push failed: {error}");
         }
-    };
+    });
+    let flushed = Mutex::new(Some(exporter.clone()));
+    let slot = install.otel_handle();
+    let flush = arm_metrics_push(
+        push,
+        std::time::Duration::from_secs(10),
+        move || {
+            if slot.modify(|slot| *slot = None).is_err() {
+                tracing::debug!(target: "dch::telemetry", "the exporter's slot is gone before its flush");
+            }
+        },
+        move || {
+            let taken = flushed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            taken.map_or(Ok(()), export::SharedOtel::shut_down)
+        },
+    );
+    install.set_otel(Some(exporter));
+    handle.set_export_flush(flush);
+}
+
+/// One push of the metrics as they stand.
+///
+/// The agent's snapshot recorded onto the pipeline's gauges — the whole of
+/// what the periodic task and the flush's final push each do once, through
+/// the gate [`arm_metrics_push`] keeps between them. Production records
+/// through `loopctl_otel`; a pin's push lands its reading where the pin can
+/// read the order back.
+#[cfg(feature = "telemetry-otel")]
+type MetricsPush = Arc<dyn Fn() + Send + Sync>;
+
+/// Arm the exporter's metrics pushes: a periodic task and the exit's final push, through one gate.
+///
+/// Both pushes write the same gauges and the final push's reading is the
+/// newer one, so the two are serialized through one mutex. The periodic
+/// task takes the gate for every push and stands down when it finds the
+/// stopped flag under it; the flush sets the flag under the same gate
+/// before its own push, so a periodic push already running completes
+/// first and the final reading lands after it, and one that has not
+/// started finds the flag and skips — the collector's last reading is
+/// always the final push's, never a tick-old one that finished late. The
+/// flush aborts the periodic task and runs `before_final` — the slot's
+/// clearing — ahead of its push, and `finish` — the exporter's shutdown —
+/// after it; a second flush finds nothing to do and answers `Ok`.
+#[cfg(feature = "telemetry-otel")]
+fn arm_metrics_push(
+    push: MetricsPush,
+    every: std::time::Duration,
+    before_final: impl Fn() + Send + Sync + 'static,
+    finish: impl Fn() -> Result<(), String> + Send + Sync + 'static,
+) -> ExportFlush {
+    let stopped = Arc::new(Mutex::new(false));
     let periodic = tokio::runtime::Handle::try_current().ok().map(|runtime| {
-        let agent = Arc::clone(&agent);
-        let registry = Arc::clone(&registry);
+        let stopped = Arc::clone(&stopped);
+        let push = Arc::clone(&push);
         runtime.spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+            let mut tick = tokio::time::interval(every);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tick.tick().await;
-                push(&agent, &registry);
+                let stand_down = {
+                    let stopped = stopped
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if *stopped {
+                        true
+                    } else {
+                        push();
+                        false
+                    }
+                };
+                if stand_down {
+                    return;
+                }
             }
         })
     });
     let periodic = Mutex::new(periodic.map(|task| task.abort_handle()));
-    let flushed = Mutex::new(Some(exporter.clone()));
-    let slot = install.otel_handle();
-    install.set_otel(Some(exporter));
-    handle.set_export_flush(Arc::new(move |_bound| {
+    let final_pushed = Mutex::new(false);
+    Arc::new(move |_bound| {
         if let Some(abort) = periodic
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -697,22 +764,22 @@ fn arm_exporter(
         {
             abort.abort();
         }
-        if slot.modify(|slot| *slot = None).is_err() {
-            tracing::debug!(target: "dch::telemetry", "the exporter's slot is gone before its flush");
+        before_final();
+        let first = {
+            let mut final_pushed = final_pushed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            !std::mem::replace(&mut *final_pushed, true)
+        };
+        if first {
+            let mut stopped = stopped
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *stopped = true;
+            push();
         }
-        let taken = flushed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        let mut result = Ok(());
-        if let Some(shared) = taken {
-            if let Err(error) = loopctl_otel::export_metrics(Some(&agent.snapshot()), &registry) {
-                tracing::debug!(target: "dch::telemetry", "the final metrics push failed: {error}");
-            }
-            result = shared.shut_down();
-        }
-        result
-    }));
+        finish()
+    })
 }
 
 /// The Langfuse exporter as `configure` built it.
@@ -2797,6 +2864,119 @@ mod tests {
         );
         loopctl::tracing_spans::set_turn_content_capture(false);
         loopctl::tracing_spans::set_tool_content_capture(false);
+    }
+
+    #[test]
+    #[cfg(feature = "telemetry-otel")]
+    fn a_periodic_push_held_through_the_flush_leaves_the_final_reading_last() {
+        // The periodic push takes its reading and parks before it lands,
+        // and the flush arrives meanwhile with a newer reading. Through the
+        // one gate the flush waits: the parked push lands first and the
+        // final reading lands after it, and the loop, finding the flag at
+        // its next tick, stands down — nothing follows the shutdown. A
+        // flush that ran beside the parked push would finish first, and
+        // the older reading would land last in the collector, over the
+        // final one. The push is scripted and the period is short: the
+        // pin reads the order the pushes landed in, not a collector. The
+        // runtime is a multi-thread one the pin enters and never blocks:
+        // the periodic task runs on its workers while the pin waits.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_time()
+            .build()
+            .expect("the pin's runtime");
+        let _entered = runtime.enter();
+        let reading = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let landed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let first_call = std::sync::atomic::AtomicBool::new(true);
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let go_rx = Mutex::new(Some(go_rx));
+        let push: MetricsPush = {
+            let reading = Arc::clone(&reading);
+            let landed = Arc::clone(&landed);
+            Arc::new(move || {
+                let seen = reading.load(std::sync::atomic::Ordering::SeqCst);
+                if first_call.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    let _ = parked_tx.send(());
+                    let release = go_rx
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    if let Some(release) = release {
+                        let _ = release.recv_timeout(std::time::Duration::from_secs(10));
+                    }
+                }
+                landed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(format!("push {seen}"));
+            })
+        };
+        let shut = Arc::clone(&landed);
+        let shut_once = Mutex::new(false);
+        let flush = arm_metrics_push(
+            push,
+            std::time::Duration::from_millis(20),
+            || {},
+            move || {
+                let mut shut_once = shut_once
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if std::mem::replace(&mut *shut_once, true) {
+                    return Ok(());
+                }
+                shut.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push("shut down".to_string());
+                Ok(())
+            },
+        );
+        parked_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the periodic push is running, parked on its first reading");
+        reading.store(2, std::sync::atomic::Ordering::SeqCst);
+
+        let flush_again = Arc::clone(&flush);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(flush(std::time::Duration::from_secs(5)));
+        });
+        // A flush that waits on the gate cannot finish while the periodic
+        // push holds it; one that pushes beside it finishes here. The waits
+        // are the std thread's, not the runtime's: a worker parked in the
+        // sync push keeps the runtime's own timers from turning.
+        let beside = done_rx.recv_timeout(std::time::Duration::from_millis(300));
+        go_tx.send(()).expect("the parked push is still listening");
+        let outcome = match beside {
+            Ok(answered) => answered,
+            Err(_) => done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("the flush answers once the gate is let go"),
+        };
+        outcome.expect("the flush answers Ok");
+        std::thread::sleep(std::time::Duration::from_millis(80));
+
+        assert_eq!(
+            *landed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![
+                "push 1".to_string(),
+                "push 2".to_string(),
+                "shut down".to_string()
+            ],
+            "the parked push lands first, the final reading after it, and the loop stands down"
+        );
+        flush_again(std::time::Duration::from_secs(5)).expect("a second flush answers Ok");
+        assert_eq!(
+            landed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            3,
+            "and pushes nothing and shuts nothing down a second time"
+        );
     }
 
     #[tokio::test]
