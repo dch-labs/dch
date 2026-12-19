@@ -12164,6 +12164,7 @@ fn a_mid_run_steer_keeps_the_plan_standing() {
             text: "steered into the run".to_string(),
             steered: true,
             session: None,
+            boundary: 0,
         });
     let terminal = render_to_buffer(&mut app, 80, 30);
     let flat: String = row_texts(&terminal).join("\n");
@@ -12186,6 +12187,7 @@ fn a_mid_run_steer_keeps_the_plan_standing() {
             text: "the next prompt".to_string(),
             steered: false,
             session: None,
+            boundary: 0,
         });
     let terminal = render_to_buffer(&mut app, 80, 30);
     let flat: String = row_texts(&terminal).join("\n");
@@ -12214,6 +12216,7 @@ fn a_mid_run_steer_keeps_the_plan_standing() {
             text: "the prompt after".to_string(),
             steered: false,
             session: None,
+            boundary: 0,
         });
     let terminal = render_to_buffer(&mut app, 80, 30);
     let flat: String = row_texts(&terminal).join("\n");
@@ -12267,6 +12270,7 @@ fn an_interrupted_run_s_plan_survives_the_next_claim() {
             text: "resume".to_string(),
             steered: false,
             session: None,
+            boundary: 0,
         });
     let terminal = render_to_buffer(&mut app, 80, 30);
     let flat: String = row_texts(&terminal).join("\n");
@@ -12298,6 +12302,7 @@ fn an_interrupted_run_s_plan_survives_the_next_claim() {
             text: "the prompt after".to_string(),
             steered: false,
             session: None,
+            boundary: 0,
         });
     let terminal = render_to_buffer(&mut app, 80, 30);
     let flat: String = row_texts(&terminal).join("\n");
@@ -12326,6 +12331,7 @@ fn an_interrupted_run_s_plan_survives_the_next_claim() {
             text: "the last prompt".to_string(),
             steered: false,
             session: None,
+            boundary: 0,
         });
     let terminal = render_to_buffer(&mut app, 80, 30);
     let flat: String = row_texts(&terminal).join("\n");
@@ -12385,6 +12391,7 @@ fn a_plan_stands_past_claims_until_its_work_is_finished() {
             text: "the next prompt".to_string(),
             steered: false,
             session: None,
+            boundary: 0,
         });
     let terminal = render_to_buffer(&mut app, 80, 30);
     let flat: String = row_texts(&terminal).join("\n");
@@ -12414,6 +12421,7 @@ fn a_plan_stands_past_claims_until_its_work_is_finished() {
             text: "the prompt after".to_string(),
             steered: false,
             session: None,
+            boundary: 0,
         });
     let terminal = render_to_buffer(&mut app, 80, 30);
     let flat: String = row_texts(&terminal).join("\n");
@@ -14717,6 +14725,7 @@ fn a_resumed_session_under_damage_writes_no_damage_row() {
         permission_mode: dch_config::PermissionMode::Interactive,
         overlay: dch_config::SessionOverlay::default(),
         history: Vec::new(),
+        generation: 0,
     });
     assert!(
         app.conversation()
@@ -14885,6 +14894,7 @@ fn a_mode_override_dies_with_the_session_it_was_recorded_in() {
         permission_mode: dch_config::PermissionMode::Interactive,
         overlay: dch_config::SessionOverlay::default(),
         history: Vec::new(),
+        generation: 0,
     });
     *cell.lock().unwrap() = dch_config::PermissionMode::Interactive;
     app.run_command(Command::Unset {

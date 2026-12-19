@@ -300,11 +300,7 @@ fn say_defaults_moved(control: &crate::resume::ResumeControl, defaults_hash: u64
             .defaults_hash
             .is_some_and(|stored| stored != defaults_hash)
     {
-        crate::signals::report(
-            "dch: your defaults changed since this session last ran — display keys \
-             and limits this session never set follow the new defaults; pin one \
-             with /set",
-        );
+        crate::signals::report(&format!("dch: {}", crate::resume::DEFAULTS_MOVED));
     }
 }
 
@@ -2119,6 +2115,7 @@ mod tests {
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
             defaults_hash: None,
+            saved_at: chrono::Utc::now(),
             messages: Vec::new(),
             tokens: crate::session::SessionTokens::default(),
             machine: None,
@@ -2201,6 +2198,7 @@ mod tests {
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
             defaults_hash: None,
+            saved_at: chrono::Utc::now(),
             messages: Vec::new(),
             tokens: crate::session::SessionTokens::default(),
             machine: None,
@@ -2269,6 +2267,7 @@ mod tests {
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
             defaults_hash: None,
+            saved_at: chrono::Utc::now(),
             messages: Vec::new(),
             tokens: crate::session::SessionTokens::default(),
             machine: None,
@@ -3284,6 +3283,7 @@ mod tests {
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
             defaults_hash: None,
+            saved_at: chrono::Utc::now(),
             messages: Vec::new(),
             tokens: crate::session::SessionTokens::default(),
             machine: None,
@@ -3346,6 +3346,7 @@ mod tests {
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
             defaults_hash: None,
+            saved_at: chrono::Utc::now(),
             messages: Vec::new(),
             tokens: crate::session::SessionTokens::default(),
             machine: None,
@@ -4234,6 +4235,7 @@ mod tests {
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
             defaults_hash: None,
+            saved_at: chrono::Utc::now(),
         };
         let args = parse(&[
             "now chart the tides",

@@ -785,9 +785,11 @@ impl TuiApp {
     /// defaults: a key the overlay never stated picks the default up at
     /// once (display keys on the spot, construction keys through the
     /// rebuild), and a key the session did override keeps its own value,
-    /// which the notice names. A refusal — the file does not parse, the
-    /// edited document fails validation — changes nothing anywhere and
-    /// says so.
+    /// which the notice names. A key nothing running reads — logging and
+    /// terminal setup the process owns — is stored for the next launch,
+    /// and the notice says that rather than implying this session moved. A
+    /// refusal — the file does not parse, the edited document fails
+    /// validation — changes nothing anywhere and says so.
     fn set_global_config_command(&mut self, key: &str, value: &str) {
         let Some(path) = config_fields::path(key) else {
             self.refuse_unknown_setting(key);
@@ -857,6 +859,10 @@ impl TuiApp {
                     self.post_notice(format!(
                         "{key} = {echoed} — now your default; this session keeps its own {shown}"
                     ));
+                } else if config_fields::live(key) == Some(config_fields::Live::NextLaunch) {
+                    self.post_notice(format!(
+                        "{key} = {echoed} — now your default; dch reads it at the next launch"
+                    ));
                 } else {
                     self.post_notice(format!(
                         "{key} = {echoed} — now your default; this session follows it"
@@ -880,7 +886,10 @@ impl TuiApp {
     /// session resolves against the file as it now stands: a key the
     /// overlay or a launch flag states keeps that value, and any other
     /// falls to what the file selects without the key — the built-in
-    /// default, or for the model the entry the file now runs.
+    /// default, or for the model the entry the file now runs. A key
+    /// nothing running reads is the next launch's, and the notice names
+    /// the default dch reads then rather than calling it the one in
+    /// effect now.
     fn unset_global_config_command(&mut self, key: &str) {
         let Some(path) = config_fields::path(key) else {
             self.refuse_unknown_setting(key);
@@ -925,9 +934,6 @@ impl TuiApp {
                     return;
                 }
                 let shown = Self::shown_value(key, &self.config);
-                // The launch flag outranks the session's own choice, so it
-                // is named first: a stored override under a flag is not the
-                // value in effect.
                 if self.config_state.flags.contains(path) {
                     self.post_notice(format!(
                         "{key} dropped — this session keeps the launch flag's value (put \
@@ -937,6 +943,11 @@ impl TuiApp {
                     self.post_notice(format!(
                         "{key} dropped — this session keeps its own {shown} (put it back \
                          with /setg {key} <value>)"
+                    ));
+                } else if config_fields::live(key) == Some(config_fields::Live::NextLaunch) {
+                    self.post_notice(format!(
+                        "{key} dropped — {shown} is the default dch reads at the next launch \
+                         (put it back with /setg {key} <value>)"
                     ));
                 } else {
                     self.post_notice(format!(
@@ -1044,10 +1055,12 @@ impl TuiApp {
     /// Count a change the driver made to the overlay on its own, now
     /// that the panel has applied it.
     ///
-    /// Called for each verdict, live resume, and `/clear` rotation the
-    /// panel takes in — the changes the driver counts in
-    /// [`overlay_generation`](crate::observer::TuiObserverState::overlay_generation).
-    /// The next `Reconfigure` carries the new count, which the driver
+    /// Called for each model or provider verdict the panel takes in — the
+    /// changes whose verdict carries no figure of the driver's own, where a
+    /// `SessionId`'s and a `Resumed`'s carry it and are applied as they
+    /// stand. The driver counts every one of them in
+    /// [`overlay_generation`](crate::observer::TuiObserverState::overlay_generation);
+    /// the next `Reconfigure` carries the panel's count, which the driver
     /// compares against its own to tell a snapshot built before one of
     /// these changes from one built after it.
     pub(crate) fn count_driver_overlay_change(&mut self) {
@@ -1617,7 +1630,10 @@ impl TuiApp {
     /// prompts keyed behind the clear are replayed into the editor's
     /// recall alone: the shared cell takes each from the driver's claim,
     /// so a prompt dropped while it waited is never saved as one the
-    /// fresh session sent.
+    /// fresh session sent. The guidance accepted while the clear was
+    /// pending replays beside them, for the editor alone too — the words
+    /// were the ended session's run's to read, and their saved record is
+    /// the steered row's, as any steer's is.
     pub(crate) fn land_clear_on_the_panel(&mut self) {
         self.count_driver_overlay_change();
         let live_preset = self.config_state.overlay.get("permissions.preset").cloned();
@@ -1641,6 +1657,9 @@ impl TuiApp {
         }
         for (_, prompt) in std::mem::take(&mut self.pending_fresh_recall) {
             self.composer.input.record(prompt);
+        }
+        for text in std::mem::take(&mut self.pending_guidance) {
+            self.composer.input.record(text);
         }
     }
 
@@ -2074,6 +2093,7 @@ mod tests {
     use crate::observer::{CompactionEvent, TurnPublication};
     use crate::queue::{SessionCommand, SessionPick, SessionUpdate};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use loopctl::observer::LoopObserver as _;
 
     #[test]
     fn a_live_resume_releases_the_replaced_conversation_s_debts() {
@@ -2121,6 +2141,7 @@ mod tests {
             permission_mode: dch_config::PermissionMode::Auto,
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
+            generation: 0,
         });
         assert!(
             app.compaction_summary_owed.is_empty(),
@@ -3606,6 +3627,7 @@ mod tests {
             permission_mode: mode,
             overlay,
             history: Vec::new(),
+            generation: 0,
         }
     }
 
@@ -4268,6 +4290,46 @@ mod tests {
             app.config_state.overlay.contains("display.theme"),
             "the stored session choice stands"
         );
+
+        app.config_state
+            .flags
+            .set("display.mouse_capture", toml::Value::Boolean(false));
+        let out = command_output(&mut app, "/setg mouse_capture true");
+        assert!(
+            out.contains("keeps the launch flag's value") && !out.contains("next launch"),
+            "the /setg notice names the flag before the next launch: {out:?}"
+        );
+        let out = command_output(&mut app, "/unsetg mouse_capture");
+        assert!(
+            out.contains("keeps the launch flag's value") && !out.contains("next launch"),
+            "and so does the /unsetg notice: {out:?}"
+        );
+    }
+
+    #[test]
+    fn the_setg_and_unsetg_notices_name_the_next_launch_for_a_next_launch_key() {
+        let (_dir, _file, target) = file_target("[display]\ntheme = \"dch\"\n");
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_defaults_target(Some(target));
+        let out = command_output(&mut app, "/setg mouse_capture false");
+        assert!(
+            out.contains(
+                "mouse_capture = false — now your default; dch reads it at the next launch"
+            ) && !out.contains("this session follows it"),
+            "the /setg notice names the launch that reads the key: {out:?}"
+        );
+        let out = command_output(&mut app, "/unsetg mouse_capture");
+        assert!(
+            out.contains("mouse_capture dropped — ")
+                && out.contains("is the default dch reads at the next launch")
+                && !out.contains("in effect now"),
+            "and so does the /unsetg notice: {out:?}"
+        );
+        let out = command_output(&mut app, "/setg verbosity quiet");
+        assert!(
+            out.contains("this session follows it") && !out.contains("next launch"),
+            "a display key's /setg still says the session follows it: {out:?}"
+        );
     }
 
     #[test]
@@ -4439,6 +4501,7 @@ mod tests {
             permission_mode: dch_config::PermissionMode::default(),
             overlay: dch_config::SessionOverlay::new(),
             history: vec!["B's earlier prompt".to_string()],
+            generation: 0,
         });
         assert_eq!(
             app.session_history(),
@@ -4541,6 +4604,14 @@ mod tests {
             "the claim waits: the outgoing cell takes nothing for a session the panel \
              does not hold"
         );
+        assert!(
+            !user_rows(&app)
+                .iter()
+                .any(|text| text == "the edited wording"),
+            "and its row waits with it: the outgoing transcript gains no prompt the run \
+             sent under B — the verdict would replace the row and never give it back: {:?}",
+            user_rows(&app)
+        );
         app.apply_session_update(SessionUpdate::Resumed {
             id: resumed.to_string(),
             transcript: Vec::new(),
@@ -4553,6 +4624,7 @@ mod tests {
             permission_mode: dch_config::PermissionMode::default(),
             overlay: dch_config::SessionOverlay::new(),
             history: vec!["B's earlier prompt".to_string()],
+            generation: 0,
         });
         assert_eq!(
             app.session_history(),
@@ -4561,6 +4633,12 @@ mod tests {
                 "the edited wording".to_string()
             ]),
             "the waiting claim lands on B's list at the verdict, once and edited"
+        );
+        assert_eq!(
+            user_rows(&app),
+            vec!["the edited wording".to_string()],
+            "and its row lands on B's transcript with it, once — the prompt the runner \
+             received is in the conversation the verdict left standing"
         );
         app.composer
             .input
@@ -4596,13 +4674,28 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         app.set_submit_tx(tx);
         app.submit_text("the ended conversation's prompt".to_string());
-        let _ = rx.try_recv();
+        assert!(
+            matches!(rx.try_recv(), Ok(crate::queue::Submission::Run { .. })),
+            "the ended conversation's prompt crosses"
+        );
         app.state
             .push_sent(ended, "the ended conversation's prompt".to_string());
+        app.drain_shared_state();
         app.run_command(Command::Clear);
-        let _ = rx.try_recv();
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Ok(crate::queue::Submission::Command {
+                    command: SessionCommand::Clear
+                })
+            ),
+            "the clear crosses behind the run"
+        );
         app.submit_text("keyed behind the clear".to_string());
-        let _ = rx.try_recv();
+        assert!(
+            matches!(rx.try_recv(), Ok(crate::queue::Submission::Run { .. })),
+            "the prompt crosses behind the clear"
+        );
         let fresh = uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222")
             .expect("the verdict names a session");
         app.state
@@ -4622,6 +4715,270 @@ mod tests {
             app.session_history(),
             Some(vec!["keyed behind the clear".to_string()]),
             "the waiting claim lands on the fresh list once the verdict emptied it"
+        );
+        assert_eq!(
+            user_rows(&app),
+            vec!["keyed behind the clear".to_string()],
+            "and its row lands on the fresh conversation with it, once — not on the ended \
+             one the verdict emptied"
+        );
+    }
+
+    fn user_rows(app: &TuiApp) -> Vec<String> {
+        app.conversation()
+            .iter()
+            .filter_map(|message| match message {
+                TuiMessage::User { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_resume_of_the_session_on_screen_holds_a_claim_made_after_the_adoption() {
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        let held = uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").expect("a uuid");
+        app.set_session_id(held.to_string());
+        app.set_composer_history(crate::input::ComposerHistory::new());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
+        app.state.push_sent(held, "the earlier prompt".to_string());
+        app.drain_shared_state();
+        app.run_command(Command::Resume {
+            target: Some(held.to_string()),
+        });
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Ok(crate::queue::Submission::Command {
+                    command: SessionCommand::Resume { .. }
+                })
+            ),
+            "the resume of the session on screen is keyed"
+        );
+        assert!(app.pending_resume, "the fixture: the resume is pending");
+        app.submit_text("keyed behind the same-session resume".to_string());
+        assert!(
+            matches!(rx.try_recv(), Ok(crate::queue::Submission::Run { .. })),
+            "the prompt crosses behind the resume"
+        );
+        assert_eq!(
+            app.state
+                .overlay_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .saturating_add(1),
+            1,
+            "the fixture: the driver counted the adoption before claiming the prompt"
+        );
+        app.state
+            .push_sent(held, "keyed behind the same-session resume".to_string());
+        app.drain_shared_state();
+        assert_eq!(
+            app.session_history(),
+            Some(vec!["the earlier prompt".to_string()]),
+            "the claim is held though it names the session the panel holds: its figure is \
+             past the one applied, and the verdict's re-seed would drop the entry"
+        );
+        assert!(
+            user_rows(&app)
+                .iter()
+                .all(|text| text != "keyed behind the same-session resume"),
+            "and its row with it, for the same reason: {:?}",
+            user_rows(&app)
+        );
+        app.apply_session_update(SessionUpdate::Resumed {
+            id: held.to_string(),
+            transcript: Vec::new(),
+            tokens: crate::queue::ResumedTokens {
+                cumulative_input: 0,
+                cumulative_output: 0,
+                last_input: 0,
+                context_tokens: 0,
+            },
+            permission_mode: dch_config::PermissionMode::default(),
+            overlay: dch_config::SessionOverlay::new(),
+            history: vec!["the earlier prompt".to_string()],
+            generation: 1,
+        });
+        assert_eq!(
+            app.session_history(),
+            Some(vec![
+                "the earlier prompt".to_string(),
+                "keyed behind the same-session resume".to_string()
+            ]),
+            "once the verdict applies the figure, the claim lands on the re-seeded cell once"
+        );
+        assert_eq!(
+            user_rows(&app),
+            vec!["keyed behind the same-session resume".to_string()],
+            "and its row lands on the transcript the verdict installed, once"
+        );
+    }
+
+    #[test]
+    fn a_claim_made_right_after_a_model_switch_lands_with_the_switch_s_verdict() {
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        let held = uuid::Uuid::new_v4();
+        app.set_session_id(held.to_string());
+        app.set_composer_history(crate::input::ComposerHistory::new());
+        assert_eq!(
+            app.state
+                .overlay_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .saturating_add(1),
+            1,
+            "the fixture: the driver counted the switch before claiming the next prompt"
+        );
+        app.state
+            .push_sent(held, "claimed behind the switch".to_string());
+        app.drain_shared_state();
+        assert!(
+            user_rows(&app)
+                .iter()
+                .all(|text| text != "claimed behind the switch"),
+            "the claim waits for the panel to apply the switch's figure: {:?}",
+            user_rows(&app)
+        );
+        assert_eq!(
+            app.session_history(),
+            Some(vec![]),
+            "and so does its recall"
+        );
+        let mut overlay = dch_config::SessionOverlay::new();
+        overlay.set("api.model", toml::Value::String("other-model".to_string()));
+        app.apply_session_update(SessionUpdate::ModelName {
+            name: "other-model".to_string(),
+            overlay,
+        });
+        assert_eq!(
+            user_rows(&app),
+            vec!["claimed behind the switch".to_string()],
+            "the verdict that moves the figure lands the row, though the session never moved"
+        );
+        assert_eq!(
+            app.session_history(),
+            Some(vec!["claimed behind the switch".to_string()]),
+            "and the recall with it"
+        );
+    }
+
+    #[test]
+    fn a_resume_verdict_applies_the_driver_s_figure_however_far_the_panel_s_own_count_stood() {
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        let held = uuid::Uuid::new_v4();
+        let resumed =
+            uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").expect("a uuid");
+        app.set_session_id(held.to_string());
+        app.set_composer_history(crate::input::ComposerHistory::new());
+        for _ in 0..3 {
+            app.count_driver_overlay_change();
+        }
+        assert_eq!(
+            app.state
+                .overlay_generation
+                .fetch_add(5, std::sync::atomic::Ordering::SeqCst)
+                .saturating_add(5),
+            5,
+            "the fixture: the driver's count stands two past the panel's own tally"
+        );
+        app.state
+            .push_sent(resumed, "claimed under the fifth count".to_string());
+        app.drain_shared_state();
+        app.apply_session_update(SessionUpdate::Resumed {
+            id: resumed.to_string(),
+            transcript: Vec::new(),
+            tokens: crate::queue::ResumedTokens {
+                cumulative_input: 0,
+                cumulative_output: 0,
+                last_input: 0,
+                context_tokens: 0,
+            },
+            permission_mode: dch_config::PermissionMode::default(),
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            generation: 5,
+        });
+        assert_eq!(
+            app.config_state.overlay_generation, 5,
+            "the verdict's figure is applied as it stands, not counted up to from the panel's own"
+        );
+        assert_eq!(
+            user_rows(&app),
+            vec!["claimed under the fifth count".to_string()],
+            "so a claim made under that figure lands with the verdict"
+        );
+    }
+
+    #[test]
+    fn guidance_read_under_a_session_the_panel_has_not_adopted_waits_for_its_verdict() {
+        let (observer, state) = crate::observer::TuiObserverState::new().into_observer();
+        let mut app = TuiApp::from_observer_state(dch_config::DchConfig::default(), state.clone());
+        let held = uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").expect("a uuid");
+        app.set_session_id(held.to_string());
+        app.set_composer_history(crate::input::ComposerHistory::new());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
+        app.state
+            .push_sent(held, "the current session's prompt".to_string());
+        app.drain_shared_state();
+        let adopted =
+            uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").expect("a uuid");
+        app.run_command(Command::Resume {
+            target: Some(adopted.to_string()),
+        });
+        assert!(app.pending_resume, "the fixture: the resume is pending");
+        state.push_steered("read under B".to_string());
+        state.note_adoption(adopted);
+        assert_eq!(
+            state
+                .overlay_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .saturating_add(1),
+            1,
+            "the fixture: the driver counted the adoption before the boundary read the steer"
+        );
+        observer.on_turn_start(&loopctl::observer::TurnStartContext {
+            turn: 1,
+            query: String::new(),
+        });
+        app.drain_shared_state();
+        assert_eq!(
+            app.session_history(),
+            Some(vec!["the current session's prompt".to_string()]),
+            "the steer read under B waits: the current session's cell takes nothing for a run \
+             the panel has not adopted"
+        );
+        assert!(
+            user_rows(&app).iter().all(|text| text != "read under B"),
+            "and its row with it: {:?}",
+            user_rows(&app)
+        );
+        app.apply_session_update(SessionUpdate::Resumed {
+            id: adopted.to_string(),
+            transcript: Vec::new(),
+            tokens: crate::queue::ResumedTokens {
+                cumulative_input: 0,
+                cumulative_output: 0,
+                last_input: 0,
+                context_tokens: 0,
+            },
+            permission_mode: dch_config::PermissionMode::default(),
+            overlay: dch_config::SessionOverlay::new(),
+            history: vec!["B's earlier prompt".to_string()],
+            generation: 1,
+        });
+        assert_eq!(
+            app.session_history(),
+            Some(vec![
+                "B's earlier prompt".to_string(),
+                "read under B".to_string()
+            ]),
+            "once the verdict adopts B, the steer lands on B's recall once"
+        );
+        assert_eq!(
+            user_rows(&app),
+            vec!["read under B".to_string()],
+            "and its row on B's transcript, once"
         );
     }
 
@@ -4755,6 +5112,7 @@ mod tests {
             permission_mode: dch_config::PermissionMode::default(),
             overlay: dch_config::SessionOverlay::new(),
             history: vec!["B's earlier prompt".to_string()],
+            generation: 0,
         });
         assert_eq!(
             app.session_history(),
@@ -4961,6 +5319,7 @@ mod tests {
             permission_mode: dch_config::PermissionMode::default(),
             overlay: dch_config::SessionOverlay::new(),
             history: vec!["the resumed session's earlier prompt".to_string()],
+            generation: 0,
         });
         app.composer
             .input
@@ -5333,6 +5692,7 @@ mod tests {
                 text: "the instant prompt".to_string(),
                 steered: false,
                 session: None,
+                boundary: 0,
             });
         subject.exit_command();
         assert_eq!(
@@ -5569,6 +5929,7 @@ mod tests {
             permission_mode: dch_config::PermissionMode::Auto,
             overlay: dch_config::SessionOverlay::new(),
             history: vec!["the resumed session's prompt".to_string()],
+            generation: 0,
         });
         assert_eq!(
             cell.snapshot_for(resumed),

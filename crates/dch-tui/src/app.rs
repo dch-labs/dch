@@ -360,6 +360,50 @@ impl Sections {
     }
 }
 
+/// A sent graduation held whole until the panel catches up with it.
+///
+/// What the drain set aside: the row's text and steer flag, the session the
+/// claim named, the figure it was stamped with, and the moment it was made —
+/// so it lands through the unchanged [`land_sent_prompt`](TuiApp::land_sent_prompt)
+/// with the stamp its claim carried, not the stamp of its landing.
+struct HeldSent {
+    /// The text as the run that took it received it.
+    ///
+    /// The whole prompt, carried verbatim through the holding so the row
+    /// that lands is the one the claim would have written — an edit saved
+    /// before the claim reads as its edit here as it does in the drain.
+    text: String,
+
+    /// Whether a steer carried this text rather than a driver's claim.
+    ///
+    /// Read by the landing exactly as the drain reads it: a steered row is
+    /// no run boundary, so the plan a claim retires stands through it, and
+    /// a held steer lands as the steer it was, however late.
+    steered: bool,
+
+    /// The session the driver's save target named at the claim.
+    ///
+    /// `None` for a steer before any launch named a session, and for a row
+    /// a test pushed without one: those land on the figure alone. A
+    /// graduation naming a session keeps waiting until the panel holds it,
+    /// whatever figure it carries — the belt beneath the figure.
+    session: Option<uuid::Uuid>,
+
+    /// The driver's overlay count at the claim.
+    ///
+    /// What the drain compared with the panel's figure to hold the row, and
+    /// what the landing compares again: the row lands on the first update
+    /// that applies a figure at least this high.
+    boundary: u64,
+
+    /// When the claim was made, for the row's own stamp.
+    ///
+    /// Taken by the drain as it held the row, so the transcript shows the
+    /// prompt at the moment it reached the run — not at the moment the
+    /// verdict let it land, which can be a transition later.
+    now: chrono::DateTime<chrono::Utc>,
+}
+
 /// The main TUI application.
 ///
 /// Owns the event loop, the input buffer, and the shared state
@@ -527,18 +571,33 @@ pub struct TuiApp {
     /// change is pending.
     pub(crate) pending_fresh_recall: Vec<(u64, String)>,
 
-    /// Claims the driver made for a session whose verdict has not landed yet.
+    /// Sent graduations made past the adoption boundary the panel has applied.
     ///
-    /// A claim names the session the driver's save target stood on when it
-    /// was made, and the shared recall takes it only once the panel holds
-    /// that session: before a `/resume`'s or a `/clear`'s verdict the cell
-    /// is still the outgoing session's, and a claim written there would be
-    /// lost to the re-seed or filed under a session that never sent it. The
-    /// claim waits here, in claim order, and is recorded when the verdict
-    /// that names its session lands
-    /// ([`land_held_claims`](Self::land_held_claims)). A claim for a session
-    /// the panel already holds never comes here.
-    pending_claims: Vec<(uuid::Uuid, String)>,
+    /// A graduation carries the driver's overlay count at the claim and, for
+    /// a driver's claim, the session it was made under; one stamped past the
+    /// count the panel has applied, or naming a session the panel does not
+    /// hold, was made after a transition the panel has not taken — the
+    /// driver moved the saver and started the next run before the verdict
+    /// landed. Its row would join the outgoing conversation, to be replaced
+    /// or emptied by the verdict, and its recall would be lost to the
+    /// re-seed, so it waits here whole, in arrival order, and lands after
+    /// the verdict that applies its count
+    /// ([`land_held_graduations`](Self::land_held_graduations)). Every one
+    /// of them is a post-transition claim, so none is in the snapshot the
+    /// verdict re-seeds from: the two sets never overlap. A graduation the
+    /// panel is caught up with never comes here.
+    pending_graduations: Vec<HeldSent>,
+
+    /// Guidance accepted on the editor while a session change is pending.
+    ///
+    /// A steer is the editor's from the moment the run takes it, and a
+    /// verdict's re-seed of the editor would drop it — it has no queue id,
+    /// so the prompts' side list does not carry it. Kept here for the
+    /// session the change brings and replayed into the editor beside that
+    /// list when the verdict lands; the shared recall still waits for the
+    /// steered row, so unread guidance never becomes a saved prompt. A
+    /// refusal drops it, the editor never having lost the entry.
+    pending_guidance: Vec<String>,
 
     /// Whether a live `/resume` is waiting for the driver's verdict.
     ///
@@ -720,7 +779,8 @@ impl TuiApp {
             composer_history: None,
             pending_clear: false,
             pending_fresh_recall: Vec::new(),
-            pending_claims: Vec::new(),
+            pending_graduations: Vec::new(),
+            pending_guidance: Vec::new(),
             pending_resume: false,
             compaction_publications_held: Vec::new(),
             queue: QueueState::default(),
@@ -843,7 +903,10 @@ impl TuiApp {
     /// the channel carries: a provider switch's settings, a resumed
     /// session's transcript, and the driver's notices. A model or provider
     /// fact lands on the session's own layer as it arrives — the moment
-    /// is the loop's verdict, never the send.
+    /// is the loop's verdict, never the send. Once the update's own half is
+    /// applied, the sent graduations held past the figure or the session it
+    /// moved land — whichever verdict moved them: a `SessionId`'s or a
+    /// `Resumed`'s re-seed, a switch's count, a restore's figure.
     pub fn apply_session_update(&mut self, update: SessionUpdate) {
         match update {
             SessionUpdate::SessionId {
@@ -851,13 +914,10 @@ impl TuiApp {
                 cleared,
                 generation,
             } => {
-                self.host.session_id = Some(id.clone());
+                self.host.session_id = Some(id);
                 if cleared {
                     self.pending_clear = false;
                     self.land_clear_on_the_panel();
-                }
-                if let Ok(session) = uuid::Uuid::parse_str(&id) {
-                    self.land_held_claims(session);
                 }
                 self.config_state.overlay_generation = generation;
             }
@@ -873,13 +933,13 @@ impl TuiApp {
                 permission_mode,
                 overlay,
                 history,
+                generation,
             } => {
                 self.config.runner.permission_mode = permission_mode;
                 self.set_session_overlay(overlay);
                 let _adopted = self.adopt_effective_config("resume");
                 self.apply_display_state();
                 self.config.runner.permission_mode = permission_mode;
-                self.count_driver_overlay_change();
                 let session = uuid::Uuid::parse_str(&id);
                 self.composer.input.set_history(history.clone());
                 if let Some(cell) = &self.composer_history {
@@ -892,10 +952,11 @@ impl TuiApp {
                 for (_, prompt) in std::mem::take(&mut self.pending_fresh_recall) {
                     self.composer.input.record(prompt);
                 }
-                self.adopt_resumed_session(id, transcript, tokens);
-                if let Ok(session) = session {
-                    self.land_held_claims(session);
+                for text in std::mem::take(&mut self.pending_guidance) {
+                    self.composer.input.record(text);
                 }
+                self.adopt_resumed_session(id, transcript, tokens);
+                self.config_state.overlay_generation = generation;
             }
             SessionUpdate::PermissionMode { mode } => {
                 self.config.runner.permission_mode = mode;
@@ -923,10 +984,12 @@ impl TuiApp {
             SessionUpdate::ResumeRefused => {
                 self.pending_resume = false;
                 self.pending_fresh_recall.clear();
+                self.pending_guidance.clear();
             }
             SessionUpdate::ClearRefused => {
                 self.pending_clear = false;
                 self.pending_fresh_recall.clear();
+                self.pending_guidance.clear();
             }
             SessionUpdate::RunningConfig { config } => {
                 match dch_config::DchConfig::from_toml_value(config) {
@@ -954,6 +1017,7 @@ impl TuiApp {
             SessionUpdate::Notice { text } => self.post_notice(text),
             SessionUpdate::SessionCatalog { rows } => self.open_session_picker(rows),
         }
+        self.land_held_graduations();
     }
 
     /// The session's own overlay, as the value commands hold it.
@@ -3030,27 +3094,8 @@ impl TuiApp {
         let graduations = take_locked(&self.state.graduations);
         let mut pending_compactions = take_locked(&self.state.compactions);
         pending_compactions.sort_by_key(|event| event.seq);
-        let retry_lines = take_locked(&self.state.retry_lines);
         let now = chrono::Utc::now();
-        for line in retry_lines {
-            if let Some(index) = self.tools.retry_row_index.get(&line.episode).copied() {
-                if let Some(TuiMessage::System { text, .. }) = self.conversation.get_mut(index) {
-                    *text = line.text;
-                    if index < self.bake.conversation_baked_through {
-                        self.bake.rebake_whole(BakeCause::Stream);
-                    } else {
-                        self.bake.bump_generation();
-                    }
-                }
-            } else {
-                self.push_message(TuiMessage::System {
-                    text: line.text.clone(),
-                    timestamp: now,
-                });
-                let index = self.conversation.len().saturating_sub(1);
-                self.tools.retry_row_index.insert(line.episode, index);
-            }
-        }
+        self.land_retry_lines(take_locked(&self.state.retry_lines), now);
         if !self.state.agent_running.load(Ordering::SeqCst) {
             self.return_guidance();
         }
@@ -3069,18 +3114,21 @@ impl TuiApp {
                     text,
                     steered,
                     session,
+                    boundary,
                     seq,
                 } => {
-                    // Whatever the pass queued before this claim lands
-                    // first: the prompt was waiting behind it.
-                    let before = pending_compactions
-                        .iter()
-                        .position(|event| event.seq >= seq)
-                        .unwrap_or(pending_compactions.len());
-                    for event in pending_compactions.drain(..before) {
-                        self.land_compaction_event(event);
+                    if self.sent_is_ahead(session, boundary) {
+                        self.pending_graduations.push(HeldSent {
+                            text,
+                            steered,
+                            session,
+                            boundary,
+                            now,
+                        });
+                        continue;
                     }
-                    first_prompt |= self.land_sent_prompt(text, steered, session, now);
+                    self.land_compactions_before(seq, &mut pending_compactions);
+                    first_prompt |= self.land_sent_prompt(text, steered, now);
                 }
                 Graduation::Reply { text, thinking } => {
                     let mut blocks = Vec::new();
@@ -3179,29 +3227,83 @@ impl TuiApp {
         }
     }
 
+    /// Land the retry episode lines the observer queued, each onto its own row.
+    ///
+    /// An episode's later line rewrites the row its first line opened — the
+    /// row is the episode's, not the attempt's — and rebakes or bumps the
+    /// bake as the rewrite's position calls for; a first line opens a
+    /// system row and the episode's index is remembered by it, so the next
+    /// line finds the row however the conversation has grown since.
+    fn land_retry_lines(
+        &mut self,
+        retry_lines: Vec<crate::observer::RetryLine>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) {
+        for line in retry_lines {
+            if let Some(index) = self.tools.retry_row_index.get(&line.episode).copied() {
+                if let Some(TuiMessage::System { text, .. }) = self.conversation.get_mut(index) {
+                    *text = line.text;
+                    if index < self.bake.conversation_baked_through {
+                        self.bake.rebake_whole(BakeCause::Stream);
+                    } else {
+                        self.bake.bump_generation();
+                    }
+                }
+            } else {
+                self.push_message(TuiMessage::System {
+                    text: line.text.clone(),
+                    timestamp: now,
+                });
+                let index = self.conversation.len().saturating_sub(1);
+                self.tools.retry_row_index.insert(line.episode, index);
+            }
+        }
+    }
+
+    /// Land every compaction row queued under a lower draw than `seq`, in draw order.
+    ///
+    /// Whatever pass settled before a claim is landed before the claim's
+    /// row: the prompt was waiting behind that pass while the driver held
+    /// the loop, and the conversation must read that way — the pass's row
+    /// first, the prompt that queued behind it under it — rather than in
+    /// the order two buffers would happen to drain in.
+    fn land_compactions_before(&mut self, seq: u64, pending: &mut Vec<CompactionEvent>) {
+        let before = pending
+            .iter()
+            .position(|event| event.seq >= seq)
+            .unwrap_or(pending.len());
+        for event in pending.drain(..before) {
+            self.land_compaction_event(event);
+        }
+    }
+
     /// Land a sent prompt's row, and say whether it is the conversation's
     /// first.
     ///
     /// The row joins the conversation, and the shared recall takes the prompt
     /// with it — the driver's claim is what makes a queued prompt one the
     /// session sent, so the saver's list follows the row and never the
-    /// keystroke — under the session the claim names
-    /// ([`record_claim`](Self::record_claim)), never under whichever the
-    /// panel happens to hold. The plan a non-steered prompt interrupts is
-    /// retired. The answer is `true` when no user row stood before it: the
-    /// first prompt is the save point that opens the session.
+    /// keystroke. This is the one writer of the shared list for a sent
+    /// prompt, and it runs only for a graduation the panel is caught up
+    /// with: the drain holds one made past its figure or under a session the
+    /// panel does not hold ([`sent_is_ahead`](Self::sent_is_ahead)), so by
+    /// the time a row lands, the conversation and the cell are the session's
+    /// the claim names. The plan a non-steered prompt interrupts is retired.
+    /// The answer is `true` when no user row stood before it: the first
+    /// prompt is the save point that opens the session.
     fn land_sent_prompt(
         &mut self,
         text: String,
         steered: bool,
-        session: Option<uuid::Uuid>,
         now: chrono::DateTime<chrono::Utc>,
     ) -> bool {
         let first = !self
             .conversation
             .iter()
             .any(|message| matches!(message, TuiMessage::User { .. }));
-        self.record_claim(session, &text);
+        if let Some(history) = &self.composer_history {
+            history.push(text.clone());
+        }
         self.push_message(TuiMessage::User {
             text,
             timestamp: now,
@@ -3215,25 +3317,18 @@ impl TuiApp {
         first
     }
 
-    /// Record one claim on the shared recall, under the session that made it.
+    /// Whether a sent graduation was made past the adoption the panel has applied.
     ///
-    /// A claim the panel's session answers is recorded at once. One that
-    /// names a session the panel does not yet hold — the target of a
-    /// `/resume`, the fresh id of a `/clear`, claimed in the window before
-    /// the verdict landed — waits in [`pending_claims`](Self::pending_claims)
-    /// for that verdict, since the cell it would land in is still the
-    /// outgoing session's. A steer names no session: the run it rides is the
-    /// panel's own, and the row records where the panel stands.
-    fn record_claim(&mut self, session: Option<uuid::Uuid>, text: &str) {
-        if let Some(session) = session
-            && !self.holds_session(session)
-        {
-            self.pending_claims.push((session, text.to_string()));
-            return;
-        }
-        if let Some(history) = &self.composer_history {
-            history.push(text.to_string());
-        }
+    /// Two readings of one fact. The figure: a graduation stamped with the
+    /// driver's overlay count above the one the panel has applied was made
+    /// after a transition — a resume, a clear, a switch — whose verdict has
+    /// not landed, and the conversation and the cell are still the outgoing
+    /// session's. The session is the belt beneath it: a graduation naming a
+    /// session the panel does not hold waits for the same reason, whatever
+    /// its figure. A steer names no session and reads the figure alone.
+    fn sent_is_ahead(&self, session: Option<uuid::Uuid>, boundary: u64) -> bool {
+        boundary > self.config_state.overlay_generation
+            || session.is_some_and(|session| !self.holds_session(session))
     }
 
     /// Whether `session` is the one the panel holds.
@@ -3247,23 +3342,32 @@ impl TuiApp {
             .is_some_and(|held| uuid::Uuid::parse_str(held) == Ok(session))
     }
 
-    /// Record the claims that waited for `session`, now that the panel holds it.
+    /// Land the held graduations the panel is now caught up with, oldest first.
     ///
-    /// Called after the verdict's own half of the cell — the `/clear`'s
-    /// emptying or the resume's re-seed — so a waiting claim lands on the
-    /// session's list as it stands, in claim order, through the same push
-    /// every claim takes. A claim for another session keeps waiting for
-    /// the verdict that names it.
-    fn land_held_claims(&mut self, session: uuid::Uuid) {
-        for (claimed, text) in std::mem::take(&mut self.pending_claims) {
-            if claimed == session {
-                if let Some(history) = &self.composer_history {
-                    history.push(text);
-                }
+    /// Called at the end of every update, after the update's own half — the
+    /// `/clear`'s emptying or the resume's re-seed of the cell, the figure
+    /// a verdict assigns, the session it names — so a held row joins the
+    /// conversation the panel now holds and its recall lands on the cell as
+    /// that verdict left it. A graduation still ahead, by figure or by
+    /// session, keeps its place for the verdict that catches up with it.
+    /// The rows land directly, outside the drain: the compaction rows a
+    /// held graduation was queued behind have landed already, by the drain
+    /// that held it, and a verdict replaces or empties the conversation the
+    /// ordering was about. A held graduation is a claim made after the
+    /// transition the verdict applied, so it is never one of the prompts the
+    /// verdict's own history carries — the two sets are disjoint. A first
+    /// prompt landing here fires no turn-end hook: the idle exit's own flush
+    /// saves the session.
+    fn land_held_graduations(&mut self) {
+        let mut kept = Vec::new();
+        for held in std::mem::take(&mut self.pending_graduations) {
+            if self.sent_is_ahead(held.session, held.boundary) {
+                kept.push(held);
             } else {
-                self.pending_claims.push((claimed, text));
+                self.land_sent_prompt(held.text, held.steered, held.now);
             }
         }
+        self.pending_graduations = kept;
     }
 
     /// Flatten the conversation into styled lines for the given width.

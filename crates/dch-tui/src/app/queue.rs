@@ -1602,6 +1602,7 @@ mod tests {
             permission_mode: dch_config::PermissionMode::Auto,
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
+            generation: 0,
         });
         let texts: Vec<String> = app
             .conversation

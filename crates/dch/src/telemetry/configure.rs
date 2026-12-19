@@ -708,6 +708,36 @@ fn arm_exporter(
 #[cfg(feature = "telemetry-otel")]
 type MetricsPush = Arc<dyn Fn() + Send + Sync>;
 
+/// What the exit's flush has done with the exporter's final operation.
+///
+/// Shared between every caller of the flush [`arm_metrics_push`] arms, behind
+/// the one lock: the first to find it open takes the operation, a caller that
+/// finds it running waits, and one that finds it done answers the stored
+/// result. The operation runs exactly once however many exits race.
+#[cfg(feature = "telemetry-otel")]
+enum Flush {
+    /// Nothing has run yet.
+    ///
+    /// The state at arming: the caller that finds it claims the operation by
+    /// moving it to [`Flush::Running`] under the lock, and owns every step
+    /// from the slot's clearing to the shutdown.
+    Open,
+
+    /// A caller is running the operation.
+    ///
+    /// The slot's clearing, the final push, and the shutdown are in flight on
+    /// another thread; a caller that finds this waits on the condvar and runs
+    /// nothing itself, so the shutdown never overtakes the push it follows.
+    Running,
+
+    /// The operation settled, with the shutdown's result.
+    ///
+    /// Stored once by the caller that ran it, and answered by every later
+    /// caller as it stands: a second flush neither pushes nor shuts down,
+    /// and reports what the one that did found.
+    Done(Result<(), String>),
+}
+
 /// Arm the exporter's metrics pushes: a periodic task and the exit's final push, through one gate.
 ///
 /// Both pushes write the same gauges and the final push's reading is the
@@ -717,10 +747,19 @@ type MetricsPush = Arc<dyn Fn() + Send + Sync>;
 /// before its own push, so a periodic push already running completes
 /// first and the final reading lands after it, and one that has not
 /// started finds the flag and skips — the collector's last reading is
-/// always the final push's, never a tick-old one that finished late. The
-/// flush aborts the periodic task and runs `before_final` — the slot's
-/// clearing — ahead of its push, and `finish` — the exporter's shutdown —
-/// after it; a second flush finds nothing to do and answers `Ok`.
+/// always the final push's, never a tick-old one that finished late.
+///
+/// The operation is one owner's: the first flush to arrive claims it under
+/// the settled state's lock and runs its three steps in order — the periodic
+/// task's abort and `before_final`, the slot's clearing; the final push
+/// under the gate; `finish`, the exporter's shutdown — with that lock
+/// released for the whole of it, so a second flush arriving meanwhile finds
+/// the operation running and waits on the condvar until it settles. The
+/// second answers the first's result and runs nothing itself: the shutdown
+/// never runs over a push its caller did not make, and never before the
+/// push it follows has landed. The settled state's lock is held only to
+/// claim and to store, and the gate is never held across `finish`. A later
+/// flush finds the operation done and answers its result.
 #[cfg(feature = "telemetry-otel")]
 fn arm_metrics_push(
     push: MetricsPush,
@@ -755,8 +794,28 @@ fn arm_metrics_push(
         })
     });
     let periodic = Mutex::new(periodic.map(|task| task.abort_handle()));
-    let final_pushed = Mutex::new(false);
+    let flush = Arc::new((Mutex::new(Flush::Open), std::sync::Condvar::new()));
     Arc::new(move |_bound| {
+        {
+            let (settled, settled_signal) = &*flush;
+            let mut state = settled
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                match &*state {
+                    Flush::Done(result) => return result.clone(),
+                    Flush::Running => {
+                        state = settled_signal
+                            .wait(state)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    Flush::Open => {
+                        *state = Flush::Running;
+                        break;
+                    }
+                }
+            }
+        }
         if let Some(abort) = periodic
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -765,20 +824,20 @@ fn arm_metrics_push(
             abort.abort();
         }
         before_final();
-        let first = {
-            let mut final_pushed = final_pushed
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            !std::mem::replace(&mut *final_pushed, true)
-        };
-        if first {
+        {
             let mut stopped = stopped
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             *stopped = true;
             push();
         }
-        finish()
+        let result = finish();
+        let (settled, settled_signal) = &*flush;
+        *settled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Flush::Done(result.clone());
+        settled_signal.notify_all();
+        result
     })
 }
 
@@ -2170,6 +2229,7 @@ mod tests {
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
             defaults_hash: None,
+            saved_at: chrono::Utc::now(),
         })
     }
 
@@ -2976,6 +3036,116 @@ mod tests {
                 .len(),
             3,
             "and pushes nothing and shuts nothing down a second time"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "telemetry-otel")]
+    fn a_second_flush_waits_for_the_first_s_operation_and_answers_its_result() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_time()
+            .build()
+            .expect("the pin's runtime");
+        let _entered = runtime.enter();
+        let landed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let park_final = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (landed_tx, landed_rx) = std::sync::mpsc::channel::<()>();
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let go_rx = Mutex::new(Some(go_rx));
+        let push: MetricsPush = {
+            let landed = Arc::clone(&landed);
+            let park_final = Arc::clone(&park_final);
+            Arc::new(move || {
+                if park_final.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    let _ = parked_tx.send(());
+                    let release = go_rx
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    if let Some(release) = release {
+                        let _ = release.recv_timeout(std::time::Duration::from_secs(10));
+                    }
+                    landed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push("final push".to_string());
+                } else {
+                    let _ = landed_tx.send(());
+                    landed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push("periodic push".to_string());
+                }
+            })
+        };
+        let shut = Arc::clone(&landed);
+        let shut_once = Mutex::new(false);
+        let flush = arm_metrics_push(
+            push,
+            std::time::Duration::from_secs(10),
+            || {},
+            move || {
+                let mut shut_once = shut_once
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if std::mem::replace(&mut *shut_once, true) {
+                    return Ok(());
+                }
+                shut.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push("shut down".to_string());
+                Ok(())
+            },
+        );
+        landed_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the periodic task's first push lands");
+        park_final.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let first_flush = Arc::clone(&flush);
+        let (first_tx, first_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = first_tx.send(first_flush(std::time::Duration::from_secs(5)));
+        });
+        parked_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the first flush is parked inside its final push");
+        let returned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let second_flush = Arc::clone(&flush);
+        let second_returned = Arc::clone(&returned);
+        let (second_tx, second_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let answer = second_flush(std::time::Duration::from_secs(5));
+            second_returned.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = second_tx.send(answer);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            !returned.load(std::sync::atomic::Ordering::SeqCst),
+            "the second flush waits while the first is parked in its push"
+        );
+
+        go_tx.send(()).expect("the parked push is still listening");
+        let second = second_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the second answers once the first's operation settles");
+        let first = first_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the first answers its own operation");
+        first.expect("the first flush's shutdown answers Ok");
+        second.expect("the second answers the first's result");
+        assert_eq!(
+            *landed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![
+                "periodic push".to_string(),
+                "final push".to_string(),
+                "shut down".to_string()
+            ],
+            "the final push lands, then the shutdown, once"
         );
     }
 

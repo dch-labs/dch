@@ -382,6 +382,7 @@ async fn land_session_clear<E: std::fmt::Display>(
                 .lanes
                 .telemetry
                 .set_session_override(Some(telemetry_id));
+            context.state.note_adoption(telemetry_id);
         }
         let live_preset = context.overlay.get("permissions.preset").cloned();
         context.overlay = dch_config::SessionOverlay::new();
@@ -1574,6 +1575,89 @@ mod tests {
             dch_config::PermissionMode::Auto,
             "the loop's own config carries the file default, not the base's launch mode"
         );
+    }
+
+    #[tokio::test]
+    async fn a_live_resume_says_when_the_defaults_moved_under_the_session() {
+        for (recorded, running, said) in [
+            (Some(7), Some(9), true),
+            (Some(9), Some(9), false),
+            (None, Some(9), false),
+            (Some(7), None, false),
+        ] {
+            let dir = tempfile::tempdir().expect("sessions tempdir");
+            let root = dir.keep();
+            let b = uuid::Uuid::new_v4();
+            let saver = crate::session::SessionSaver::with_base_dir(
+                b,
+                "test-model".to_string(),
+                root.clone(),
+            )
+            .with_defaults_hash(recorded);
+            saver
+                .save_at(
+                    &[dch_tui::TuiMessage::User {
+                        text: "the resumed turn".to_string(),
+                        timestamp: chrono::Utc::now(),
+                        steered: false,
+                        unsent: false,
+                    }],
+                    crate::session::SessionTokens::default(),
+                    chrono::Utc::now(),
+                )
+                .expect("the resumed session lands");
+            let mut runner = unreachable_runner().await;
+            let (_, state) = TuiObserverState::new().into_observer();
+            let (session_tx, mut session_rx) = mpsc::unbounded_channel();
+            let parked_saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+                uuid::Uuid::new_v4(),
+                "m".to_string(),
+                root.clone(),
+            ));
+            let (transcript, _worker) = TranscriptWorker::spawn(parked_saver);
+            let mut context = DriverContext {
+                config: unreachable_config(),
+                defaults: Arc::new(unreachable_config()),
+                defaults_hash: running,
+                overlay: dch_config::SessionOverlay::new(),
+                flags: Arc::new(dch_config::SessionOverlay::new()),
+                workdir: std::path::PathBuf::from("."),
+                sessions_root: root.clone(),
+                state,
+                shutting_down: shutdown_flag(false),
+                lanes: InteractiveLanes::detached(),
+                overrides: RunOverrides {
+                    permission_named: false,
+                },
+            };
+            let adopted = apply_session_command(
+                &mut runner,
+                &transcript,
+                &session_tx,
+                SessionCommand::Resume { id: b.to_string() },
+                &mut context,
+            )
+            .await;
+            assert!(
+                adopted,
+                "the saved session adopts: {recorded:?} against {running:?}"
+            );
+            let notices: Vec<String> = std::iter::from_fn(|| session_rx.try_recv().ok())
+                .filter_map(|update| match update {
+                    SessionUpdate::Notice { text } => Some(text),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                notices.iter().any(|text| text == {
+                    "your defaults changed since this session last ran — display keys and \
+                     limits this session never set follow the new defaults; pin one with /set"
+                }),
+                said,
+                "the notice stands exactly when both hashes are recorded and differ: \
+                 {recorded:?} against {running:?}, notices {notices:?}"
+            );
+        }
     }
 
     #[tokio::test]

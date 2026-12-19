@@ -2716,6 +2716,7 @@ mod tests {
         drop(tx);
         let transcript = parked_transcript();
         let session = transcript.current_session_id();
+        let boundary = context_count_after_a_transition(&state);
 
         tokio::time::timeout(
             std::time::Duration::from_secs(30),
@@ -2738,17 +2739,31 @@ mod tests {
             .expect("graduation lock")
             .iter()
             .filter_map(|graduation| match graduation {
-                dch_tui::observer::Graduation::Sent { session, .. } => *session,
+                dch_tui::observer::Graduation::Sent {
+                    session, boundary, ..
+                } => Some((*session, *boundary)),
                 _ => None,
             })
             .collect::<Vec<_>>();
         assert_eq!(
             echoes,
-            vec![session, session],
-            "each echo names the session the save target stood on when the claim \
-             was made, so the display's shared recall records it under that \
-             session and no other"
+            vec![(Some(session), boundary), (Some(session), boundary)],
+            "each echo names the session the save target stood on and the overlay count \
+             the driver had counted when the claim was made, so the display records \
+             it under that session, and holds it past that figure until it applies one"
         );
+    }
+
+    /// Move the shared state's overlay count as a transition does.
+    ///
+    /// A resume, a clear, or a switch bumps the count before the driver
+    /// claims the next prompt; the pin's claims must carry the moved
+    /// figure, not the one the state was built with.
+    fn context_count_after_a_transition(state: &TuiObserverState) -> u64 {
+        state
+            .overlay_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            .saturating_add(1)
     }
 
     #[test]

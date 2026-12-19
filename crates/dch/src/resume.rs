@@ -66,6 +66,17 @@ pub(crate) enum ResumeControl {
     },
 }
 
+/// The wording that says the defaults file moved under a session being resumed.
+///
+/// One sentence for every surface that reports it — the terminal at a
+/// headless launch and at a TUI one, each under the program's `dch:` prefix,
+/// and the notice row at a live resume — so the three cannot part on what
+/// the user is told. The claim is the adoption's own: the display keys and
+/// the limits the session never set follow the new defaults from the resume
+/// on, and an override is how one value is pinned.
+pub(crate) const DEFAULTS_MOVED: &str = "your defaults changed since this session last ran — display keys and limits this session \
+     never set follow the new defaults; pin one with /set";
+
 /// A loaded session: everything both run modes need to continue it.
 ///
 /// Built by [`load_for_resume_in`] from one file read. The display
@@ -162,6 +173,14 @@ pub(crate) struct ResumeOutcome {
     /// Compared against the current file's hash at launch, so the
     /// changed-defaults notice can say so; `None` on an older file.
     pub(crate) defaults_hash: Option<u64>,
+
+    /// When the file on disk was last written.
+    ///
+    /// The record's own `saved_at`, carried out of the load: a live resume
+    /// compares it with the stamp of the newest save still queued for the
+    /// session and folds that envelope over the record only when the
+    /// record is no newer.
+    pub(crate) saved_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// Why a resume could not load a session.
@@ -536,6 +555,7 @@ pub(crate) fn load_for_resume_in_with_floor(
         overlay: loaded.overlay,
         history: loaded.history,
         defaults_hash: loaded.defaults_hash,
+        saved_at: loaded.saved_at,
     })
 }
 
@@ -1082,6 +1102,7 @@ mod tests {
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
             defaults_hash: None,
+            saved_at: chrono::Utc::now(),
         });
         let bare =
             crate::args::Args::try_parse_from(["dch", "--config", config_path.as_str()]).unwrap();
@@ -1181,6 +1202,7 @@ mod tests {
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
             defaults_hash: None,
+            saved_at: chrono::Utc::now(),
         });
         let bare =
             crate::args::Args::try_parse_from(["dch", "--config", config_path.as_str()]).unwrap();
@@ -1224,6 +1246,7 @@ mod tests {
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
             defaults_hash: None,
+            saved_at: chrono::Utc::now(),
         });
         assert_eq!(
             crate::headless::resolve_launch(&bare, &plain_outcome)
@@ -1272,6 +1295,7 @@ mod tests {
                 overlay: dch_config::SessionOverlay::new(),
                 history: Vec::new(),
                 defaults_hash: None,
+                saved_at: chrono::Utc::now(),
             });
             let effective = crate::headless::resolve_launch(&args, &control)
                 .expect("resolves")
@@ -2350,6 +2374,7 @@ mod tests {
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
             defaults_hash: None,
+            saved_at: chrono::Utc::now(),
         });
         let effective = crate::headless::resolve_launch(&args, &control)
             .expect("resolves")
@@ -2402,6 +2427,7 @@ mod tests {
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
             defaults_hash: None,
+            saved_at: chrono::Utc::now(),
         };
         let redacted = history_for_resume(&outcome, true);
         let raw = redacted
@@ -2460,6 +2486,7 @@ mod tests {
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
             defaults_hash: None,
+            saved_at: chrono::Utc::now(),
         };
         let replayed = serde_json::to_string(&history_for_resume(&outcome, true)).unwrap();
         assert!(
@@ -2511,6 +2538,7 @@ mod tests {
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
             defaults_hash: None,
+            saved_at: chrono::Utc::now(),
         };
         let replayed = serde_json::to_string(&history_for_resume(&outcome, true)).unwrap();
         assert!(

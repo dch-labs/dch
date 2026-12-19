@@ -228,9 +228,11 @@ impl TranscriptHandle {
     /// panel may publish too late: a setting the session accepted is on
     /// its way to the file the moment the commit stands, whichever task
     /// drains the session lane and whenever. Answers whether anything was
-    /// queued — a stamp that left the envelope as it was queues nothing —
-    /// and a session whose file does not stand writes nothing when the
-    /// writer arrives at it.
+    /// put in the writer's way — a stamp that left the envelope as it was
+    /// queues nothing new, but a failed save the session still owes goes
+    /// back in the queue, so the repeated commit after storage recovers is
+    /// what retries it. A session whose file does not stand writes nothing
+    /// when the writer arrives at it.
     pub(crate) fn persist_metadata(&self) -> bool {
         let saver_cell = self
             .saver
@@ -249,9 +251,25 @@ impl TranscriptHandle {
     /// writer writes the envelope over the file as it stands. The composer
     /// history is read from the panel's cell as a publish reads it, so the
     /// file's recall never regresses to a list older than the one it holds.
+    /// With the mark already down there is no new envelope to carry, and
+    /// the call still reaches for a save of this session the writer failed
+    /// to land
+    /// ([`PendingSaves::requeue_failed_of`]): the mark was cleared when
+    /// that save was first queued, so nothing else would ever ask for it
+    /// again.
     fn pin_metadata(&self, saver: &Arc<crate::session::SessionSaver>) -> bool {
         if !self.metadata_unsaved.swap(false, Ordering::SeqCst) {
-            return false;
+            let moved = {
+                let mut pending = self
+                    .pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                pending.requeue_failed_of(saver.session_id())
+            };
+            if moved {
+                self.signal.notify_one();
+            }
+            return moved;
         }
         let saver = self.with_history_from_cell(saver);
         let mut pending = self
@@ -368,8 +386,9 @@ impl TranscriptHandle {
             })?;
         let saver = match envelope {
             WaitingDisplay::Published(snapshot) => snapshot.saver.as_ref(),
-            WaitingDisplay::Metadata(saver) => saver.as_ref(),
+            WaitingDisplay::Metadata { saver, .. } => saver.as_ref(),
         };
+        let saved_at = envelope.stamped_at();
         let transcript = newest_published(&pending, id).map(|display| QueuedTranscript {
             messages: display.messages.clone(),
             tokens: display.tokens,
@@ -396,6 +415,7 @@ impl TranscriptHandle {
         });
         Some(QueuedForResume {
             transcript,
+            saved_at,
             model: saver.model().to_string(),
             permission_mode: saver.permission_mode(),
             title: saver.title().map(str::to_string),
@@ -741,9 +761,11 @@ impl TranscriptHandle {
     /// between the stamps, so none reaches the queue or the file carrying
     /// one stamp and lacking the other, and the save that closes the
     /// section restamps a transcript of the session still waiting or queues
-    /// the envelope on its own. Answers whether anything was queued, as
-    /// [`persist_metadata`](Self::persist_metadata) does: a switch that
-    /// lands the values already held queues nothing.
+    /// the envelope on its own. The model is the one the loop runs — the
+    /// resolved spelling of the switch, not the command's — so the file
+    /// names an entry the profiles list. Answers whether anything was
+    /// queued, as [`persist_metadata`](Self::persist_metadata) does: a
+    /// switch that lands the values already held queues nothing.
     pub(crate) fn commit_model_switch(
         &self,
         overlay: dch_config::SessionOverlay,
@@ -933,7 +955,25 @@ enum WaitingDisplay {
     /// session's file holds once every transcript queued ahead of it has
     /// landed, so the file ends in the newest content under the newest
     /// envelope; a session whose file does not stand is left alone.
-    Metadata(Arc<crate::session::SessionSaver>),
+    Metadata {
+        /// The envelope to write, for the session it targets.
+        ///
+        /// The saver as the commit stamped it — the model, the layer, the
+        /// mode, the title, the recall, the defaults hash — with no content
+        /// of its own; the writer hands it to
+        /// [`rewrite_metadata`](crate::session::SessionSaver::rewrite_metadata)
+        /// to lay over the file as it stands, and a resume reads it as the
+        /// newest envelope known for the session.
+        saver: Arc<crate::session::SessionSaver>,
+
+        /// When the save was queued.
+        ///
+        /// The freshness a resume compares the disk record's own stamp
+        /// against: a record written after this moment carries this
+        /// envelope already, since a publish clones the saver as it stands,
+        /// and the adoption leaves the record alone.
+        queued_at: chrono::DateTime<chrono::Utc>,
+    },
 }
 
 impl WaitingDisplay {
@@ -944,7 +984,19 @@ impl WaitingDisplay {
     fn session_id(&self) -> uuid::Uuid {
         match self {
             Self::Published(snapshot) => snapshot.saver.session_id(),
-            Self::Metadata(saver) => saver.session_id(),
+            Self::Metadata { saver, .. } => saver.session_id(),
+        }
+    }
+
+    /// When this save was handed to the writer.
+    ///
+    /// A published transcript's publish moment, a metadata save's queue
+    /// moment: the stamp a resume reads off the newest display save of a
+    /// session to judge whether the file on disk was written after it.
+    fn stamped_at(&self) -> chrono::DateTime<chrono::Utc> {
+        match self {
+            Self::Published(snapshot) => snapshot.saved_at,
+            Self::Metadata { queued_at, .. } => *queued_at,
         }
     }
 }
@@ -963,6 +1015,14 @@ impl WaitingDisplay {
 /// writer has taken stays visible in the in-flight half until its
 /// write lands, so a resume read never falls back to the file the
 /// write has not reached yet.
+///
+/// A display write that fails is owed, not dropped: its entry moves to
+/// [`retry`](Self::retry), and nothing retries it until new work arrives
+/// or a commit asks — every arrival splices the owed entries back ahead of
+/// itself, and a commit with nothing new to queue puts its own session's
+/// owed entries back. A failed machine write is out of this: it is logged
+/// and dropped as before, since the next turn's snapshot carries the whole
+/// history again.
 #[derive(Default)]
 struct PendingSaves {
     /// Display saves waiting to persist, newest per session.
@@ -990,13 +1050,30 @@ struct PendingSaves {
     ///
     /// The same visibility rule on the engine half.
     in_flight_machine: Vec<MachineSnapshot>,
+
+    /// Display saves whose write failed, oldest first, waiting for a way back.
+    ///
+    /// The debt a failed write leaves: the entry as it was handed to the
+    /// writer, content and pinned saver together, kept in the order the
+    /// writes were attempted. Not the writer's to retry on its own — a
+    /// storage that just refused a write would be asked again at once —
+    /// so the condvar's predicate reads this as nothing owed to the
+    /// thread, and the entries return through
+    /// [`resettle_retry`](Self::resettle_retry) on the next arrival or
+    /// [`requeue_failed_of`](Self::requeue_failed_of) on the next commit
+    /// for their session. The writer's shutdown leaves what
+    /// stands here: a quitting process has no later work to ride.
+    retry: Vec<WaitingDisplay>,
 }
 
 impl PendingSaves {
     /// Whether neither half is waiting.
     ///
     /// The writer's condvar predicate: sleep only when there is
-    /// nothing of either kind to persist.
+    /// nothing of either kind to persist. A failed save owed in
+    /// [`retry`](Self::retry) does not count — it is not the writer's to
+    /// retry on its own, and the thread sleeps until an arrival or a
+    /// commit puts it back in the queue.
     fn is_empty(&self) -> bool {
         self.display.is_empty()
             && self.machine.is_empty()
@@ -1015,6 +1092,7 @@ impl PendingSaves {
     /// with what it replaces: the publish pinned the saver as it stood,
     /// the envelope included.
     fn push_display(&mut self, snapshot: TranscriptSnapshot) {
+        self.resettle_retry();
         let id = snapshot.saver.session_id();
         self.display.retain(|waiting| waiting.session_id() != id);
         self.display.push(WaitingDisplay::Published(snapshot));
@@ -1022,24 +1100,115 @@ impl PendingSaves {
 
     /// Queue one metadata save, or restamp the transcript waiting for its session.
     ///
-    /// A transcript of the session still waiting for the writer already
-    /// holds the newest content, so it takes the new envelope in place and
-    /// keeps its place in the queue. Otherwise the envelope queues on its
-    /// own — behind any transcript of the session the writer already holds
-    /// in flight, which lands first — replacing a metadata save waiting for
-    /// the same session.
+    /// A transcript of the session still with the writer already holds the
+    /// newest content, so it takes the new envelope in place: one waiting
+    /// keeps its place in the queue, one the writer is writing carries the
+    /// new saver if its write fails and it comes back owed, and one already
+    /// owed is restamped where it stands. Otherwise the envelope queues on
+    /// its own — behind any transcript of the session the writer already
+    /// holds in flight, which lands first — replacing a metadata save
+    /// waiting for the same session. The owed entries of every session
+    /// return to the queue first, so a failed transcript of this one is
+    /// restamped rather than written later under the envelope it failed
+    /// with.
     fn push_metadata(&mut self, saver: Arc<crate::session::SessionSaver>) {
+        self.resettle_retry();
         let id = saver.session_id();
-        if let Some(WaitingDisplay::Published(waiting)) = self
+        let waiting = self
             .display
             .iter_mut()
-            .find(|waiting| waiting.session_id() == id)
-        {
-            waiting.saver = saver;
+            .chain(self.in_flight_display.iter_mut())
+            .chain(self.retry.iter_mut())
+            .find(|waiting| waiting.session_id() == id);
+        if let Some(WaitingDisplay::Published(snapshot)) = waiting {
+            snapshot.saver = saver;
             return;
         }
         self.display.retain(|waiting| waiting.session_id() != id);
-        self.display.push(WaitingDisplay::Metadata(saver));
+        self.display.push(WaitingDisplay::Metadata {
+            saver,
+            queued_at: chrono::Utc::now(),
+        });
+    }
+
+    /// Put the owed entries back in the queue, ahead of what waits, oldest first.
+    ///
+    /// Every arrival runs this before it queues itself, so a failed write is
+    /// retried by the next work rather than by a loop. An owed entry whose
+    /// session already has a waiting entry is dropped: the waiting one is
+    /// newer and was pinned from a saver at least as stamped, so an older
+    /// failure never supersedes a newer save. Two owed entries of one
+    /// session keep the newer alone, for the same reason.
+    fn resettle_retry(&mut self) {
+        if self.retry.is_empty() {
+            return;
+        }
+        let owed = std::mem::take(&mut self.retry);
+        let mut front = Vec::new();
+        for (index, entry) in owed.iter().enumerate() {
+            if !self.owed_is_superseded(&owed, index) {
+                front.push(entry.clone());
+            }
+        }
+        front.extend(std::mem::take(&mut self.display));
+        self.display = front;
+    }
+
+    /// Whether the owed entry at `index` gives way to a newer save of its session.
+    ///
+    /// The one supersession rule both ways back read, so an arrival and a
+    /// commit cannot part on it: an entry the session has waiting or in
+    /// flight is newer than anything owed — it was pinned from a saver at
+    /// least as stamped, and a publish after a stamp clones the stamped
+    /// saver — and among the owed entries themselves only a session's
+    /// newest survives. Superseded entries are dropped, never written: an
+    /// older failure must not stand beside or behind a newer save, where a
+    /// later metadata save's newest-wins rule would take the newer entry
+    /// with it. Read against the pool and the queue as they stand when the
+    /// caller walks them, before any entry is put back.
+    fn owed_is_superseded(&self, owed: &[WaitingDisplay], index: usize) -> bool {
+        owed.get(index).is_some_and(|entry| {
+            owed.iter()
+                .skip(index.saturating_add(1))
+                .any(|later| later.session_id() == entry.session_id())
+                || self
+                    .display
+                    .iter()
+                    .chain(self.in_flight_display.iter())
+                    .any(|waiting| waiting.session_id() == entry.session_id())
+        })
+    }
+
+    /// Move the owed entries of `session` back to the front of the queue, the newer ones alone.
+    ///
+    /// The commit's way back for a failed save, run when the mark is down
+    /// and there is nothing new to queue: the entries the writer failed to
+    /// land for this session return oldest first, ahead of what waits —
+    /// except those a newer save of the session supersedes
+    /// ([`owed_is_superseded`](Self::owed_is_superseded)): one whose session
+    /// has an entry waiting or in flight is dropped, as on an arrival, since
+    /// that entry was pinned from a saver at least as stamped and already
+    /// carries what the failed save was to land. Answers whether anything
+    /// moved, so a commit that found neither a moved envelope nor an owed
+    /// save still standing is the no-op it was.
+    fn requeue_failed_of(&mut self, session: uuid::Uuid) -> bool {
+        let (owed, kept): (Vec<WaitingDisplay>, Vec<WaitingDisplay>) =
+            std::mem::take(&mut self.retry)
+                .into_iter()
+                .partition(|entry| entry.session_id() == session);
+        self.retry = kept;
+        let mut front = Vec::new();
+        for (index, entry) in owed.iter().enumerate() {
+            if !self.owed_is_superseded(&owed, index) {
+                front.push(entry.clone());
+            }
+        }
+        let moved = !front.is_empty();
+        if moved {
+            front.extend(std::mem::take(&mut self.display));
+            self.display = front;
+        }
+        moved
     }
 
     /// Queue one machine snapshot, newest-wins within its session.
@@ -1050,6 +1219,7 @@ impl PendingSaves {
     /// send path produces one — the stamp happens before the queue is
     /// reached.
     fn push_machine(&mut self, snapshot: MachineSnapshot) {
+        self.resettle_retry();
         let Some(saver) = snapshot.saver.as_ref() else {
             return;
         };
@@ -1096,7 +1266,11 @@ fn newest_published(pending: &PendingSaves, id: uuid::Uuid) -> Option<&Transcrip
 /// A resume that is about to adopt an identity reads this before it
 /// trusts the file on disk: the envelope is newer than the file's whenever
 /// a commit queued a save the writer has not landed, and a transcript still
-/// waiting on the writer is newer than the file it will become.
+/// waiting on the writer is newer than the file it will become. The whole
+/// of it is folded over the file only when it is at least as new as the
+/// file: a record the writer wrote after the newest queued save was handed
+/// over already carries that save's envelope, since a publish clones the
+/// saver as it stands, and its recall is the fresher.
 pub(crate) struct QueuedForResume {
     /// The published transcript of the newest waiting publish, when one stands.
     ///
@@ -1104,6 +1278,13 @@ pub(crate) struct QueuedForResume {
     /// the file's content is then the freshest there is, and the resume
     /// keeps it under the envelope read here.
     pub(crate) transcript: Option<QueuedTranscript>,
+
+    /// When the newest display save of the session was handed to the writer.
+    ///
+    /// A published transcript's publish moment, a metadata save's queue
+    /// moment — the stamp the adoption compares the disk record's own
+    /// against, and stands down when the record is the newer.
+    pub(crate) saved_at: chrono::DateTime<chrono::Utc>,
 
     /// The model the queued state was saved under.
     ///
@@ -1195,6 +1376,13 @@ pub(crate) struct QueuedTranscript {
 /// session identity even while a write is stalled. Joining waits out
 /// the in-flight write and anything still queued, so a quitting
 /// session persists its last turn.
+///
+/// A display write that fails is owed, not dropped: its entry moves to the
+/// queue's retry half, and the next arrival or the next commit for its
+/// session puts it back in front of the writer. The thread never retries
+/// on its own — a storage that has just refused a write would be asked
+/// again at once — and the join does not either: a quitting process has
+/// no later work to ride, and what stood owed goes with it.
 pub(crate) struct TranscriptWorker {
     /// The mailbox the writer drains, shared with the handles.
     ///
@@ -1340,18 +1528,19 @@ impl TranscriptWorker {
                                 snapshot.tokens,
                                 snapshot.saved_at,
                             ),
-                            WaitingDisplay::Metadata(saver) => saver
+                            WaitingDisplay::Metadata { saver, .. } => saver
                                 .rewrite_metadata()
                                 .map(|_| ())
                                 .map_err(std::convert::Into::into),
                         };
-                        if let Err(err) = written {
-                            tracing::warn!(error = %err, "session transcript could not be saved");
-                        }
                         let mut guard = thread_pending
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        guard.in_flight_display.remove(0);
+                        let attempted = guard.in_flight_display.remove(0);
+                        if let Err(err) = written {
+                            tracing::warn!(error = %err, "session transcript could not be saved");
+                            guard.retry.push(attempted);
+                        }
                     }
                     if let Some((messages, saved_at, compactions, saver)) = machine {
                         let written = saver
@@ -2380,7 +2569,7 @@ mod tests {
                 .pending
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(WaitingDisplay::Metadata(queued)) = pending
+            let Some(WaitingDisplay::Metadata { saver: queued, .. }) = pending
                 .display
                 .iter()
                 .find(|waiting| waiting.session_id() == fresh)
@@ -2396,6 +2585,306 @@ mod tests {
         assert!(
             !handle.commit_model_switch(moved, "the third model"),
             "a switch landing the values already held queues nothing"
+        );
+    }
+
+    fn wait_until(what: &str, mut holds: impl FnMut() -> bool) {
+        let started = std::time::Instant::now();
+        while !holds() {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "{what} did not land within the bound"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn owed(handle: &TranscriptHandle) -> Vec<(uuid::Uuid, String)> {
+        handle
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retry
+            .iter()
+            .map(|entry| (entry.session_id(), entry_model(entry)))
+            .collect()
+    }
+
+    fn entry_model(entry: &WaitingDisplay) -> String {
+        match entry {
+            WaitingDisplay::Published(snapshot) => snapshot.saver.model().to_string(),
+            WaitingDisplay::Metadata { saver, .. } => saver.model().to_string(),
+        }
+    }
+
+    fn written_session(
+        base: &std::path::Path,
+        model: &str,
+    ) -> (
+        uuid::Uuid,
+        TranscriptHandle,
+        TranscriptWorker,
+        std::path::PathBuf,
+    ) {
+        let id = uuid::Uuid::new_v4();
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            id,
+            model.to_string(),
+            base.to_path_buf(),
+        ));
+        let (handle, worker) = TranscriptWorker::spawn(saver);
+        handle.send(
+            vec![user("the opening turn")],
+            crate::session::SessionTokens::default(),
+        );
+        let file = base.join(id.to_string()).join("session.json");
+        wait_until("the opening turn reaches the file", || file.exists());
+        let dir = base.join(id.to_string());
+        (id, handle, worker, dir)
+    }
+
+    fn model_on_disk(base: &std::path::Path, id: uuid::Uuid) -> Option<String> {
+        crate::session::load_with_meta_in(id, base)
+            .ok()
+            .map(|loaded| loaded.model)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_metadata_save_stays_owed_and_is_retried() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = tempfile::tempdir().expect("sessions tempdir");
+        let (id, handle, worker, dir) = written_session(base.path(), "the file's model");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555))
+            .expect("the session directory goes read-only");
+        handle.relabel_model("the committed model");
+        assert!(
+            handle.persist_metadata(),
+            "the commit queues its save over the stalled storage"
+        );
+        wait_until("the writer has attempted and failed the save", || {
+            owed(&handle).len() == 1
+        });
+        assert_eq!(
+            owed(&handle),
+            vec![(id, "the committed model".to_string())],
+            "the failed entry is owed as it was handed over, envelope and all"
+        );
+        assert_eq!(
+            model_on_disk(base.path(), id).as_deref(),
+            Some("the file's model"),
+            "and the failed write changed nothing on disk"
+        );
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))
+            .expect("the directory is writable again");
+        assert!(
+            handle.persist_metadata(),
+            "a commit with no new stamp to carry still answers true: the failed save is owed"
+        );
+        wait_until("the retried save lands", || {
+            model_on_disk(base.path(), id).as_deref() == Some("the committed model")
+        });
+        assert!(owed(&handle).is_empty(), "and nothing stands owed");
+        worker.join();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_newer_save_supersedes_a_failed_older_one() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = tempfile::tempdir().expect("sessions tempdir");
+        let (id, handle, worker, dir) = written_session(base.path(), "the file's model");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555))
+            .expect("the session directory goes read-only");
+        handle.relabel_model("the older model");
+        assert!(handle.persist_metadata(), "the older save is queued");
+        wait_until("the writer owes the older save", || {
+            owed(&handle).len() == 1
+        });
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))
+            .expect("the directory is writable again");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(
+            model_on_disk(base.path(), id).as_deref(),
+            Some("the file's model"),
+            "nothing retries on its own once the storage recovers: an arrival or a commit asks"
+        );
+
+        let mut overlay = dch_config::SessionOverlay::new();
+        overlay.set(
+            "api.model",
+            toml::Value::String("the newer model".to_string()),
+        );
+        assert!(
+            handle.commit_model_switch(overlay, "the newer model"),
+            "the newer save queues"
+        );
+        wait_until("the newer save lands", || {
+            model_on_disk(base.path(), id).as_deref() == Some("the newer model")
+        });
+        assert!(
+            owed(&handle).is_empty(),
+            "and the older failure gave way to the newer save instead of being written behind it"
+        );
+        worker.join();
+        assert_eq!(
+            model_on_disk(base.path(), id).as_deref(),
+            Some("the newer model"),
+            "the file the writer left names the newer model alone"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_save_of_one_session_leaves_another_s_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = tempfile::tempdir().expect("sessions tempdir");
+        let (first, handle, worker, dir) = written_session(base.path(), "A's first model");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555))
+            .expect("A's directory goes read-only");
+        handle.relabel_model("A's committed model");
+        assert!(handle.persist_metadata(), "A's save is queued");
+        wait_until("the writer owes A's save", || owed(&handle).len() == 1);
+
+        let rotated = handle.rotate("B's first model");
+        let second = uuid::Uuid::parse_str(&rotated).expect("the rotation mints an id");
+        handle.send(
+            vec![user("B's opening turn")],
+            crate::session::SessionTokens::default(),
+        );
+        wait_until("B's file stands", || {
+            base.path()
+                .join(second.to_string())
+                .join("session.json")
+                .exists()
+        });
+        assert_eq!(
+            model_on_disk(base.path(), second).as_deref(),
+            Some("B's first model"),
+            "B's save lands on B's file, owed A's entry ahead of it notwithstanding"
+        );
+        assert_eq!(
+            owed(&handle),
+            vec![(first, "A's committed model".to_string())],
+            "and A's entry stays owed alone: B's work neither wrote it under B nor dropped it"
+        );
+        assert!(
+            !handle.persist_metadata(),
+            "a commit for B finds nothing of B's owed and is the no-op it was"
+        );
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))
+            .expect("A's directory is writable again");
+        handle.send(
+            vec![user("B's second turn")],
+            crate::session::SessionTokens::default(),
+        );
+        wait_until("the arrival retries A's save", || {
+            model_on_disk(base.path(), first).as_deref() == Some("A's committed model")
+        });
+        assert!(
+            owed(&handle).is_empty(),
+            "and the debt is paid by the next work, whichever session it is for"
+        );
+        worker.join();
+        assert_eq!(
+            model_on_disk(base.path(), second).as_deref(),
+            Some("B's first model"),
+            "B's file is B's own throughout"
+        );
+    }
+
+    #[test]
+    fn a_failed_save_is_not_requeued_over_a_newer_waiting_save() {
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let id = uuid::Uuid::new_v4();
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            id,
+            "the older model".to_string(),
+            dir.path().to_path_buf(),
+        ));
+        let handle = TranscriptHandle::handle_without_writer(Arc::clone(&saver));
+        handle.send(
+            vec![user("the newer turn")],
+            crate::session::SessionTokens::default(),
+        );
+        {
+            let mut pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.retry.push(WaitingDisplay::Metadata {
+                saver,
+                queued_at: chrono::Utc::now(),
+            });
+        }
+
+        let moved = handle.persist_metadata();
+        {
+            let pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let waiting: Vec<&WaitingDisplay> = pending
+                .display
+                .iter()
+                .filter(|entry| entry.session_id() == id)
+                .collect();
+            assert_eq!(
+                waiting.len(),
+                1,
+                "a commit with nothing new to queue puts nothing over the newer save already \
+                 waiting: one entry per session"
+            );
+            let Some(WaitingDisplay::Published(snapshot)) = waiting.first() else {
+                panic!("the newer published turn is the entry that stands")
+            };
+            assert!(
+                format!("{:?}", snapshot.messages).contains("the newer turn"),
+                "with its content intact"
+            );
+        }
+        assert!(
+            !moved,
+            "and the commit answers that nothing moved: the failure was superseded, not re-queued"
+        );
+
+        handle.relabel_model("the newer model");
+        assert!(
+            handle.persist_metadata(),
+            "the newer stamp queues over the waiting transcript"
+        );
+        let pending = handle
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(WaitingDisplay::Published(snapshot)) = pending.display.first() else {
+            panic!("the published entry still stands after the stamp")
+        };
+        assert_eq!(
+            snapshot.saver.model(),
+            "the newer model",
+            "restamped in place with the newer envelope"
+        );
+        assert!(
+            format!("{:?}", snapshot.messages).contains("the newer turn"),
+            "and its content with it"
+        );
+        assert_eq!(pending.display.len(), 1, "alone in the queue");
+        let everywhere = || {
+            pending
+                .display
+                .iter()
+                .chain(pending.in_flight_display.iter())
+                .chain(pending.retry.iter())
+                .map(entry_model)
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            !everywhere().iter().any(|model| model == "the older model"),
+            "and the older model is nowhere in the queue: {:?}",
+            everywhere()
         );
     }
 
@@ -2452,7 +2941,9 @@ mod tests {
                     WaitingDisplay::Published(snapshot) => {
                         snapshot.saver.overlay.get("display.theme").cloned()
                     }
-                    WaitingDisplay::Metadata(saver) => saver.overlay.get("display.theme").cloned(),
+                    WaitingDisplay::Metadata { saver, .. } => {
+                        saver.overlay.get("display.theme").cloned()
+                    }
                 });
             assert_eq!(
                 theme,
@@ -2874,7 +3365,7 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match pending.display.last() {
                 Some(WaitingDisplay::Published(snapshot)) => snapshot.saver.history().to_vec(),
-                Some(WaitingDisplay::Metadata(_)) | None => {
+                Some(WaitingDisplay::Metadata { .. }) | None => {
                     panic!("a published snapshot waits in the slot")
                 }
             }

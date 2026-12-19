@@ -749,6 +749,16 @@ pub enum SessionUpdate {
         /// The editor's recall seeds from it: the list belongs to one
         /// session, and a resume carries it as the transcript does.
         history: Vec<String>,
+
+        /// The driver's own overlay count after the adoption.
+        ///
+        /// A live resume moves the driver's count as a rotation does, and
+        /// the panel applies the figure from the verdict as it does a
+        /// `SessionId`'s, so the two stay equal by construction: a sent
+        /// graduation the driver stamped past the panel's figure is one
+        /// made after the adoption, and the panel lands it once this
+        /// figure is applied.
+        generation: u64,
     },
 
     /// The layers a failed rebuild restored, back to what the loop runs.

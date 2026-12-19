@@ -303,8 +303,19 @@ pub enum Graduation {
         /// `/clear` whose verdict has not landed — the claim waits for the
         /// verdict rather than joining the outgoing session's list. `None`
         /// for a steer, which the turn-start cue graduates on the run the
-        /// panel already holds the session of.
+        /// panel already holds the session of — once the state knows it
+        /// ([`adopted_session`](TuiObserverState::adopted_session)).
         session: Option<uuid::Uuid>,
+
+        /// The driver's overlay count when the claim was made.
+        ///
+        /// The adoption boundary in the driver's own terms: a resume, a
+        /// clear, or a switch bumps the count before the driver moves on,
+        /// and the panel applies the figure at the verdict. A graduation
+        /// stamped past the figure the panel has applied was made after a
+        /// transition the panel has not taken yet, and the panel holds it
+        /// — row and recall together — until the verdict that applies it.
+        boundary: u64,
 
         /// The draw this prompt took from
         /// [`event_seq`](TuiObserverState::event_seq) as it was queued:
@@ -702,6 +713,18 @@ pub struct TuiObserverState {
     /// it.
     pub live_claim: Arc<std::sync::atomic::AtomicU64>,
 
+    /// The session the driver's save target stands on, once one is named.
+    ///
+    /// The driver names it at every transition that moves or names the
+    /// saver — the launch, a `/clear`'s rotation, a live resume — through
+    /// [`note_adoption`](Self::note_adoption), and the turn-start cue stamps
+    /// each steered row with it, so a steer read under a session the panel
+    /// has not adopted yet carries that session rather than the panel's
+    /// own. `None` until a launch names one: a steer before then records
+    /// where the panel stands. A plain lock behind the shared arc, never
+    /// held with another.
+    pub adopted_session: std::sync::Arc<std::sync::Mutex<Option<uuid::Uuid>>>,
+
     /// Plan entries left not completed when the driver's last run
     /// settled.
     ///
@@ -990,6 +1013,20 @@ impl TuiObserverState {
         *self.steering.lock().unwrap_or_else(PoisonError::into_inner) = steering;
     }
 
+    /// Name the session the driver's save target stands on.
+    ///
+    /// Called by the driver at every transition that moves or names the
+    /// saver: the launch's identity, a `/clear`'s rotation, a live resume's
+    /// retarget. The turn-start cue reads it to stamp each steered row, so
+    /// the display can tell a steer read under a session it has not adopted
+    /// yet from one read under its own.
+    pub fn note_adoption(&self, session: uuid::Uuid) {
+        *self
+            .adopted_session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(session);
+    }
+
     /// Mark a run as started, stamping when.
     ///
     /// The display's live elapsed line reads the stamp; call this at
@@ -1100,6 +1137,7 @@ impl TuiObserverState {
             run_started_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             correction_cancel: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
             live_claim: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
+            adopted_session: std::sync::Arc::new(std::sync::Mutex::new(None)),
             todos_undone_at_exit: Arc::new(std::sync::atomic::AtomicUsize::new(
                 Self::UNDONE_NOT_CAPTURED,
             )),
@@ -1180,7 +1218,10 @@ impl TuiObserverState {
     ///
     /// The mode driver calls it at a claim, the one sender of an
     /// unsteered prompt, with the session its save target names at that
-    /// moment; a steering offer the display lands on a run already going
+    /// moment and the overlay count the state then stands at
+    /// ([`overlay_generation`](Self::overlay_generation)) — the two the
+    /// display reads to hold a claim made past a transition it has not
+    /// taken. A steering offer the display lands on a run already going
     /// goes through [`push_steered`](Self::push_steered) instead, so the
     /// two writers never meet. Survives
     /// [`reset`](TuiObserver::reset) — a prompt sent while a run was
@@ -1189,10 +1230,14 @@ impl TuiObserverState {
         let seq = self
             .event_seq
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let boundary = self
+            .overlay_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
         recover(&self.graduations).push(Graduation::Sent {
             text,
             steered: false,
             session: Some(session),
+            boundary,
             seq,
         });
         self.render_notify.notify(1);
@@ -1638,6 +1683,15 @@ impl LoopObserver for TuiObserver {
         if steered.is_empty() {
             return;
         }
+        let session = *self
+            .state
+            .adopted_session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let boundary = self
+            .state
+            .overlay_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
         let mut graduations = recover(&self.state.graduations);
         for text in steered {
             let seq = self
@@ -1647,7 +1701,8 @@ impl LoopObserver for TuiObserver {
             graduations.push(Graduation::Sent {
                 text,
                 steered: true,
-                session: None,
+                session,
+                boundary,
                 seq,
             });
         }
@@ -1803,6 +1858,7 @@ mod tests {
                 text: "read this at the boundary".to_string(),
                 steered: true,
                 session: None,
+                boundary: 0,
                 seq: 0,
             }],
             "the boundary that read the words owes the transcript its row"

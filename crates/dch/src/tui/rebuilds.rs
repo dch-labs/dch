@@ -331,6 +331,12 @@ pub(crate) async fn move_mode(
 /// the resolution selects the entry, and the loop rebuilds on it with
 /// the conversation carried. The closed set is the backstop — the
 /// display resolves the name first — and a blank name is no model.
+///
+/// The entry is matched without regard to case, and the spelling the loop
+/// runs is the entry's own: the session's layer, the saver's model, the
+/// receipt, and the verdict all carry that resolved spelling rather than
+/// the command's, so the layer and the file a later `--resume` reads both
+/// name a model the profiles list.
 pub(crate) async fn switch_model(
     runner: &mut dch_loop::Runner,
     transcript: &TranscriptHandle,
@@ -390,6 +396,7 @@ pub(crate) async fn switch_model(
             return;
         }
     };
+    overlay.set("api.model", toml::Value::String(config.api.model.clone()));
     carry_live_permission_mode(&mut config, &context.lanes.mode_cell);
     let history = runner.committed_history();
     let read_paths = crate::resume::resumed_read_paths_with_machine(&[], Some(&history));
@@ -429,14 +436,15 @@ pub(crate) async fn switch_model(
                 .state
                 .overlay_generation
                 .fetch_add(1, Ordering::SeqCst);
-            transcript.commit_model_switch(context.overlay.clone(), &name);
+            let resolved = context.config.api.model.clone();
+            transcript.commit_model_switch(context.overlay.clone(), &resolved);
             post_session_notice(
                 session_tx,
-                format!("switched to {name} — context window {window} tokens"),
+                format!("switched to {resolved} — context window {window} tokens"),
             );
             if session_tx
                 .send(SessionUpdate::ModelName {
-                    name,
+                    name: resolved,
                     overlay: context.overlay.clone(),
                 })
                 .is_err()
@@ -4269,14 +4277,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_model_command_rebuilds_on_the_profile_and_writes_the_file() {
-        // A `/model` is a rebuild, not a rename, and this is the whole
-        // contract read off disk and shared state: the engine comes
-        // back built on the selected entry — its context window is the
-        // new model's own figure, the one the bar and the compaction
-        // threshold read — and session.json is rewritten at once under
-        // the new name by the switch's own metadata save, before any
-        // display handles the verdict, verified by loading the file the
-        // writer left; the display's half of the verdict publishes nothing.
         let dir = tempfile::tempdir().expect("sessions tempdir");
         let id = uuid::Uuid::new_v4();
         let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
@@ -4303,7 +4303,7 @@ mod tests {
         submit_tx
             .send(Submission::Command {
                 command: SessionCommand::Model {
-                    name: "wide-model".to_string(),
+                    name: "WIDE-MODEL".to_string(),
                 },
             })
             .expect("driver channel open");
@@ -4338,8 +4338,11 @@ mod tests {
         let update = match update {
             SessionUpdate::Notice { text } => {
                 assert!(
-                    text.contains("switched to wide-model") && text.contains("123456"),
-                    "the receipt names the model and the engine's window: {text}"
+                    text.contains("switched to wide-model")
+                        && text.contains("123456")
+                        && !text.contains("WIDE-MODEL"),
+                    "the receipt names the model the loop runs and the engine's window, in the \
+                     entry's own spelling: {text}"
                 );
                 tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
                     .await
@@ -4498,7 +4501,7 @@ mod tests {
         )));
 
         // Type the command the way a user does: key by key, then Enter.
-        for glyph in "/model wide-model".chars() {
+        for glyph in "/model WIDE-MODEL".chars() {
             app.handle_event(&Event::Key(KeyEvent::new(
                 KeyCode::Char(glyph),
                 KeyModifiers::NONE,
@@ -4515,16 +4518,24 @@ mod tests {
             .await
             .expect("the switch lands")
             .expect("the session channel is open");
-        let verdict = match first {
-            SessionUpdate::Notice { .. } => {
-                tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
-                    .await
-                    .expect("the verdict follows the receipt")
-                    .expect("the session channel is open")
-            }
-            verdict => verdict,
+        let SessionUpdate::Notice { text: receipt } = first else {
+            panic!("the driver's receipt comes first, got {first:?}")
         };
-        app.apply_session_update(verdict);
+        let verdict = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
+            .await
+            .expect("the verdict follows the receipt")
+            .expect("the session channel is open");
+        let SessionUpdate::ModelName {
+            name: verdict_name,
+            overlay: verdict_overlay,
+        } = verdict
+        else {
+            panic!("a model switch publishes its verdict, got {verdict:?}")
+        };
+        app.apply_session_update(SessionUpdate::ModelName {
+            name: verdict_name.clone(),
+            overlay: verdict_overlay,
+        });
         drop(app);
         driver.abort();
         assert_eq!(
@@ -4532,13 +4543,21 @@ mod tests {
             123_456,
             "the shared window carries the selected profile's figure — what the bar and the compaction threshold read"
         );
+        assert_eq!(
+            receipt, "switched to wide-model — context window 123456 tokens",
+            "the receipt names the model the loop runs, in the entry's own spelling"
+        );
+        assert_eq!(
+            verdict_name, "wide-model",
+            "and so does the verdict the display is handed"
+        );
         worker.join();
         let model = crate::session::load_with_meta_in(id, dir.path())
             .expect("the file the writer left")
             .model;
         assert_eq!(
             model, "wide-model",
-            "session.json names the switched model, read off disk"
+            "session.json names the switched model, read off disk — never the command's case"
         );
     }
 

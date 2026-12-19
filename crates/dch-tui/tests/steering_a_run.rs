@@ -697,6 +697,72 @@ fn two_steers_accepted_in_one_turn_are_recorded_once_each_when_it_reads_them() {
 }
 
 #[test]
+fn guidance_accepted_behind_a_pending_resume_stays_in_the_editor_s_recall() {
+    let (mut app, _kept, mut rx, guidance, observer) = app_steerable_with_observer();
+    app.set_composer_history(dch_tui::input::ComposerHistory::new());
+    guidance.live.store(true, Ordering::SeqCst);
+    submit(&mut app, "/resume 11111111-1111-1111-1111-111111111111");
+    assert!(
+        matches!(
+            rx.try_recv(),
+            Ok(dch_tui::Submission::Command {
+                command: dch_tui::SessionCommand::Resume { .. }
+            })
+        ),
+        "the resume is keyed while no run is in flight"
+    );
+
+    steer(&mut app, "steer behind the resume");
+
+    assert_eq!(
+        *guidance.offered.lock().unwrap(),
+        ["steer behind the resume"],
+        "the slot takes the words while the verdict is still out"
+    );
+    app.apply_session_update(dch_tui::SessionUpdate::Resumed {
+        id: "11111111-1111-1111-1111-111111111111".to_string(),
+        transcript: Vec::new(),
+        tokens: dch_tui::ResumedTokens {
+            cumulative_input: 0,
+            cumulative_output: 0,
+            last_input: 0,
+            context_tokens: 0,
+        },
+        permission_mode: dch_config::PermissionMode::default(),
+        overlay: dch_config::SessionOverlay::new(),
+        history: vec!["B's earlier prompt".to_string()],
+        generation: 0,
+    });
+    press(&mut app, &plain(KeyCode::Up));
+    assert_eq!(
+        app.input(),
+        "steer behind the resume",
+        "the verdict's re-seed keeps the guidance in the editor's recall"
+    );
+    press(&mut app, &plain(KeyCode::Up));
+    assert_eq!(
+        app.input(),
+        "B's earlier prompt",
+        "over the resumed session's own history"
+    );
+    assert_eq!(
+        app.session_history(),
+        Some(vec!["B's earlier prompt".to_string()]),
+        "and the shared cell carries B's history alone: the words are the boundary's to record"
+    );
+    boundary(&observer);
+    rows(&mut app, 80, 12);
+    assert_eq!(
+        app.session_history(),
+        Some(vec![
+            "B's earlier prompt".to_string(),
+            "steer behind the resume".to_string()
+        ]),
+        "the boundary that reads them records them once, after the history"
+    );
+}
+
+#[test]
 fn s_refuses_to_guide_when_nothing_is_running() {
     let (mut app, kept, _rx, guidance) = app_steerable();
     // A slot that would take the text: the refusal has to come from the

@@ -2431,6 +2431,7 @@ fn the_plan_posture_stands_across_a_run_s_end_and_a_clear() {
             text: "the next run's prompt".to_string(),
             steered: false,
             session: None,
+            boundary: 0,
         });
     }
     subject.drain_shared_state();
@@ -2471,6 +2472,7 @@ fn the_first_prompt_row_fires_the_save_hook() {
                 text: text.to_string(),
                 steered: false,
                 session: None,
+                boundary: 0,
             });
         subject.drain_shared_state();
     }
@@ -2495,6 +2497,7 @@ fn the_first_prompt_row_fires_the_save_hook() {
             text: "after the clear".to_string(),
             steered: false,
             session: None,
+            boundary: 0,
         });
     subject.drain_shared_state();
     assert_eq!(
@@ -2587,6 +2590,7 @@ fn the_exit_notice_says_whether_a_session_is_saved() {
             text: "the one prompt".to_string(),
             steered: false,
             session: None,
+            boundary: 0,
         });
     prompted.drain_shared_state();
     command_output(&mut prompted, "/exit");
@@ -6621,6 +6625,7 @@ fn a_prompt_claimed_right_after_a_settled_pass_lands_after_the_compaction_row() 
             text: "claimed behind the pass".to_string(),
             steered: false,
             session: None,
+            boundary: 0,
             seq: seq_sent,
         });
     app.drain_shared_state();
@@ -6658,6 +6663,7 @@ fn a_prompt_claimed_right_after_a_settled_pass_lands_after_the_compaction_row() 
             text: "claimed before the pass".to_string(),
             steered: false,
             session: None,
+            boundary: 0,
             seq: seq_sent,
         });
     app.state

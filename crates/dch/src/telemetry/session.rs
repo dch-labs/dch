@@ -531,6 +531,7 @@ mod tests {
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
             defaults_hash: None,
+            saved_at: chrono::Utc::now(),
         }
     }
 

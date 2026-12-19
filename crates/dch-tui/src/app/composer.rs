@@ -144,9 +144,17 @@ impl TuiApp {
     /// lands through [`land_sent_prompt`](Self::land_sent_prompt), the one
     /// writer of the saver's list, so two steers read in one turn are
     /// recorded once each and a steer the run ends without reading — handed
-    /// back to the queue unsent — leaves no entry behind.
+    /// back to the queue unsent — leaves no entry behind. While a `/clear`
+    /// or a `/resume` is pending the words also join
+    /// [`pending_guidance`](Self::pending_guidance): the verdict re-seeds
+    /// the editor, and a steer has no queue id to ride the prompts' side
+    /// list, so this is what keeps Up offering it in the session the run
+    /// that took it belonged to.
     pub(crate) fn recall_guidance(&mut self, text: &str) {
         self.composer.input.record(text.to_string());
+        if self.pending_clear || self.pending_resume {
+            self.pending_guidance.push(text.to_string());
+        }
     }
 
     /// Rewrite the side list's entry for the prompt `id`, with the edit that replaced its words.
