@@ -21,12 +21,16 @@ use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 use dch_config::{
-    CaptureConfig, DchConfig, DetailConfig, MetricsModeConfig, ProtocolConfig, SinkConfig,
+    CaptureConfig, DchConfig, DetailConfig, LangfuseTracesConfig, MetricsModeConfig,
+    ProtocolConfig, SinkConfig,
 };
+#[cfg(feature = "telemetry-otel")]
+use dch_telemetry::ExportFlush;
 #[cfg(feature = "telemetry-http")]
 use dch_telemetry::HttpSink;
 use dch_telemetry::config::{
-    FileSinkOptions, HttpSinkOptions, LangfuseSinkOptions, MetricsMode, OtlpSinkOptions, Protocol,
+    FileSinkOptions, HttpSinkOptions, LangfuseSinkOptions, LangfuseTraces, MetricsMode,
+    OtlpSinkOptions, Protocol,
 };
 use dch_telemetry::{
     Capture, Detail, FileSink, Hooks, Recorder, Redaction, RelayLayer, Sink, SinkOptions,
@@ -36,7 +40,9 @@ use dch_telemetry::{
 use super::export;
 use loopctl::metrics::{MetricsLayer, MetricsObserver, MetricsRegistry};
 #[cfg(feature = "telemetry-langfuse")]
-use loopctl_langfuse::{LangfuseConfig, LangfuseGuard, LangfuseInstallError, LangfuseLayer};
+use loopctl_langfuse::{
+    LangfuseConfig, LangfuseGuard, LangfuseInstallError, LangfuseLayer, TraceRoute,
+};
 
 use super::install::{ExportLayers, TracingInstall};
 use super::session::{self, Mode};
@@ -239,7 +245,7 @@ fn sinks_from(
 /// carries its table across through `http_options`, which reads each
 /// header's variable now; the otlp sink carries its table across as the
 /// exporter's options, for the binary to build or refuse; the langfuse sink
-/// carries its host alone, its keys being the environment's.
+/// carries its host and its trace route, its keys being the environment's.
 fn sink_of(sink: &SinkConfig, instance: &Instance, lookup: EnvLookup<'_>) -> SinkOptions {
     match sink {
         SinkConfig::File {
@@ -286,9 +292,13 @@ fn sink_of(sink: &SinkConfig, instance: &Instance, lookup: EnvLookup<'_>) -> Sin
             capture,
             lookup,
         )),
-        SinkConfig::Langfuse { host } => {
-            SinkOptions::Langfuse(LangfuseSinkOptions { host: host.clone() })
-        }
+        SinkConfig::Langfuse { host, traces } => SinkOptions::Langfuse(LangfuseSinkOptions {
+            host: host.clone(),
+            traces: match traces {
+                LangfuseTracesConfig::Ingest => LangfuseTraces::Ingest,
+                LangfuseTracesConfig::Otel => LangfuseTraces::Otel,
+            },
+        }),
     }
 }
 
@@ -461,6 +471,7 @@ pub(crate) fn configure_with(
 ) -> TelemetryHandle {
     let options = options_from_with(config, args, instance, lookup);
     set_prompt_switch(&options.policy);
+    set_content_switches(&options.policy, options.redaction, options.max_field_bytes);
     let mut said: Vec<(&'static str, String)> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
     let (sinks, exporter, langfuse) = if options.policy.detail == Detail::Off {
@@ -533,6 +544,8 @@ pub(crate) fn configure_with(
             arm_exporters(
                 install,
                 &handle,
+                &agent,
+                &store,
                 exporter_layer,
                 langfuse_built,
                 &mut extra_layers,
@@ -600,10 +613,10 @@ fn metrics_hooks() -> MetricsHooks {
 fn arm_exporters(
     install: &TracingInstall,
     handle: &TelemetryHandle,
+    agent: &Arc<MetricsObserver>,
+    registry: &Arc<MetricsRegistry>,
     exporter: Option<export::SharedOtel>,
     #[cfg(feature = "telemetry-langfuse")] langfuse: Option<LangfuseBuilt>,
-    // The Langfuse sink's place in a build without the feature: nothing
-    // ever stands in it.
     #[cfg(not(feature = "telemetry-langfuse"))] langfuse: Option<()>,
     layers: &mut ExportLayers,
 ) {
@@ -630,10 +643,10 @@ fn arm_exporters(
     }
     #[cfg(feature = "telemetry-otel")]
     if let Some(exporter) = exporter {
-        arm_exporter(install, handle, exporter);
+        arm_exporter(install, handle, agent, registry, exporter);
     }
     #[cfg(not(feature = "telemetry-otel"))]
-    let _ = (install, exporter);
+    let _ = (install, exporter, agent, registry);
     #[cfg(feature = "telemetry-langfuse")]
     if let Some(built) = langfuse {
         arm_langfuse(handle, built, layers);
@@ -646,22 +659,186 @@ fn arm_exporters(
 ///
 /// A clone of the layer stays with the flush, which empties the slot
 /// before it shuts the one layer left down, once — a second flush finds
-/// nothing to do.
+/// nothing to do. The metrics pushes — the periodic task's and the
+/// flush's final one — go through [`arm_metrics_push`], one gate for both.
 #[cfg(feature = "telemetry-otel")]
-fn arm_exporter(install: &TracingInstall, handle: &TelemetryHandle, exporter: export::SharedOtel) {
+fn arm_exporter(
+    install: &TracingInstall,
+    handle: &TelemetryHandle,
+    agent: &Arc<MetricsObserver>,
+    registry: &Arc<MetricsRegistry>,
+    exporter: export::SharedOtel,
+) {
+    let agent = Arc::clone(agent);
+    let registry = Arc::clone(registry);
+    let push: MetricsPush = Arc::new(move || {
+        if let Err(error) = loopctl_otel::export_metrics(Some(&agent.snapshot()), &registry) {
+            tracing::debug!(target: "dch::telemetry", "the metrics push failed: {error}");
+        }
+    });
     let flushed = Mutex::new(Some(exporter.clone()));
     let slot = install.otel_handle();
+    let flush = arm_metrics_push(
+        push,
+        std::time::Duration::from_secs(10),
+        move || {
+            if slot.modify(|slot| *slot = None).is_err() {
+                tracing::debug!(target: "dch::telemetry", "the exporter's slot is gone before its flush");
+            }
+        },
+        move || {
+            let taken = flushed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            taken.map_or(Ok(()), export::SharedOtel::shut_down)
+        },
+    );
     install.set_otel(Some(exporter));
-    handle.set_export_flush(Arc::new(move |_bound| {
-        if slot.modify(|slot| *slot = None).is_err() {
-            tracing::debug!(target: "dch::telemetry", "the exporter's slot is gone before its flush");
+    handle.set_export_flush(flush);
+}
+
+/// One push of the metrics as they stand.
+///
+/// The agent's snapshot recorded onto the pipeline's gauges — the whole of
+/// what the periodic task and the flush's final push each do once, through
+/// the gate [`arm_metrics_push`] keeps between them. Production records
+/// through `loopctl_otel`; a pin's push lands its reading where the pin can
+/// read the order back.
+#[cfg(feature = "telemetry-otel")]
+type MetricsPush = Arc<dyn Fn() + Send + Sync>;
+
+/// What the exit's flush has done with the exporter's final operation.
+///
+/// Shared between every caller of the flush [`arm_metrics_push`] arms, behind
+/// the one lock: the first to find it open takes the operation, a caller that
+/// finds it running waits, and one that finds it done answers the stored
+/// result. The operation runs exactly once however many exits race.
+#[cfg(feature = "telemetry-otel")]
+enum Flush {
+    /// Nothing has run yet.
+    ///
+    /// The state at arming: the caller that finds it claims the operation by
+    /// moving it to [`Flush::Running`] under the lock, and owns every step
+    /// from the slot's clearing to the shutdown.
+    Open,
+
+    /// A caller is running the operation.
+    ///
+    /// The slot's clearing, the final push, and the shutdown are in flight on
+    /// another thread; a caller that finds this waits on the condvar and runs
+    /// nothing itself, so the shutdown never overtakes the push it follows.
+    Running,
+
+    /// The operation settled, with the shutdown's result.
+    ///
+    /// Stored once by the caller that ran it, and answered by every later
+    /// caller as it stands: a second flush neither pushes nor shuts down,
+    /// and reports what the one that did found.
+    Done(Result<(), String>),
+}
+
+/// Arm the exporter's metrics pushes: a periodic task and the exit's final push, through one gate.
+///
+/// Both pushes write the same gauges and the final push's reading is the
+/// newer one, so the two are serialized through one mutex. The periodic
+/// task takes the gate for every push and stands down when it finds the
+/// stopped flag under it; the flush sets the flag under the same gate
+/// before its own push, so a periodic push already running completes
+/// first and the final reading lands after it, and one that has not
+/// started finds the flag and skips — the collector's last reading is
+/// always the final push's, never a tick-old one that finished late.
+///
+/// The operation is one owner's: the first flush to arrive claims it under
+/// the settled state's lock and runs its three steps in order — the periodic
+/// task's abort and `before_final`, the slot's clearing; the final push
+/// under the gate; `finish`, the exporter's shutdown — with that lock
+/// released for the whole of it, so a second flush arriving meanwhile finds
+/// the operation running and waits on the condvar until it settles. The
+/// second answers the first's result and runs nothing itself: the shutdown
+/// never runs over a push its caller did not make, and never before the
+/// push it follows has landed. The settled state's lock is held only to
+/// claim and to store, and the gate is never held across `finish`. A later
+/// flush finds the operation done and answers its result.
+#[cfg(feature = "telemetry-otel")]
+fn arm_metrics_push(
+    push: MetricsPush,
+    every: std::time::Duration,
+    before_final: impl Fn() + Send + Sync + 'static,
+    finish: impl Fn() -> Result<(), String> + Send + Sync + 'static,
+) -> ExportFlush {
+    let stopped = Arc::new(Mutex::new(false));
+    let periodic = tokio::runtime::Handle::try_current().ok().map(|runtime| {
+        let stopped = Arc::clone(&stopped);
+        let push = Arc::clone(&push);
+        runtime.spawn(async move {
+            let mut tick = tokio::time::interval(every);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let stand_down = {
+                    let stopped = stopped
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if *stopped {
+                        true
+                    } else {
+                        push();
+                        false
+                    }
+                };
+                if stand_down {
+                    return;
+                }
+            }
+        })
+    });
+    let periodic = Mutex::new(periodic.map(|task| task.abort_handle()));
+    let flush = Arc::new((Mutex::new(Flush::Open), std::sync::Condvar::new()));
+    Arc::new(move |_bound| {
+        {
+            let (settled, settled_signal) = &*flush;
+            let mut state = settled
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                match &*state {
+                    Flush::Done(result) => return result.clone(),
+                    Flush::Running => {
+                        state = settled_signal
+                            .wait(state)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    Flush::Open => {
+                        *state = Flush::Running;
+                        break;
+                    }
+                }
+            }
         }
-        let taken = flushed
+        if let Some(abort) = periodic
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        taken.map_or(Ok(()), export::SharedOtel::shut_down)
-    }));
+            .take()
+        {
+            abort.abort();
+        }
+        before_final();
+        {
+            let mut stopped = stopped
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *stopped = true;
+            push();
+        }
+        let result = finish();
+        let (settled, settled_signal) = &*flush;
+        *settled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Flush::Done(result.clone());
+        settled_signal.notify_all();
+        result
+    })
 }
 
 /// The Langfuse exporter as `configure` built it.
@@ -716,6 +893,22 @@ fn langfuse_config_of(host: Option<&str>, lookup: EnvLookup<'_>) -> Result<Langf
     Ok(config)
 }
 
+/// The exporter's route for the sink's `traces` knob.
+///
+/// `otel` hands the run's trace to the OTLP exporter and leaves the sink
+/// the scores, posted one request each under the trace's `OpenTelemetry` id;
+/// `ingest` is the batched envelopes as they always went. The mapping is
+/// total — the table's loader refuses any other spelling — and a run whose
+/// span carries no `OpenTelemetry` context falls back to the ingest route
+/// inside the exporter.
+#[cfg(feature = "telemetry-langfuse")]
+fn langfuse_trace_route(traces: LangfuseTraces) -> TraceRoute {
+    match traces {
+        LangfuseTraces::Ingest => TraceRoute::Ingest,
+        LangfuseTraces::Otel => TraceRoute::OpenTelemetry,
+    }
+}
+
 /// Set the process-wide prompt switch from the session's own policy.
 ///
 /// The switch is read by every emitter that shares a `tracing` event with
@@ -729,6 +922,89 @@ fn set_prompt_switch(policy: &dch_telemetry::ContentPolicy) {
     loopctl::tracing_spans::set_prompt_capture(
         policy.detail != Detail::Off && policy.captures(dch_telemetry::Capture::Prompts),
     );
+}
+
+/// Set the process-wide content switches from the session's own policy, with
+/// the recorder's cap and its redaction pass.
+///
+/// The same discipline as [`set_prompt_switch`], and for the same reason: a
+/// `tracing` span is every subscriber's to read — the file sink's relay and
+/// a `DEBUG` log among them, not the exporter's alone — so a record made
+/// here cannot be taken back per sink, and each switch follows the policy as
+/// the recorder is configured, an exporter narrowing it when it is built.
+/// Upstream puts a turn's input and reply under one switch and a tool call's
+/// arguments and result under another. The tool's is tool I/O's alone. The
+/// turn's serves two classes from one switch, so it is on only when the
+/// policy captures the prompt and the reply both: with one alone the other
+/// would ride the shared span to every sink, the file's among them. The
+/// scrub is the recorder's own pass, so a span field leaves scrubbed as the
+/// file's is, and the cut is the switch's own, once, at the recorder's
+/// `max_field_bytes` — a character-boundary cut with a marker naming the
+/// full size; the pass itself caps nothing, or a field past the cap would
+/// carry two markers, one inside the other. A session with redaction off
+/// installs no pass, and the engine's text is recorded as it stood.
+fn set_content_switches(
+    policy: &dch_telemetry::ContentPolicy,
+    redaction: Redaction,
+    max_field_bytes: usize,
+) {
+    #[cfg(test)]
+    let _switch = crate::telemetry::test_support::lock_prompt_switch();
+    let live = policy.detail != Detail::Off;
+    loopctl::tracing_spans::set_turn_content_capture(
+        live && (policy.captures(dch_telemetry::Capture::Prompts)
+            && policy.captures(dch_telemetry::Capture::Responses)),
+    );
+    loopctl::tracing_spans::set_tool_content_capture(
+        live && policy.captures(dch_telemetry::Capture::ToolIo),
+    );
+    loopctl::tracing_spans::set_content_max_bytes(max_field_bytes);
+    loopctl::tracing_spans::set_content_redactor(content_redactor(redaction));
+}
+
+/// The span content path's redaction pass, or none when redaction is off.
+///
+/// The recorder's own pass with no cap of its own: `usize::MAX` leaves
+/// every text under it, so the pass scrubs and the switch cuts. `None`
+/// installs no pass, and the engine's text is recorded as it stood.
+fn content_redactor(redaction: Redaction) -> Option<loopctl::tracing_spans::ContentRedactor> {
+    (redaction != Redaction::Off).then(|| {
+        let redactor = dch_telemetry::redact::Redactor::new(redaction, usize::MAX);
+        Arc::new(move |text: &str| redactor.scrub_text(text))
+            as loopctl::tracing_spans::ContentRedactor
+    })
+}
+
+/// Set the span content switches again for a session whose redaction changed.
+///
+/// Called by the driver's commit seam when the committed config's
+/// `redact_secrets` differs from the one before it — a `/set
+/// redact_secrets` rebuilds the runner, and the switches set at configure
+/// time would otherwise stand for the rest of the process: spans exported
+/// after a flip to on would carry the secrets the recorder now scrubs, and
+/// a flip to off would keep scrubbing what the user asked to see. The
+/// redactor and the cap are set from the handle's own figures; the capture
+/// switches are not touched, so an exporter's narrowing of them stands.
+/// The file recorder is not reached: its sinks took their redaction when
+/// they were built, and follow the launch value for the process's life. A
+/// disabled handle configured no switches, so none are touched.
+pub(crate) fn refresh_redaction(handle: &TelemetryHandle, redact: bool) {
+    if !handle.is_on() {
+        return;
+    }
+    let redaction = if redact {
+        Redaction::Common
+    } else {
+        Redaction::Off
+    };
+    // The redactor and the cap alone: the capture switches stay as the
+    // sinks left them. An exporter narrows them when it is built — a
+    // sink whose `capture` list excludes a class turns that class's
+    // switch off — and resetting them from the recorder's global policy
+    // would turn the class back on, exporting content the sink excluded;
+    // scrubbing does not undo an exclusion.
+    loopctl::tracing_spans::set_content_max_bytes(handle.max_field_bytes());
+    loopctl::tracing_spans::set_content_redactor(content_redactor(redaction));
 }
 
 /// Build the Langfuse layer over `agent`, behind the native route's filter.
@@ -1120,7 +1396,8 @@ fn build_sinks_with(
                 #[cfg(feature = "telemetry-langfuse")]
                 {
                     match langfuse_config_of(langfuse.host.as_deref(), lookup) {
-                        Ok(config) => {
+                        Ok(mut config) => {
+                            config.trace_route = langfuse_trace_route(langfuse.traces);
                             langfuse_table = Some(LangfuseOptions::Built(Box::new(config)));
                         }
                         Err(text) => {
@@ -1194,6 +1471,40 @@ fn rotation_off(reason: &str) {
     crate::signals::report(&format!(
         "dch: the file sink: rotation is off for this run: {reason}"
     ));
+}
+
+/// A handle configured from `section` under `dir`, the way a run configures one.
+///
+/// For the pins that read the span content path after a commit: the same
+/// `configure_with` the run calls, over a detached install and no
+/// environment, under the prompt switch's lock.
+#[cfg(test)]
+pub(crate) fn configured_handle(dir: &std::path::Path, section: &str) -> TelemetryHandle {
+    let _switch = crate::telemetry::test_support::lock_prompt_switch();
+    let install = TracingInstall::detached(false, None);
+    let config = DchConfig::from_toml_str(section).expect("the fixture parses");
+    let instance = Instance {
+        pid: 42,
+        started: chrono::DateTime::from_timestamp_millis(1_700_000_000_000).expect("a time"),
+        config_dir: dir.to_path_buf(),
+        mode: Mode::Headless,
+    };
+    let args = <Args as clap::Parser>::try_parse_from(["dch"]).expect("no flags parse");
+    let control = ResumeControl::Fresh {
+        session_id: None,
+        warn: None,
+    };
+    tracing::subscriber::with_default(tracing_subscriber::registry(), || {
+        configure_with(
+            &install,
+            &config,
+            &args,
+            &instance,
+            crate::telemetry::terminal_line(),
+            &control,
+            &|_| Err(std::env::VarError::NotPresent),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -1536,7 +1847,95 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[cfg(feature = "telemetry-langfuse")]
+    #[test]
+    fn a_runtime_redaction_refresh_leaves_the_capture_switches_as_the_sinks_left_them() {
+        // The refresh moves the redactor and the cap alone. An exporter
+        // narrows the capture switches when it is built — a sink whose
+        // capture list excludes a class turns that class off — and a
+        // refresh that reset them from the recorder's global policy would
+        // export the class the sink excluded. Here the narrowing stands in
+        // for the exporter's: with content capture on, the switches go off
+        // as a metadata-only sink would have them, and the refresh for a
+        // redaction change leaves them off while the redactor moves.
+        let _switch = crate::telemetry::test_support::lock_prompt_switch();
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = config_with(
+            "[telemetry]\ndetail = \"full\"\ncapture = [\"prompts\", \"responses\", \"tool_io\"]\n\
+             [[telemetry.sinks]]\ntype = \"file\"\n[security]\nredact_secrets = false\n",
+        );
+        let (handle, _install, _) =
+            configured_with_warnings(&config, &instance, &|_| Err(std::env::VarError::NotPresent));
+        assert!(
+            loopctl::tracing_spans::turn_content_capture()
+                && loopctl::tracing_spans::tool_content_capture(),
+            "the fixture: a content-capturing session turns both switches on"
+        );
+        loopctl::tracing_spans::set_turn_content_capture(false);
+        loopctl::tracing_spans::set_tool_content_capture(false);
+        refresh_redaction(&handle, true);
+        assert!(
+            !loopctl::tracing_spans::turn_content_capture()
+                && !loopctl::tracing_spans::tool_content_capture(),
+            "the refresh leaves the capture switches as the sinks left them"
+        );
+        let cap = loopctl::tracing_spans::content_max_bytes();
+        refresh_redaction(&handle, false);
+        assert_eq!(
+            loopctl::tracing_spans::content_max_bytes(),
+            handle.max_field_bytes(),
+            "the cap follows the handle: {cap} before"
+        );
+        assert!(
+            !loopctl::tracing_spans::turn_content_capture(),
+            "and the switches still stand"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_runtime_redaction_refresh_moves_the_span_content_path() {
+        use crate::telemetry::test_support::{Recorded, record_turn_input_through};
+        // A session configured with redaction off installs no pass; the
+        // refresh for a `/set redact_secrets true` installs one, and a turn
+        // input recorded afterwards reaches the span scrubbed — the same
+        // pass the recorder's file would apply. A refresh back to off
+        // takes the pass out again, and the text is recorded verbatim.
+        let _switch = crate::telemetry::test_support::lock_prompt_switch();
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = config_with(
+            "[telemetry]\ndetail = \"full\"\ncapture = [\"prompts\", \"responses\", \"tool_io\"]\n\
+             [[telemetry.sinks]]\ntype = \"file\"\n[security]\nredact_secrets = false\n",
+        );
+        let (handle, _install, _) =
+            configured_with_warnings(&config, &instance, &|_| Err(std::env::VarError::NotPresent));
+        let recorded = Recorded::default();
+        let secret = "api_key=abcdefghijklmnop\nport = 8080\n";
+        let seen = record_turn_input_through(&recorded, secret);
+        assert!(
+            seen.contains("abcdefghijklmnop"),
+            "redaction off records the turn's input verbatim: {seen:?}"
+        );
+        refresh_redaction(&handle, true);
+        let seen = record_turn_input_through(&recorded, secret);
+        assert!(
+            !seen.contains("abcdefghijklmnop"),
+            "the refresh scrubs the span content path: {seen:?}"
+        );
+        assert!(
+            seen.contains("port = 8080"),
+            "and leaves the rest of the text as it stood: {seen:?}"
+        );
+        refresh_redaction(&handle, false);
+        let seen = record_turn_input_through(&recorded, secret);
+        assert!(
+            seen.contains("abcdefghijklmnop"),
+            "a refresh back to off records verbatim again: {seen:?}"
+        );
+    }
+
+    #[cfg(unix)]
     #[test]
     fn the_prompt_switch_follows_the_session_policy_whatever_the_sinks() {
         // The switch is process-wide and read by emitters that share their
@@ -1575,6 +1974,115 @@ mod tests {
             "and a run with telemetry off leaves nothing on the log"
         );
         loopctl::tracing_spans::set_prompt_capture(true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_content_switches_follow_the_session_policy_whatever_the_sinks() {
+        // The content switches are the prompt switch's siblings: process-
+        // wide, set as the recorder is configured, and following the
+        // session's policy with a file sink alone, which no exporter would
+        // have set them for. Upstream records the turn's input and reply
+        // under one switch, so the turn's is on for the prompt and the reply
+        // both and for neither alone — one alone would ride the shared span
+        // to this very file — tool I/O is the tool switch's alone, and a run
+        // with telemetry off leaves both off.
+        // The prompt switch's lock: the switches are the process's, every
+        // configuration writes them, and this test reads them between
+        // builds. Both are put back to off, the default, before it returns.
+        let _switch = crate::telemetry::test_support::lock_prompt_switch();
+        loopctl::tracing_spans::set_turn_content_capture(true);
+        loopctl::tracing_spans::set_tool_content_capture(true);
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let configured = |section: &str| {
+            let config = config_with(section);
+            let _ = configured_with_warnings(&config, &instance, &|_| {
+                Err(std::env::VarError::NotPresent)
+            });
+        };
+        configured(
+            "[telemetry]\ndetail = \"full\"\ncapture = []\n[[telemetry.sinks]]\ntype = \"file\"\n",
+        );
+        assert!(
+            !loopctl::tracing_spans::turn_content_capture()
+                && !loopctl::tracing_spans::tool_content_capture(),
+            "a session that captures no class leaves both off, file sink alone"
+        );
+        configured(
+            "[telemetry]\ndetail = \"full\"\ncapture = [\"tool_io\"]\n[[telemetry.sinks]]\ntype = \"file\"\n",
+        );
+        assert!(
+            !loopctl::tracing_spans::turn_content_capture()
+                && loopctl::tracing_spans::tool_content_capture(),
+            "tool I/O alone turns the tool's on and leaves the turn's off"
+        );
+        configured(
+            "[telemetry]\ndetail = \"full\"\ncapture = [\"responses\"]\n[[telemetry.sinks]]\ntype = \"file\"\n",
+        );
+        assert!(
+            !loopctl::tracing_spans::turn_content_capture()
+                && !loopctl::tracing_spans::tool_content_capture(),
+            "the reply alone leaves the turn's off: the prompt would ride the shared span to this file"
+        );
+        configured(
+            "[telemetry]\ndetail = \"full\"\ncapture = [\"prompts\"]\n[[telemetry.sinks]]\ntype = \"file\"\n",
+        );
+        assert!(
+            !loopctl::tracing_spans::turn_content_capture()
+                && !loopctl::tracing_spans::tool_content_capture(),
+            "and the prompt alone: the reply would"
+        );
+        configured(
+            "[telemetry]\ndetail = \"full\"\ncapture = [\"prompts\", \"responses\"]\n[[telemetry.sinks]]\ntype = \"file\"\n",
+        );
+        assert!(
+            loopctl::tracing_spans::turn_content_capture()
+                && !loopctl::tracing_spans::tool_content_capture(),
+            "the prompt and the reply together turn the turn's on, and only the turn's"
+        );
+        configured("[telemetry]\ndetail = \"off\"\n");
+        assert!(
+            !loopctl::tracing_spans::turn_content_capture()
+                && !loopctl::tracing_spans::tool_content_capture(),
+            "and a run with telemetry off leaves both off"
+        );
+        loopctl::tracing_spans::set_turn_content_capture(false);
+        loopctl::tracing_spans::set_tool_content_capture(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_content_cap_is_the_recorder_s_own() {
+        // `max_field_bytes` is one figure for the file and the wire: the
+        // recorder's cap is the switch's, whatever the sinks, and follows the
+        // configuration each time it changes. The scrub beside it is
+        // installed only when the recorder scrubs, and that is proven where
+        // it can be seen — on the wire, by the integration pin
+        // `a_captured_secret_is_scrubbed_before_it_leaves`.
+        let _switch = crate::telemetry::test_support::lock_prompt_switch();
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let configured = |section: &str| {
+            let config = config_with(section);
+            let _ = configured_with_warnings(&config, &instance, &|_| {
+                Err(std::env::VarError::NotPresent)
+            });
+        };
+        configured(
+            "[telemetry]\ndetail = \"full\"\nmax_field_bytes = 512\n[[telemetry.sinks]]\ntype = \"file\"\n",
+        );
+        assert_eq!(
+            loopctl::tracing_spans::content_max_bytes(),
+            512,
+            "the cap is the recorder's own figure"
+        );
+        configured("[telemetry]\ndetail = \"off\"\nmax_field_bytes = 4096\n");
+        assert_eq!(
+            loopctl::tracing_spans::content_max_bytes(),
+            4096,
+            "and follows the configuration, a telemetry-off run included"
+        );
     }
 
     #[cfg(unix)]
@@ -1718,6 +2226,10 @@ mod tests {
             machine_compactions: 0,
             title: None,
             permission_mode: None,
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            defaults_hash: None,
+            saved_at: chrono::Utc::now(),
         })
     }
 
@@ -2323,6 +2835,320 @@ mod tests {
         loopctl::tracing_spans::set_prompt_capture(true);
     }
 
+    #[cfg(feature = "telemetry-otel")]
+    #[test]
+    fn the_content_switches_narrow_with_the_sink_and_stay_when_the_exporter_refuses() {
+        // The content switches are narrowed as the prompt switch is: read
+        // from the sink's own policy as the layer is built — off for a
+        // metadata-only table, the tool's alone on for `tool_io`, the turn's
+        // off for the reply alone and on for the prompt and the reply both —
+        // and off again when the global detail withholds the class, however
+        // the table lists it. A table the exporter cannot
+        // be built from leaves them where they were. Both are put back to
+        // off, the default, before the test returns.
+        let _environment = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _switch = crate::telemetry::test_support::lock_prompt_switch();
+        let full = ContentPolicy::with_default_capture(Detail::Full);
+        let lifecycle = ContentPolicy::with_default_capture(Detail::Lifecycle);
+        let otlp = |capture: &[Capture]| OtlpSinkOptions {
+            endpoint: "http://127.0.0.1:1".to_owned(),
+            service_name: "dch".to_owned(),
+            capture: capture.iter().copied().collect(),
+            ..OtlpSinkOptions::default()
+        };
+        let narrowed = |otlp: &OtlpSinkOptions, global: &ContentPolicy| {
+            SinkOptions::Otlp(otlp.clone()).policy(global)
+        };
+        let agent = || Arc::new(MetricsObserver::new());
+        let registry = || Arc::new(MetricsRegistry::default());
+        loopctl::tracing_spans::set_turn_content_capture(true);
+        let exporter = export::build(
+            &otlp(&[]),
+            &narrowed(&otlp(&[]), &full),
+            agent(),
+            registry(),
+        )
+        .expect("built");
+        assert!(
+            !loopctl::tracing_spans::turn_content_capture()
+                && !loopctl::tracing_spans::tool_content_capture(),
+            "off for a metadata-only sink"
+        );
+        let _ = exporter.shut_down();
+        let tool = otlp(&[Capture::ToolIo]);
+        let exporter =
+            export::build(&tool, &narrowed(&tool, &full), agent(), registry()).expect("built");
+        assert!(
+            !loopctl::tracing_spans::turn_content_capture()
+                && loopctl::tracing_spans::tool_content_capture(),
+            "tool I/O alone: the tool's on, the turn's off"
+        );
+        let _ = exporter.shut_down();
+        let reply = otlp(&[Capture::Responses]);
+        let exporter =
+            export::build(&reply, &narrowed(&reply, &full), agent(), registry()).expect("built");
+        assert!(
+            !loopctl::tracing_spans::turn_content_capture()
+                && !loopctl::tracing_spans::tool_content_capture(),
+            "the reply alone turns the turn's off, the prompt's class with it"
+        );
+        let _ = exporter.shut_down();
+        let both = otlp(&[Capture::Prompts, Capture::Responses]);
+        let exporter =
+            export::build(&both, &narrowed(&both, &full), agent(), registry()).expect("built");
+        assert!(
+            loopctl::tracing_spans::turn_content_capture()
+                && !loopctl::tracing_spans::tool_content_capture(),
+            "the prompt and the reply together turn the turn's on"
+        );
+        let _ = exporter.shut_down();
+        let exporter =
+            export::build(&both, &narrowed(&both, &lifecycle), agent(), registry()).expect("built");
+        assert!(
+            !loopctl::tracing_spans::turn_content_capture(),
+            "and off again when the global detail withholds the class, however the table lists it"
+        );
+        let _ = exporter.shut_down();
+        loopctl::tracing_spans::set_turn_content_capture(true);
+        let mut broken = otlp(&[]);
+        broken.endpoint = "not a url".to_owned();
+        assert!(
+            export::build(&broken, &narrowed(&broken, &full), agent(), registry()).is_err(),
+            "not built"
+        );
+        assert!(
+            loopctl::tracing_spans::turn_content_capture(),
+            "and the switch stays where it was: on"
+        );
+        loopctl::tracing_spans::set_turn_content_capture(false);
+        loopctl::tracing_spans::set_tool_content_capture(false);
+    }
+
+    #[test]
+    #[cfg(feature = "telemetry-otel")]
+    fn a_periodic_push_held_through_the_flush_leaves_the_final_reading_last() {
+        // The periodic push takes its reading and parks before it lands,
+        // and the flush arrives meanwhile with a newer reading. Through the
+        // one gate the flush waits: the parked push lands first and the
+        // final reading lands after it, and the loop, finding the flag at
+        // its next tick, stands down — nothing follows the shutdown. A
+        // flush that ran beside the parked push would finish first, and
+        // the older reading would land last in the collector, over the
+        // final one. The push is scripted and the period is short: the
+        // pin reads the order the pushes landed in, not a collector. The
+        // runtime is a multi-thread one the pin enters and never blocks:
+        // the periodic task runs on its workers while the pin waits.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_time()
+            .build()
+            .expect("the pin's runtime");
+        let _entered = runtime.enter();
+        let reading = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let landed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let first_call = std::sync::atomic::AtomicBool::new(true);
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let go_rx = Mutex::new(Some(go_rx));
+        let push: MetricsPush = {
+            let reading = Arc::clone(&reading);
+            let landed = Arc::clone(&landed);
+            Arc::new(move || {
+                let seen = reading.load(std::sync::atomic::Ordering::SeqCst);
+                if first_call.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    let _ = parked_tx.send(());
+                    let release = go_rx
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    if let Some(release) = release {
+                        let _ = release.recv_timeout(std::time::Duration::from_secs(10));
+                    }
+                }
+                landed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(format!("push {seen}"));
+            })
+        };
+        let shut = Arc::clone(&landed);
+        let shut_once = Mutex::new(false);
+        let flush = arm_metrics_push(
+            push,
+            std::time::Duration::from_millis(20),
+            || {},
+            move || {
+                let mut shut_once = shut_once
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if std::mem::replace(&mut *shut_once, true) {
+                    return Ok(());
+                }
+                shut.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push("shut down".to_string());
+                Ok(())
+            },
+        );
+        parked_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the periodic push is running, parked on its first reading");
+        reading.store(2, std::sync::atomic::Ordering::SeqCst);
+
+        let flush_again = Arc::clone(&flush);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(flush(std::time::Duration::from_secs(5)));
+        });
+        // A flush that waits on the gate cannot finish while the periodic
+        // push holds it; one that pushes beside it finishes here. The waits
+        // are the std thread's, not the runtime's: a worker parked in the
+        // sync push keeps the runtime's own timers from turning.
+        let beside = done_rx.recv_timeout(std::time::Duration::from_millis(300));
+        go_tx.send(()).expect("the parked push is still listening");
+        let outcome = match beside {
+            Ok(answered) => answered,
+            Err(_) => done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("the flush answers once the gate is let go"),
+        };
+        outcome.expect("the flush answers Ok");
+        std::thread::sleep(std::time::Duration::from_millis(80));
+
+        assert_eq!(
+            *landed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![
+                "push 1".to_string(),
+                "push 2".to_string(),
+                "shut down".to_string()
+            ],
+            "the parked push lands first, the final reading after it, and the loop stands down"
+        );
+        flush_again(std::time::Duration::from_secs(5)).expect("a second flush answers Ok");
+        assert_eq!(
+            landed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            3,
+            "and pushes nothing and shuts nothing down a second time"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "telemetry-otel")]
+    fn a_second_flush_waits_for_the_first_s_operation_and_answers_its_result() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_time()
+            .build()
+            .expect("the pin's runtime");
+        let _entered = runtime.enter();
+        let landed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let park_final = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (landed_tx, landed_rx) = std::sync::mpsc::channel::<()>();
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let go_rx = Mutex::new(Some(go_rx));
+        let push: MetricsPush = {
+            let landed = Arc::clone(&landed);
+            let park_final = Arc::clone(&park_final);
+            Arc::new(move || {
+                if park_final.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    let _ = parked_tx.send(());
+                    let release = go_rx
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    if let Some(release) = release {
+                        let _ = release.recv_timeout(std::time::Duration::from_secs(10));
+                    }
+                    landed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push("final push".to_string());
+                } else {
+                    let _ = landed_tx.send(());
+                    landed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push("periodic push".to_string());
+                }
+            })
+        };
+        let shut = Arc::clone(&landed);
+        let shut_once = Mutex::new(false);
+        let flush = arm_metrics_push(
+            push,
+            std::time::Duration::from_secs(10),
+            || {},
+            move || {
+                let mut shut_once = shut_once
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if std::mem::replace(&mut *shut_once, true) {
+                    return Ok(());
+                }
+                shut.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push("shut down".to_string());
+                Ok(())
+            },
+        );
+        landed_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the periodic task's first push lands");
+        park_final.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let first_flush = Arc::clone(&flush);
+        let (first_tx, first_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = first_tx.send(first_flush(std::time::Duration::from_secs(5)));
+        });
+        parked_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the first flush is parked inside its final push");
+        let returned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let second_flush = Arc::clone(&flush);
+        let second_returned = Arc::clone(&returned);
+        let (second_tx, second_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let answer = second_flush(std::time::Duration::from_secs(5));
+            second_returned.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = second_tx.send(answer);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            !returned.load(std::sync::atomic::Ordering::SeqCst),
+            "the second flush waits while the first is parked in its push"
+        );
+
+        go_tx.send(()).expect("the parked push is still listening");
+        let second = second_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the second answers once the first's operation settles");
+        let first = first_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the first answers its own operation");
+        first.expect("the first flush's shutdown answers Ok");
+        second.expect("the second answers the first's result");
+        assert_eq!(
+            *landed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![
+                "periodic push".to_string(),
+                "final push".to_string(),
+                "shut down".to_string()
+            ],
+            "the final push lands, then the shutdown, once"
+        );
+    }
+
     #[tokio::test]
     #[cfg(feature = "telemetry-otel")]
     async fn a_disabled_handle_arms_nothing_and_shuts_the_exporter_down_unpublished() {
@@ -2344,12 +3170,15 @@ mod tests {
         let otlp = otlp.expect("the otlp table is the exporter's");
         let policy = SinkOptions::Otlp(otlp.clone()).policy(&options.policy);
         let (agent, store) = metrics_hooks();
-        let exporter = export::build(&otlp, &policy, agent, store).expect("the exporter builds");
+        let exporter = export::build(&otlp, &policy, Arc::clone(&agent), Arc::clone(&store))
+            .expect("the exporter builds");
         let install = TracingInstall::detached(false, None);
         let mut layers = ExportLayers::new();
         arm_exporters(
             &install,
             &TelemetryHandle::disabled(),
+            &agent,
+            &store,
             Some(exporter),
             None,
             &mut layers,
@@ -2705,7 +3534,6 @@ mod tests {
 
     /// `configure` for `config` under a detached install, with the warnings
     /// it says captured: the handle, the install, and the captured text.
-    #[cfg(feature = "telemetry-langfuse")]
     fn configured_with_warnings(
         config: &DchConfig,
         instance: &Instance,
@@ -2933,6 +3761,48 @@ mod tests {
         );
         export::flush_exporters(&handle, std::time::Duration::from_secs(2)).await;
         let _report = handle.shutdown(std::time::Duration::from_secs(5));
+    }
+
+    #[cfg(feature = "telemetry-langfuse")]
+    #[test]
+    fn the_langfuse_route_follows_the_table_s_traces_knob() {
+        // `traces = "otel"` resolves to the exporter's `OpenTelemetry`
+        // route and a table without the knob to its ingest route. The knob
+        // is read once, where the table becomes options, and moves nothing
+        // else about the sink.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let route_of = |config: &DchConfig| {
+            let options = options_from(config, &flags(&[]), &instance);
+            match options.sinks.first() {
+                Some(SinkOptions::Langfuse(options)) => {
+                    (options.host.clone(), langfuse_trace_route(options.traces))
+                }
+                other => panic!("the langfuse sink stands first: {other:?}"),
+            }
+        };
+        let (host, route) = route_of(&a_langfuse_table());
+        assert_eq!(host.as_deref(), Some("http://127.0.0.1:1"));
+        assert_eq!(
+            route,
+            TraceRoute::Ingest,
+            "a table without `traces` takes the ingest route"
+        );
+        let carrying = config_with(
+            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"langfuse\"\n\
+             host = \"http://127.0.0.1:1\"\ntraces = \"otel\"\n",
+        );
+        let (host, route) = route_of(&carrying);
+        assert_eq!(
+            host.as_deref(),
+            Some("http://127.0.0.1:1"),
+            "the knob moves nothing else"
+        );
+        assert_eq!(
+            route,
+            TraceRoute::OpenTelemetry,
+            "traces = \"otel\" is the OpenTelemetry route"
+        );
     }
 
     #[cfg(feature = "telemetry-langfuse")]

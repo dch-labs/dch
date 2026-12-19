@@ -605,8 +605,13 @@ impl TranscriptBake {
     /// After a rewrap moved every unit's rows: the unit opens at its new
     /// start, and the offset scales by the unit's new row count over the
     /// old — under uniform wrapping the same source line, give or take a
-    /// row.
+    /// row. A block that renders no rows under the current verbosity — a
+    /// thinking section while Quiet hides it — names none: its degenerate
+    /// range borrows the next block's first row, which is not its own.
     pub(super) fn pin_row_after_rewrap(&self, identity: PinIdentity) -> Option<usize> {
+        if !self.pin_block_stands(identity) {
+            return None;
+        }
         let range = self.message_ranges.get(identity.message)?;
         let blocks = self.message_units.get(identity.message)?;
         let units = blocks.get(identity.block)?;
@@ -622,6 +627,9 @@ impl TranscriptBake {
             })
             .unwrap_or(range.end);
         let rows = end.saturating_sub(start);
+        if rows == 0 {
+            return None;
+        }
         let offset = identity
             .offset
             .saturating_mul(rows)
@@ -629,6 +637,21 @@ impl TranscriptBake {
             .unwrap_or_default()
             .min(rows.saturating_sub(1));
         Some(start.saturating_add(offset))
+    }
+
+    /// Whether the pin's message and block still stand in the bake, rows or no rows.
+    ///
+    /// The settle's test for a hidden block: a thinking section Quiet hides
+    /// keeps its block in the bake with no rows, and the pin on it is the
+    /// reader's choice still — kept, so the way back returns to it. A
+    /// block gone from the bake is a reshape, and the pin goes with it.
+    pub(super) fn pin_block_stands(&self, identity: PinIdentity) -> bool {
+        self.message_ranges.get(identity.message).is_some()
+            && self
+                .message_units
+                .get(identity.message)
+                .and_then(|blocks| blocks.get(identity.block))
+                .is_some()
     }
 }
 

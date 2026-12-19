@@ -27,6 +27,7 @@ futures     = "0.3"
 uuid        = { version = "1", features = ["v4", "serde"] }
 
 toml        = "0.8"
+toml_edit   = "0.22"
 syn         = { version = "2", features = ["full", "parsing"] }
 serde_yaml  = "0.9"
 

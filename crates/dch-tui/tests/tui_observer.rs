@@ -1012,7 +1012,10 @@ fn a_reset_keeps_a_row_owed_to_a_prompt_that_already_sent() {
     // happened, and a transcript missing it reads as a prompt never asked.
     // Every other graduation is the run's own work and goes with it.
     let (observer, kept) = TuiObserverState::new().into_observer();
-    kept.push_sent("sent while a run was being torn down".to_string());
+    kept.push_sent(
+        uuid::Uuid::new_v4(),
+        "sent while a run was being torn down".to_string(),
+    );
     kept.graduations.lock().unwrap().push(Graduation::Reply {
         text: "a reply still in flight when the sweep came".to_string(),
         thinking: None,

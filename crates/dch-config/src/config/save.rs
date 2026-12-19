@@ -111,7 +111,7 @@ impl DchConfig {
     /// against the same persistent home — so the name carries the nonce
     /// as well, and no stray can stand at a successor's name whatever
     /// sequence the successor draws.
-    fn staging_name(sequence: u64, nonce: u64) -> String {
+    pub(super) fn staging_name(sequence: u64, nonce: u64) -> String {
         format!(
             ".dch-save.{}.{}.{}.tmp",
             std::process::id(),
@@ -128,7 +128,7 @@ impl DchConfig {
     /// fresh container is pid 1 against the same persistent home. The
     /// nonce makes the name unique across process generations, so a
     /// stale `.tmp` can never refuse a successor's first save.
-    fn staging_nonce() -> u64 {
+    pub(super) fn staging_nonce() -> u64 {
         Self::nonce_at(std::time::SystemTime::now())
     }
 
@@ -189,7 +189,7 @@ impl DchConfig {
     /// sync raises; a failed write or sync removes the staging file it
     /// created, so nothing partial and nothing secret is stranded — an
     /// open that itself fails owns no file and removes nothing.
-    fn write_staging_file(staging: &Path, document: &str) -> std::io::Result<()> {
+    pub(super) fn write_staging_file(staging: &Path, document: &str) -> std::io::Result<()> {
         Self::write_staging_file_with(staging, document, std::fs::File::sync_all)
     }
 
@@ -207,7 +207,7 @@ impl DchConfig {
     /// # Errors
     ///
     /// Returns the error the create, the write, or `sync` raises.
-    fn write_staging_file_with(
+    pub(super) fn write_staging_file_with(
         staging: &Path,
         document: &str,
         sync: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
@@ -242,7 +242,7 @@ impl DchConfig {
 /// with a plain file and leave the managed copy missing for good
 /// ([`DchConfig::save_to_dir`]). The config directory and the config
 /// file are judged by the same rule.
-fn is_dangling_symlink(path: &Path) -> bool {
+pub(super) fn is_dangling_symlink(path: &Path) -> bool {
     is_symlink(path)
         && matches!(
             std::fs::metadata(path),
@@ -255,13 +255,13 @@ fn is_dangling_symlink(path: &Path) -> bool {
 /// Read off the link's own metadata, never the target's: the link
 /// stands as a link whether its target resolves or not, which is what
 /// the save needs to know before it would rename over it.
-fn is_symlink(path: &Path) -> bool {
+pub(super) fn is_symlink(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
 }
 
 /// The refusal at a dangling link: the error names `path`, the link the
 /// save would have replaced.
-fn dangling_link(path: &Path) -> DchConfigError {
+pub(super) fn dangling_link(path: &Path) -> DchConfigError {
     DchConfigError::DanglingLink {
         path: path.to_path_buf(),
     }

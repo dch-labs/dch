@@ -450,8 +450,9 @@ pub enum SinkConfig {
         capture: Vec<CaptureConfig>,
     },
 
-    /// The run as a Langfuse trace, with its scores, over the batch-ingest
-    /// API.
+    /// The run as a Langfuse trace, with its scores: over the batch-ingest
+    /// API, or — at `traces = "otel"` — carried by the `otlp` sink, with
+    /// this sink posting the scores to the scores API.
     ///
     /// Built in the binary's default build, its `telemetry-langfuse`
     /// feature, and skipped with a notice in a build without it. The keys
@@ -471,7 +472,42 @@ pub enum SinkConfig {
         /// host — the order Langfuse's own SDK reads them in.
         #[serde(default)]
         host: Option<String>,
+
+        /// Which route carries a run's trace: `ingest`, the default, or
+        /// `otel`.
+        ///
+        /// `otel` hands the trace to the `otlp` sink — pointed at the
+        /// instance's `/api/public/otel`, its headers carrying the Basic
+        /// auth pair and `x-langfuse-ingestion-version: 4` — and leaves
+        /// this sink the scores, each posted to the scores API under the
+        /// trace's `OpenTelemetry` id. The route a v4 instance in its default
+        /// `events_only` write mode is served whole on; without an `otlp`
+        /// sink beside it every run falls back to `ingest`.
+        #[serde(default)]
+        traces: LangfuseTracesConfig,
     },
+}
+
+/// The `langfuse` sink's `traces` knob: which route carries a run's trace.
+///
+/// `ingest` is the default and `otel` is accepted at load; the binary maps
+/// each onto the exporter's own route, and any other spelling is refused
+/// at load, as a misspelt value anywhere in the section is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LangfuseTracesConfig {
+    /// This build's own envelopes over the batch-ingest API, the default.
+    ///
+    /// The sink speaks to Langfuse directly and carries the whole trace
+    /// itself, scores included.
+    #[default]
+    Ingest,
+
+    /// The `otlp` sink carries the trace.
+    ///
+    /// The `langfuse` sink sends the scores and nothing else, posted
+    /// under the trace the `otlp` sink exported.
+    Otel,
 }
 
 /// The OTLP sink's transport.
@@ -752,7 +788,7 @@ impl TelemetryConfig {
                     require_url_scheme(endpoint, "the otlp sink's endpoint")?;
                     validate_headers_env(headers_env)?;
                 }
-                SinkConfig::Langfuse { host } => {
+                SinkConfig::Langfuse { host, .. } => {
                     if let Some(host) = host {
                         require_url_scheme(host, "the langfuse sink's host")?;
                     }
@@ -1021,7 +1057,7 @@ host = "https://us.cloud.langfuse.com"
             "the metrics mode as given"
         );
         assert_eq!(service_name, "my-agent", "the service name as given");
-        let SinkConfig::Langfuse { host } = &telemetry.sinks[3] else {
+        let SinkConfig::Langfuse { host, .. } = &telemetry.sinks[3] else {
             panic!("the fourth sink is the langfuse sink");
         };
         assert_eq!(
@@ -1039,7 +1075,7 @@ host = "https://us.cloud.langfuse.com"
         let config =
             load("[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"langfuse\"\n")
                 .expect("a langfuse table without a host parses");
-        let SinkConfig::Langfuse { host } = &config.telemetry.sinks[0] else {
+        let SinkConfig::Langfuse { host, .. } = &config.telemetry.sinks[0] else {
             panic!("the first sink is the langfuse sink");
         };
         assert_eq!(host.as_deref(), None, "no host in the table, none here");
@@ -1135,6 +1171,40 @@ host = "https://us.cloud.langfuse.com"
             err.contains("everything"),
             "the refusal names the value: {err}"
         );
+    }
+
+    #[test]
+    fn the_langfuse_traces_knob_takes_its_two_spellings_and_refuses_a_third() {
+        // `ingest` is the default and `otel` the carried route; any other
+        // value is refused by name, as a misspelt enum anywhere in the
+        // section is.
+        let default =
+            load("[[telemetry.sinks]]\ntype = \"langfuse\"\n").expect("a langfuse table loads");
+        match default.telemetry.sinks.first() {
+            Some(SinkConfig::Langfuse { traces, .. }) => assert_eq!(
+                *traces,
+                LangfuseTracesConfig::Ingest,
+                "a table without the knob takes the ingest route"
+            ),
+            other => panic!("the langfuse table stands first: {other:?}"),
+        }
+        let carrying = load("[[telemetry.sinks]]\ntype = \"langfuse\"\ntraces = \"otel\"\n")
+            .expect("the carried route loads");
+        match carrying.telemetry.sinks.first() {
+            Some(SinkConfig::Langfuse { traces, host, .. }) => {
+                assert_eq!(*traces, LangfuseTracesConfig::Otel);
+                assert_eq!(
+                    host.as_deref(),
+                    None,
+                    "the knob stands without a host; LANGFUSE_HOST is the exporter's to read"
+                );
+            }
+            other => panic!("the langfuse table stands first: {other:?}"),
+        }
+        let err = load("[[telemetry.sinks]]\ntype = \"langfuse\"\ntraces = \"otlp\"\n")
+            .expect_err("a misspelt route is a parse error")
+            .to_string();
+        assert!(err.contains("otlp"), "the refusal names the value: {err}");
     }
 
     #[test]

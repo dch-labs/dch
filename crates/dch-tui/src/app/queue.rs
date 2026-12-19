@@ -116,6 +116,43 @@ impl TuiApp {
             .len()
     }
 
+    /// Whether the driver is parked on its receive, one channel hop
+    /// from claiming the next prompt.
+    ///
+    /// True only when three things hold at once: no claim stands — the
+    /// previous run returned and released its id — no run is in flight,
+    /// and no compaction pass holds the driver. A manual `/compact` runs
+    /// between turns, so the first two hold for its whole duration while
+    /// the driver stays busy with a summarizer call that can hold for
+    /// minutes; a prompt submitted then waits behind the pass exactly as
+    /// it waits behind a run, and its row shows as waiting for exactly as
+    /// long. Both submit paths ask here before they hide a fresh
+    /// prompt's row, and the frame asks again before keeping that hide.
+    pub(crate) fn claim_is_a_channel_hop_away(&self) -> bool {
+        self.state.live_claim.load(Ordering::SeqCst) == u64::MAX
+            && !self.state.agent_running.load(Ordering::SeqCst)
+            && !self.compaction_pass_in_flight()
+    }
+
+    /// Whether a compaction pass is running.
+    ///
+    /// Read from the health notice the pass-start cue raises and the
+    /// settle cues retire — the same fact the live lane renders its
+    /// running row from, so the waiting section and the live lane cannot
+    /// disagree about whether a pass holds. A poisoned lock is read
+    /// through to the notice it holds, the policy every display read of
+    /// shared state keeps.
+    fn compaction_pass_in_flight(&self) -> bool {
+        matches!(
+            *self
+                .state
+                .health
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            crate::observer::HealthNotice::Compacting { .. }
+        )
+    }
+
     /// The prompt at display position `index`, as `(id, text)`.
     ///
     /// The one conversion from a row on screen to an address, read fresh
@@ -386,6 +423,7 @@ impl TuiApp {
         }
         self.composer.input.clear();
         if self.replace_queued(id, text.clone()) {
+            self.rekey_pending_recall(id, &text);
             if let Some(index) = self.queued_index_of(id) {
                 self.queue.queue_view = index;
             }
@@ -423,6 +461,9 @@ impl TuiApp {
     /// no confirmation here because there is nothing to lose that
     /// cannot be retyped — the entry is on screen at the press, and it
     /// is the only way to unload an entry a blank save refuses to empty.
+    /// The saver's recall never held the entry: a queued prompt reaches
+    /// the shared cell when the driver claims it, and a dropped one is
+    /// never claimed.
     fn drop_queue_entry(&mut self, id: u64) {
         if self.remove_queued(id).is_none() {
             self.post_notice("the prompt left the queue — the confirmation stood down".to_string());
@@ -620,7 +661,9 @@ impl TuiApp {
     /// The transcript itself records it only when the model reads it
     /// — the row waits pinned just above the timer until the boundary
     /// that drains it — so the send and the record are two moments,
-    /// and both are the sender's own.
+    /// and the shared recall follows the record: the editor recalls
+    /// the words at the acceptance, and the saver's list takes them
+    /// when the boundary's row lands.
     pub(crate) fn steer_now(&mut self) -> bool {
         if self.composer.input.text().trim().is_empty() {
             return true;
@@ -636,11 +679,12 @@ impl TuiApp {
             false
         };
         self.composer.input.clear();
-        self.composer.input.remember(text.clone());
         if retired_slot {
-            self.deliver_guidance_literal(text);
-        } else {
-            self.deliver_guidance(text);
+            if self.deliver_guidance_literal(text.clone()) {
+                self.recall_guidance(&text);
+            }
+        } else if self.deliver_guidance(text.clone()) {
+            self.recall_guidance(&text);
         }
         true
     }
@@ -658,10 +702,11 @@ impl TuiApp {
     /// hands the text to the waiting section instead. Refused, it
     /// takes the ordinary path.
     ///
-    /// Recording on recall stays with the callers: a prompt that arrives
-    /// out of the queue was already recorded when it was submitted, and
-    /// saying it twice would list it twice.
-    fn deliver_guidance(&mut self, text: String) {
+    /// Recording on recall stays with the callers, and the answer says
+    /// whose it is: `true` when the run took the text, and the caller
+    /// recalls the guidance on the editor; `false` when the ordinary path
+    /// took it, which records the prompt itself.
+    fn deliver_guidance(&mut self, text: String) -> bool {
         let steered = self
             .state
             .steering
@@ -677,9 +722,10 @@ impl TuiApp {
         if steered {
             self.state.push_steered(text);
             self.scroll.scroll_to_bottom();
-            return;
+            return true;
         }
         self.submit_text(text);
+        false
     }
 
     /// Guide the named prompt into the run on screen: `s`'s act.
@@ -697,7 +743,10 @@ impl TuiApp {
     ///
     /// Refused while nothing is running. Guidance is advice for a turn, and
     /// a session between turns has no turn to advise; the prompt stays
-    /// where it is, in order, rather than being fired into a gap.
+    /// where it is, in order, rather than being fired into a gap. Accepted,
+    /// the editor recalls the words as a sent prompt's, and the saver's
+    /// list takes them when the boundary's row lands — the shared record
+    /// follows the run's reading, never the acceptance.
     pub(crate) fn steer_queued(&mut self, id: u64) {
         if !self.state.agent_running.load(Ordering::SeqCst) {
             self.post_notice(
@@ -713,7 +762,9 @@ impl TuiApp {
         };
         self.clamp_queue_view();
         self.release_queue_if_empty();
-        self.deliver_guidance_literal(text);
+        if self.deliver_guidance_literal(text.clone()) {
+            self.recall_guidance(&text);
+        }
     }
 
     /// Hand `text` to the run in flight, or send it as a turn —
@@ -726,7 +777,13 @@ impl TuiApp {
     /// words is delivered as those words, not dispatched as the
     /// command it happens to spell. The composer's own submissions
     /// still parse commands; this path never does.
-    fn deliver_guidance_literal(&mut self, text: String) {
+    ///
+    /// Answers whether the run took the words as guidance. A caller whose
+    /// text came out of the waiting queue recalls it on the editor when it
+    /// did — the entry was only recalled at its keystroke — and otherwise
+    /// leaves the record to the claim of the turn the words became; the
+    /// shared record waits for the boundary either way.
+    fn deliver_guidance_literal(&mut self, text: String) -> bool {
         let steered = self
             .state
             .steering
@@ -742,9 +799,10 @@ impl TuiApp {
         if steered {
             self.state.push_steered(text);
             self.scroll.scroll_to_bottom();
-            return;
+            return true;
         }
         self.submit_literal(text);
+        false
     }
 
     /// Send a text as a prompt without command parsing.
@@ -758,12 +816,11 @@ impl TuiApp {
     pub(crate) fn submit_literal(&mut self, text: String) {
         if self.host.submit_tx.is_some() {
             let was_empty = self.queued_len() == 0;
-            let idle = self.state.live_claim.load(Ordering::SeqCst) == u64::MAX
-                && !self.state.agent_running.load(Ordering::SeqCst);
+            let a_hop_away = self.claim_is_a_channel_hop_away();
             self.queue.handed = None;
             let id = self.push_queued(text.clone());
             if self.host.send_queued_id(id) {
-                if was_empty && idle {
+                if was_empty && a_hop_away {
                     self.queue.handed = Some(id);
                 }
                 self.scroll.scroll_to_bottom();
@@ -945,11 +1002,15 @@ pub(crate) struct QueueState {
     /// queue and hands its id to the driver; the claim lands a moment
     /// later, and a frame drawn in that window would show the prompt
     /// under the QUEUED title — the flash every fresh session's first
-    /// prompt makes. The recorded id is that window's row: the queue
-    /// was empty when it was pushed, so it is the section's last row,
-    /// and the display simply pays one fewer row until the driver
-    /// takes it. The next submit clears it before pushing (at most one
-    /// row hides at a time), and a claim or drop retires it through
+    /// prompt makes. Idle is
+    /// [`claim_is_a_channel_hop_away`](crate::app::TuiApp::claim_is_a_channel_hop_away)'s
+    /// verdict: a compaction pass holding the driver is not idle, and a
+    /// prompt submitted under one never hides. The recorded id is that
+    /// window's row: the queue was empty when it was pushed, so it is
+    /// the section's last row, and the display simply pays one fewer row
+    /// until the driver takes it. The next submit clears it before
+    /// pushing (at most one row hides at a time); a claim, a drop, or a
+    /// pass that overtakes the claim retires it through
     /// [`settle_handed`](crate::app::TuiApp::settle_handed) at the next frame.
     pub(crate) handed: Option<u64>,
 
@@ -1219,6 +1280,25 @@ mod tests {
     use crate::app::test_support::*;
 
     use crate::message::TuiMessage;
+    use crate::observer::HealthNotice;
+
+    fn set_compacting(subject: &TuiApp) {
+        *subject
+            .state
+            .health
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = HealthNotice::Compacting {
+            began: std::time::Instant::now(),
+        };
+    }
+
+    fn set_idle(subject: &TuiApp) {
+        *subject
+            .state
+            .health
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = HealthNotice::Idle;
+    }
 
     #[test]
     fn a_fresh_session_first_prompt_never_shows_as_queued() {
@@ -1273,16 +1353,182 @@ mod tests {
     }
 
     #[test]
-    fn a_resume_drops_the_waiting_queue_before_the_send() {
+    fn a_prompt_submitted_during_a_compaction_pass_shows_as_queued() {
+        // `/compact` runs between turns: no claim stands and no run is
+        // in flight — the two facts that once meant the driver sat a
+        // channel hop from its next claim — while the pass holds it for
+        // its whole duration. A prompt submitted then waits behind the
+        // pass as it would behind a run, and the waiting section shows
+        // it for exactly as long.
+        let mut subject = TuiApp::new(dch_config::DchConfig::default());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        subject.host.submit_tx = Some(tx);
+        set_compacting(&subject);
+        subject.submit_text("asked while the pass runs".to_string());
+        assert_eq!(
+            subject.queued_len(),
+            1,
+            "the driver finds the prompt in the shared queue"
+        );
+        assert!(
+            subject.queue.handed.is_none(),
+            "no handoff hide: the claim is not a hop away while the pass holds"
+        );
+        assert_eq!(
+            subject.queued_display_len(),
+            1,
+            "the row shows as waiting behind the pass"
+        );
+        assert!(
+            subject.queue_section_height(60) > 0,
+            "the waiting section stands, as it does behind a run"
+        );
+        // The pass settles with the prompt still waiting: nothing about
+        // the settle hides it, and the claim is what clears the row.
+        set_idle(&subject);
+        subject.settle_handed();
+        assert_eq!(
+            subject.queued_display_len(),
+            1,
+            "the row keeps its place until the driver claims it"
+        );
+    }
+
+    #[test]
+    fn a_literal_prompt_submitted_during_a_compaction_pass_shows_as_queued() {
+        // The literal path — a refused steer's fallback, a saved prompt's
+        // delivery — hides a fresh row on the same verdict as the
+        // composer's submit, so the two entrances cannot disagree.
+        let mut subject = TuiApp::new(dch_config::DchConfig::default());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        subject.host.submit_tx = Some(tx);
+        set_compacting(&subject);
+        subject.submit_literal("/clear saved as words".to_string());
+        assert_eq!(subject.queued_len(), 1, "the literal prompt is queued");
+        assert_eq!(
+            subject.queued_display_len(),
+            1,
+            "the literal prompt's row shows under the title"
+        );
+    }
+
+    #[test]
+    fn a_handoff_hide_lifts_when_a_pass_overtakes_the_claim() {
+        // A `/compact` standing ahead of the prompt in the channel: the
+        // prompt is submitted while the driver still looks parked, so
+        // its row hides as one hop from its claim — then the driver
+        // takes the command and the pass begins. The prompt now waits
+        // for the pass's whole duration, and the frame that sees the
+        // pass lifts the hide instead of keeping the row dark.
+        let mut subject = TuiApp::new(dch_config::DchConfig::default());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        subject.host.submit_tx = Some(tx);
+        subject.submit_text("behind the compact command".to_string());
+        assert_eq!(
+            subject.queued_display_len(),
+            0,
+            "submitted while the driver looked parked: the hide stands"
+        );
+        subject.settle_handed();
+        assert_eq!(
+            subject.queued_display_len(),
+            0,
+            "the driver still parked: the frame keeps the hide"
+        );
+        set_compacting(&subject);
+        subject.settle_handed();
+        assert!(
+            subject.queue.handed.is_none(),
+            "the pass overtaking the claim lifted the hide"
+        );
+        assert_eq!(
+            subject.queued_display_len(),
+            1,
+            "the row shows as waiting for the pass"
+        );
+    }
+
+    #[test]
+    fn a_prompt_dropped_from_the_queue_never_reaches_the_saved_recall() {
+        // A queued prompt is the editor's to recall from the keystroke,
+        // but the saver's list takes it only when the driver's claim lands
+        // its row. Dropped from the waiting queue it is never claimed: the
+        // shared cell never carries it, and the prompt claimed after it
+        // stands there alone — while the editor's own recall still offers
+        // the dropped one.
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        let held = uuid::Uuid::new_v4();
+        app.set_session_id(held.to_string());
+        app.set_composer_history(crate::input::ComposerHistory::new());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
+        app.submit_text("dropped while waiting".to_string());
+        let crate::queue::Submission::Run { id: dropped } =
+            rx.try_recv().expect("the prompt crosses")
+        else {
+            panic!("a prompt travels as a run")
+        };
+        app.drop_queue_entry(dropped);
+        assert_eq!(app.queued_len(), 0, "the fixture: the entry left the queue");
+        assert_eq!(
+            app.session_history(),
+            Some(vec![]),
+            "a prompt dropped from the queue never reaches the saver's list"
+        );
+        app.submit_text("claimed after it".to_string());
+        let crate::queue::Submission::Run { id: claimed } =
+            rx.try_recv().expect("the second prompt crosses")
+        else {
+            panic!("a prompt travels as a run")
+        };
+        app.state.push_sent(held, "claimed after it".to_string());
+        let _ = app.remove_queued(claimed);
+        app.drain_shared_state();
+        assert_eq!(
+            app.session_history(),
+            Some(vec!["claimed after it".to_string()]),
+            "the claim lands the row, and the saver's list holds that prompt alone"
+        );
+        app.composer.input.handle_key(
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Up,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+            80,
+        );
+        assert_eq!(
+            app.composer.input.text(),
+            "claimed after it",
+            "and the editor's own recall starts on the claimed prompt"
+        );
+        app.composer.input.handle_key(
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Up,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+            80,
+        );
+        assert_eq!(
+            app.composer.input.text(),
+            "dropped while waiting",
+            "and still offers the dropped one, which the saver never took"
+        );
+    }
+
+    #[test]
+    fn a_resume_drops_the_waiting_queue_once_the_send_is_taken() {
         let mut app = TuiApp::new(dch_config::DchConfig::default());
         // A prompt waiting in the queue belongs to the conversation being
-        // left; the resume drops it before the send so the driver's next
-        // claim cannot race the resumed session's first turn.
+        // left; once the driver has taken the resume it is dropped, so
+        // the driver's next claim cannot race the resumed session's first
+        // turn.
         app.state
             .queued
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push("a waiting prompt".to_string());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
         let id = uuid::Uuid::new_v4().to_string();
         let out = command_output(&mut app, &format!("/resume {id}"));
         assert!(out.contains("resuming the session…"), "got {out:?}");
@@ -1297,23 +1543,52 @@ mod tests {
     }
 
     #[test]
-    fn a_resumed_session_re_seeds_the_transcript_and_empties_the_queue() {
+    fn a_resumed_session_re_seeds_the_transcript_and_keeps_the_prompts_keyed_behind_it() {
         // The display half of the live swap: what arrives over the session
-        // channel replaces the conversation wholesale, drops the prompts
-        // waiting for the ended one, and restores the counters to the
-        // saved session's accounting.
+        // channel replaces the conversation wholesale and restores the
+        // counters to the saved session's accounting. The prompts keyed
+        // behind the resume stay in the shared queue under the ids the
+        // driver was handed: it has not claimed them when the verdict
+        // lands, and the queue is where its next claim reads — the ended
+        // conversation's own prompts left it when the resume was sent.
         let mut app = TuiApp::new(dch_config::DchConfig::default());
         app.seed_messages(vec![TuiMessage::System {
             text: "the old conversation".to_string(),
             timestamp: chrono::Utc::now(),
         }]);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
         app.state
             .queued
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push("waiting on the old session".to_string());
+        let id = "11111111-1111-1111-1111-111111111111".to_string();
+        app.run_command(crate::commands::Command::Resume {
+            target: Some(id.clone()),
+        });
+        let _ = rx.try_recv();
+        assert!(
+            app.state
+                .queued
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "the ended conversation's prompts leave with the send"
+        );
+        app.submit_text("keyed behind the resume".to_string());
+        let crate::queue::Submission::Run { id: prompt_id } =
+            rx.try_recv().expect("the prompt crosses")
+        else {
+            panic!("a prompt travels as a run")
+        };
+        assert_eq!(
+            app.queue.handed,
+            Some(prompt_id),
+            "the fixture: the prompt is handed to the driver a channel hop away"
+        );
         app.apply_session_update(crate::queue::SessionUpdate::Resumed {
-            id: "resumed-id".to_string(),
+            id,
             transcript: vec![TuiMessage::System {
                 text: "the resumed conversation".to_string(),
                 timestamp: chrono::Utc::now(),
@@ -1325,6 +1600,9 @@ mod tests {
                 context_tokens: 3,
             },
             permission_mode: dch_config::PermissionMode::Auto,
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            generation: 0,
         });
         let texts: Vec<String> = app
             .conversation
@@ -1339,15 +1617,28 @@ mod tests {
             vec!["the resumed conversation".to_string()],
             "the loaded transcript is the conversation now"
         );
-        assert!(
-            app.state
+        {
+            let queue = app
+                .state
                 .queued
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_empty(),
-            "prompts waiting for the ended conversation do not survive"
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(
+                queue.get(0).map(|entry| (entry.id, entry.text.as_str())),
+                Some((prompt_id, "keyed behind the resume")),
+                "the prompt keyed behind the resume is still queued under the id the driver \
+                 holds, for its next claim"
+            );
+        }
+        assert_eq!(
+            app.queue.handed,
+            Some(prompt_id),
+            "and still handed: the claim that is a channel hop away hides its row until it lands"
         );
-        assert_eq!(app.host.session_id.as_deref(), Some("resumed-id"));
+        assert_eq!(
+            app.host.session_id.as_deref(),
+            Some("11111111-1111-1111-1111-111111111111")
+        );
         let (cumulative_input, context_tokens) = {
             let counts = app
                 .state

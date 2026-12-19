@@ -242,6 +242,208 @@ impl Default for InputHistory {
     }
 }
 
+impl InputHistory {
+    /// The recall cap every holder of a history uses.
+    ///
+    /// One number for memory and file: the editor's list and the
+    /// session envelope's array are capped at the same thousand, the
+    /// oldest entry leaving first.
+    #[must_use]
+    pub fn max_entries() -> usize {
+        1000
+    }
+}
+
+/// The saved-session composer history, shared between panel and saver.
+///
+/// The list of prompts the session actually sent, oldest first — the one
+/// cell the panel writes (on every recorded prompt, before the prompt
+/// queues) and the transcript's save lane reads (at publish, so every save
+/// carries the list as of that turn). Cloned freely: every handle sees the
+/// same list. The cap and the duplicate collapse are the editor recall
+/// list's own, so memory and file keep one number.
+#[derive(Clone, Default)]
+pub struct ComposerHistory {
+    /// The shared list, oldest first, beside the session it belongs to.
+    ///
+    /// Behind a mutex because the panel's submit path and the driver's
+    /// save lane run on different tasks; the lock is never held across a
+    /// yield. The session claim rides under the same lock as the list,
+    /// so a reader never sees one session's claim beside another's list.
+    inner: std::sync::Arc<std::sync::Mutex<Listed>>,
+}
+
+/// The composer history's list and its claim, as one locked whole.
+///
+/// Private to [`ComposerHistory`]: every read and write of the two goes
+/// through the cell's methods under the one lock, so no reader pairs a
+/// session's claim with another session's list.
+#[derive(Default)]
+struct Listed {
+    /// The prompts, oldest first.
+    ///
+    /// The list as the editor recalls it and as the envelope records it;
+    /// capped and de-duplicated by the pushes that fill it.
+    entries: Vec<String>,
+
+    /// The session whose prompts the list is, once a resume claimed it.
+    ///
+    /// `None` until one has: the list is then the recording process's
+    /// own — a fresh launch's, or the session a launch resumed into,
+    /// whose file already stands under it. A [`clear`](ComposerHistory::clear)
+    /// releases the claim the same way, the fresh session recording
+    /// unclaimed.
+    session: Option<uuid::Uuid>,
+}
+
+impl ComposerHistory {
+    /// An empty list.
+    ///
+    /// A fresh session's history; a resume replaces it with the
+    /// session's own.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record a sent prompt; a consecutive duplicate collapses.
+    ///
+    /// The cap evicts the oldest entry past it — the same rule the
+    /// editor's recall list applies, so what Up recalls and what the
+    /// file holds never disagree.
+    pub fn push(&self, entry: String) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = &mut guard.entries;
+        if guard.last().is_some_and(|kept| *kept == entry) {
+            return;
+        }
+        let cap = InputHistory::max_entries();
+        if guard.len() >= cap {
+            guard.remove(0);
+        }
+        guard.push(entry);
+    }
+
+    /// Replace the list with a session's saved history, oldest first.
+    ///
+    /// Claimed for no session — a launch resume's seed: the save target
+    /// already stands under the resumed session, so the list needs no
+    /// claim to be its own. A live resume seeds through
+    /// [`replace_session`](Self::replace_session) instead, where the
+    /// claim is what keeps the list off another
+    /// session's file. Every entry passes through the same push the
+    /// panel uses — the cap evicts the oldest past it and consecutive
+    /// duplicates collapse — so what the file held and what the cell
+    /// holds agree on the same rules.
+    pub fn replace(&self, entries: Vec<String>) {
+        self.replace_listed(None, entries);
+    }
+
+    /// Replace the list with `session`'s saved history, claimed for it.
+    ///
+    /// A live resume's seed. The claim answers the save lane's question
+    /// — is this list the file's own session's? — for every publish
+    /// until a [`clear`](Self::clear) or another claim changes it: the
+    /// driver moves the save target onto the resumed session before the
+    /// panel lands this arm, and a publish in between must not file the
+    /// outgoing session's prompts under the resumed session's id.
+    pub fn replace_session(&self, session: uuid::Uuid, entries: Vec<String>) {
+        self.replace_listed(Some(session), entries);
+    }
+
+    /// Hold the list where it stands, as `session`'s.
+    ///
+    /// The save lane's half of a move: the target leaves `session` — a
+    /// resume moves it onto another session, a `/clear` onto a fresh one
+    /// — while the list recorded so far is still `session`'s prompts,
+    /// and stays so until the panel re-seeds it
+    /// ([`replace_session`](Self::replace_session)) or empties it
+    /// ([`clear`](Self::clear)). An unclaimed list is the opening
+    /// session's; the move is what names it.
+    pub fn claim(&self, session: uuid::Uuid) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.session.is_none() {
+            guard.session = Some(session);
+        }
+    }
+
+    /// One body for both seeds: the claim, then the list, under one lock.
+    ///
+    /// [`replace`](Self::replace) and [`replace_session`](Self::replace_session)
+    /// differ only in the claim they set, so a reader never sees the new
+    /// list beside the old claim or the reverse; the entries pass through
+    /// the same cap and duplicate collapse the push applies.
+    fn replace_listed(&self, session: Option<uuid::Uuid>, entries: Vec<String>) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.session = session;
+        let kept = &mut guard.entries;
+        kept.clear();
+        for entry in entries {
+            if kept.last().is_some_and(|held| *held == entry) {
+                continue;
+            }
+            let cap = InputHistory::max_entries();
+            if kept.len() >= cap {
+                kept.remove(0);
+            }
+            kept.push(entry);
+        }
+    }
+
+    /// Empty the list, and release its claim.
+    ///
+    /// A `/clear`'s half: the ended conversation's prompts are not the
+    /// fresh session's history, any more than its transcript is, and
+    /// the fresh session is the one this process now records under.
+    pub fn clear(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.entries.clear();
+        guard.session = None;
+    }
+
+    /// The list as it stands, oldest first.
+    ///
+    /// The save lane's read: one copy, taken under the lock, so the
+    /// envelope writes a coherent list however the panel interleaves.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .clone()
+    }
+
+    /// The list when it is `session`'s, else `None`.
+    ///
+    /// Unclaimed, or claimed by `session`, the list answers; one another
+    /// session claims does not.
+    ///
+    /// The save lane's guarded read: a snapshot filed under a session
+    /// never carries a list that session does not own, whatever the
+    /// order of the driver's retarget and the panel's resume arm.
+    #[must_use]
+    pub fn snapshot_for(&self, session: uuid::Uuid) -> Option<Vec<String>> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (guard.session.is_none_or(|claim| claim == session)).then(|| guard.entries.clone())
+    }
+}
+
 /// A multi-line text editor for the TUI input area.
 ///
 /// Single editing mode, always insert. The buffer holds `\n`
@@ -661,7 +863,11 @@ impl InputEditor {
     ///
     /// A trailing backslash converts the press into a newline; a
     /// whitespace-only buffer clears without submitting; anything
-    /// else submits and records on history.
+    /// else submits. Nothing is recorded here: a line is a prompt or
+    /// a command only once the app has parsed it, so the app records
+    /// on the arms that actually send a prompt — a `/set`, an unknown
+    /// or misused command, and a refused send never enter the recall
+    /// list.
     fn enter(&mut self) -> InputAction {
         self.touch();
         if self.char_before() == Some('\\') {
@@ -678,8 +884,47 @@ impl InputEditor {
         let text = std::mem::take(&mut self.text);
         self.cursor = 0;
         self.draft = None;
-        self.history.push(text.clone());
+        // A submit ends navigation whatever the send makes of the text:
+        // the next Up recalls from the newest entry again, not from where
+        // the submitted one was browsed.
+        self.history.reset();
         InputAction::Submit(text)
+    }
+
+    /// Record a submitted prompt on the recall list.
+    ///
+    /// The app's recording path — the arms that sent the text as a
+    /// prompt call this, so what Up recalls is the list of prompts
+    /// actually sent. A consecutive duplicate is dropped and the cap
+    /// evicts the oldest, exactly as [`InputHistory::push`] does.
+    pub fn record(&mut self, entry: String) {
+        self.history.push(entry);
+    }
+
+    /// Seed the recall list from a session's saved history.
+    ///
+    /// A resume's seed: the session's own prompts, oldest first, as the
+    /// envelope recorded them — replacing whatever this process recalled
+    /// so far, because the list belongs to one session. Navigation
+    /// returns to the live position.
+    pub fn set_history(&mut self, entries: Vec<String>) {
+        self.history = InputHistory::new(InputHistory::max_entries());
+        for entry in entries {
+            self.history.push(entry);
+        }
+        // The draft stashed for the replaced list's navigation belongs to
+        // that list: the live position stands on its own again, so the
+        // next browse stashes the buffer as it is now.
+        self.draft = None;
+    }
+
+    /// Empty the recall list.
+    ///
+    /// A `/clear`'s half: the ended conversation's prompts are not the
+    /// fresh session's recall, any more than its transcript is.
+    pub fn clear_history(&mut self) {
+        self.history = InputHistory::new(InputHistory::max_entries());
+        self.draft = None;
     }
 
     /// Insert one character through the shared insert path.
@@ -1061,4 +1306,156 @@ pub(crate) fn wrap_rows_and_caret(
         )
     });
     (rows, caret)
+}
+
+#[cfg(test)]
+mod composer_history_tests {
+    use super::*;
+
+    #[test]
+    fn a_push_records_and_collapses_consecutive_duplicates() {
+        let cell = ComposerHistory::new();
+        cell.push("one".to_string());
+        cell.push("two".to_string());
+        cell.push("two".to_string());
+        assert_eq!(
+            cell.snapshot(),
+            vec!["one".to_string(), "two".to_string()],
+            "a consecutive duplicate collapses to one entry"
+        );
+    }
+
+    #[test]
+    fn the_cap_evicts_the_oldest_entry() {
+        let cell = ComposerHistory::new();
+        for index in 0..(InputHistory::max_entries() + 5) {
+            cell.push(format!("p{index}"));
+        }
+        let snapshot = cell.snapshot();
+        assert_eq!(
+            snapshot.len(),
+            InputHistory::max_entries(),
+            "the cell holds the cap exactly"
+        );
+        assert_eq!(
+            snapshot.first().map(String::as_str),
+            Some("p5"),
+            "the five oldest entries left first"
+        );
+        assert_eq!(
+            snapshot.last().map(String::as_str),
+            Some(format!("p{}", InputHistory::max_entries() + 4).as_str()),
+            "the newest entry stands last"
+        );
+    }
+
+    #[test]
+    fn a_replace_runs_every_entry_through_the_same_push() {
+        // A resumed history longer than the cap, or carrying consecutive
+        // duplicates, lands in the cell under the same rules the panel
+        // pushes with — memory and file keep one number.
+        let cell = ComposerHistory::new();
+        cell.replace(vec![
+            "one".to_string(),
+            "one".to_string(),
+            "two".to_string(),
+        ]);
+        assert_eq!(
+            cell.snapshot(),
+            vec!["one".to_string(), "two".to_string()],
+            "the duplicates collapsed"
+        );
+        let long: Vec<String> = (0..InputHistory::max_entries() + 3)
+            .map(|index| format!("p{index}"))
+            .collect();
+        cell.replace(long);
+        let snapshot = cell.snapshot();
+        assert_eq!(snapshot.len(), InputHistory::max_entries());
+        assert_eq!(
+            snapshot.first().map(String::as_str),
+            Some("p3"),
+            "the oldest entries left first, past the cap"
+        );
+    }
+
+    #[test]
+    fn a_clear_and_handles_share_one_list() {
+        let cell = ComposerHistory::new();
+        let clone = cell.clone();
+        cell.push("kept".to_string());
+        assert_eq!(clone.snapshot(), vec!["kept".to_string()], "handles share");
+        clone.clear();
+        assert!(cell.snapshot().is_empty(), "the clear is shared too");
+    }
+
+    #[test]
+    fn a_second_claim_leaves_an_owned_list_with_its_owner() {
+        // A move that arrives before the panel replaced the list must not
+        // relabel the owner's prompts as the new session's: only an unowned
+        // list is claimed, so a publish for the new session reads its own
+        // saved history, and the owner's publish still finds its list.
+        let cell = ComposerHistory::new();
+        cell.push("A's prompt".to_string());
+        let opening = uuid::Uuid::new_v4();
+        cell.claim(opening);
+        let second = uuid::Uuid::new_v4();
+        cell.claim(second);
+        assert_eq!(
+            cell.snapshot_for(second),
+            None,
+            "the second claim did not move the list to the new session"
+        );
+        assert_eq!(
+            cell.snapshot_for(opening),
+            Some(vec!["A's prompt".to_string()]),
+            "the owner keeps it"
+        );
+    }
+
+    #[test]
+    fn a_resume_claims_the_list_and_a_clear_releases_it() {
+        // The claim is the save lane's guard: the list answers for its
+        // own session and for none while unclaimed, and never for the
+        // session a resume moved the target off of.
+        let cell = ComposerHistory::new();
+        cell.push("mine".to_string());
+        let anyone = uuid::Uuid::new_v4();
+        assert_eq!(
+            cell.snapshot_for(anyone),
+            Some(vec!["mine".to_string()]),
+            "an unclaimed list is the recording process's own, whoever files it"
+        );
+        let resumed = uuid::Uuid::new_v4();
+        cell.replace_session(resumed, vec!["theirs".to_string()]);
+        assert_eq!(
+            cell.snapshot_for(resumed),
+            Some(vec!["theirs".to_string()]),
+            "the resumed session's list answers to the resumed session"
+        );
+        assert_eq!(
+            cell.snapshot_for(anyone),
+            None,
+            "and to no other session's file"
+        );
+        cell.clear();
+        assert_eq!(
+            cell.snapshot_for(anyone),
+            Some(Vec::new()),
+            "a /clear releases the claim: the fresh session records unclaimed"
+        );
+        cell.push("the opening session's".to_string());
+        let opening = uuid::Uuid::new_v4();
+        let moved_to = uuid::Uuid::new_v4();
+        cell.claim(opening);
+        assert_eq!(
+            cell.snapshot_for(opening),
+            Some(vec!["the opening session's".to_string()]),
+            "a move names the opening session's list its own"
+        );
+        assert_eq!(
+            cell.snapshot_for(moved_to),
+            None,
+            "and the session the target moved to files its own list until the arm lands"
+        );
+    }
 }

@@ -115,6 +115,28 @@ pub struct SessionSaver {
     /// start without the flag.
     pub(crate) permission_mode: Option<dch_config::PermissionMode>,
 
+    /// The configuration values this session set for itself.
+    ///
+    /// The session's own layer — the sparse document every `/set` and
+    /// `/preset` lands on, written beside the transcript and resolved
+    /// over the defaults on a resume. Empty on a fresh session and on
+    /// every file saved before the layer existed.
+    pub(crate) overlay: dch_config::SessionOverlay,
+
+    /// The prompts this session sent, oldest first.
+    ///
+    /// The composer's recall across a restart, capped like the editor's
+    /// list; written beside the transcript so a resume seeds the editor
+    /// with the session's own prompts and nothing else's.
+    pub(crate) history: Vec<String>,
+
+    /// The defaults file's hash when this session last loaded it.
+    ///
+    /// Eight bytes, no values: a resume that finds a different hash says
+    /// the defaults moved instead of letting the session silently behave
+    /// differently. `None` on sessions saved before the record existed.
+    pub(crate) defaults_hash: Option<u64>,
+
     /// The root sessions directory, injectable for tests.
     ///
     /// Every path the saver touches derives from it, so pointing it
@@ -360,6 +382,31 @@ struct StoredSession {
     /// existed; those read as none and the configuration governs.
     #[serde(default)]
     permission_mode: Option<dch_config::PermissionMode>,
+
+    /// The configuration values this session set for itself.
+    ///
+    /// The session's own choices, in the file's own shape — only the keys
+    /// it stated, values spelled as the file spells them. Skipped while
+    /// empty, so an older file reads back exactly as it saved and a
+    /// session that never chose carries nothing.
+    #[serde(default, skip_serializing_if = "dch_config::SessionOverlay::is_empty")]
+    config: dch_config::SessionOverlay,
+
+    /// The prompts this session sent, oldest first.
+    ///
+    /// The composer's recall across a restart: the session's own
+    /// prompts, the oldest evicted first at the cap. Skipped while
+    /// empty, which is every file saved before the list existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    history: Vec<String>,
+
+    /// The defaults file's hash when this session last loaded it.
+    ///
+    /// Eight bytes, no values, no secrets: a resume that finds a
+    /// different hash says the defaults moved. Skipped while absent,
+    /// which is every file saved before the record existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    defaults_hash: Option<u64>,
 }
 
 /// A session's cumulative token accounting.
@@ -419,6 +466,9 @@ impl SessionSaver {
             workdir: None,
             title: None,
             permission_mode: None,
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            defaults_hash: None,
             base_dir: sessions_dir(),
         }
     }
@@ -435,6 +485,9 @@ impl SessionSaver {
             workdir: None,
             title: None,
             permission_mode: None,
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            defaults_hash: None,
             base_dir,
         }
     }
@@ -473,8 +526,69 @@ impl SessionSaver {
             workdir: self.workdir.clone(),
             title: self.title.clone(),
             permission_mode: self.permission_mode,
+            overlay: self.overlay.clone(),
+            history: self.history.clone(),
+            defaults_hash: self.defaults_hash,
             base_dir: self.base_dir.clone(),
         }
+    }
+
+    /// Record the configuration values this session set for itself.
+    ///
+    /// The session's own layer — every `/set` and `/preset` the user made,
+    /// as the sparse document a resume resolves from. A `/clear`'s fresh
+    /// identity drops it, the way it drops the mode override.
+    #[must_use]
+    pub fn with_overlay(mut self, overlay: dch_config::SessionOverlay) -> Self {
+        self.overlay = overlay;
+        self
+    }
+
+    /// Record the prompts this session sent, oldest first.
+    ///
+    /// The composer's recall across a restart: one session's own list,
+    /// capped like the editor's, written beside the transcript so a
+    /// resume seeds the editor with it.
+    #[must_use]
+    pub fn with_history(mut self, history: Vec<String>) -> Self {
+        self.history = history;
+        self
+    }
+
+    /// The prompts this session sent, oldest first.
+    ///
+    /// The target's own list, read by a publish that cannot use the
+    /// panel's cell — one another session claims, between a resume's
+    /// move of the save target and the panel's re-seed — so the file
+    /// never carries a list the target did not record. The same list
+    /// [`with_history`](Self::with_history) sets and the envelope writes
+    /// beside the transcript.
+    #[must_use]
+    pub(crate) fn history(&self) -> &[String] {
+        &self.history
+    }
+
+    /// Record the defaults file's hash at the last load.
+    ///
+    /// Eight bytes, no values: a resume that finds a different hash says
+    /// so, instead of a session silently behaving differently after the
+    /// defaults moved under it.
+    #[must_use]
+    pub fn with_defaults_hash(mut self, defaults_hash: Option<u64>) -> Self {
+        self.defaults_hash = defaults_hash;
+        self
+    }
+
+    /// The configuration values this session set for itself, as the
+    /// envelope records them.
+    ///
+    /// A read-only view for the pins: the transcript's `set_overlay`
+    /// writes through [`with_overlay`](Self::with_overlay), and the pin
+    /// reads through here.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn overlay(&self) -> &dch_config::SessionOverlay {
+        &self.overlay
     }
 
     /// Record the session's name in the envelope.
@@ -795,9 +909,6 @@ impl SessionSaver {
         tokens: SessionTokens,
         saved_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<(), SessionError> {
-        let path = self.session_path();
-        let dir = path.parent().unwrap_or(Path::new("."));
-        std::fs::create_dir_all(dir)?;
         let stored = StoredSession {
             format: FORMAT.to_string(),
             session_id: self.session_id,
@@ -808,8 +919,63 @@ impl SessionSaver {
             workdir: self.workdir.clone(),
             title: self.title.clone(),
             permission_mode: self.permission_mode,
+            config: self.overlay.clone(),
+            history: self.history.clone(),
+            defaults_hash: self.defaults_hash,
         };
-        let json = serde_json::to_string_pretty(&stored)?;
+        self.write_stored(&stored)
+    }
+
+    /// Write this saver's envelope over the session's file as it stands.
+    ///
+    /// The metadata save: a fact the session accepted — its overlay, its
+    /// defaults hash, its mode, its model, its title, its recall and its
+    /// working directory — reaches the file without a transcript publish,
+    /// so the conversation and the totals on disk are read back as they
+    /// are and rewritten unchanged beneath the envelope this saver holds
+    /// now. A session whose file does not stand — closed, never opened by
+    /// a prompt — has no record to carry an envelope, and nothing is
+    /// written for it.
+    ///
+    /// # Errors
+    ///
+    /// An absent file is no error and answers `Ok(false)`. A file that
+    /// cannot be read or parsed, and a write that cannot land, fail as
+    /// every save does — typed through a [`SessionError`].
+    pub(crate) fn rewrite_metadata(&self) -> Result<bool, SessionError> {
+        let path = self.session_path();
+        let mut stored = match load_envelope(&path, self.session_id, &self.base_dir) {
+            Ok(stored) => stored,
+            Err(SessionError::NotFound(_)) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        stored.model.clone_from(&self.model);
+        stored.workdir.clone_from(&self.workdir);
+        stored.title.clone_from(&self.title);
+        stored.permission_mode = self.permission_mode;
+        stored.config.clone_from(&self.overlay);
+        stored.history.clone_from(&self.history);
+        stored.defaults_hash = self.defaults_hash;
+        self.write_stored(&stored)?;
+        Ok(true)
+    }
+
+    /// Land one stored envelope on disk, whole and atomically.
+    ///
+    /// The write every save shares: the document is serialized, staged in
+    /// a temporary file beside the target, synced, and renamed over the
+    /// target in one step — a crash mid-write leaves the previous good file
+    /// standing, and no reader sees a half-written one.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the directory or file cannot be created, written, synced
+    /// or renamed — typed through a [`SessionError`].
+    fn write_stored(&self, stored: &StoredSession) -> Result<(), SessionError> {
+        let path = self.session_path();
+        let dir = path.parent().unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir)?;
+        let json = serde_json::to_string_pretty(stored)?;
         let mut temp = tempfile::NamedTempFile::new_in(dir)?;
         std::io::Write::write_all(&mut temp, json.as_bytes())?;
         std::fs::File::sync_all(temp.as_file())?;
@@ -902,6 +1068,24 @@ pub(crate) struct LoadedSession {
     /// the session never carried an override and on files saved
     /// before the field existed.
     pub(crate) permission_mode: Option<dch_config::PermissionMode>,
+
+    /// The configuration values this session set for itself.
+    ///
+    /// The session's own layer, from the envelope; a resume resolves the
+    /// effective config through it, so the session's choices ride the
+    /// adoption. Empty on an older file.
+    pub(crate) overlay: dch_config::SessionOverlay,
+
+    /// The prompts this session sent, oldest first.
+    ///
+    /// The composer recall a resume seeds from; empty on an older file.
+    pub(crate) history: Vec<String>,
+
+    /// The defaults file's hash the session last recorded.
+    ///
+    /// Compared against the current file's hash at resume, so the
+    /// changed-defaults notice can say so; `None` on an older file.
+    pub(crate) defaults_hash: Option<u64>,
 }
 
 /// Load a session's messages together with the facts its envelope
@@ -925,6 +1109,9 @@ pub(crate) fn load_with_meta_in(id: Uuid, base: &Path) -> Result<LoadedSession, 
         saved_at: stored.saved_at,
         title: stored.title,
         permission_mode: stored.permission_mode,
+        overlay: stored.config,
+        history: stored.history,
+        defaults_hash: stored.defaults_hash,
     })
 }
 
@@ -1354,6 +1541,77 @@ mod tests {
     }
 
     #[test]
+    fn the_envelope_round_trips_the_layers_history_and_defaults_hash() {
+        // Everything beside the transcript survives a save and a load:
+        // the session's own settings, its composer prompts, and the
+        // defaults hash a later resume compares against. An older file
+        // (none of the fields) reads as empty.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let mut overlay = dch_config::SessionOverlay::new();
+        overlay.set("display.theme", toml::Value::String("nord".to_string()));
+        overlay.set("runner.max_turns", toml::Value::Integer(42));
+        let history = vec!["first".to_string(), "second".to_string()];
+        let saver = saver(dir.path(), id)
+            .with_overlay(overlay.clone())
+            .with_history(history.clone())
+            .with_defaults_hash(Some(0xABCD_1234));
+        let user = TuiMessage::User {
+            text: "the turn".to_string(),
+            timestamp: chrono::Utc::now(),
+            steered: false,
+            unsent: false,
+        };
+        saver
+            .save(&[user], crate::session::SessionTokens::default())
+            .expect("the save lands");
+        let loaded = load_with_meta_in(id, dir.path()).expect("the file loads");
+        assert_eq!(loaded.overlay, overlay, "the session's choices ride");
+        assert_eq!(loaded.history, history, "the recall rides");
+        assert_eq!(
+            loaded.defaults_hash,
+            Some(0xABCD_1234),
+            "the defaults hash rides"
+        );
+        // The file spells the layers as sections of their own, not a
+        // wrapper table — the shape an older binary already parses.
+        let raw = std::fs::read_to_string(dir.path().join(id.to_string()).join("session.json"))
+            .expect("the file reads");
+        assert!(
+            raw.contains("\"config\": {") && raw.contains("\"theme\": \"nord\""),
+            "the overlay serializes as the file's sections: {raw}"
+        );
+        assert!(
+            raw.contains("\"defaults_hash\": 2882343476"),
+            "the hash rides as a bare number: {raw}"
+        );
+    }
+
+    #[test]
+    fn a_session_saved_before_the_layers_reads_as_empty() {
+        // Additive compat: an older binary's file has none of the new
+        // fields; the load reads an empty overlay, an empty list, and
+        // no hash — never an error.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let raw = format!(
+            "{{\"format\": \"{FORMAT}\", \"session_id\": \"{id}\", \"model\": \"m\", \
+             \"saved_at\": \"2026-01-01T00:00:00Z\", \"messages\": [], \"tokens\": \
+             {{\"cumulative_input\": 0, \"cumulative_output\": 0}}}}"
+        );
+        std::fs::create_dir_all(dir.path().join(id.to_string())).expect("dir");
+        std::fs::write(dir.path().join(id.to_string()).join("session.json"), raw).expect("write");
+        let loaded = load_with_meta_in(id, dir.path()).expect("the old file loads");
+        assert_eq!(
+            loaded.overlay,
+            dch_config::SessionOverlay::new(),
+            "an older file reads as an empty layer"
+        );
+        assert_eq!(loaded.history, Vec::<String>::new());
+        assert_eq!(loaded.defaults_hash, None);
+    }
+
+    #[test]
     fn a_saver_exists_once_its_file_stands() {
         // The exit line's question — whether the session's own file is
         // on disk: a saver built for an id nothing ever saved answers
@@ -1732,6 +1990,9 @@ mod tests {
             workdir: None,
             title: None,
             permission_mode: None,
+            config: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            defaults_hash: None,
         };
         let path = dir.join(id.to_string()).join("session.json");
         std::fs::create_dir_all(path.parent().expect("the session dir")).expect("mkdir");

@@ -442,10 +442,12 @@ impl TuiApp {
             .into_iter()
             .map(str::to_string)
             .collect();
+        let presets: Vec<String> = self.config.permissions.presets.keys().cloned().collect();
         let sources = CompletionSources {
             models: &models,
             themes: &themes,
             keys: &keys,
+            presets: &presets,
         };
         (
             completion_prefix(line),
@@ -565,6 +567,17 @@ pub(crate) struct CompletionCycle {
 /// yet the line is on its first word and only the leading `/` is kept, so a
 /// command name is completed onto a bare slash.
 fn completion_prefix(line: &str) -> String {
+    // `/preset`'s argument is one name that may carry spaces, so its span
+    // runs from the command word: `/preset rust d` completes to
+    // `/preset rust dev`, where the final-token rule would keep the typed
+    // `rust` and give `/preset rust rust dev`.
+    if let Some(rest) = line.strip_prefix("/preset")
+        && let Some(argument_at) = rest
+            .char_indices()
+            .find_map(|(index, ch)| (!ch.is_whitespace()).then_some(index))
+    {
+        return line[.."/preset".len().saturating_add(argument_at)].to_string();
+    }
     match line.char_indices().rev().find(|(_, ch)| ch.is_whitespace()) {
         Some((last, ch)) => line[..last.saturating_add(ch.len_utf8())].to_string(),
         None => "/".to_string(),

@@ -102,6 +102,12 @@ pub struct CompactionEvent {
     /// A compacted record carrying the pass's stats, summary-less
     /// until a publication the drain can attribute settles it.
     pub record: crate::message::TuiMessage,
+
+    /// The draw this event took from
+    /// [`event_seq`](TuiObserverState::event_seq) as it was queued —
+    /// the same counter a sent prompt draws from, so the display can
+    /// land the two in the order they happened.
+    pub seq: u64,
 }
 
 /// One turn-end publication of the engine's committed history.
@@ -289,6 +295,34 @@ pub enum Graduation {
         /// [`push_sent`](TuiObserverState::push_sent) — the claim's echo,
         /// the boundary the plan retires at.
         steered: bool,
+
+        /// The session the driver's save target named when the claim was made.
+        ///
+        /// The shared recall records the claim under that session and no
+        /// other: while the panel holds a different one — a `/resume` or a
+        /// `/clear` whose verdict has not landed — the claim waits for the
+        /// verdict rather than joining the outgoing session's list. `None`
+        /// for a steer, which the turn-start cue graduates on the run the
+        /// panel already holds the session of — once the state knows it
+        /// ([`adopted_session`](TuiObserverState::adopted_session)).
+        session: Option<uuid::Uuid>,
+
+        /// The driver's overlay count when the claim was made.
+        ///
+        /// The adoption boundary in the driver's own terms: a resume, a
+        /// clear, or a switch bumps the count before the driver moves on,
+        /// and the panel applies the figure at the verdict. A graduation
+        /// stamped past the figure the panel has applied was made after a
+        /// transition the panel has not taken yet, and the panel holds it
+        /// — row and recall together — until the verdict that applies it.
+        boundary: u64,
+
+        /// The draw this prompt took from
+        /// [`event_seq`](TuiObserverState::event_seq) as it was queued:
+        /// the display lands before it every compaction row queued
+        /// under a lower draw, so a prompt claimed right after a
+        /// settled pass lands after that pass's row.
+        seq: u64,
     },
 
     /// A completed tool call.
@@ -679,6 +713,18 @@ pub struct TuiObserverState {
     /// it.
     pub live_claim: Arc<std::sync::atomic::AtomicU64>,
 
+    /// The session the driver's save target stands on, once one is named.
+    ///
+    /// The driver names it at every transition that moves or names the
+    /// saver — the launch, a `/clear`'s rotation, a live resume — through
+    /// [`note_adoption`](Self::note_adoption), and the turn-start cue stamps
+    /// each steered row with it, so a steer read under a session the panel
+    /// has not adopted yet carries that session rather than the panel's
+    /// own. `None` until a launch names one: a steer before then records
+    /// where the panel stands. A plain lock behind the shared arc, never
+    /// held with another.
+    pub adopted_session: std::sync::Arc<std::sync::Mutex<Option<uuid::Uuid>>>,
+
     /// Plan entries left not completed when the driver's last run
     /// settled.
     ///
@@ -732,6 +778,16 @@ pub struct TuiObserverState {
     /// cannot renumber the passes they belonged to, so a stamp always
     /// names the pass it was minted for.
     pub compaction_passes: Arc<AtomicU64>,
+
+    /// The order in which conversation-landing events were emitted.
+    ///
+    /// A compaction row and a sent prompt each carry the draw they took
+    /// from here when the observer queued them, though they travel in
+    /// two queues; the display reads the two draws to land them in the
+    /// order they happened — a manual pass settles before the driver
+    /// claims the prompt waiting behind it, and the row must say so.
+    /// Monotone for the session; nothing reads its absolute value.
+    pub event_seq: Arc<AtomicU64>,
 
     /// The context window the engine is actually running against.
     ///
@@ -793,6 +849,19 @@ pub struct TuiObserverState {
     /// whenever a `TodoWrite` graduation enqueues, so a retirement and
     /// a row can be compared by age even when one frame drains both.
     pub plan_generation: Arc<AtomicU64>,
+
+    /// How many times the driver changed the session's overlay on its
+    /// own.
+    ///
+    /// Bumped by every change the driver originates rather than adopts
+    /// from the display — a model or provider switch, a live resume, a
+    /// `/clear` rotation. The display stamps each
+    /// [`Reconfigure`](crate::queue::SessionCommand::Reconfigure) with the
+    /// count it has applied, so the driver can tell a snapshot built
+    /// before one of these changes from one built after it, and never
+    /// lets the older snapshot write the change back out of the
+    /// session's layer.
+    pub overlay_generation: Arc<AtomicU64>,
 
     /// The plan generation the newest `TodoWrite` graduation enqueued
     /// under.
@@ -944,6 +1013,20 @@ impl TuiObserverState {
         *self.steering.lock().unwrap_or_else(PoisonError::into_inner) = steering;
     }
 
+    /// Name the session the driver's save target stands on.
+    ///
+    /// Called by the driver at every transition that moves or names the
+    /// saver: the launch's identity, a `/clear`'s rotation, a live resume's
+    /// retarget. The turn-start cue reads it to stamp each steered row, so
+    /// the display can tell a steer read under a session it has not adopted
+    /// yet from one read under its own.
+    pub fn note_adoption(&self, session: uuid::Uuid) {
+        *self
+            .adopted_session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(session);
+    }
+
     /// Mark a run as started, stamping when.
     ///
     /// The display's live elapsed line reads the stamp; call this at
@@ -1044,6 +1127,7 @@ impl TuiObserverState {
             machine_history: Arc::new(Mutex::new(None)),
             compaction_publications: Arc::new(Mutex::new(Vec::new())),
             compaction_passes: Arc::new(AtomicU64::new(0)),
+            event_seq: Arc::new(AtomicU64::new(0)),
             active_tools: Arc::new(Mutex::new(Vec::new())),
             agent_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cancel_signal: Arc::new(std::sync::Mutex::new(Arc::new(
@@ -1053,6 +1137,7 @@ impl TuiObserverState {
             run_started_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             correction_cancel: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
             live_claim: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
+            adopted_session: std::sync::Arc::new(std::sync::Mutex::new(None)),
             todos_undone_at_exit: Arc::new(std::sync::atomic::AtomicUsize::new(
                 Self::UNDONE_NOT_CAPTURED,
             )),
@@ -1064,6 +1149,7 @@ impl TuiObserverState {
             rescued_corrections: Arc::new(Mutex::new(Vec::new())),
             retired_plan_entries: Arc::new(Mutex::new(Vec::new())),
             plan_generation: Arc::new(AtomicU64::new(0)),
+            overlay_generation: Arc::new(AtomicU64::new(0)),
             todo_graduation_generation: Arc::new(AtomicU64::new(0)),
             tokens: Arc::new(Mutex::new(TokenCounts::default())),
             render_notify: Arc::new(event_listener::Event::new()),
@@ -1131,15 +1217,28 @@ impl TuiObserverState {
     /// every save taken after it.
     ///
     /// The mode driver calls it at a claim, the one sender of an
-    /// unsteered prompt; a steering offer the display lands on a run
-    /// already going goes through [`push_steered`](Self::push_steered)
-    /// instead, so the two writers never meet. Survives
+    /// unsteered prompt, with the session its save target names at that
+    /// moment and the overlay count the state then stands at
+    /// ([`overlay_generation`](Self::overlay_generation)) — the two the
+    /// display reads to hold a claim made past a transition it has not
+    /// taken. A steering offer the display lands on a run already going
+    /// goes through [`push_steered`](Self::push_steered) instead, so the
+    /// two writers never meet. Survives
     /// [`reset`](TuiObserver::reset) — a prompt sent while a run was
     /// being torn down still has a row owed to it.
-    pub fn push_sent(&self, text: String) {
+    pub fn push_sent(&self, session: uuid::Uuid, text: String) {
+        let seq = self
+            .event_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let boundary = self
+            .overlay_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
         recover(&self.graduations).push(Graduation::Sent {
             text,
             steered: false,
+            session: Some(session),
+            boundary,
+            seq,
         });
         self.render_notify.notify(1);
     }
@@ -1486,8 +1585,13 @@ impl LoopObserver for TuiObserver {
             .compaction_passes
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             .saturating_add(1);
+        let seq = self
+            .state
+            .event_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         recover(&self.state.compactions).push(CompactionEvent {
             pass,
+            seq,
             record: compaction_notice(
                 ctx.tokens_before,
                 ctx.tokens_after,
@@ -1579,11 +1683,27 @@ impl LoopObserver for TuiObserver {
         if steered.is_empty() {
             return;
         }
+        let session = *self
+            .state
+            .adopted_session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let boundary = self
+            .state
+            .overlay_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
         let mut graduations = recover(&self.state.graduations);
         for text in steered {
+            let seq = self
+                .state
+                .event_seq
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             graduations.push(Graduation::Sent {
                 text,
                 steered: true,
+                session,
+                boundary,
+                seq,
             });
         }
         self.notify();
@@ -1737,6 +1857,9 @@ mod tests {
             vec![Graduation::Sent {
                 text: "read this at the boundary".to_string(),
                 steered: true,
+                session: None,
+                boundary: 0,
+                seq: 0,
             }],
             "the boundary that read the words owes the transcript its row"
         );
@@ -1871,5 +1994,39 @@ mod tests {
             }
             other => panic!("still a compacted record: {other:?}"),
         }
+    }
+
+    #[test]
+    fn sent_prompts_draw_the_event_counter_in_their_order() {
+        // The draw is what lets the display land a prompt after a pass
+        // queued before it: each prompt takes the next number off the
+        // shared counter as it is queued, never the same one twice.
+        let (_observer, state) = TuiObserverState::new().into_observer();
+        let session = uuid::Uuid::new_v4();
+        state.push_sent(session, "first".to_string());
+        state.push_sent(session, "second".to_string());
+        let graduations = state
+            .graduations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            graduations.iter().all(|graduation| matches!(
+                graduation,
+                Graduation::Sent { session: Some(held), .. } if *held == session
+            )),
+            "each claim carries the session it was made under: {graduations:?}"
+        );
+        let draws: Vec<u64> = graduations
+            .iter()
+            .filter_map(|graduation| match graduation {
+                Graduation::Sent { seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(draws.len(), 2, "both prompts are queued: {graduations:?}");
+        assert!(
+            draws[0] < draws[1],
+            "the later prompt carries the later draw: {draws:?}"
+        );
     }
 }

@@ -70,6 +70,9 @@ name = "todo_exit_summary"
 name = "resume_stale_real"
 
 [[test]]
+name = "headless_resume_overlay"
+
+[[test]]
 name = "tui_final_settle"
 
 [[test]]
@@ -84,7 +87,7 @@ dch-tools   = { workspace = true }
 dch-telemetry = { workspace = true }
 loopctl    = { workspace = true, features = ["metrics"] }
 loopctl-otel     = { workspace = true, optional = true }
-loopctl-langfuse = { workspace = true, optional = true }
+loopctl-langfuse = { workspace = true, optional = true, features = ["otel"] }
 opentelemetry     = { workspace = true, optional = true }
 opentelemetry-otlp = { workspace = true, optional = true }
 clap       = { workspace = true }

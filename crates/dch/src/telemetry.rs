@@ -22,7 +22,9 @@ pub(crate) mod show;
 mod shutdown;
 
 pub(crate) use attach::{attach, wire_tap};
-pub(crate) use configure::{Instance, configure};
+#[cfg(test)]
+pub(crate) use configure::configured_handle;
+pub(crate) use configure::{Instance, configure, refresh_redaction};
 #[cfg(test)]
 pub(crate) use export::fixtures;
 pub(crate) use export::flush_exporters;
@@ -295,6 +297,73 @@ pub(crate) mod test_support {
     #[cfg(test)]
     pub(crate) fn lock_prompt_switch() -> prompt_switch::SwitchGuard {
         prompt_switch::SwitchLock::lock()
+    }
+
+    /// A layer that keeps every value recorded on a span, by field name.
+    ///
+    /// The content-path pins' reader: a span's recorded fields are the
+    /// redacted, cut text as the collector would see it, so a test that
+    /// records through a turn span and reads back what landed here reads
+    /// the switches' work itself.
+    #[cfg(test)]
+    #[derive(Clone, Default)]
+    pub(crate) struct Recorded(pub(crate) std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>);
+
+    #[cfg(test)]
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Recorded {
+        fn on_record(
+            &self,
+            _id: &tracing::span::Id,
+            values: &tracing::span::Record<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Keep<'a>(&'a Recorded);
+            impl tracing::field::Visit for Keep<'_> {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0
+                        .0
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push((field.name().to_string(), format!("{value:?}")));
+                }
+            }
+            values.record(&mut Keep(self));
+        }
+    }
+
+    /// Record `text` as a turn's input on a fresh turn span, and answer what the layer saw.
+    ///
+    /// The span content path end to end, short of a collector: the engine's
+    /// own `turn_span` and `record_turn_input`, under a subscriber holding
+    /// `recorded`, with the answer the last `input.value` that landed.
+    #[cfg(test)]
+    pub(crate) fn record_turn_input_through(recorded: &Recorded, text: &str) -> String {
+        use tracing_subscriber::prelude::*;
+        let subscriber = tracing_subscriber::registry().with(recorded.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            let span = loopctl::tracing_spans::turn_span(
+                &loopctl::observer::TurnStartContext {
+                    turn: 0,
+                    query: String::new(),
+                },
+                uuid::Uuid::nil(),
+            );
+            let _entered = span.enter();
+            loopctl::tracing_spans::record_turn_input(text);
+        });
+        recorded
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(name, _)| name == "input.value")
+            .map(|(_, value)| value.clone())
+            .next_back()
+            .expect("the turn's input was recorded on the span")
     }
 
     // How many guards this thread holds: the lock is taken at the first and

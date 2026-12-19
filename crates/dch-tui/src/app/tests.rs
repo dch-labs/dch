@@ -331,6 +331,7 @@ fn a_stale_turn_publication_never_backfills_a_later_manual_pass() {
         .lock()
         .expect("the compaction lock")
         .push(CompactionEvent {
+            seq: 0,
             pass: 2,
             record: TuiMessage::Compacted {
                 tokens_before: 10,
@@ -380,6 +381,7 @@ fn a_late_filing_never_serves_a_later_pass() {
         .lock()
         .expect("the compaction lock")
         .push(CompactionEvent {
+            seq: 0,
             pass: 1,
             record: compacted_row("threshold exceeded"),
         });
@@ -410,6 +412,7 @@ fn a_late_filing_never_serves_a_later_pass() {
         .lock()
         .expect("the compaction lock")
         .push(CompactionEvent {
+            seq: 0,
             pass: 2,
             record: compacted_row("manual"),
         });
@@ -461,6 +464,7 @@ fn an_ordinary_message_addition_keeps_a_standing_debt_standing() {
         .lock()
         .expect("the compaction lock")
         .push(CompactionEvent {
+            seq: 0,
             pass: 1,
             record: compacted_row("threshold exceeded"),
         });
@@ -2060,6 +2064,75 @@ fn tab_completes_a_command_name_from_its_prefix() {
 }
 
 #[test]
+fn tab_offers_a_preset_whose_case_the_typing_missed() {
+    // Preset names are exact keys — `/preset rust` is refused for a preset
+    // named `Rust` — so completion is what lands the spelling: a fragment
+    // equal to the name only by case is still offered, in the name's own
+    // spelling, while the name typed exactly is dropped so a repeated Tab
+    // offers the rest.
+    let mut config = dch_config::DchConfig::default();
+    config.permissions.presets.insert(
+        "Rust".to_string(),
+        dch_permissions::Preset { rules: Vec::new() },
+    );
+    let mut app = TuiApp::new(config);
+    app.composer.input.set_text("/preset rust".to_string());
+    assert!(app.complete_command_line(false));
+    assert_eq!(
+        app.composer.input.text(),
+        "/preset Rust",
+        "the differently-cased fragment lands the exact key"
+    );
+    app.composer.input.set_text("/preset ru".to_string());
+    assert!(app.complete_command_line(false));
+    assert_eq!(app.composer.input.text(), "/preset Rust");
+    let mut config = dch_config::DchConfig::default();
+    config.permissions.presets.insert(
+        "Rust".to_string(),
+        dch_permissions::Preset { rules: Vec::new() },
+    );
+    let mut app = TuiApp::new(config);
+    app.composer.input.set_text("/preset Rust".to_string());
+    let _ = app.complete_command_line(false);
+    assert_eq!(
+        app.composer.input.text(),
+        "/preset Rust",
+        "the name typed exactly is dropped from the pool: the line stands, nothing is offered"
+    );
+}
+
+#[test]
+fn tab_completes_a_preset_name_with_spaces_over_the_whole_argument() {
+    // A preset may be named with spaces, and its name is the whole
+    // argument: Tab on `/preset rust d` offers `rust dev` and the line
+    // becomes `/preset rust dev` — the final-token rule would keep the
+    // typed `rust` and produce a name the command refuses.
+    let mut config = dch_config::DchConfig::default();
+    config.permissions.presets.insert(
+        "rust dev".to_string(),
+        dch_permissions::Preset { rules: Vec::new() },
+    );
+    let mut app = TuiApp::new(config);
+    app.composer.input.set_text("/preset rust d".to_string());
+    assert!(app.complete_command_line(false));
+    assert_eq!(
+        app.composer.input.text(),
+        "/preset rust dev",
+        "the candidate replaces the whole argument"
+    );
+    // The keyed rule stands for `/setg`: the key stays in the composer and
+    // only the value is completed.
+    let mut app = TuiApp::new(dch_config::DchConfig::default());
+    app.composer.input.set_text("/setg theme no".to_string());
+    assert!(app.complete_command_line(false));
+    assert_eq!(
+        app.composer.input.text(),
+        "/setg theme nord",
+        "the key stays; the value completes"
+    );
+}
+
+#[test]
 fn tab_completes_past_a_multibyte_separator() {
     // A nonbreaking space separates the command word from its argument
     // as well as an ASCII one does. The prefix must keep the whole
@@ -2354,8 +2427,11 @@ fn the_plan_posture_stands_across_a_run_s_end_and_a_clear() {
             success: true,
         });
         graduations.push(crate::observer::Graduation::Sent {
+            seq: 0,
             text: "the next run's prompt".to_string(),
             steered: false,
+            session: None,
+            boundary: 0,
         });
     }
     subject.drain_shared_state();
@@ -2392,8 +2468,11 @@ fn the_first_prompt_row_fires_the_save_hook() {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(crate::observer::Graduation::Sent {
+                seq: 0,
                 text: text.to_string(),
                 steered: false,
+                session: None,
+                boundary: 0,
             });
         subject.drain_shared_state();
     }
@@ -2414,8 +2493,11 @@ fn the_first_prompt_row_fires_the_save_hook() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(crate::observer::Graduation::Sent {
+            seq: 0,
             text: "after the clear".to_string(),
             steered: false,
+            session: None,
+            boundary: 0,
         });
     subject.drain_shared_state();
     assert_eq!(
@@ -2504,8 +2586,11 @@ fn the_exit_notice_says_whether_a_session_is_saved() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(crate::observer::Graduation::Sent {
+            seq: 0,
             text: "the one prompt".to_string(),
             steered: false,
+            session: None,
+            boundary: 0,
         });
     prompted.drain_shared_state();
     command_output(&mut prompted, "/exit");
@@ -5187,25 +5272,6 @@ fn the_cost_command_agrees_with_the_bar_at_an_odd_window() {
 }
 
 #[test]
-fn a_live_model_switch_that_fails_its_save_says_it_stands_live() {
-    // A model switch is live the moment the loop takes it, so a failed
-    // config save must not claim the value "was never applied" — the
-    // restart-class phrasing every other key's failure carries. The
-    // save is made to fail against a path a file already occupies, and
-    // the notice names the truth: the switch is live, the save is what
-    // failed.
-    let mut subject = app();
-    let occupied = tempfile::NamedTempFile::new().expect("a file where the dir should be");
-    subject.config_writes.config_persist_dir = Some(occupied.path().to_path_buf());
-    subject.persist_config("model");
-    let notice = subject.notice_text().unwrap_or_default();
-    assert!(
-        notice.starts_with("the switch is live but not saved — the config save failed: "),
-        "the failure names the live switch, not a value never applied: {notice}"
-    );
-}
-
-#[test]
 fn an_empty_session_catalog_answers_with_a_notice() {
     // `/sessions` against a catalog with nothing in it says so on the
     // notice row — the user asked and deserves an answer, not a blank
@@ -5999,6 +6065,347 @@ fn the_answer_keeps_its_identity_when_the_thinking_above_it_folds_in_a_rewrappin
 }
 
 #[test]
+fn a_hidden_thinking_block_keeps_its_slot_and_indexes_no_rows() {
+    let mut app = app();
+    app.push_message(TuiMessage::Assistant {
+        blocks: vec![
+            ContentBlock::Thinking {
+                text: "first thought\n\nsecond thought".to_string(),
+                redacted: false,
+                duration_ms: 1_200,
+            },
+            ContentBlock::Text {
+                text: "answer line one".to_string(),
+            },
+        ],
+        timestamp: chrono::Utc::now(),
+        duration_ms: None,
+    });
+    app.expansion.expanded_thinking.insert("m0b0".to_string());
+    app.set_verbosity(dch_config::Verbosity::Quiet);
+    let mut pane =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 22)).expect("terminal");
+    pane.draw(|frame| app.render(frame))
+        .expect("the quiet draw");
+    let blocks = &app.bake.message_units[0];
+    assert_eq!(
+        blocks.len(),
+        2,
+        "the hidden block keeps its slot beside the answer: {blocks:?}"
+    );
+    let range = app
+        .bake
+        .message_ranges
+        .first()
+        .cloned()
+        .expect("the message ranges over rows");
+    assert_eq!(
+        blocks[0],
+        vec![range.start],
+        "the hidden block is one unit at the message's start, with no rows"
+    );
+    assert!(
+        app.bake.thinking_summary_lines.is_empty(),
+        "no row is indexed under a thinking key: {:?}",
+        app.bake.thinking_summary_lines
+    );
+    assert!(
+        app.bake.block_rows("m0b0", None).is_empty(),
+        "the key names no row while hidden"
+    );
+    let rows = texts_of(&app.bake.conversation_cache);
+    assert_eq!(rows.len(), 1, "the answer alone is baked: {rows:?}");
+    app.set_verbosity(dch_config::Verbosity::Normal);
+    pane.draw(|frame| app.render(frame))
+        .expect("the normal draw");
+    let restored = app.bake.block_rows("m0b0", None);
+    assert!(
+        restored.len() > 1,
+        "back in Normal the section stands as it was opened — its fold row and body: {restored:?}"
+    );
+    assert_eq!(
+        app.bake.message_units[0][0].len(),
+        2,
+        "and opens its two paragraph units again"
+    );
+}
+
+#[test]
+fn a_reasoning_only_reply_renders_nothing_and_leaves_no_gap() {
+    let mut app = app();
+    app.push_message(TuiMessage::Assistant {
+        blocks: vec![ContentBlock::Thinking {
+            text: "only reasoning here".to_string(),
+            redacted: false,
+            duration_ms: 900,
+        }],
+        timestamp: chrono::Utc::now(),
+        duration_ms: None,
+    });
+    app.push_message(TuiMessage::Assistant {
+        blocks: vec![ContentBlock::Text {
+            text: "the reply that follows".to_string(),
+        }],
+        timestamp: chrono::Utc::now(),
+        duration_ms: None,
+    });
+    app.set_verbosity(dch_config::Verbosity::Quiet);
+    let mut pane =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 22)).expect("terminal");
+    pane.draw(|frame| app.render(frame))
+        .expect("the quiet draw");
+    let ranges = &app.bake.message_ranges;
+    assert_eq!(
+        ranges.len(),
+        2,
+        "both messages keep their range: {ranges:?}"
+    );
+    assert!(
+        ranges[0].is_empty(),
+        "the reasoning-only message ranges over no row: {ranges:?}"
+    );
+    let rows = texts_of(&app.bake.conversation_cache);
+    assert_eq!(
+        rows.len(),
+        1,
+        "no row and no separator stands where the reasoning was: {rows:?}"
+    );
+    assert!(
+        rows[0].contains("the reply that follows"),
+        "the next reply is the only row: {rows:?}"
+    );
+}
+
+#[test]
+fn a_detached_view_on_a_thinking_summary_returns_to_it_from_quiet() {
+    // The reader pins the view on a thinking summary and switches to Quiet:
+    // the summary's rows leave, the view holds where it can, and the pin's
+    // identity — the block the reader chose — must stand through the hide,
+    // so the way back to Normal lands on the summary again, not on whatever
+    // row the hidden block's fallback happened to name.
+    let mut app = app();
+    app.push_message(TuiMessage::Assistant {
+        blocks: vec![
+            ContentBlock::Thinking {
+                text: "first thought\n\nsecond thought".to_string(),
+                redacted: false,
+                duration_ms: 1_200,
+            },
+            ContentBlock::Text {
+                text: "the answer below the summary".to_string(),
+            },
+        ],
+        timestamp: chrono::Utc::now(),
+        duration_ms: None,
+    });
+    push_plain_rows(&mut app, "trailing row", 40);
+    app.expansion.expanded_thinking.insert("m0b0".to_string());
+    let mut pane =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 22)).expect("terminal");
+    pane.draw(|frame| app.render(frame)).expect("first draw");
+    let summary_start = app.bake.message_units[0][0][0];
+    let summary_line = app.bake.conversation_cache[summary_start].to_string();
+    assert!(
+        summary_line.contains("Thinking"),
+        "the summary's row is where the indexes say: {summary_line:?}"
+    );
+    seat_the_pin_at(&mut app, summary_start, &mut pane);
+    app.set_verbosity(dch_config::Verbosity::Quiet);
+    pane.draw(|frame| app.render(frame))
+        .expect("the quiet draw");
+    assert!(
+        !app.scroll.stick.follows(),
+        "the switch leaves a detached view detached"
+    );
+    app.set_verbosity(dch_config::Verbosity::Normal);
+    pane.draw(|frame| app.render(frame))
+        .expect("the normal draw");
+    assert!(
+        !app.scroll.stick.follows(),
+        "and the way back leaves it detached too"
+    );
+    assert_eq!(
+        top_text(&app).as_deref(),
+        Some(summary_line.as_str()),
+        "the way back returns to the summary the reader pinned, the identity kept through \
+         the hide: {:?}",
+        top_text(&app)
+    );
+}
+
+#[test]
+fn a_detached_view_keeps_its_top_row_when_quiet_removes_the_thinking_above_it() {
+    let mut app = app();
+    app.push_message(TuiMessage::Assistant {
+        blocks: vec![
+            ContentBlock::Thinking {
+                text: "first thought\n\nsecond thought".to_string(),
+                redacted: false,
+                duration_ms: 1_200,
+            },
+            ContentBlock::Text {
+                text: "the pinned answer line".to_string(),
+            },
+        ],
+        timestamp: chrono::Utc::now(),
+        duration_ms: None,
+    });
+    push_plain_rows(&mut app, "trailing row", 40);
+    app.expansion.expanded_thinking.insert("m0b0".to_string());
+    let mut pane =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 22)).expect("terminal");
+    pane.draw(|frame| app.render(frame)).expect("first draw");
+    let answer_start = app.bake.message_units[0][1][0];
+    let answer_line = app.bake.conversation_cache[answer_start].to_string();
+    assert!(
+        answer_line.contains("the pinned answer line"),
+        "the answer's row is where the indexes say: {answer_line:?}"
+    );
+    seat_the_pin_at(&mut app, answer_start, &mut pane);
+    app.set_verbosity(dch_config::Verbosity::Quiet);
+    pane.draw(|frame| app.render(frame))
+        .expect("the quiet draw");
+    assert!(
+        !app.scroll.stick.follows(),
+        "the switch leaves a detached view detached"
+    );
+    assert_eq!(
+        top_text(&app).as_deref(),
+        Some(answer_line.as_str()),
+        "the thinking rows that left above the pin took the pin with them"
+    );
+    app.set_verbosity(dch_config::Verbosity::Normal);
+    pane.draw(|frame| app.render(frame))
+        .expect("the normal draw");
+    assert!(
+        !app.scroll.stick.follows(),
+        "and the way back leaves it detached too"
+    );
+    assert_eq!(
+        top_text(&app).as_deref(),
+        Some(answer_line.as_str()),
+        "the way back has no thinking line to note, so the switch carries the \
+         pin's identity down past the restored rows: {:?}",
+        top_text(&app)
+    );
+}
+
+#[test]
+fn a_detached_view_keeps_its_thinking_pin_across_a_second_quiet_frame() {
+    // The first Quiet frame keeps the pin on a hidden thinking section and
+    // shows the answer beneath it. A second same-width frame has no switch
+    // to note, and used to name the answer it showed as the pin; the way
+    // back to Normal then opened on the answer. The section's identity
+    // stands on every Quiet frame while the reader has not moved.
+    let mut app = app();
+    app.push_message(TuiMessage::Assistant {
+        blocks: vec![
+            ContentBlock::Thinking {
+                text: "first thought\n\nsecond thought".to_string(),
+                redacted: false,
+                duration_ms: 1_200,
+            },
+            ContentBlock::Text {
+                text: "the answer below the summary".to_string(),
+            },
+        ],
+        timestamp: chrono::Utc::now(),
+        duration_ms: None,
+    });
+    push_plain_rows(&mut app, "trailing row", 40);
+    app.expansion.expanded_thinking.insert("m0b0".to_string());
+    let mut pane =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 22)).expect("terminal");
+    pane.draw(|frame| app.render(frame)).expect("first draw");
+    let summary_start = app.bake.message_units[0][0][0];
+    let summary_line = app.bake.conversation_cache[summary_start].to_string();
+    assert!(
+        summary_line.contains("Thinking"),
+        "the summary's row is where the indexes say: {summary_line:?}"
+    );
+    seat_the_pin_at(&mut app, summary_start, &mut pane);
+    app.set_verbosity(dch_config::Verbosity::Quiet);
+    pane.draw(|frame| app.render(frame))
+        .expect("the quiet draw");
+    pane.draw(|frame| app.render(frame))
+        .expect("a second quiet frame, same width, no scroll");
+    app.set_verbosity(dch_config::Verbosity::Normal);
+    pane.draw(|frame| app.render(frame))
+        .expect("the normal draw");
+    assert!(
+        !app.scroll.stick.follows(),
+        "and the way back leaves it detached too"
+    );
+    assert_eq!(
+        top_text(&app).as_deref(),
+        Some(summary_line.as_str()),
+        "the pin's identity stood through the second Quiet frame: {:?}",
+        top_text(&app)
+    );
+}
+
+#[test]
+fn a_detached_view_wheeled_onto_a_thinking_header_keeps_it_through_quiet() {
+    // Seated on a thinking section's second row, the reader wheels one
+    // notch up onto its header and switches to Quiet before the next draw:
+    // the header the notch asked for is hidden by then, and the frame
+    // shows the answer where it stood. The header's identity is kept for
+    // the reader, and the way back to Normal opens on the header.
+    let mut app = app();
+    app.push_message(TuiMessage::Assistant {
+        blocks: vec![
+            ContentBlock::Thinking {
+                text: "first thought\n\nsecond thought".to_string(),
+                redacted: false,
+                duration_ms: 1_200,
+            },
+            ContentBlock::Text {
+                text: "the answer below the summary".to_string(),
+            },
+        ],
+        timestamp: chrono::Utc::now(),
+        duration_ms: None,
+    });
+    push_plain_rows(&mut app, "trailing row", 40);
+    app.expansion.expanded_thinking.insert("m0b0".to_string());
+    let mut pane =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 22)).expect("terminal");
+    pane.draw(|frame| app.render(frame)).expect("first draw");
+    let summary_start = app.bake.message_units[0][0][0];
+    let summary_line = app.bake.conversation_cache[summary_start].to_string();
+    assert!(
+        summary_line.contains("Thinking"),
+        "the summary's row is where the indexes say: {summary_line:?}"
+    );
+    assert!(
+        app.bake
+            .block_rows("m0b0", None)
+            .contains(&(summary_start + 1)),
+        "the fixture: the row under the header is the section's own: {:?}",
+        app.bake.block_rows("m0b0", None)
+    );
+    seat_the_pin_at(&mut app, summary_start + 1, &mut pane);
+    app.scroll_the_wheel(true);
+    app.set_verbosity(dch_config::Verbosity::Quiet);
+    pane.draw(|frame| app.render(frame))
+        .expect("the notch and the switch land in one frame");
+    assert!(
+        !app.scroll.stick.follows(),
+        "the switch leaves a detached view detached"
+    );
+    app.set_verbosity(dch_config::Verbosity::Normal);
+    pane.draw(|frame| app.render(frame))
+        .expect("the normal draw");
+    assert_eq!(
+        top_text(&app).as_deref(),
+        Some(summary_line.as_str()),
+        "the way back opens on the header the reader wheeled onto, not on the answer Quiet \
+         showed in its place: {:?}",
+        top_text(&app)
+    );
+}
+
+#[test]
 fn each_occurrence_of_a_retried_call_is_measured_on_its_own() {
     let mut app = app();
     push_plain_rows(&mut app, "row above", 15);
@@ -6078,6 +6485,11 @@ fn a_summary_attached_to_a_compaction_notice_above_the_pin_leaves_the_pinned_lin
         timestamp: chrono::Utc::now(),
     });
     push_plain_rows(&mut app, "row below", 30);
+    // The notice stands expanded: a collapsed row takes no summary, so
+    // the growth the pin must survive is the expansion's alone.
+    app.expansion
+        .expanded_compactions
+        .insert(format!("m{notice}"));
     let mut pane =
         ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 22)).expect("terminal");
     pane.draw(|frame| app.render(frame)).expect("first draw");
@@ -6094,8 +6506,12 @@ fn a_summary_attached_to_a_compaction_notice_above_the_pin_leaves_the_pinned_lin
         rows
     };
     let rows = notice_rows(&app);
-    assert_eq!(rows.len(), 1, "a summary-less notice renders one row");
-    let seat = rows[0] + 3;
+    let before = rows.len();
+    assert!(
+        before > 1,
+        "an expanded notice renders the pass's facts without a summary: {rows:?}"
+    );
+    let seat = rows[rows.len().saturating_sub(1)] + 3;
     seat_the_pin_at(&mut app, seat, &mut pane);
     let pinned_line = top_text(&app).expect("the pinned row is baked");
 
@@ -6109,10 +6525,10 @@ fn a_summary_attached_to_a_compaction_notice_above_the_pin_leaves_the_pinned_lin
     );
     pane.draw(|frame| app.render(frame))
         .expect("the attaching draw");
-    assert_eq!(
-        notice_rows(&app).len(),
-        2,
-        "the attached summary adds the notice's preview row"
+    let after = notice_rows(&app);
+    assert!(
+        after.len() > before,
+        "the attached summary adds the expansion's body rows: {before} became {after:?}"
     );
     assert_eq!(
         top_text(&app).as_deref(),
@@ -6121,8 +6537,149 @@ fn a_summary_attached_to_a_compaction_notice_above_the_pin_leaves_the_pinned_lin
     );
     assert_eq!(
         top_row(&app),
-        seat + 1,
-        "lifted by the one row the notice gained above it"
+        seat + after.len().saturating_sub(before),
+        "lifted by the rows the notice gained above it"
+    );
+}
+
+#[test]
+fn a_summary_attached_to_a_collapsed_notice_adds_no_row() {
+    // The collapsed row is one row whether or not the pass left a
+    // summary, so a late-attached summary moves nothing below a
+    // collapsed notice — the growth the pin above guards is the
+    // expansion's alone.
+    let mut app = app();
+    push_plain_rows(&mut app, "row above", 10);
+    let notice = app.conversation.len();
+    app.push_message(TuiMessage::Compacted {
+        tokens_before: 10,
+        tokens_after: 5,
+        reason: "manual".to_string(),
+        evicted: 3,
+        duration_ms: 100,
+        compactor: Some("structured".to_string()),
+        compression_ratio: Some(2.0),
+        summary: None,
+        timestamp: chrono::Utc::now(),
+    });
+    push_plain_rows(&mut app, "row below", 30);
+    let mut pane =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 22)).expect("terminal");
+    pane.draw(|frame| app.render(frame)).expect("first draw");
+    let key = format!("m{notice}");
+    let count = |app: &TuiApp| -> usize {
+        app.bake
+            .compaction_summary_lines
+            .iter()
+            .filter(|(_, id)| id.as_str() == key)
+            .count()
+    };
+    assert_eq!(count(&app), 1, "a summary-less notice renders one row");
+    app.attach_compaction_summary(notice, "the pass kept the decisions".to_string());
+    pane.draw(|frame| app.render(frame))
+        .expect("the attaching draw");
+    assert_eq!(
+        count(&app),
+        1,
+        "the attached summary adds nothing to a collapsed notice"
+    );
+}
+
+#[test]
+fn a_prompt_claimed_right_after_a_settled_pass_lands_after_the_compaction_row() {
+    // Two queues, one order. The observer queued the pass's row, then
+    // the driver claimed the prompt that had waited behind it — the
+    // draws from the shared counter say so — and the conversation must
+    // read that way: the Compacted row, the prompt under it. The drain
+    // lands sent prompts ahead of compaction events as a rule, so the
+    // draws are what keeps the two in the order they happened.
+    let mut app = app();
+    let pass = app
+        .state
+        .compaction_passes
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        .saturating_add(1);
+    let seq_pass = app
+        .state
+        .event_seq
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let seq_sent = app
+        .state
+        .event_seq
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    assert!(seq_pass < seq_sent, "the pass was queued first");
+    app.state
+        .compactions
+        .lock()
+        .expect("the compaction lock")
+        .push(CompactionEvent {
+            pass,
+            seq: seq_pass,
+            record: compacted_row("manual"),
+        });
+    app.state
+        .graduations
+        .lock()
+        .expect("the graduation lock")
+        .push(crate::observer::Graduation::Sent {
+            text: "claimed behind the pass".to_string(),
+            steered: false,
+            session: None,
+            boundary: 0,
+            seq: seq_sent,
+        });
+    app.drain_shared_state();
+    let kinds = |app: &TuiApp| -> Vec<&'static str> {
+        app.conversation()
+            .iter()
+            .map(|message| match message {
+                TuiMessage::Compacted { .. } => "compacted",
+                TuiMessage::User { .. } => "user",
+                _ => "other",
+            })
+            .collect()
+    };
+    assert_eq!(
+        kinds(&app),
+        vec!["compacted", "user"],
+        "the row lands first, the prompt under it"
+    );
+
+    // The other way round — a pass queued after a claim lands after it,
+    // as an automatic pass between turns does.
+    let seq_sent = app
+        .state
+        .event_seq
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let seq_pass = app
+        .state
+        .event_seq
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    app.state
+        .graduations
+        .lock()
+        .expect("the graduation lock")
+        .push(crate::observer::Graduation::Sent {
+            text: "claimed before the pass".to_string(),
+            steered: false,
+            session: None,
+            boundary: 0,
+            seq: seq_sent,
+        });
+    app.state
+        .compactions
+        .lock()
+        .expect("the compaction lock")
+        .push(CompactionEvent {
+            pass: pass.saturating_add(1),
+            seq: seq_pass,
+            record: compacted_row("threshold exceeded"),
+        });
+    app.drain_shared_state();
+    assert_eq!(
+        kinds(&app),
+        vec!["compacted", "user", "user", "compacted"],
+        "a pass queued after the claim lands after it"
     );
 }
 

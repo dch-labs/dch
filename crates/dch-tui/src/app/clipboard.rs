@@ -2,7 +2,7 @@
 //! walks in order, their process bounds, and the verdicts each
 //! attempt reports.
 
-use super::copies::copy_via_transports;
+use super::copies::{TransportFactory, Transports, copy_through};
 use super::selection::take_locked;
 use ratatui::text::Line;
 use std::sync::Arc;
@@ -158,6 +158,14 @@ pub(crate) struct CopyState {
     /// spent news about a copy the user has already walked past, so
     /// the drain drops it instead of overwriting a newer copy.
     pub(crate) posted_copy_attempt: u64,
+
+    /// The builder every copier of this state reads a copy's transports from.
+    ///
+    /// Production names the environment's chain; a pin names a recording
+    /// one. Read at each copy for the command the copier was built with,
+    /// so the construction's copier and a live rebuild's go through the
+    /// same factory.
+    pub(super) transports: TransportFactory,
 }
 
 impl CopyState {
@@ -167,28 +175,49 @@ impl CopyState {
     /// and shared with the closure, and the wake the background
     /// transports ping arrives with them — so a copy scheduled
     /// through the seam and the verdict drained by the frame read the
-    /// same state however often the seam itself is later replaced.
+    /// same state however often the seam itself is later replaced. The
+    /// chain is the environment's, built per copy by
+    /// [`Self::copier`].
     pub(crate) fn new(custom: Option<String>, wake: Arc<event_listener::Event>) -> Self {
         let copy_outcomes: CopyOutcomes = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let copier_outcomes = Arc::clone(&copy_outcomes);
         let copy_attempts = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let copier_attempts = Arc::clone(&copy_attempts);
-        let copier: SelectionCopier = Box::new(move |attempt, text| {
-            copy_via_transports(
-                custom.as_deref(),
-                attempt,
-                text,
-                &copier_attempts,
-                &copier_outcomes,
-                &wake,
-            )
-        });
+        let transports: TransportFactory = Arc::new(Transports::from_environment);
+        let copier = Self::copier(&transports, custom, &copy_outcomes, &copy_attempts, wake);
         Self {
             copier,
             copy_outcomes,
             copy_attempts,
             posted_copy_attempt: 0,
+            transports,
         }
+    }
+
+    /// The copier that hands each copy to the factory's chain for `custom`.
+    ///
+    /// One builder for the construction's copier and the live rebuild's: the
+    /// factory is asked for the chain at the copy, under the command the
+    /// copier was built with, and the verdict's slot, the attempt counter,
+    /// and the wake ride beside it.
+    pub(in crate::app) fn copier(
+        transports: &TransportFactory,
+        custom: Option<String>,
+        outcomes: &CopyOutcomes,
+        attempts: &Arc<std::sync::atomic::AtomicU64>,
+        wake: Arc<event_listener::Event>,
+    ) -> SelectionCopier {
+        let transports = Arc::clone(transports);
+        let outcomes = Arc::clone(outcomes);
+        let attempts = Arc::clone(attempts);
+        Box::new(move |attempt, text| {
+            copy_through(
+                transports(custom.as_deref()),
+                attempt,
+                text,
+                &attempts,
+                &outcomes,
+                &wake,
+            )
+        })
     }
 
     /// Take the newest verdict a frame may still post, if one stands.
@@ -641,6 +670,19 @@ pub(crate) static NO_LINES: [Line<'static>; 0] = [];
 mod tests {
 
     use super::*;
+
+    /// A factory recording the command each copy was offered, over a chain that writes nothing.
+    fn recording_transports(
+        offered: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    ) -> TransportFactory {
+        Arc::new(move |custom| {
+            offered
+                .lock()
+                .expect("the recorder")
+                .push(custom.map(str::to_string));
+            Transports::for_pin(Box::new(|_, _, _| true))
+        })
+    }
 
     #[cfg(unix)]
     #[test]
@@ -1262,6 +1304,11 @@ mod tests {
             .store(131_072, std::sync::atomic::Ordering::SeqCst);
         app.apply_session_update(SessionUpdate::ModelName {
             name: "wide".to_string(),
+            overlay: {
+                let mut overlay = dch_config::SessionOverlay::new();
+                overlay.set("api.model", toml::Value::String("wide".to_string()));
+                overlay
+            },
         });
         let (_, window) = app.context_snapshot();
         assert_eq!(
@@ -1271,66 +1318,68 @@ mod tests {
     }
 
     #[test]
-    fn a_provider_update_replaces_the_api_section_whole() {
-        // The panel's no-accretion rule, pinned: a provider verdict
-        // lands only the [api] section — the wire fields first, the
-        // entry's layer over the base after — and the display-side
-        // state a /theme change rewired is not the selection's to
-        // touch. A name no entry declares keeps the base bundle under
-        // the bare name, and a protocol the vocabulary rejects leaves
-        // the wire fields standing on the base's own kind.
-        let base = dch_config::DchConfig {
+    fn a_provider_verdict_lands_only_the_model_and_keeps_the_session_theme() {
+        // The panel's layer rule, pinned: a provider verdict lands the
+        // model on the session's own layer and lets the resolution imply
+        // the entry's endpoint and protocol from it — the wire fields
+        // never pin, or a stated key would travel to another profile's
+        // endpoint on the next switch. A display value the session set
+        // (a /theme change) is not the selection's to touch.
+        let defaults = dch_config::DchConfig {
             models: vec![dch_config::ModelProfile {
                 model: "elsewhere".to_string(),
+                base_url: Some("https://elsewhere.example/v1".to_string()),
                 ..dch_config::ModelProfile::default()
             }],
             ..dch_config::DchConfig::default()
         };
-        let mut app = TuiApp::new(base.clone());
-        app.set_config_base(base);
-        // A display value the installed base never stated, the way a
-        // `/theme` change leaves the live config: a regression that
-        // replaced the whole config with the base would drop it. The
-        // base is installed first on purpose — left to materialize at
-        // its first selection, the panel would snapshot the live
-        // theme into it, and the comparison could not see the drop.
-        app.config.display.theme = "nord".to_string();
+        let mut app = TuiApp::new(defaults.clone());
+        app.set_config_defaults(defaults);
+        // A display value the session set, on the layer the resolution
+        // never overwrites: the model lands beside it, not over it.
+        app.config_state
+            .overlay
+            .set("display.theme", toml::Value::String("nord".to_string()));
+        let _ = app.adopt_effective_config("theme");
+        assert_eq!(
+            app.config.display.theme, "nord",
+            "fixture premise: the session theme runs"
+        );
         app.apply_session_update(SessionUpdate::Provider {
             model: "elsewhere".to_string(),
             base_url: "http://wire/v1".to_string(),
-            api_type: "anthropic".to_string(),
+            api_type: "openai".to_string(),
+            overlay: {
+                // The driver commits the session's whole layer: the theme
+                // the session set rides beside the model, and no wire
+                // field is pinned into it.
+                let mut overlay = app.session_overlay().clone();
+                overlay.set("api.model", toml::Value::String("elsewhere".to_string()));
+                overlay
+            },
         });
-        assert_eq!(app.config.api.model, "elsewhere");
-        assert_eq!(app.config.api.base_url, "http://wire/v1");
         assert_eq!(
-            app.config.api.api_type,
-            dch_config::ApiType::Anthropic,
-            "the wire's protocol parsed and landed"
+            app.config.api.model, "elsewhere",
+            "the verdict's model is what runs"
+        );
+        assert_eq!(
+            app.config.api.base_url, "https://elsewhere.example/v1",
+            "the entry's own endpoint is implied — the command's wire echo never pins"
         );
         assert_eq!(
             app.config.display.theme, "nord",
-            "only the [api] section moved — the live display stands"
-        );
-        app.apply_session_update(SessionUpdate::Provider {
-            model: "undeclared".to_string(),
-            base_url: "http://second/v1".to_string(),
-            api_type: "not-a-protocol".to_string(),
-        });
-        assert_eq!(app.config.api.model, "undeclared");
-        assert_eq!(app.config.api.base_url, "http://second/v1");
-        assert_eq!(
-            app.config.api.api_type,
-            dch_config::DchConfig::default().api.api_type,
-            "the unparsable protocol inherits the base's own kind, never the last selection's"
+            "the session's own theme survives the provider verdict"
         );
     }
-
     #[test]
-    fn a_model_verdict_persists_the_transcript_at_once() {
-        // The switch changes the envelope's model the moment it lands
-        // — the saver is already relabeled on the driver's half — so
-        // the display fires the save hook immediately: session.json
-        // names the new model without waiting for a turn to end.
+    fn a_model_verdict_publishes_no_live_transcript() {
+        // The switch changes the envelope's model the moment it lands, and
+        // the saver is already relabeled on the driver's half — with the
+        // switch's own metadata save queued beside it, so session.json
+        // names the new model without the display. The display's verdict
+        // only carries the model into its config: the save hook does not
+        // fire, and no live history or totals are read for a verdict that
+        // may land after a resume moved the saver.
         let mut app = TuiApp::new(dch_config::DchConfig::default());
         let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let sink = Arc::clone(&fired);
@@ -1339,11 +1388,19 @@ mod tests {
         }));
         app.apply_session_update(SessionUpdate::ModelName {
             name: "switched-model".to_string(),
+            overlay: {
+                let mut overlay = dch_config::SessionOverlay::new();
+                overlay.set(
+                    "api.model",
+                    toml::Value::String("switched-model".to_string()),
+                );
+                overlay
+            },
         });
         assert_eq!(
             fired.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "the verdict publishes a save at once, not at the next turn end"
+            0,
+            "the verdict publishes nothing: the switch's save is the driver's own"
         );
         assert_eq!(
             app.config.api.model, "switched-model",
@@ -1356,13 +1413,14 @@ mod tests {
         // The copier closes over the configured command at
         // construction; the live arm rebuilds it, so a mid-session
         // /set copy_command routes the very next copy through the new
-        // command — pinned with a real shell writing the copied text.
-        let target = tempfile::NamedTempFile::new().expect("the copy target");
-        let path = target.path().to_string_lossy().into_owned();
+        // command — read off the transport factory the chain is built
+        // through, which writes nothing to the developer's clipboard.
+        let offered = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
         let mut app = app();
+        app.set_transport_factory(recording_transports(Arc::clone(&offered)));
         app.run_command(Command::Set {
             key: "copy_command".to_string(),
-            value: format!("cat > '{path}'"),
+            value: "cat > /dev/null".to_string(),
         });
         app.push_message(TuiMessage::Assistant {
             blocks: vec![ContentBlock::Text {
@@ -1372,36 +1430,80 @@ mod tests {
             duration_ms: None,
         });
         let _ = command_output(&mut app, "/copy");
-        let mut landed = false;
-        for _ in 0..40 {
-            app.drain_shared_state();
-            if std::fs::read_to_string(&path)
-                .unwrap_or_default()
-                .contains("the answer")
-            {
-                landed = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        assert!(
-            landed,
+        assert_eq!(
+            *offered.lock().expect("the recorder"),
+            vec![Some("cat > /dev/null".to_string())],
             "the copy rode the newly configured command, not the one the \
              session started with"
         );
     }
 
     #[test]
-    fn a_model_verdict_persists_the_selection_not_the_expanded_bundle() {
-        // The verdict's [api] is the selected profile expanded — model,
-        // endpoint, credential. Persisting it would freeze the endpoint
-        // into [api] for every profile that names none of its own; the
-        // file records the intended selection alone.
+    fn an_unset_clipboard_command_survives_an_older_running_snapshot() {
+        // The session stated a copy command; the user unset it, and the
+        // restore landed — then the older running snapshot, taken while the
+        // command stood, arrives last. The snapshot's construction fields
+        // stand, but its display keys follow the layers, which no longer
+        // state a command: the next copy does not ride the unset command.
+        // The transport factory records the command each copy was offered
+        // and writes nothing to the developer's clipboard.
+        let offered = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+        let mut app = app();
+        app.set_transport_factory(recording_transports(Arc::clone(&offered)));
+        let command = "cat > /dev/null".to_string();
+        let mut stated = dch_config::SessionOverlay::new();
+        stated.set("display.copy_command", toml::Value::String(command.clone()));
+        app.apply_session_update(crate::queue::SessionUpdate::ConfigRestored {
+            overlay: stated,
+            defaults: None,
+            generation: 0,
+        });
+        app.push_message(TuiMessage::Assistant {
+            blocks: vec![ContentBlock::Text {
+                text: "the answer".to_string(),
+            }],
+            timestamp: chrono::Utc::now(),
+            duration_ms: None,
+        });
+        let _ = command_output(&mut app, "/copy");
+        assert_eq!(
+            *offered.lock().expect("the recorder"),
+            vec![Some(command.clone())],
+            "the fixture: while the layers state the command, the copy rides it"
+        );
+
+        app.apply_session_update(crate::queue::SessionUpdate::ConfigRestored {
+            overlay: dch_config::SessionOverlay::new(),
+            defaults: None,
+            generation: 1,
+        });
+        let mut running = dch_config::DchConfig::default();
+        running.display.copy_command = Some(command.clone());
+        let document = toml::Value::try_from(&running).expect("the running config serializes");
+        app.apply_session_update(crate::queue::SessionUpdate::RunningConfig { config: document });
+        assert_eq!(
+            app.config.display.copy_command, None,
+            "the layers' unset command stands over the snapshot's older one"
+        );
+        let _ = command_output(&mut app, "/copy");
+        assert_eq!(
+            *offered.lock().expect("the recorder"),
+            vec![Some(command), None],
+            "the copy after the unset was offered no custom command, though the snapshot \
+             still named one"
+        );
+    }
+
+    #[test]
+    fn a_model_verdict_rides_the_session_and_never_touches_the_file() {
+        // Pinned at the panel: the loop's verdict records the model
+        // on the session's own layer — a resume keeps it — and the
+        // defaults file is not written, not even with the bare
+        // selection: your default is /setg's act, not a /model's.
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dch_config::DchConfig {
             models: vec![dch_config::ModelProfile {
                 model: "glm".to_string(),
-                base_url: Some("https://profile.example".to_string()),
                 ..dch_config::ModelProfile::default()
             }],
             api: dch_config::ApiConfig {
@@ -1415,97 +1517,101 @@ mod tests {
         live.api.model = "glm".to_string();
         live.api.base_url = "https://profile.example".to_string();
         let mut app = TuiApp::new(live);
-        app.set_config_file(file);
-        app.set_config_persist_dir(Some(dir.path().to_path_buf()));
+        app.set_config_defaults(file);
+        app.set_defaults_target(Some(crate::app::session_commands::DefaultsTarget {
+            source: None,
+            dir: dir.path().to_path_buf(),
+        }));
         app.apply_session_update(crate::queue::SessionUpdate::ModelName {
             name: "glm".to_string(),
+            overlay: {
+                let mut overlay = dch_config::SessionOverlay::new();
+                overlay.set("api.model", toml::Value::String("glm".to_string()));
+                overlay
+            },
         });
-        let saved =
-            std::fs::read_to_string(dir.path().join("config.toml")).expect("the verdict landed");
-        let reloaded = dch_config::DchConfig::from_toml_str(&saved).expect("the file reloads");
-        assert_eq!(
-            reloaded.api.model, "glm",
-            "the selection is recorded: {saved}"
+        assert!(
+            !dir.path().join("config.toml").exists(),
+            "the verdict writes no defaults file"
+        );
+        assert!(
+            app.config_state.overlay.contains("api.model"),
+            "the selection rides the session's own layer"
         );
         assert_eq!(
-            reloaded.api.base_url, "https://base.example",
-            "the file's own endpoint stands in [api]: {saved}"
-        );
-        assert_eq!(
-            reloaded.models.len(),
-            1,
-            "the profile list survives beside the selection: {saved}"
+            app.config.api.base_url, "https://base.example",
+            "the entry states no endpoint, and the defaults' own stands"
         );
     }
 
     #[test]
-    fn a_model_switch_persists_only_on_the_loops_verdict() {
-        // The send is not the switch: the panel writes nothing when the
-        // command leaves, and the file lands when the loop's acceptance
-        // comes back over the session channel — a refused switch leaves
-        // the file describing the loop that kept running.
+    fn a_model_switch_records_nothing_until_the_verdict() {
+        // The send is not the switch: the panel stores nothing when the
+        // command leaves, and the session's layer moves only when the
+        // loop's acceptance comes back over the session channel — a
+        // refused switch leaves the session describing the loop that
+        // kept running. Nothing is written anywhere in either half:
+        // the defaults file is /setg's to change.
         let dir = tempfile::tempdir().expect("tempdir");
         let mut app = TuiApp::new(dch_config::DchConfig::default());
-        app.set_config_persist_dir(Some(dir.path().to_path_buf()));
+        // The directory is wired as the defaults target, so the absence
+        // checked below is a claim about a place the panel could write to.
+        app.set_defaults_target(Some(crate::app::session_commands::DefaultsTarget {
+            source: None,
+            dir: dir.path().to_path_buf(),
+        }));
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         app.set_submit_tx(tx);
         app.run_command(Command::Model {
             name: "other-model".to_string(),
         });
         assert!(
-            !dir.path().join("config.toml").exists(),
-            "the send alone writes nothing"
+            app.config_state.overlay.get("api.model").is_none(),
+            "the send alone records nothing"
         );
         app.apply_session_update(crate::queue::SessionUpdate::ModelName {
             name: "other-model".to_string(),
+            overlay: {
+                let mut overlay = dch_config::SessionOverlay::new();
+                overlay.set("api.model", toml::Value::String("other-model".to_string()));
+                overlay
+            },
         });
-        let saved =
-            std::fs::read_to_string(dir.path().join("config.toml")).expect("the verdict landed");
-        assert!(saved.contains("\"other-model\""), "got {saved}");
+        assert_eq!(
+            app.config_state.overlay.get("api.model"),
+            Some(&toml::Value::String("other-model".to_string())),
+            "the verdict's model is the session's own now"
+        );
+        assert!(
+            !dir.path().join("config.toml").exists(),
+            "and no defaults file was created"
+        );
     }
 
     #[test]
-    fn a_verdict_reselects_over_the_base_not_the_accreted_live_config() {
-        // The no-accretion rule: the boot selection laid the seed entry
-        // (its 200_000 window) onto the live config; a later verdict for
-        // an entry stating no window must resolve over the user-stated
-        // base — whose own window is 64_000 — not over the live bundle,
-        // where the seed's 200_000 would silently stand and /config
-        // would misreport the very figure the switch's notice prints.
-        let file_config = dch_config::DchConfig::from_toml_str(
-            r#"
-[api]
-model = "seed"
-context_window = 64_000
-
-[[models]]
-model = "seed"
-context_window = 200_000
-
-[[models]]
-model = "plain"
-"#,
-        )
-        .expect("the fixture parses");
-        let mut booted = file_config.clone();
-        booted
-            .select_model(None)
-            .expect("the boot selection lays the seed entry");
-        assert_eq!(
-            booted.api.context_window,
-            Some(200_000),
-            "fixture premise: the live config carries the seed's window after boot"
-        );
-        let mut app = TuiApp::new(booted);
-        app.set_config_base(file_config);
+    fn a_second_verdict_resolves_from_the_defaults_not_the_previous_entry() {
+        // The no-accretion rule under the layers: every verdict resolves
+        // from the defaults, so switching to an entry that states no
+        // window cannot inherit the first entry's bundle — a second
+        // `/model` equals a restart naming it.
+        let file_config: dch_config::DchConfig =
+            toml::from_str("[[models]]\nmodel = \"seeded\"\ncontext_window = 200000\n\n                            [[models]]\nmodel = \"plain\"\ncontext_window = 64000\n")
+                .expect("the fixture parses");
+        let mut app = TuiApp::new(file_config.clone());
+        app.set_config_defaults(file_config);
         app.apply_session_update(crate::queue::SessionUpdate::ModelName {
             name: "plain".to_string(),
+            overlay: {
+                let mut overlay = dch_config::SessionOverlay::new();
+                overlay.set("api.model", toml::Value::String("plain".to_string()));
+                overlay
+            },
         });
         assert_eq!(app.config.api.model, "plain", "the verdict's model stands");
         assert_eq!(
             app.config.api.context_window,
             Some(64_000),
-            "the base's own window is what runs — the seed entry's 200_000 did not accrete"
+            "the defaults' own window is what runs — the first entry's 200_000 did not accrete"
         );
     }
 }

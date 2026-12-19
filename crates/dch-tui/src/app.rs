@@ -20,7 +20,7 @@ mod questions;
 mod queue;
 mod run;
 mod selection;
-mod session_commands;
+pub mod session_commands;
 mod stream;
 mod test_support;
 mod todos;
@@ -38,9 +38,7 @@ use self::context::{STATUS_BAR_AIR, STATUS_BAR_ROWS};
 use self::copies::copy_answer_notice;
 use self::copies::copy_verdict_notice;
 use self::exit::ExitState;
-use self::notices::{
-    ToolLane, compaction_notice_lines, index_summary_rows, thinking_section_lines,
-};
+use self::notices::{ToolLane, compaction_notice_lines, index_summary_rows};
 use self::permissions::PermissionState;
 use self::questions::QuestionState;
 use self::queue::QueueState;
@@ -48,7 +46,7 @@ use self::run::FramePacing;
 use self::selection::{
     BakeLayout, PinIdentity, ReshapeNote, ScrollPosture, SelectionState, Stick, take_locked,
 };
-use self::session_commands::{ConfigWrites, Pickers, ThemeBrowse};
+use self::session_commands::{ConfigState, Pickers, ThemeBrowse};
 use self::stream::FreezeCache;
 use self::todos::{ExpansionState, PlanState};
 use run::{Drain, repaint_cause};
@@ -62,7 +60,7 @@ use crate::cells::str_width;
 use crate::events::InputQuiesce;
 use crate::guidance::Guidance;
 use crate::message::{ActiveTool, ContentBlock, TokenCounts, TuiMessage};
-use crate::observer::{CompactionEvent, HealthNotice, TuiObserverState};
+use crate::observer::{CompactionEvent, HealthNotice, TuiObserverState, TurnPublication};
 use crate::queue::{ResumedTokens, SessionUpdate, Submission};
 use crate::splash;
 use crate::theme::Theme;
@@ -362,6 +360,50 @@ impl Sections {
     }
 }
 
+/// A sent graduation held whole until the panel catches up with it.
+///
+/// What the drain set aside: the row's text and steer flag, the session the
+/// claim named, the figure it was stamped with, and the moment it was made —
+/// so it lands through the unchanged [`land_sent_prompt`](TuiApp::land_sent_prompt)
+/// with the stamp its claim carried, not the stamp of its landing.
+struct HeldSent {
+    /// The text as the run that took it received it.
+    ///
+    /// The whole prompt, carried verbatim through the holding so the row
+    /// that lands is the one the claim would have written — an edit saved
+    /// before the claim reads as its edit here as it does in the drain.
+    text: String,
+
+    /// Whether a steer carried this text rather than a driver's claim.
+    ///
+    /// Read by the landing exactly as the drain reads it: a steered row is
+    /// no run boundary, so the plan a claim retires stands through it, and
+    /// a held steer lands as the steer it was, however late.
+    steered: bool,
+
+    /// The session the driver's save target named at the claim.
+    ///
+    /// `None` for a steer before any launch named a session, and for a row
+    /// a test pushed without one: those land on the figure alone. A
+    /// graduation naming a session keeps waiting until the panel holds it,
+    /// whatever figure it carries — the belt beneath the figure.
+    session: Option<uuid::Uuid>,
+
+    /// The driver's overlay count at the claim.
+    ///
+    /// What the drain compared with the panel's figure to hold the row, and
+    /// what the landing compares again: the row lands on the first update
+    /// that applies a figure at least this high.
+    boundary: u64,
+
+    /// When the claim was made, for the row's own stamp.
+    ///
+    /// Taken by the drain as it held the row, so the transcript shows the
+    /// prompt at the moment it reached the run — not at the moment the
+    /// verdict let it land, which can be a transition later.
+    now: chrono::DateTime<chrono::Utc>,
+}
+
 /// The main TUI application.
 ///
 /// Owns the event loop, the input buffer, and the shared state
@@ -488,10 +530,94 @@ pub struct TuiApp {
     /// See [`ThemeBrowse`].
     browse: ThemeBrowse,
 
-    /// The configuration's write-through state.
+    /// The configuration's layers: defaults, flags, and the session's
+    /// own overlay, with the defaults file a `/setg` edits.
     ///
-    /// See [`ConfigWrites`].
-    config_writes: ConfigWrites,
+    /// The panel resolves the effective config from these at every
+    /// change and keeps `config` as the result; see
+    /// [`ConfigState`] for the
+    /// layers' contracts.
+    pub(crate) config_state: ConfigState,
+
+    /// The saved-session composer history, when a host wired one.
+    ///
+    /// The panel records every sent prompt into it before the prompt
+    /// queues, so the turn-end save that follows already holds the
+    /// entry; a resume's seed and a `/clear`'s drop move it with the
+    /// conversation. `None` (a bare test app) keeps the recall list
+    /// editor-local only.
+    pub(crate) composer_history: Option<crate::input::ComposerHistory>,
+
+    /// Whether a `/clear` is waiting for the driver's confirmation.
+    ///
+    /// Set when the command is sent; consumed when the fresh session id
+    /// arrives, dropping the ended session's overlay and recall only
+    /// after the rotation actually landed.
+    pub(crate) pending_clear: bool,
+
+    /// The prompts keyed behind a pending `/clear` or `/resume`, kept for the editor's recall.
+    ///
+    /// A prompt submitted while the change is pending is recorded on the
+    /// recall lists like any other — Up recalls it at once — and here,
+    /// keyed by its queue id: the lists evict their oldest at the cap and
+    /// drop a consecutive duplicate, so a full list or a prompt that repeats
+    /// the ended conversation's last one would not survive the verdict's
+    /// re-seed. When the verdict lands, the editor is re-seeded and this
+    /// side list is replayed into it alone — the shared cell takes each
+    /// prompt from the driver's claim, never from here — and an edit saved
+    /// while the prompt waited rewrites its entry, so the editor recalls
+    /// the wording the run received. When the change is refused, the list is
+    /// dropped, the editor never having lost a thing. Empty whenever no
+    /// change is pending.
+    pub(crate) pending_fresh_recall: Vec<(u64, String)>,
+
+    /// Sent graduations made past the adoption boundary the panel has applied.
+    ///
+    /// A graduation carries the driver's overlay count at the claim and, for
+    /// a driver's claim, the session it was made under; one stamped past the
+    /// count the panel has applied, or naming a session the panel does not
+    /// hold, was made after a transition the panel has not taken — the
+    /// driver moved the saver and started the next run before the verdict
+    /// landed. Its row would join the outgoing conversation, to be replaced
+    /// or emptied by the verdict, and its recall would be lost to the
+    /// re-seed, so it waits here whole, in arrival order, and lands after
+    /// the verdict that applies its count
+    /// ([`land_held_graduations`](Self::land_held_graduations)). Every one
+    /// of them is a post-transition claim, so none is in the snapshot the
+    /// verdict re-seeds from: the two sets never overlap. A graduation the
+    /// panel is caught up with never comes here.
+    pending_graduations: Vec<HeldSent>,
+
+    /// Guidance accepted on the editor while a session change is pending.
+    ///
+    /// A steer is the editor's from the moment the run takes it, and a
+    /// verdict's re-seed of the editor would drop it — it has no queue id,
+    /// so the prompts' side list does not carry it. Kept here for the
+    /// session the change brings and replayed into the editor beside that
+    /// list when the verdict lands; the shared recall still waits for the
+    /// steered row, so unread guidance never becomes a saved prompt. A
+    /// refusal drops it, the editor never having lost the entry.
+    pending_guidance: Vec<String>,
+
+    /// Whether a live `/resume` is waiting for the driver's verdict.
+    ///
+    /// Set when the command is sent; consumed when the adopted session or
+    /// the refusal lands. While it stands, a submitted prompt is the
+    /// resumed session's — the driver takes it under the adopted id once
+    /// the resume lands — and is kept in [`pending_fresh_recall`](Self::pending_fresh_recall)
+    /// for the editor's re-seed, to be replayed into the resumed session's
+    /// recall at the verdict, or let go at the refusal.
+    pub(crate) pending_resume: bool,
+
+    /// The turn-end publications no compaction notice has answered yet.
+    ///
+    /// A publication is consumed by the drain that takes it, but the
+    /// compaction event it carries the summary for may land in a later
+    /// drain — the observer queues the two in order, and a drain may run
+    /// between them. Unmatched publications wait here, the newest few,
+    /// and settle the notice when it lands; a matched one is dropped as
+    /// before.
+    compaction_publications_held: Vec<TurnPublication>,
 
     /// The composer's state: the editor, wrap geometry, and cache.
     ///
@@ -646,14 +772,23 @@ impl TuiApp {
             scroll: ScrollPosture::default(),
             pointer: SelectionState::default(),
             browse: ThemeBrowse::default(),
-            config_writes: ConfigWrites::default(),
+            config_state: ConfigState {
+                defaults: config.clone(),
+                ..ConfigState::default()
+            },
+            composer_history: None,
+            pending_clear: false,
+            pending_fresh_recall: Vec::new(),
+            pending_graduations: Vec::new(),
+            pending_guidance: Vec::new(),
+            pending_resume: false,
+            compaction_publications_held: Vec::new(),
             queue: QueueState::default(),
             questions: QuestionState::default(),
             completion: CompletionState::default(),
             plan: PlanState::default(),
             expansion: ExpansionState::default(),
             permission: PermissionState {
-                permission_session_start: boot_permission_pair(&config),
                 ..PermissionState::default()
             },
             freeze: FreezeCache::default(),
@@ -767,101 +902,184 @@ impl TuiApp {
     /// The status bar's two facts land here, and so does everything else
     /// the channel carries: a provider switch's settings, a resumed
     /// session's transcript, and the driver's notices. A model or provider
-    /// fact is saved to the config file as it lands — the write-through's
-    /// moment is the loop's verdict, never the send.
+    /// fact lands on the session's own layer as it arrives — the moment
+    /// is the loop's verdict, never the send. Once the update's own half is
+    /// applied, the sent graduations held past the figure or the session it
+    /// moved land — whichever verdict moved them: a `SessionId`'s or a
+    /// `Resumed`'s re-seed, a switch's count, a restore's figure.
     pub fn apply_session_update(&mut self, update: SessionUpdate) {
         match update {
-            SessionUpdate::SessionId { id } => self.host.session_id = Some(id),
-            SessionUpdate::ModelName { name } => {
-                if let Some(file) = self.config_writes.config_file.as_mut() {
-                    file.api.model.clone_from(&name);
-                }
-                self.reselect_model(Some(&name));
-                self.publish_transcript_now();
-                self.persist_config("model");
-            }
-            SessionUpdate::Provider {
-                model,
-                base_url,
-                api_type,
+            SessionUpdate::SessionId {
+                id,
+                cleared,
+                generation,
             } => {
-                if let Some(file) = self.config_writes.config_file.as_mut() {
-                    file.api.model.clone_from(&model);
+                self.host.session_id = Some(id);
+                if cleared {
+                    self.pending_clear = false;
+                    self.land_clear_on_the_panel();
                 }
-                self.reselect_provider(model, base_url, &api_type);
-                self.publish_transcript_now();
-                self.persist_config("model");
+                self.config_state.overlay_generation = generation;
+            }
+            SessionUpdate::ModelName { overlay, .. } | SessionUpdate::Provider { overlay, .. } => {
+                self.set_session_overlay(overlay);
+                self.count_driver_overlay_change();
+                let _adopted = self.adopt_effective_config("model");
             }
             SessionUpdate::Resumed {
                 id,
                 transcript,
                 tokens,
                 permission_mode,
+                overlay,
+                history,
+                generation,
             } => {
                 self.config.runner.permission_mode = permission_mode;
+                self.set_session_overlay(overlay);
+                let _adopted = self.adopt_effective_config("resume");
+                self.apply_display_state();
+                self.config.runner.permission_mode = permission_mode;
+                let session = uuid::Uuid::parse_str(&id);
+                self.composer.input.set_history(history.clone());
+                if let Some(cell) = &self.composer_history {
+                    match session {
+                        Ok(session) => cell.replace_session(session, history),
+                        Err(_) => cell.replace(history),
+                    }
+                }
+                self.pending_resume = false;
+                for (_, prompt) in std::mem::take(&mut self.pending_fresh_recall) {
+                    self.composer.input.record(prompt);
+                }
+                for text in std::mem::take(&mut self.pending_guidance) {
+                    self.composer.input.record(text);
+                }
                 self.adopt_resumed_session(id, transcript, tokens);
+                self.config_state.overlay_generation = generation;
             }
             SessionUpdate::PermissionMode { mode } => {
                 self.config.runner.permission_mode = mode;
             }
+            SessionUpdate::ConfigRestored {
+                overlay,
+                defaults,
+                generation,
+            } => {
+                self.set_session_overlay(overlay);
+                if let Some(document) = defaults {
+                    match dch_config::DchConfig::from_toml_value(document) {
+                        Ok(defaults) => self.config_state.defaults = defaults,
+                        Err(why) => self.post_notice(format!(
+                            "the loop restored its defaults, but the display could not re-read \
+                             them ({why}) — /config may show the refused value until the next \
+                             /setg"
+                        )),
+                    }
+                }
+                let _adopted = self.adopt_effective_config("config");
+                self.apply_display_state();
+                self.config_state.overlay_generation = generation;
+            }
+            SessionUpdate::ResumeRefused => {
+                self.pending_resume = false;
+                self.pending_fresh_recall.clear();
+                self.pending_guidance.clear();
+            }
+            SessionUpdate::ClearRefused => {
+                self.pending_clear = false;
+                self.pending_fresh_recall.clear();
+                self.pending_guidance.clear();
+            }
+            SessionUpdate::RunningConfig { config } => {
+                match dch_config::DchConfig::from_toml_value(config) {
+                    Ok(mut config) => {
+                        if let Ok(layered) = dch_config::resolve(
+                            &self.config_state.defaults,
+                            &self.config_state.overlay,
+                            &self.config_state.flags,
+                        ) {
+                            crate::config_fields::with_display_keys_from(&mut config, &layered);
+                        }
+                        self.config = config;
+                        self.apply_display_state();
+                    }
+                    Err(why) => self.post_notice(format!(
+                        "the loop kept its configuration, but the display could not re-read \
+                         it ({why}) — /config may show a value the loop does not run until \
+                         the next /set"
+                    )),
+                }
+            }
+            SessionUpdate::OverlayCommitted { generation } => {
+                self.config_state.overlay_generation = generation;
+            }
             SessionUpdate::Notice { text } => self.post_notice(text),
             SessionUpdate::SessionCatalog { rows } => self.open_session_picker(rows),
         }
+        self.land_held_graduations();
     }
 
-    /// Re-select `requested` over the user-stated base, replacing the
-    /// live `[api]`.
+    /// The session's own overlay, as the value commands hold it.
     ///
-    /// The panel's half of the no-accretion rule: a selection layers
-    /// onto the base, never onto the live config's already-selected
-    /// bundle, so the second switch of a session equals a restart naming
-    /// it rather than a stack of every selection so far. Only `[api]` is
-    /// replaced — the live config's display-side state (a `/theme`
-    /// change, the settled caches) is not the selection's to touch. A
-    /// name no entry declares keeps the base bundle under the bare name,
-    /// exactly as `select_model` treats the base's own model.
-    fn reselect_model(&mut self, requested: Option<&str>) {
-        let mut fresh = self.base_for_selection();
-        if fresh.select_model(requested).is_err()
-            && let Some(name) = requested
-        {
-            fresh.api.model = name.to_string();
-        }
-        self.config.api = fresh.api;
+    /// A read-only view for hosts and tests: the choices this session
+    /// stated, as the sparse document the saver writes and the driver
+    /// resolves from.
+    #[must_use]
+    pub fn session_overlay(&self) -> &dch_config::SessionOverlay {
+        &self.config_state.overlay
     }
 
-    /// Mirror a cross-provider verdict over the base the same way the
-    /// driver resolved it.
+    /// The session's recall list as the saver will write it.
     ///
-    /// The wire fields the update carries land first — they are the
-    /// rebuild's own report — and then the entry's layer resolves over
-    /// the base, so an entry's unstated fields inherit the user-stated
-    /// `[api]` rather than whichever provider ran before. Only `[api]`
-    /// is replaced, for the same reason [`reselect_model`](Self::reselect_model)
-    /// replaces only `[api]`.
-    fn reselect_provider(&mut self, model: String, base_url: String, api_type: &str) {
-        let mut fresh = self.base_for_selection();
-        fresh.api.model = model;
-        fresh.api.base_url = base_url;
-        if let Ok(kind) = serde_json::from_str::<dch_config::ApiType>(&format!("\"{api_type}\"")) {
-            fresh.api.api_type = kind;
-        }
-        let selected = fresh.api.model.clone();
-        let _selection = fresh.select_model(Some(&selected));
-        self.config.api = fresh.api;
+    /// A read-only view for hosts and tests: the prompts this session
+    /// sent, oldest first, as the shared cell holds them — `None` when no
+    /// shared cell is installed and only the editor recalls.
+    #[must_use]
+    pub fn session_history(&self) -> Option<Vec<String>> {
+        self.composer_history
+            .as_ref()
+            .map(crate::input::ComposerHistory::snapshot)
     }
 
-    /// Adopt a session the driver loaded: transcript, queue, and counters.
+    /// Recompute the effective config from the three layers.
+    ///
+    /// The one resolution the panel's verdict arms share: the layers
+    /// resolve, the result becomes the config the panel reads and
+    /// renders, and display keys whose value moved are applied to the
+    /// panel state. A resolution that refuses — the layers together
+    /// break a bound — leaves the previous config standing and reports
+    /// `false`, which a verdict arm reads as "the driver's word outranks
+    /// our layers; the layers are stale" without inventing a value.
+    pub(crate) fn adopt_effective_config(&mut self, key: &str) -> bool {
+        match dch_config::resolve(
+            &self.config_state.defaults,
+            &self.config_state.overlay,
+            &self.config_state.flags,
+        ) {
+            Ok(effective) => {
+                self.config = effective;
+                self.apply_live_config(key);
+                true
+            }
+            Err(_why) => false,
+        }
+    }
+
+    /// Adopt a session the driver loaded: transcript and counters.
     ///
     /// The display half of a live resume: the driver rebuilt the loop on
     /// the saved machine history and moved the save target onto the
     /// session's own file; this replaces what is shown with the loaded
-    /// conversation — the same seeding a launch resume performs — empties
-    /// the waiting queue (those prompts belonged to the conversation that
-    /// just ended), releases the summary debts the replaced conversation
-    /// still owed (their indexes name rows the replacement removes), and
-    /// restores the session's token accounting so the counters continue
-    /// the saved session's story instead of restarting at zero. The
+    /// conversation — the same seeding a launch resume performs — releases
+    /// the summary debts the replaced conversation still owed (their
+    /// indexes name rows the replacement removes), and restores the
+    /// session's token accounting so the counters continue the saved
+    /// session's story instead of restarting at zero. The waiting queue is
+    /// left as it stands: the ended conversation's prompts left it when
+    /// the resume was sent, and the prompts keyed behind the command
+    /// belong to the resumed session — the driver has not claimed them
+    /// yet, and a queue emptied here would take them unclaimed. The
     /// session-scoped mode override dies with the conversation it was
     /// recorded against: the adopted session's own mode stands, and
     /// `/unset permission_mode` in it must not resurrect the previous
@@ -874,19 +1092,11 @@ impl TuiApp {
         transcript: Vec<TuiMessage>,
         tokens: ResumedTokens,
     ) {
-        self.config_writes
-            .config_overrides
-            .remove("permission_mode");
         self.compaction_summary_owed.clear();
+        self.compaction_publications_held.clear();
         self.plan.latest_todos.clear();
         self.plan.todo_section_changes.clear();
         self.replace_conversation_with(transcript, BakeCause::Resume);
-        self.queue.handed = None;
-        self.state
-            .queued
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
         {
             let mut counts = self
                 .state
@@ -933,6 +1143,7 @@ impl TuiApp {
         self.scroll.reshaped_blocks.clear();
         self.scroll.pin_identity = None;
         self.scroll.settled_layout = None;
+        self.scroll.rows_remapped = false;
     }
 
     /// How long a theme switch waits for the event reader to
@@ -1350,10 +1561,58 @@ impl TuiApp {
     /// Invalidates the conversation and live caches so every
     /// completed tool body re-renders in the new mode on the next
     /// frame — the shapes differ across modes, so stale lines must
-    /// not linger until the next real event.
+    /// not linger until the next real event. A switch across Quiet
+    /// hides or restores every thinking section, a change in height
+    /// like a fold's, so a detached view takes the sections' notes
+    /// first and the settle keeps its top row where it was; a view
+    /// following the tail notes nothing and keeps following. The way back
+    /// has nothing to note — a Quiet frame paints no thinking line — so
+    /// the switch also carries the pin's identity across the restored
+    /// rows, as a rewrap does, by the posture's `rows_remapped` mark.
     pub fn set_verbosity(&mut self, verbosity: Verbosity) {
+        if matches!(verbosity, Verbosity::Quiet)
+            != matches!(self.display.verbosity, Verbosity::Quiet)
+        {
+            self.note_thinking_reshapes();
+            self.scroll.rows_remapped = true;
+        }
         self.display.verbosity = verbosity;
         self.invalidate_conversation_renders(BakeCause::Verbosity);
+    }
+
+    /// Note every painted thinking section's shape ahead of a level change.
+    ///
+    /// Quiet renders no thinking section, so returning to it removes
+    /// each painted section's rows and leaving it restores them — the
+    /// change in height a fold is, measured the fold's way: each section
+    /// takes a [`note_block_reshape_in`](Self::note_block_reshape_in)
+    /// against the map the last frame showed, and the next settle moves
+    /// a detached view's pin by what changed above it. A view following
+    /// the tail has no pin to move and notes nothing.
+    fn note_thinking_reshapes(&mut self) {
+        if self.scroll.stick.follows() {
+            return;
+        }
+        let mut first_rows: std::collections::BTreeMap<&String, usize> =
+            std::collections::BTreeMap::new();
+        for (row, key) in &self.bake.thinking_summary_lines {
+            let first = first_rows.entry(key).or_insert(*row);
+            *first = (*first).min(*row);
+        }
+        let notes: Vec<(String, Option<usize>)> = first_rows
+            .into_iter()
+            .map(|(key, row)| {
+                let message = self
+                    .bake
+                    .message_ranges
+                    .iter()
+                    .position(|range| range.contains(&row));
+                (key.clone(), message)
+            })
+            .collect();
+        for (key, message) in notes {
+            self.note_block_reshape_in(&key, message);
+        }
     }
 
     /// Advance to the next verbosity mode, wrapping around.
@@ -1369,27 +1628,6 @@ impl TuiApp {
             Verbosity::Verbose => Verbosity::Quiet,
         };
         self.set_verbosity(next);
-    }
-
-    /// Persist the standing transcript right now, out of band.
-    ///
-    /// The turn-end hook is the save path of record, but a model
-    /// switch changes the envelope's model field the moment it lands
-    /// — the saver's relabel is already in — and the file should say
-    /// so immediately, not at whatever turn ends next. This fires the
-    /// same hook a turn end does, with the conversation as it stands
-    /// and the engine's last committed history, so session.json is
-    /// rewritten under the new label at once.
-    fn publish_transcript_now(&mut self) {
-        let machine = self
-            .state
-            .machine_history
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(hook) = &self.host.turn_end_hook {
-            hook(&self.conversation, machine.as_ref());
-        }
     }
 
     /// Install the callback fired when a turn ends.
@@ -1526,17 +1764,22 @@ impl TuiApp {
         true
     }
 
-    /// Retire the handoff hide once its prompt left the queue.
+    /// Retire the handoff hide once its reason is gone.
     ///
     /// A claimed or dropped prompt is gone from the shared queue, and
     /// the window its hide justified is over. A prompt still waiting
-    /// keeps its hide — that shape means a driver that stopped
-    /// claiming, and the next submit clears the field before its own
-    /// push, so at most one row hides at a time.
+    /// keeps its hide only while the driver stays a channel hop from
+    /// its claim: the hide is the claim's own shadow. A pass that began
+    /// in the window between the submit and the claim — a `/compact`
+    /// standing ahead of the prompt in the channel — leaves the prompt
+    /// waiting for the pass's whole duration, and the hide lifts so the
+    /// row shows as waiting for as long as it does.
     fn settle_handed(&mut self) {
-        if let Some(id) = self.queue.handed
-            && self.queued_index_of(id).is_none()
-        {
+        let Some(id) = self.queue.handed else {
+            return;
+        };
+        let left_the_queue = self.queued_index_of(id).is_none();
+        if left_the_queue || !self.claim_is_a_channel_hop_away() {
             self.queue.handed = None;
         }
     }
@@ -2407,9 +2650,20 @@ impl TuiApp {
     /// pane that changes *width* rewraps every message, so the pin is also
     /// kept as a place in the transcript — message, unit, offset
     /// ([`PinIdentity`]) — and mapped onto the rebaked rows, where its row
-    /// index alone would name a different line.
+    /// index alone would name a different line. A switch across Quiet moves
+    /// the thinking sections' rows the same way at an unchanged width, and
+    /// is mapped the same way ([`ScrollPosture::rows_remapped`]). A pin on a
+    /// thinking section Quiet hides is kept as that section's identity on
+    /// every same-width frame while the section still exists and the reader
+    /// has not moved — the frames after the switch alike — so the way back
+    /// lands where the reader left it; a scroll of the reader's own, in a
+    /// frame that paints the section, names the row it lands on as the new
+    /// pin.
     fn settle_scroll_offset(&mut self, total_lines: usize, viewport: usize) {
         let width = usize::from(self.bake.conversation_cache_width);
+        // Read whatever the posture: a view following the tail now and
+        // detaching later does not remap against a switch it never showed.
+        let switched = std::mem::take(&mut self.scroll.rows_remapped);
         if self.scroll.stick.follows() {
             self.scroll.scroll_offset = 0;
             self.scroll.anchored_row = None;
@@ -2427,7 +2681,10 @@ impl TuiApp {
                 .saturating_add(landed_above)
                 .saturating_sub(left_above);
             let mut retained = None;
-            let pin = if width == self.scroll.settled_width {
+            let pin = if width == self.scroll.settled_width && !switched {
+                if !reader_moved {
+                    retained = self.hidden_pin_still_standing();
+                }
                 pin
             } else if reader_moved {
                 let layout = self.scroll.settled_layout.as_deref();
@@ -2439,13 +2696,24 @@ impl TuiApp {
                             retained = Some(identity);
                             row
                         }
+                        None if self.bake.pin_block_stands(identity) => {
+                            retained = Some(identity);
+                            pin
+                        }
                         None => pin,
                     },
                     None => pin,
                 }
             } else {
                 match self.scroll.pin_identity {
-                    Some(identity) => self.bake.pin_row_after_rewrap(identity).unwrap_or(pin),
+                    Some(identity) => match self.bake.pin_row_after_rewrap(identity) {
+                        Some(row) => row,
+                        None if self.bake.pin_block_stands(identity) => {
+                            retained = Some(identity);
+                            pin
+                        }
+                        None => pin,
+                    },
                     None => {
                         match self
                             .scroll
@@ -2489,6 +2757,23 @@ impl TuiApp {
         }
         self.pacing.last_layout_lines = total_lines;
         self.pacing.last_layout_viewport = viewport;
+    }
+
+    /// The view's pinned identity while the block it names stands hidden.
+    ///
+    /// A pin on a block the frame does not paint — a thinking section under
+    /// Quiet — maps to no row, so the row at the pin belongs to whatever the
+    /// frame shows beneath it. While the block still exists the identity is
+    /// the reader's own choice and is kept for it: naming the fallback row
+    /// instead would carry the view to that row the moment the block returned.
+    /// A pin whose block paints again, or whose block is gone, answers
+    /// `None`, and the settle reads the row at the pin as it does for any
+    /// other.
+    fn hidden_pin_still_standing(&self) -> Option<PinIdentity> {
+        self.scroll.pin_identity.filter(|identity| {
+            self.bake.pin_row_after_rewrap(*identity).is_none()
+                && self.bake.pin_block_stands(*identity)
+        })
     }
 
     /// The row the settle and [`pinned_row`](Self::pinned_row) move the pin
@@ -2762,6 +3047,28 @@ impl TuiApp {
         (landed_above, left_above)
     }
 
+    /// Land one settled compaction pass as the conversation's next row.
+    ///
+    /// The row carries the pass's stats; a summary-less one owes its
+    /// summary to a publication and is noted by the pass it awaits, so
+    /// [`settle_compaction_summary`](Self::settle_compaction_summary)
+    /// can fill it in when that publication arrives.
+    fn land_compaction_event(&mut self, event: CompactionEvent) {
+        let CompactionEvent {
+            pass,
+            record,
+            seq: _,
+        } = event;
+        let owed = matches!(&record, TuiMessage::Compacted { summary: None, .. });
+        let index = self.conversation.len();
+        self.push_message(record);
+        if owed {
+            self.compaction_summary_owed.push((pass, index));
+        }
+        let held = std::mem::take(&mut self.compaction_publications_held);
+        self.settle_compaction_summary(&held);
+    }
+
     /// Take what the observer finished since the last frame.
     ///
     /// Finalized replies and completed tool calls alike move into
@@ -2776,29 +3083,19 @@ impl TuiApp {
     /// submitted and that row is what opens it. A poisoned lock is
     /// recovered — the same policy the observer writes with — so
     /// finalized data still graduates.
+    ///
+    /// A compaction row and a sent prompt travel in two queues but land
+    /// in the order they were emitted: each carries its draw from the
+    /// observer's event counter, and before a sent prompt lands, every
+    /// compaction queued under a lower draw lands first — a manual pass
+    /// settles before the driver claims the prompt waiting behind it,
+    /// and the conversation must read that way, not by queue.
     fn drain_shared_state(&mut self) {
         let graduations = take_locked(&self.state.graduations);
-        let retry_lines = take_locked(&self.state.retry_lines);
+        let mut pending_compactions = take_locked(&self.state.compactions);
+        pending_compactions.sort_by_key(|event| event.seq);
         let now = chrono::Utc::now();
-        for line in retry_lines {
-            if let Some(index) = self.tools.retry_row_index.get(&line.episode).copied() {
-                if let Some(TuiMessage::System { text, .. }) = self.conversation.get_mut(index) {
-                    *text = line.text;
-                    if index < self.bake.conversation_baked_through {
-                        self.bake.rebake_whole(BakeCause::Stream);
-                    } else {
-                        self.bake.bump_generation();
-                    }
-                }
-            } else {
-                self.push_message(TuiMessage::System {
-                    text: line.text.clone(),
-                    timestamp: now,
-                });
-                let index = self.conversation.len().saturating_sub(1);
-                self.tools.retry_row_index.insert(line.episode, index);
-            }
-        }
+        self.land_retry_lines(take_locked(&self.state.retry_lines), now);
         if !self.state.agent_running.load(Ordering::SeqCst) {
             self.return_guidance();
         }
@@ -2813,7 +3110,24 @@ impl TuiApp {
         turn_ended |= machine_history.is_some();
         for graduation in graduations {
             match graduation {
-                Graduation::Sent { text, steered } => {
+                Graduation::Sent {
+                    text,
+                    steered,
+                    session,
+                    boundary,
+                    seq,
+                } => {
+                    if self.sent_is_ahead(session, boundary) {
+                        self.pending_graduations.push(HeldSent {
+                            text,
+                            steered,
+                            session,
+                            boundary,
+                            now,
+                        });
+                        continue;
+                    }
+                    self.land_compactions_before(seq, &mut pending_compactions);
                     first_prompt |= self.land_sent_prompt(text, steered, now);
                 }
                 Graduation::Reply { text, thinking } => {
@@ -2877,7 +3191,6 @@ impl TuiApp {
                 }
             }
         }
-        let compactions = take_locked(&self.state.compactions);
         let errors = take_locked(&self.state.errors);
         turn_ended |= !errors.is_empty();
         for text in errors {
@@ -2886,14 +3199,8 @@ impl TuiApp {
                 timestamp: now,
             });
         }
-        for event in compactions {
-            let CompactionEvent { pass, record } = event;
-            let owed = matches!(&record, TuiMessage::Compacted { summary: None, .. });
-            let index = self.conversation.len();
-            self.push_message(record);
-            if owed {
-                self.compaction_summary_owed.push((pass, index));
-            }
+        for event in pending_compactions.drain(..) {
+            self.land_compaction_event(event);
         }
         self.settle_compaction_summary(&turn_histories);
         if let Some(latest) = self.copy.drain_newest_verdict() {
@@ -2920,12 +3227,70 @@ impl TuiApp {
         }
     }
 
+    /// Land the retry episode lines the observer queued, each onto its own row.
+    ///
+    /// An episode's later line rewrites the row its first line opened — the
+    /// row is the episode's, not the attempt's — and rebakes or bumps the
+    /// bake as the rewrite's position calls for; a first line opens a
+    /// system row and the episode's index is remembered by it, so the next
+    /// line finds the row however the conversation has grown since.
+    fn land_retry_lines(
+        &mut self,
+        retry_lines: Vec<crate::observer::RetryLine>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) {
+        for line in retry_lines {
+            if let Some(index) = self.tools.retry_row_index.get(&line.episode).copied() {
+                if let Some(TuiMessage::System { text, .. }) = self.conversation.get_mut(index) {
+                    *text = line.text;
+                    if index < self.bake.conversation_baked_through {
+                        self.bake.rebake_whole(BakeCause::Stream);
+                    } else {
+                        self.bake.bump_generation();
+                    }
+                }
+            } else {
+                self.push_message(TuiMessage::System {
+                    text: line.text.clone(),
+                    timestamp: now,
+                });
+                let index = self.conversation.len().saturating_sub(1);
+                self.tools.retry_row_index.insert(line.episode, index);
+            }
+        }
+    }
+
+    /// Land every compaction row queued under a lower draw than `seq`, in draw order.
+    ///
+    /// Whatever pass settled before a claim is landed before the claim's
+    /// row: the prompt was waiting behind that pass while the driver held
+    /// the loop, and the conversation must read that way — the pass's row
+    /// first, the prompt that queued behind it under it — rather than in
+    /// the order two buffers would happen to drain in.
+    fn land_compactions_before(&mut self, seq: u64, pending: &mut Vec<CompactionEvent>) {
+        let before = pending
+            .iter()
+            .position(|event| event.seq >= seq)
+            .unwrap_or(pending.len());
+        for event in pending.drain(..before) {
+            self.land_compaction_event(event);
+        }
+    }
+
     /// Land a sent prompt's row, and say whether it is the conversation's
     /// first.
     ///
-    /// The row joins the conversation, and the plan a non-steered prompt
-    /// interrupts is retired. The answer is `true` when no user row stood
-    /// before it: the first prompt is the save point that opens the session.
+    /// The row joins the conversation, and the shared recall takes the prompt
+    /// with it — the driver's claim is what makes a queued prompt one the
+    /// session sent, so the saver's list follows the row and never the
+    /// keystroke. This is the one writer of the shared list for a sent
+    /// prompt, and it runs only for a graduation the panel is caught up
+    /// with: the drain holds one made past its figure or under a session the
+    /// panel does not hold ([`sent_is_ahead`](Self::sent_is_ahead)), so by
+    /// the time a row lands, the conversation and the cell are the session's
+    /// the claim names. The plan a non-steered prompt interrupts is retired.
+    /// The answer is `true` when no user row stood before it: the first
+    /// prompt is the save point that opens the session.
     fn land_sent_prompt(
         &mut self,
         text: String,
@@ -2936,6 +3301,9 @@ impl TuiApp {
             .conversation
             .iter()
             .any(|message| matches!(message, TuiMessage::User { .. }));
+        if let Some(history) = &self.composer_history {
+            history.push(text.clone());
+        }
         self.push_message(TuiMessage::User {
             text,
             timestamp: now,
@@ -2949,6 +3317,59 @@ impl TuiApp {
         first
     }
 
+    /// Whether a sent graduation was made past the adoption the panel has applied.
+    ///
+    /// Two readings of one fact. The figure: a graduation stamped with the
+    /// driver's overlay count above the one the panel has applied was made
+    /// after a transition — a resume, a clear, a switch — whose verdict has
+    /// not landed, and the conversation and the cell are still the outgoing
+    /// session's. The session is the belt beneath it: a graduation naming a
+    /// session the panel does not hold waits for the same reason, whatever
+    /// its figure. A steer names no session and reads the figure alone.
+    fn sent_is_ahead(&self, session: Option<uuid::Uuid>, boundary: u64) -> bool {
+        boundary > self.config_state.overlay_generation
+            || session.is_some_and(|session| !self.holds_session(session))
+    }
+
+    /// Whether `session` is the one the panel holds.
+    ///
+    /// Read off the id the last verdict or the launch named; an id that is
+    /// no uuid, and a panel no host has named a session for, hold nothing.
+    fn holds_session(&self, session: uuid::Uuid) -> bool {
+        self.host
+            .session_id
+            .as_deref()
+            .is_some_and(|held| uuid::Uuid::parse_str(held) == Ok(session))
+    }
+
+    /// Land the held graduations the panel is now caught up with, oldest first.
+    ///
+    /// Called at the end of every update, after the update's own half — the
+    /// `/clear`'s emptying or the resume's re-seed of the cell, the figure
+    /// a verdict assigns, the session it names — so a held row joins the
+    /// conversation the panel now holds and its recall lands on the cell as
+    /// that verdict left it. A graduation still ahead, by figure or by
+    /// session, keeps its place for the verdict that catches up with it.
+    /// The rows land directly, outside the drain: the compaction rows a
+    /// held graduation was queued behind have landed already, by the drain
+    /// that held it, and a verdict replaces or empties the conversation the
+    /// ordering was about. A held graduation is a claim made after the
+    /// transition the verdict applied, so it is never one of the prompts the
+    /// verdict's own history carries — the two sets are disjoint. A first
+    /// prompt landing here fires no turn-end hook: the idle exit's own flush
+    /// saves the session.
+    fn land_held_graduations(&mut self) {
+        let mut kept = Vec::new();
+        for held in std::mem::take(&mut self.pending_graduations) {
+            if self.sent_is_ahead(held.session, held.boundary) {
+                kept.push(held);
+            } else {
+                self.land_sent_prompt(held.text, held.steered, held.now);
+            }
+        }
+        self.pending_graduations = kept;
+    }
+
     /// Flatten the conversation into styled lines for the given width.
     ///
     /// Assistant text goes through the markdown pipeline with the
@@ -2960,9 +3381,11 @@ impl TuiApp {
     /// styled plaintext at the pane width, so a long failure body
     /// stays readable instead of clipping at the right edge; a
     /// completed tool block renders its verbosity-shaped summary
-    /// line(s) between the text blocks around it. A blank line
-    /// separates a user message from the agent material beside it,
-    /// and each user turn opens and closes with a padding row the
+    /// line(s) between the text blocks around it; a thinking block
+    /// renders its section, or nothing under Quiet — its slot in
+    /// the indexes kept, with no rows. A blank line separates a
+    /// user message from the agent material beside it, and each
+    /// user turn opens and closes with a padding row the
     /// caller tints as part of its box — pad and blank together are
     /// the boundary's breathing room. The live region
     /// (streaming text, in-flight tools) is assembled by the caller.
@@ -3035,23 +3458,15 @@ impl TuiApp {
                         units.push(lines.len());
                         let first = lines.len();
                         match block {
-                            ContentBlock::Thinking {
-                                text,
-                                redacted,
-                                duration_ms,
-                            } => {
-                                let key = format!("m{message_index}b{block_index}");
-                                let expanded = self.expansion.expanded_thinking.contains(&key);
-                                lines.extend(thinking_section_lines(
-                                    text,
-                                    *redacted,
-                                    *duration_ms,
-                                    expanded,
-                                    usize::from(width),
-                                    self.theme.ui.dim,
-                                ));
-                                index_summary_rows(thinking_lines, first, lines.len(), &key);
-                                note_paragraph_units(lines, first, &mut units);
+                            ContentBlock::Thinking { .. } => {
+                                self.push_thinking_block_lines(
+                                    block,
+                                    &format!("m{message_index}b{block_index}"),
+                                    width,
+                                    lines,
+                                    thinking_lines,
+                                    &mut units,
+                                );
                             }
                             ContentBlock::Text { text } => {
                                 lines.extend(markdown::render_markdown(
@@ -3209,8 +3624,13 @@ type SelectableShape = (usize, usize, usize, usize, usize, usize, usize);
 /// and a rewrap maps the scroll pin's offset across its unit in proportion
 /// to the unit's rows — within one paragraph that lands on the same line,
 /// where across a whole block the blank rows between paragraphs would skew
-/// the proportion onto a neighbour.
-fn note_paragraph_units(lines: &[Line<'static>], first: usize, units: &mut Vec<usize>) {
+/// the proportion onto a neighbour. Reached from the thinking block builder
+/// in `notices` as well as from the layout here.
+pub(in crate::app) fn note_paragraph_units(
+    lines: &[Line<'static>],
+    first: usize,
+    units: &mut Vec<usize>,
+) {
     let Some(rows) = lines.get(first..) else {
         return;
     };
@@ -3254,18 +3674,4 @@ fn ground_default_cells(buffer: &mut ratatui::buffer::Buffer, canvas: Color) {
             cell.bg = canvas;
         }
     }
-}
-
-/// The boot-time permission pair a stand-in config save restores.
-///
-/// What the session started under — the mode and preset selection as
-/// the constructor's config stated them, flag- or file-named —
-/// captured once so no later `/mode` or `/preset` swap rides a
-/// stand-in save into a file it promised never to touch, and no
-/// initial flag-stated pair rides one out.
-fn boot_permission_pair(config: &DchConfig) -> (dch_config::PermissionMode, Option<String>) {
-    (
-        config.runner.permission_mode,
-        config.permissions.preset.clone(),
-    )
 }

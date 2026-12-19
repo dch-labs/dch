@@ -1251,7 +1251,9 @@ fn traces_at(collector: &ScriptedServer) -> Vec<(String, Vec<u8>)> {
                 .iter()
                 .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
                 .map_or_else(String::new, |(_, value)| value.clone());
-            (content_type, served.body.into_bytes())
+            // The bytes as they came: a trace id is 16 raw bytes, and
+            // the text form would have replaced every one outside ASCII.
+            (content_type, served.raw_body)
         })
         .collect()
 }
@@ -1261,10 +1263,27 @@ fn traces_at(collector: &ScriptedServer) -> Vec<(String, Vec<u8>)> {
 /// `capture` list.
 #[cfg(feature = "telemetry-otel")]
 fn exporting(answer: &str, collector: &ScriptedServer, detail: &str, capture: &str) -> Sandbox {
-    let sandbox = Sandbox::with_server(CannedServer::sse(vec![sse_text_turn(answer)]));
+    exporting_turns(
+        vec![sse_text_turn(answer)],
+        collector,
+        &format!("[telemetry]\ndetail = \"{detail}\"\n[[telemetry.sinks]]\ntype = \"file\"\n"),
+        capture,
+    )
+}
+
+/// A sandbox whose telemetry exports to `collector`, answering the scripted
+/// `turns`: the `telemetry` section given — its table, sinks and all — then the
+/// exporter's own sink with its `capture` list.
+#[cfg(feature = "telemetry-otel")]
+fn exporting_turns(
+    turns: Vec<String>,
+    collector: &ScriptedServer,
+    telemetry: &str,
+    capture: &str,
+) -> Sandbox {
+    let sandbox = Sandbox::with_server(CannedServer::sse(turns));
     sandbox.extend_config(&format!(
-        "[telemetry]\ndetail = \"{detail}\"\n[[telemetry.sinks]]\ntype = \"file\"\n\
-         \n[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"{}\"\ncapture = [{capture}]\n",
+        "{telemetry}\n[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"{}\"\ncapture = [{capture}]\n",
         collector.url().trim_end_matches('/')
     ));
     sandbox
@@ -1343,11 +1362,14 @@ fn no_message_content_is_on_any_exported_span_by_default() {
 #[cfg(feature = "telemetry-otel")]
 #[test]
 fn the_prompt_is_absent_from_exported_turn_spans_unless_captured() {
-    // The turn span records its query only while the upstream switch is on,
-    // and the exporter turns it on only for a sink that captures `prompts`:
-    // with the class listed the prompt marker is in a traces body, and
-    // without it the tree travels — `invoke_agent` present — minus the
-    // prompt.
+    // The prompt leaves an exported turn span only scrubbed, and only with
+    // the reply class beside it: the exporter turns the upstream prompt
+    // switch on for a sink that captures `prompts`, but the raw `query` it
+    // records is withheld by key — unscrubbed as it is — for `input.value`,
+    // which rides the content switch and needs `responses` too. Without the
+    // class the tree travels — `invoke_agent` present — minus the prompt;
+    // with `prompts` alone it travels minus the prompt as well; with both
+    // the prompt is in a traces body under its key and never under `query`.
     let collector = ScriptedServer::start(Vec::new());
     let sandbox = exporting("fine", &collector, "full", "");
     let out = sandbox.dch(&["--telemetry", "QUERY-MARK-5be1"]);
@@ -1365,13 +1387,31 @@ fn the_prompt_is_absent_from_exported_turn_spans_unless_captured() {
     let sandbox = exporting("fine", &collector, "full", "\"prompts\"");
     let out = sandbox.dch(&["--telemetry", "QUERY-MARK-5be1"]);
     assert!(out.status.success());
+    let prompt_alone = traces_at(&collector);
+    assert!(!prompt_alone.is_empty(), "the tree travelled");
+    assert!(
+        prompt_alone
+            .iter()
+            .all(|(_, body)| !holds(body, "QUERY-MARK-5be1")),
+        "no prompt for the class alone: the raw query is never sent, and its scrubbed twin needs the reply: {} bodies",
+        prompt_alone.len()
+    );
+
+    let collector = ScriptedServer::start(Vec::new());
+    let sandbox = exporting("fine", &collector, "full", "\"prompts\", \"responses\"");
+    let out = sandbox.dch(&["--telemetry", "QUERY-MARK-5be1"]);
+    assert!(out.status.success());
     let captured = traces_at(&collector);
     assert!(
         captured
             .iter()
-            .any(|(_, body)| holds(body, "QUERY-MARK-5be1")),
-        "the prompt on the turn span once its class is captured: {} bodies",
+            .any(|(_, body)| holds(body, "input.value") && holds(body, "QUERY-MARK-5be1")),
+        "the prompt on the turn span under its key once the reply class is beside it: {} bodies",
         captured.len()
+    );
+    assert!(
+        captured.iter().all(|(_, body)| !holds(body, "\"query\"")),
+        "and the raw query never stands on the wire"
     );
 
     // The exporter's list cannot widen past the global policy: at
@@ -1392,6 +1432,229 @@ fn the_prompt_is_absent_from_exported_turn_spans_unless_captured() {
             .all(|(_, body)| !holds(body, "QUERY-MARK-5be1")),
         "no prompt at lifecycle, however the table lists it: {} bodies",
         narrowed.len()
+    );
+}
+
+#[cfg(feature = "telemetry-otel")]
+#[test]
+fn a_captured_turn_leaves_with_its_input_and_reply_under_the_collector_s_keys() {
+    // With `prompts` and `responses` listed the turn span carries the prompt
+    // as `input.value` and the reply as `output.value` — the keys a collector
+    // reads its input and output from. Either class alone turns the turn
+    // switch off, and neither the prompt nor the reply leaves under any key:
+    // upstream serves the two from one switch, and a `tracing` span is every
+    // sink's to read, so the other class could not be withheld from this
+    // exporter alone — it would ride the span into the file beside it. The
+    // raw `query` never stands in for either: with the prompt captured it is
+    // withheld for its scrubbed twin, `input.value`.
+    let collector = ScriptedServer::start(Vec::new());
+    let sandbox = exporting(
+        "ANSWER-MARK-7f3a",
+        &collector,
+        "full",
+        "\"prompts\", \"responses\"",
+    );
+    let out = sandbox.dch(&["--telemetry", "PROMPT-MARK-91c0"]);
+    assert!(out.status.success(), "{:?}", out.status.code());
+    let both = traces_at(&collector);
+    assert!(
+        both.iter()
+            .any(|(_, body)| holds(body, "input.value") && holds(body, "PROMPT-MARK-91c0")),
+        "the prompt under `input.value`: {} bodies",
+        both.len()
+    );
+    assert!(
+        both.iter()
+            .any(|(_, body)| holds(body, "output.value") && holds(body, "ANSWER-MARK-7f3a")),
+        "the reply under `output.value`: {} bodies",
+        both.len()
+    );
+    assert!(
+        both.iter().all(|(_, body)| !holds(body, "\"query\"")),
+        "and the raw query is on no body, its scrubbed twin in its place"
+    );
+
+    for alone in ["\"responses\"", "\"prompts\""] {
+        let collector = ScriptedServer::start(Vec::new());
+        let sandbox = exporting("ANSWER-MARK-7f3a", &collector, "full", alone);
+        let out = sandbox.dch(&["--telemetry", "PROMPT-MARK-91c0"]);
+        assert!(out.status.success(), "{:?}", out.status.code());
+        let traces = traces_at(&collector);
+        assert!(
+            traces.iter().any(|(_, body)| holds(body, "invoke_agent")),
+            "the span tree travelled with {alone} alone: {} bodies",
+            traces.len()
+        );
+        assert!(
+            traces.iter().all(|(_, body)| {
+                !holds(body, "PROMPT-MARK-91c0")
+                    && !holds(body, "ANSWER-MARK-7f3a")
+                    && !holds(body, "input.value")
+                    && !holds(body, "output.value")
+            }),
+            "and with {alone} alone neither the prompt nor the reply leaves, under any key"
+        );
+    }
+}
+
+#[cfg(feature = "telemetry-otel")]
+#[test]
+fn a_captured_tool_call_leaves_with_its_arguments_and_result() {
+    // The scripted model calls Bash once before it answers. With `tool_io`
+    // listed the tool span carries the call's arguments as `input.value` and
+    // the command's output as `output.value`; without the class the tool span
+    // travels — `execute_tool` in a body — minus both. The command is chosen
+    // so its output differs from its text: the arguments carry the marker as
+    // typed, the result carries it upper-cased.
+    let turns = || {
+        vec![
+            sse_tool_call_turn(
+                "Bash",
+                &json!({"command": "echo TOOL-ARG-MARK-8e4d | tr a-z A-Z"}),
+            ),
+            sse_text_turn("done"),
+        ]
+    };
+    let collector = ScriptedServer::start(Vec::new());
+    let sandbox = exporting_turns(
+        turns(),
+        &collector,
+        "[telemetry]\ndetail = \"full\"\n",
+        "\"tool_io\"",
+    );
+    let out = sandbox.dch(&["--telemetry", "run it"]);
+    assert!(
+        out.status.success(),
+        "the run completes: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let traces = traces_at(&collector);
+    assert!(
+        traces.iter().any(|(_, body)| holds(body, "execute_tool")),
+        "the tool span travelled: {} bodies",
+        traces.len()
+    );
+    assert!(
+        traces
+            .iter()
+            .any(|(_, body)| holds(body, "input.value") && holds(body, "TOOL-ARG-MARK-8e4d")),
+        "the arguments under `input.value`"
+    );
+    assert!(
+        traces
+            .iter()
+            .any(|(_, body)| holds(body, "output.value") && holds(body, "TOOL-ARG-MARK-8E4D")),
+        "the result under `output.value`"
+    );
+
+    let collector = ScriptedServer::start(Vec::new());
+    let sandbox = exporting_turns(turns(), &collector, "[telemetry]\ndetail = \"full\"\n", "");
+    let out = sandbox.dch(&["--telemetry", "run it"]);
+    assert!(out.status.success(), "{:?}", out.status.code());
+    let plain = traces_at(&collector);
+    assert!(
+        plain.iter().any(|(_, body)| holds(body, "execute_tool")),
+        "the tool span travelled without the class: {} bodies",
+        plain.len()
+    );
+    assert!(
+        plain
+            .iter()
+            .all(|(_, body)| !holds(body, "TOOL-ARG-MARK-8e4d")
+                && !holds(body, "TOOL-ARG-MARK-8E4D")),
+        "and neither the arguments nor the result left"
+    );
+}
+
+#[cfg(feature = "telemetry-otel")]
+#[test]
+fn a_captured_secret_is_scrubbed_before_it_leaves() {
+    // The exporter's scrub is the recorder's own: with the prompt and the
+    // reply captured and `redact_secrets` on — its default — a prompt naming
+    // an API key leaves
+    // with the key replaced by the placeholder, on every span that would carry
+    // it, and the file beside the exporter holds the same scrubbed line. The
+    // key is one the recorder's own pins prove it knows by shape. The raw
+    // `query` would have carried it whole; it is withheld.
+    let collector = ScriptedServer::start(Vec::new());
+    let sandbox = exporting("fine", &collector, "full", "\"prompts\", \"responses\"");
+    let out = sandbox.dch(&[
+        "--telemetry",
+        "deploy with API_KEY=sk-live-0123456789abcdef please",
+    ]);
+    assert!(out.status.success(), "{:?}", out.status.code());
+    let traces = traces_at(&collector);
+    assert!(
+        traces.iter().any(|(_, body)| holds(body, "input.value")),
+        "the prompt's key is on the wire: {} bodies",
+        traces.len()
+    );
+    assert!(
+        traces
+            .iter()
+            .any(|(_, body)| holds(body, "[REDACTED:api_key]")),
+        "and the placeholder with it"
+    );
+    assert!(
+        traces
+            .iter()
+            .all(|(_, body)| !holds(body, "sk-live-0123456789abcdef")),
+        "the secret is in no body"
+    );
+    let files = all_session_events(&sandbox.telemetry_dir());
+    let text: String = files
+        .iter()
+        .map(|file| std::fs::read_to_string(file).expect("the file reads"))
+        .collect();
+    assert!(
+        text.contains("[REDACTED:api_key]") && !text.contains("sk-live-0123456789abcdef"),
+        "and the operator's own file holds the same scrubbed line"
+    );
+}
+
+#[cfg(feature = "telemetry-otel")]
+#[test]
+fn a_captured_field_is_cut_at_the_configured_cap() {
+    // `max_field_bytes` is the wire's cap as it is the file's — its floor,
+    // 256, chosen so the cut is the configuration's and not the switch's
+    // default: a prompt past it leaves cut once — its head, then the
+    // switch's marker naming the cut and the full size, under `input.value`,
+    // never its tail — and the whole of it stands in no body. With the
+    // recorder's pass scrubbing and the switch cutting, one marker rides the
+    // field, not the file's inside the switch's.
+    let collector = ScriptedServer::start(Vec::new());
+    let sandbox = exporting_turns(
+        vec![sse_text_turn("fine")],
+        &collector,
+        "[telemetry]\ndetail = \"full\"\nmax_field_bytes = 256\n",
+        "\"prompts\", \"responses\"",
+    );
+    let prompt = format!("HEAD-MARK-6c1e {}TAIL-MARK-90af", "x".repeat(400));
+    let out = sandbox.dch(&["--telemetry", &prompt]);
+    assert!(out.status.success(), "{:?}", out.status.code());
+    let traces = traces_at(&collector);
+    assert!(
+        traces
+            .iter()
+            .any(|(_, body)| holds(body, "input.value") && holds(body, "HEAD-MARK-6c1e")),
+        "the head of the prompt under its key: {} bodies",
+        traces.len()
+    );
+    assert!(
+        traces
+            .iter()
+            .any(|(_, body)| holds(body, "[loopctl: cut at 256 of ")),
+        "cut once, and saying so with the full size"
+    );
+    assert!(
+        traces.iter().all(|(_, body)| !holds(body, "\"truncated\"")),
+        "and the file's own marker is not inside it"
+    );
+    assert!(
+        traces
+            .iter()
+            .all(|(_, body)| !holds(body, "TAIL-MARK-90af")),
+        "and the tail in no body"
     );
 }
 
@@ -4119,18 +4382,52 @@ mod langfuse {
             .collect()
     }
 
-    /// One run's trace as the server holds it: exactly one `trace-create`,
-    /// every span and every score hung off its id.
+    /// The runs' traces as the server holds them: every run's two
+    /// `trace-create` envelopes — the one when it opened and the one when
+    /// it closed, under one id and one session — folded to `(id, the
+    /// close)` per run, in first-seen order. The legacy endpoint has no
+    /// trace update event, so a second create is how a run's close lands.
+    fn traces_per_run(ingest: &IngestServer) -> Vec<(String, serde_json::Value)> {
+        let mut order: Vec<String> = Vec::new();
+        let mut by_id: std::collections::BTreeMap<String, Vec<serde_json::Value>> =
+            std::collections::BTreeMap::new();
+        for create in ingest.envelopes_of("trace-create") {
+            let id = create["body"]["id"]
+                .as_str()
+                .expect("a trace-create names its trace")
+                .to_string();
+            if !by_id.contains_key(&id) {
+                order.push(id.clone());
+            }
+            by_id.entry(id).or_default().push(create);
+        }
+        let mut runs = Vec::new();
+        for id in order {
+            let mut pair = by_id.remove(&id).expect("the id was seen");
+            assert_eq!(
+                pair.len(),
+                2,
+                "a run's trace is created when it opens and again when it closes, \
+                 one id: {id}: {pair:#?}"
+            );
+            let close = pair.swap_remove(1);
+            assert_eq!(
+                pair[0]["body"]["sessionId"], close["body"]["sessionId"],
+                "the open and the close name the same session: {close:#?}"
+            );
+            runs.push((id, close));
+        }
+        runs
+    }
+
+    /// One run's trace as the server holds it: its open and close
+    /// `trace-create` under one id, every span and every score hung off
+    /// that id.
     fn one_trace_with_scores(ingest: &IngestServer) -> serde_json::Value {
         let envelopes = ingest.envelopes();
-        let traces = envelopes
-            .iter()
-            .filter(|envelope| envelope["type"] == "trace-create")
-            .collect::<Vec<_>>();
-        assert_eq!(traces.len(), 1, "one trace for the run: {envelopes:#?}");
-        let trace = traces[0];
-        let id = &trace["body"]["id"];
-        assert!(id.is_string(), "the trace's id: {trace:#?}");
+        let mut runs = traces_per_run(ingest);
+        assert_eq!(runs.len(), 1, "one trace for the run: {envelopes:#?}");
+        let (id, trace) = runs.swap_remove(0);
         let spans: Vec<_> = envelopes
             .iter()
             .filter(|envelope| {
@@ -4146,7 +4443,7 @@ mod langfuse {
         );
         for span in &spans {
             assert_eq!(
-                span["body"]["traceId"], *id,
+                span["body"]["traceId"], id,
                 "every span on the one trace: {span:#?}"
             );
         }
@@ -4157,7 +4454,7 @@ mod langfuse {
         );
         for score in &scores {
             assert_eq!(
-                score["body"]["traceId"], *id,
+                score["body"]["traceId"], id,
                 "every score on the one trace: {score:#?}"
             );
         }
@@ -4169,7 +4466,7 @@ mod langfuse {
             total["body"]["value"].is_number(),
             "a numeric score: {total:#?}"
         );
-        trace.clone()
+        trace
     }
 
     /// The run: the headless one prompt, the keys in the child's
@@ -4234,18 +4531,18 @@ mod langfuse {
             "the resumed run completes: {}",
             String::from_utf8_lossy(&second.stderr)
         );
-        let traces = ingest.envelopes_of("trace-create");
-        assert_eq!(traces.len(), 2, "one trace per run: {traces:#?}");
+        let runs = traces_per_run(&ingest);
+        assert_eq!(runs.len(), 2, "one trace per run: {runs:#?}");
         assert_eq!(
-            trace_session(&traces[0]),
+            trace_session(&runs[0].1),
             Some(id.as_str()),
             "the first run's trace names the session it opened"
         );
         assert_eq!(
-            trace_session(&traces[1]),
+            trace_session(&runs[1].1),
             Some(id.as_str()),
             "the resumed run's trace names the same session: {:?}",
-            traces[1]["body"]
+            runs[1].1
         );
     }
 
@@ -4280,18 +4577,18 @@ mod langfuse {
         session.expect("secondword", Duration::from_secs(30));
         let status = session.quit_and_finish(Duration::from_secs(20));
         assert!(status.success(), "the TUI exits cleanly: {status:?}");
-        let traces = ingest.envelopes_of("trace-create");
+        let runs = traces_per_run(&ingest);
         assert_eq!(
-            traces.len(),
+            runs.len(),
             2,
-            "the seed's run and the switched run: {traces:#?}"
+            "the seed's run and the switched run: {runs:#?}"
         );
-        for trace in &traces {
+        for (_, close) in &runs {
             assert_eq!(
-                trace_session(trace),
+                trace_session(close),
                 Some(id.as_str()),
                 "both runs file under the one session: {:?}",
-                trace["body"]
+                close["body"]
             );
         }
     }
@@ -4301,8 +4598,8 @@ mod langfuse {
         // A scripted headless run with both keys set to known values: the
         // server took at least one ingest request, every one of them a POST
         // to the API's path carrying `Basic base64(pk:sk)` over exactly those
-        // values, and the run is one trace — one `trace-create`, its `id`
-        // the `traceId` of every span exported.
+        // values, and the run is one trace — one id across its open and
+        // close `trace-create`, the `traceId` of every span exported.
         let ingest = IngestServer::start();
         let sandbox = ingesting(vec![sse_text_turn("a traced answer")], &ingest, "full");
         let out = run(&sandbox);
@@ -4333,6 +4630,124 @@ mod langfuse {
             );
         }
         let _trace = one_trace_with_scores(&ingest);
+    }
+
+    #[cfg(feature = "telemetry-otel")]
+    #[test]
+    fn an_otel_carried_run_leaves_only_scores_and_they_name_the_exported_trace() {
+        // A scripted headless run with an `otlp` sink beside a `langfuse`
+        // sink at `traces = "otel"`: the collector took the run span, the
+        // ingest server took no trace, span or batched score envelope —
+        // the exporter carries those — and every score left as one request
+        // to the scores API, naming the trace id that was on the wire to
+        // the collector, spelled as the server stores it.
+        let collector = ScriptedServer::start(Vec::new());
+        let ingest = IngestServer::start();
+        let sandbox =
+            Sandbox::with_server(CannedServer::sse(vec![sse_text_turn("a carried answer")]));
+        sandbox.extend_config(&format!(
+            "[telemetry]\ndetail = \"full\"\n\
+             [[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"{}\"\n\
+             \n[[telemetry.sinks]]\ntype = \"langfuse\"\nhost = \"{}\"\ntraces = \"otel\"\n",
+            collector.url().trim_end_matches('/'),
+            ingest.url()
+        ));
+        let out = run(&sandbox);
+        assert!(
+            out.status.success(),
+            "the run completes: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let traces = traces_at(&collector);
+        assert!(
+            traces.iter().any(|(_, body)| holds(body, "invoke_agent")),
+            "the exporter carried the run span: {} requests",
+            traces.len()
+        );
+
+        let served = ingest.requests();
+        let envelope_types: Vec<String> = served
+            .iter()
+            .filter(|served| served.path.ends_with("/api/public/ingestion"))
+            .filter_map(|served| serde_json::from_str::<serde_json::Value>(&served.body).ok())
+            .flat_map(|body| {
+                body.get("batch")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .filter_map(|envelope| envelope["type"].as_str().map(str::to_owned))
+            .collect();
+        assert!(
+            envelope_types.is_empty(),
+            "no trace, span or batched score leaves on this route: {envelope_types:?}"
+        );
+        let score_doors: Vec<&common::Served> = served
+            .iter()
+            .filter(|served| served.path.ends_with("/api/public/scores"))
+            .collect();
+        assert!(
+            !score_doors.is_empty(),
+            "the run's scores leave, each a request of its own"
+        );
+        for served in &score_doors {
+            assert_eq!(served.method, "POST", "{served:#?}");
+            assert!(
+                served.headers.iter().any(|(name, value)| {
+                    name.eq_ignore_ascii_case("authorization") && value.starts_with("Basic ")
+                }),
+                "the scores door takes the keys: {served:#?}"
+            );
+        }
+        let scores: Vec<serde_json::Value> = score_doors
+            .iter()
+            .map(|served| serde_json::from_str(&served.body).expect("a scores API body"))
+            .collect();
+        let ids: Vec<&str> = scores
+            .iter()
+            .filter_map(|score| score["traceId"].as_str())
+            .collect();
+        let first = ids.first().copied().expect("a score names its trace");
+        assert!(
+            ids.iter().all(|id| *id == first),
+            "every score names the one run's trace: {ids:?}"
+        );
+        assert_eq!(
+            first.len(),
+            32,
+            "the OpenTelemetry trace id as the server stores it: {first}"
+        );
+        let bytes: Vec<u8> = first
+            .as_bytes()
+            .chunks(2)
+            .map(|pair| {
+                u8::from_str_radix(std::str::from_utf8(pair).expect("hex digits"), 16)
+                    .expect("two hex digits a byte")
+            })
+            .collect();
+        assert!(
+            traces
+                .iter()
+                .any(|(_, body)| body.windows(bytes.len()).any(|window| window == bytes)),
+            "the trace id the scores name is the one on the wire to the collector: {first}"
+        );
+        for name in ["outcome", "total_turns", "input_tokens"] {
+            assert!(
+                scores.iter().any(|score| score["name"] == name),
+                "the standard set rides; missing {name}"
+            );
+        }
+        let outcome = scores
+            .iter()
+            .find(|score| score["name"] == "outcome")
+            .expect("outcome");
+        assert_eq!(
+            outcome["value"], "success",
+            "a categorical score carries its label in `value`, the shape the \
+             scores API stores: {outcome}"
+        );
+        assert_eq!(outcome["dataType"], "CATEGORICAL");
     }
 
     #[test]
@@ -4386,8 +4801,8 @@ mod langfuse {
 
     #[test]
     fn each_run_becomes_one_trace_with_scores() {
-        // One run: exactly one `trace-create`, and after it — in the same or
-        // a later batch — `score-create` envelopes on that trace id, among
+        // One run: one trace id, created when the run opens and again
+        // when it closes, and `score-create` envelopes on that id, among
         // them `token_total` with a numeric value: the metrics source rode
         // the layer, and the `agent.run` close stamped the run's scores.
         let ingest = IngestServer::start();
@@ -4481,8 +4896,8 @@ mod langfuse {
             "the run completes against a silent server"
         );
         assert!(
-            started.elapsed() < Duration::from_secs(12),
-            "the flush's bound and the drop's end the wait: {:?}",
+            started.elapsed() < Duration::from_secs(20),
+            "the flush's bound (8 s against a silent collector) and the drop's end the wait: {:?}",
             started.elapsed()
         );
         assert!(
@@ -4497,8 +4912,10 @@ mod langfuse {
         assert_eq!(
             said,
             vec![
-                "the langfuse exporter did not flush within 2s",
-                "the langfuse exporter's shutdown did not finish within 2s",
+                // The flush runs to its (now 8 s) bound and says so once; the
+                // guard's shutdown then finishes inside its own, so no second
+                // line follows.
+                "the langfuse exporter did not flush within 8s",
             ],
             "each wait that outlived its bound, said once, under the langfuse name: {failed:#?}"
         );
@@ -4575,18 +4992,18 @@ mod langfuse {
         let cleared = saved_session_named(&sandbox, "beforeword prompt");
         let fresh = saved_session_named(&sandbox, "afterword prompt");
         assert_ne!(cleared, fresh, "the clear minted a fresh identity");
-        let traces = ingest.envelopes_of("trace-create");
-        assert_eq!(traces.len(), 2, "one trace per run: {traces:#?}");
+        let runs = traces_per_run(&ingest);
+        assert_eq!(runs.len(), 2, "one trace per run: {runs:#?}");
         assert_eq!(
-            trace_session(&traces[0]),
+            trace_session(&runs[0].1),
             Some(cleared.as_str()),
             "the first run's trace names the session it opened"
         );
         assert_eq!(
-            trace_session(&traces[1]),
+            trace_session(&runs[1].1),
             Some(fresh.as_str()),
             "the run after the clear names the fresh session: {:?}",
-            traces[1]["body"]
+            runs[1].1
         );
     }
 
