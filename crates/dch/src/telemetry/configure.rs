@@ -693,6 +693,7 @@ fn arm_exporter(
                 .take();
             taken.map_or(Ok(()), export::SharedOtel::shut_down)
         },
+        || {},
     );
     install.set_otel(Some(exporter));
     handle.set_export_flush(flush);
@@ -761,13 +762,21 @@ enum Flush {
 /// claim and to store, and the gate is never held across `finish`. A later
 /// flush finds the operation done and answers its result. Should the
 /// owner's operation panic, the state is settled with a failure before the
-/// unwind resumes, so no waiter is left blocked on a thread that is gone.
+/// unwind resumes, so no waiter is left blocked on a thread that is gone. A
+/// panic in the final push still gets the shutdown attempted once — the
+/// exporter's slot was already cleared and the shutdown callback alone
+/// holds the exporter — before the failure is published and the owner's own
+/// panic resumed; a shutdown that panics in turn is logged and not retried.
+/// `waiting` runs under the settled state's lock, the moment before a
+/// caller parks on the condvar — a seam a test uses to know the caller is
+/// in the wait path — and does nothing in production.
 #[cfg(feature = "telemetry-otel")]
 fn arm_metrics_push(
     push: MetricsPush,
     every: std::time::Duration,
     before_final: impl Fn() + Send + Sync + 'static,
     finish: impl Fn() -> Result<(), String> + Send + Sync + 'static,
+    waiting: impl Fn() + Send + Sync + 'static,
 ) -> ExportFlush {
     let stopped = Arc::new(Mutex::new(false));
     let periodic = tokio::runtime::Handle::try_current().ok().map(|runtime| {
@@ -807,6 +816,7 @@ fn arm_metrics_push(
                 match &*state {
                     Flush::Done(result) => return result.clone(),
                     Flush::Running => {
+                        waiting();
                         state = settled_signal
                             .wait(state)
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -818,7 +828,7 @@ fn arm_metrics_push(
                 }
             }
         }
-        let operation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let pushed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if let Some(abort) = periodic
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -834,11 +844,26 @@ fn arm_metrics_push(
                 *stopped = true;
                 push();
             }
-            finish()
         }));
-        let result = match operation {
-            Ok(result) => result,
+        let result = match pushed {
+            Ok(()) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(&finish)) {
+                Ok(result) => result,
+                Err(payload) => {
+                    settle_flush(&flush, Err(FLUSH_PANICKED.to_string()));
+                    std::panic::resume_unwind(payload)
+                }
+            },
             Err(payload) => {
+                // The push panicked with the exporter already out of its
+                // slot: the shutdown is attempted once, and its own panic
+                // is logged rather than retried, since the owner's is the
+                // panic to resume — after the waiters have their answer.
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(&finish)).is_err() {
+                    tracing::warn!(
+                        target: "dch::telemetry",
+                        "the exporter's shutdown panicked after its final push did"
+                    );
+                }
                 settle_flush(&flush, Err(FLUSH_PANICKED.to_string()));
                 std::panic::resume_unwind(payload)
             }
@@ -920,6 +945,8 @@ fn langfuse_config_of(host: Option<&str>, lookup: EnvLookup<'_>) -> Result<Langf
         .map(str::to_owned)
         .or_else(|| lookup("LANGFUSE_HOST").ok().filter(|host| !host.is_empty()));
     if let Some(host) = host {
+        dch_config::require_secure_url(&host, "the langfuse sink's host")
+            .map_err(|refusal| refusal.to_string())?;
         host.clone_into(&mut config.host);
     }
     Ok(config)
@@ -3023,6 +3050,7 @@ mod tests {
                     .push("shut down".to_string());
                 Ok(())
             },
+            || {},
         );
         parked_rx
             .recv_timeout(std::time::Duration::from_secs(5))
@@ -3130,6 +3158,7 @@ mod tests {
                     .push("shut down".to_string());
                 Err("the exporter's shutdown refused".to_string())
             },
+            || {},
         );
         landed_rx
             .recv_timeout(std::time::Duration::from_secs(5))
@@ -3196,6 +3225,11 @@ mod tests {
     #[test]
     #[cfg(feature = "telemetry-otel")]
     fn an_owner_panicking_in_its_final_push_releases_the_waiter_with_its_failure() {
+        // The owner parks inside its final push; the second caller reaches
+        // the condition-variable wait path — the hook under the settled
+        // lock says so, and the owner's settle cannot pass that lock until
+        // the caller is truly parked — and only then is the owner released
+        // to panic. The waiter is woken by the settle's notify alone.
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_time()
@@ -3205,17 +3239,36 @@ mod tests {
         let (landed_tx, landed_rx) = std::sync::mpsc::channel::<()>();
         let (parked_tx, parked_rx) = std::sync::mpsc::channel::<()>();
         let park_final = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let push: MetricsPush = {
             let park_final = Arc::clone(&park_final);
+            let released = Arc::clone(&released);
             Arc::new(move || {
                 if park_final.swap(false, std::sync::atomic::Ordering::SeqCst) {
                     let _ = parked_tx.send(());
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while !released.load(std::sync::atomic::Ordering::SeqCst) {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "the test releases the parked owner"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
                     panic!("the scripted final push panics");
                 }
                 let _ = landed_tx.send(());
             })
         };
-        let flush = arm_metrics_push(push, std::time::Duration::from_secs(10), || {}, || Ok(()));
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel::<()>();
+        let flush = arm_metrics_push(
+            push,
+            std::time::Duration::from_secs(10),
+            || {},
+            || Ok(()),
+            move || {
+                let _ = waiting_tx.send(());
+            },
+        );
         landed_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("the periodic task's first push lands");
@@ -3234,9 +3287,13 @@ mod tests {
         std::thread::spawn(move || {
             let _ = waiter_tx.send(waiter(std::time::Duration::from_secs(5)));
         });
+        waiting_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the second caller reached the condition-variable wait path");
+        released.store(true, std::sync::atomic::Ordering::SeqCst);
         let answer = waiter_rx
             .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("the waiter is released once the owner's thread unwinds");
+            .expect("the waiter is woken by the settle's notify once the owner unwinds");
         assert_eq!(
             answer,
             Err("the exporter's final operation panicked before it settled".to_string()),
@@ -3253,6 +3310,79 @@ mod tests {
             Err("the exporter's final operation panicked before it settled".to_string()),
             "and a later caller finds the operation settled with that failure"
         );
+    }
+
+    #[test]
+    #[cfg(feature = "telemetry-otel")]
+    fn a_panicking_final_push_still_gets_its_shutdown_attempted_once() {
+        // The final push panics after the exporter's slot was cleared and
+        // the shutdown callback became the exporter's one holder: left
+        // unattempted, the shutdown would never run — a later flush answers
+        // the cached failure. The shutdown is attempted once before the
+        // failure is published, the owner's own panic is the one resumed,
+        // and a shutdown that panics in turn is neither retried nor allowed
+        // to replace the owner's.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_time()
+            .build()
+            .expect("the pin's runtime");
+        let _entered = runtime.enter();
+        for shutdown_panics in [false, true] {
+            let park_final = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let push: MetricsPush = {
+                let park_final = Arc::clone(&park_final);
+                Arc::new(move || {
+                    assert!(
+                        !park_final.swap(false, std::sync::atomic::Ordering::SeqCst),
+                        "the scripted final push panics"
+                    );
+                })
+            };
+            let shutdowns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let finish = {
+                let shutdowns = Arc::clone(&shutdowns);
+                move || {
+                    shutdowns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    assert!(!shutdown_panics, "the scripted shutdown panics in turn");
+                    Ok(())
+                }
+            };
+            let flush = arm_metrics_push(
+                push,
+                std::time::Duration::from_secs(10),
+                || {},
+                finish,
+                || {},
+            );
+            park_final.store(true, std::sync::atomic::Ordering::SeqCst);
+            let owner = Arc::clone(&flush);
+            let (owner_tx, owner_rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = owner_tx.send(owner(std::time::Duration::from_secs(5)));
+            });
+            assert!(
+                owner_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .is_err(),
+                "the owner's own thread never answered: its panic resumed its course"
+            );
+            assert_eq!(
+                shutdowns.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "the shutdown was attempted once, {shutdown_panics} = it panicked in turn"
+            );
+            assert_eq!(
+                flush(std::time::Duration::from_secs(5)),
+                Err("the exporter's final operation panicked before it settled".to_string()),
+                "a later caller finds the failure, and attempts no second shutdown"
+            );
+            assert_eq!(
+                shutdowns.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "still once: a panicking shutdown is not retried, and a settled flush restarts nothing"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3912,6 +4042,43 @@ mod tests {
     }
 
     #[cfg(feature = "telemetry-langfuse")]
+    #[test]
+    fn a_langfuse_host_is_judged_wherever_it_comes_from() {
+        // LANGFUSE_HOST never passes the config loader, so the sink's host
+        // rule runs where the environment is read: cleartext to a stranger's
+        // host is refused before the exporter is built, on either trace
+        // route, while the operator's own machine and https go through. The
+        // table's host is judged by the same rule on the same spot, so the
+        // two routes cannot part on it.
+        fn with_host(host: &'static str) -> impl Fn(&str) -> Result<String, std::env::VarError> {
+            let lookup = keys(Some("pk-lf-host-marker"), Some("sk-lf-host-marker"));
+            move |variable| match variable {
+                "LANGFUSE_HOST" => Ok(host.to_string()),
+                other => lookup(other),
+            }
+        }
+        for host in ["http://localhost:3000", "https://cloud.langfuse.com"] {
+            let built = langfuse_config_of(None, &with_host(host)).expect("both keys set");
+            assert_eq!(built.host, host, "{host} carries the keys safely");
+        }
+        let refusal = langfuse_config_of(None, &with_host("http://langfuse.example.com"))
+            .expect_err("a stranger's host over cleartext is refused");
+        assert!(
+            refusal.contains("the langfuse sink's host must start with https://")
+                && !refusal.contains("langfuse.example.com"),
+            "the rule named, the host never echoed: {refusal}"
+        );
+        let lookup = keys(Some("pk-lf-host-marker"), Some("sk-lf-host-marker"));
+        assert!(
+            langfuse_config_of(Some("http://127.0.0.1:1"), &lookup).is_ok(),
+            "the table's loopback host goes through"
+        );
+        assert!(
+            langfuse_config_of(Some("http://elsewhere.example"), &lookup).is_err(),
+            "and the table's stranger over cleartext is refused"
+        );
+    }
+
     #[test]
     fn an_omitted_langfuse_host_takes_the_environment_s_then_the_exporter_s_default() {
         // The order Langfuse's own SDK reads them in: the table's host when

@@ -413,14 +413,15 @@ struct SharedBatch {
     /// them.
     turn_histories: Vec<TurnPublication>,
 
-    /// The run failures the mode driver recorded.
+    /// The run failures recorded, each under the count of the run that produced it.
     ///
-    /// Each one its own error row when it lands, in the order recorded. A
-    /// batch that dropped a turn lands none of them — the failures were that
-    /// turn's, and the rows would stand in a conversation the run never
-    /// served — and a batch split at a claim lands the ones taken with it
-    /// before the hold, on the outgoing conversation, where they were made.
-    errors: Vec<String>,
+    /// Each one its own error row when it lands, in the order recorded, in
+    /// the conversation its run served: a batch that dropped a turn lands
+    /// none of them — the failures were that turn's — and a batch split at
+    /// a claim lands the ones recorded under the claim's count before the
+    /// hold, on the outgoing conversation, while the ones at or past it
+    /// ride the hold with the prompt of the run they failed.
+    errors: Vec<crate::observer::RunFailure>,
 
     /// The plan entries the runner's claims retired, with their generations.
     ///
@@ -711,6 +712,29 @@ pub struct TuiApp {
     /// turn, and set again by the replay if the verdict did not catch up.
     turn_held: bool,
 
+    /// The overlay count at the verdict that last replaced the conversation.
+    ///
+    /// The epoch a row's stamp is judged against for staleness: a row
+    /// stamped under a lower count was made in a conversation the panel has
+    /// left — emptied by a `/clear`, replaced by a resume, reloaded from its
+    /// file by a resume of the same session — and is dropped. A model or
+    /// provider switch moves the count but not this: the conversation
+    /// stands, and its rows land. Set by the two verdicts that replace the
+    /// transcript, [`SessionUpdate::SessionId`] with a clear and
+    /// [`SessionUpdate::Resumed`], from the figure each carries; zero
+    /// before any.
+    transcript_epoch: u64,
+
+    /// Engine histories published ahead of the panel's figure, waiting for the verdict.
+    ///
+    /// The one part of a batch with no claim ahead to hold it: a publication
+    /// stamped past the figure belongs to a turn made after a transition
+    /// whose verdict has not landed, and offered to the turn-end hook now
+    /// it would be saved against the driver's current target — the file of
+    /// the session that followed. Each rejoins the next batch that lands,
+    /// where the hold divides by stamp or the verdict has caught up.
+    ahead_publications: Vec<TurnPublication>,
+
     /// Whether a live `/resume` is waiting for the driver's verdict.
     ///
     /// Set when the command is sent; consumed when the adopted session or
@@ -893,6 +917,8 @@ impl TuiApp {
             pending_fresh_recall: Vec::new(),
             held_turn: Vec::new(),
             turn_held: false,
+            transcript_epoch: 0,
+            ahead_publications: Vec::new(),
             pending_resume: false,
             compaction_publications_held: Vec::new(),
             queue: QueueState::default(),
@@ -1030,6 +1056,7 @@ impl TuiApp {
                 if cleared {
                     self.pending_clear = false;
                     self.land_clear_on_the_panel();
+                    self.transcript_epoch = generation;
                 }
                 self.config_state.overlay_generation = generation;
             }
@@ -1066,6 +1093,7 @@ impl TuiApp {
                 }
                 self.adopt_resumed_session(id, transcript, tokens);
                 self.config_state.overlay_generation = generation;
+                self.transcript_epoch = generation;
             }
             SessionUpdate::PermissionMode { mode } => {
                 self.config.runner.permission_mode = mode;
@@ -3162,6 +3190,7 @@ impl TuiApp {
     /// can fill it in when that publication arrives.
     fn land_compaction_event(&mut self, event: CompactionEvent) {
         let CompactionEvent {
+            boundary: _,
             pass,
             record,
             seq: _,
@@ -3270,12 +3299,14 @@ impl TuiApp {
     /// rows' own save does not fire either — the saver has already moved,
     /// and a publish now would file them under that session — the driver
     /// having published the run's machine history itself. A row stamped
-    /// under a figure the panel has already passed was produced in a
-    /// conversation it has left, and is dropped rather than landed in the
-    /// one that followed, whichever order the verdict and the drain arrived
-    /// in — and a claim dropped by its session takes the rows of its turn
-    /// with it, whatever their stamps: they were made for a conversation
-    /// the panel does not hold. A batch landed whole closes as the drain
+    /// under the count before the conversation's last replacement was
+    /// produced in a conversation it has left, and is dropped rather than
+    /// landed in the one that followed, whichever order the verdict and the
+    /// drain arrived in — and a claim dropped by its session takes the rows
+    /// of its turn with it, whatever their stamps: they were made for a
+    /// conversation the panel does not hold. A history published ahead of
+    /// the panel's figure is stashed for the batch that lands after the
+    /// verdict, never offered to the hook now. A batch landed whole closes as the drain
     /// always did: the failure rows, the remaining compactions, the
     /// compaction summaries, the retired plan rows, and the turn-end hook
     /// on a turn that ended or a conversation's first prompt. The hook is
@@ -3296,6 +3327,10 @@ impl TuiApp {
             mut errors,
             retired,
         } = batch;
+        let mut stashed = std::mem::take(&mut self.ahead_publications);
+        stashed.extend(turn_histories);
+        let turn_histories = stashed;
+        compactions.retain(|event| event.boundary >= self.transcript_epoch);
         self.land_retry_lines(retry_lines, now);
         let mut turn_ended = false;
         let mut first_prompt = false;
@@ -3308,7 +3343,11 @@ impl TuiApp {
                 && self.sent_is_ahead(stamp)
             {
                 self.land_compactions_before(*seq, &mut compactions);
-                self.land_failure_rows(std::mem::take(&mut errors), now);
+                let (outgoing, held): (Vec<_>, Vec<_>) = errors
+                    .into_iter()
+                    .partition(|failure| failure.boundary < stamp);
+                errors = held;
+                self.land_failure_rows(outgoing, now);
                 self.turn_held = true;
                 let first_under_the_claim = turn_histories
                     .iter()
@@ -3388,12 +3427,7 @@ impl TuiApp {
                 }
             }
         }
-        let machine_history = turn_histories
-            .last()
-            .filter(|publication| {
-                !stale_turn_seen && publication.boundary >= self.config_state.overlay_generation
-            })
-            .map(|publication| Arc::clone(&publication.history));
+        let (settled, machine_history) = self.settle_publications(turn_histories, stale_turn_seen);
         turn_ended |= machine_history.is_some();
         turn_ended |= !errors.is_empty() && !stale_turn_seen;
         if !stale_turn_seen {
@@ -3403,7 +3437,7 @@ impl TuiApp {
             self.land_compaction_event(event);
         }
         if !stale_turn_seen {
-            self.settle_compaction_summary(&turn_histories);
+            self.settle_compaction_summary(&settled);
         }
         if let Some(latest) = self.copy.drain_newest_verdict() {
             let wording = copy_verdict_notice(latest);
@@ -3426,6 +3460,37 @@ impl TuiApp {
         {
             hook(&self.conversation, machine_history.as_ref());
         }
+    }
+
+    /// Divide the batch's engine histories by the panel's figure, and name the one the hook reads.
+    ///
+    /// A publication stamped past the figure belongs to a turn made after a
+    /// transition whose verdict has not landed: it is stashed in
+    /// [`ahead_publications`](Self::ahead_publications) for the batch that
+    /// lands after the verdict, never offered to the hook now — the hook
+    /// saves against the driver's current target, the file of the session
+    /// that followed. Of the rest, the newest published under the transcript
+    /// epoch is the turn's machine history when the batch dropped no turn;
+    /// one from under the epoch was published in a conversation the panel has
+    /// left and answers `None`. The settled publications come back for the
+    /// compaction summaries they may still owe.
+    fn settle_publications(
+        &mut self,
+        turn_histories: Vec<TurnPublication>,
+        stale_turn_seen: bool,
+    ) -> (
+        Vec<TurnPublication>,
+        Option<Arc<Vec<loopctl::message::Message>>>,
+    ) {
+        let (settled, ahead): (Vec<_>, Vec<_>) = turn_histories
+            .into_iter()
+            .partition(|publication| publication.boundary <= self.config_state.overlay_generation);
+        self.ahead_publications.extend(ahead);
+        let machine_history = settled
+            .last()
+            .filter(|publication| !stale_turn_seen && publication.boundary >= self.transcript_epoch)
+            .map(|publication| Arc::clone(&publication.history));
+        (settled, machine_history)
     }
 
     /// Land the retry episode lines the observer queued, each onto its own row.
@@ -3464,14 +3529,25 @@ impl TuiApp {
     /// Land the mode driver's run failures as error rows, in the order recorded.
     ///
     /// A failed run's own record on the transcript: each failure its own
-    /// row, stamped as it lands. Called with whatever failures a landing
-    /// owes — a batch landed whole owes all of its own, and a batch split at
-    /// an ahead claim owes the ones taken with it, which were the outgoing
-    /// run's: the held turn's run was still in flight when they were taken.
-    fn land_failure_rows(&mut self, errors: Vec<String>, now: chrono::DateTime<chrono::Utc>) {
-        for text in errors {
+    /// row, stamped as it lands.
+    ///
+    /// Called with whatever failures a landing owes — a batch landed whole
+    /// owes all of its own, and a batch split at an ahead claim owes the
+    /// ones recorded under the claim, which were the outgoing run's. A
+    /// failure recorded in a conversation the panel has left is dropped
+    /// here rather than rowed into the one that replaced it, by the count
+    /// it carries.
+    fn land_failure_rows(
+        &mut self,
+        errors: Vec<crate::observer::RunFailure>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) {
+        for failure in errors {
+            if failure.boundary < self.transcript_epoch {
+                continue;
+            }
             self.push_message(TuiMessage::Error {
-                text,
+                text: failure.text,
                 timestamp: now,
             });
         }
@@ -3564,17 +3640,20 @@ impl TuiApp {
 
     /// Whether a graduation was produced in a conversation the panel has left.
     ///
-    /// The stamp decides: a row from under a lower count than the panel has
-    /// applied was made before a transition that has landed, and the
-    /// conversation it belonged to is gone — emptied by a `/clear`, replaced
-    /// by a resume, or, for a same-session resume, reloaded from a file that
-    /// already carries it. Such a row is dropped, never landed in the one
-    /// that followed and never held for a verdict that already came. A claim
-    /// adds the session as the belt beneath the stamp: one naming a session
-    /// the panel does not hold is dropped at its own figure too, since the
-    /// verdict that would adopt it has not.
+    /// The stamp decides, against the transcript epoch rather than the
+    /// figure: a row from under a lower count than the count at the
+    /// verdict that last replaced the conversation was made before that
+    /// replacement, and the conversation it belonged to is gone — emptied
+    /// by a `/clear`, replaced by a resume, or, for a same-session resume,
+    /// reloaded from a file that already carries it. A model switch moves
+    /// the figure without moving the epoch, so the retained conversation's
+    /// rows are never dropped for it. Such a row is dropped, never landed in
+    /// the one that followed and never held for a verdict that already came.
+    /// A claim adds the session as the belt beneath the stamp: one naming a
+    /// session the panel does not hold is dropped at its own figure too,
+    /// since the verdict that would adopt it has not.
     fn sent_is_stale(&self, graduation: &Graduation, stamp: u64) -> bool {
-        stamp < self.config_state.overlay_generation
+        stamp < self.transcript_epoch
             || matches!(graduation, Graduation::Sent { session: Some(session), .. } if !self.holds_session(*session))
     }
 

@@ -151,6 +151,37 @@ impl Clone for TranscriptHandle {
     }
 }
 
+/// The state a live resume adopted, as the retarget takes it.
+///
+/// The three things the resume read into the saver — the filtered layer, the
+/// saved recall, and the stamp of the record it kept — travel together
+/// because they are one record: the layer and the recall are what the file
+/// will carry, and the stamp says whether the queue or the disk was the
+/// record adopted, which settles what the writer still holds for the
+/// session ([`PendingSaves::adopt_queued_of`]).
+#[derive(Debug, Clone)]
+pub(crate) struct AdoptedState {
+    /// The session's layer, cut to what a session may carry and adopted against today's defaults.
+    ///
+    /// What the saver carries from the swap on, so the file the resumed run
+    /// publishes into states the session's choices and never the operator's
+    /// territory or a value the current defaults refuse.
+    pub(crate) overlay: dch_config::SessionOverlay,
+
+    /// The saved recall the resume keeps, in acceptance order.
+    ///
+    /// The prompts the file recorded as sent; the retarget hands them to the
+    /// saver's history, where the cell's next snapshot takes them from.
+    pub(crate) history: Vec<String>,
+
+    /// The stamp of the record the adoption kept: the disk file's own, or the queued record's when the queue was the newer one.
+    ///
+    /// What the writer still holds for the session is settled against it: a
+    /// queued record at or after it was the record adopted and is re-queued
+    /// under the adopted saver, one before it is stale and dropped.
+    pub(crate) adopted_at: chrono::DateTime<chrono::Utc>,
+}
+
 impl TranscriptHandle {
     /// Publish one conversation snapshot for the writer, and say
     /// whether it was taken.
@@ -509,10 +540,17 @@ impl TranscriptHandle {
     /// file whenever a stamp moved it since its last save
     /// ([`pin_metadata`](Self::pin_metadata)): a setting that committed in
     /// it is written whether or not the display has published for it.
-    /// What the writer still owed the adopted session is dropped with the
-    /// swap: the resume that named it read the debt into the adopted saver,
-    /// and an entry left standing would write an old transcript back over
-    /// the file the resumed run publishes into.
+    /// What the writer holds for the adopted session is settled with the
+    /// swap, by `adopted_at`, the stamp of the record the adoption kept:
+    /// when the session's newest queued record was that record — at least as
+    /// new as the file — the adoption took its content, and the entry is
+    /// reborn as the adoption's own save under the saver built here, the
+    /// filtered layer included, so the resumed session's file carries what it
+    /// resumed with even if the run publishes nothing before it quits; when
+    /// the file was written after everything queued, the queued entries are
+    /// stale and the owed ones are dropped, since an entry left standing
+    /// would write an old transcript back over the file the resumed run
+    /// publishes into.
     /// Returns the id as the status bar renders it, so the driver can
     /// publish it to the display.
     pub(crate) fn retarget(
@@ -521,9 +559,13 @@ impl TranscriptHandle {
         model: &str,
         title: Option<String>,
         permission_mode: Option<dch_config::PermissionMode>,
-        overlay: dch_config::SessionOverlay,
-        history: Vec<String>,
+        adopted: AdoptedState,
     ) -> String {
+        let AdoptedState {
+            overlay,
+            history,
+            adopted_at,
+        } = adopted;
         let mut saver = self
             .saver
             .lock()
@@ -538,22 +580,30 @@ impl TranscriptHandle {
                 .with_overlay(overlay)
                 .with_history(history),
         );
-        self.drop_failed_of(id);
+        self.adopt_queued_of(id, &saver, adopted_at);
         self.metadata_unsaved.store(false, Ordering::SeqCst);
         self.opened.store(true, Ordering::SeqCst);
         id.to_string()
     }
 
-    /// Drop the saves the writer still owes for `session`, under the saver lock the caller holds.
+    /// Settle what the writer holds for `session` against `saver`, under the saver lock the caller holds.
     ///
-    /// The retarget's last step: the resume read took the newest of what
-    /// the session owed into the adopted saver, so the entries are spent.
-    /// Behind it the pending lock alone — the order every stamp keeps.
-    fn drop_failed_of(&self, session: uuid::Uuid) {
+    /// The retarget's last step
+    /// ([`PendingSaves::adopt_queued_of`]): the resume read took the
+    /// session's newest queued record into the adopted saver when that
+    /// record was the newer one, and the entry is re-queued or restamped
+    /// under it; otherwise the owed entries are spent. Behind it the
+    /// pending lock alone — the order every stamp keeps.
+    fn adopt_queued_of(
+        &self,
+        session: uuid::Uuid,
+        saver: &Arc<crate::session::SessionSaver>,
+        adopted_at: chrono::DateTime<chrono::Utc>,
+    ) {
         self.pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .drop_failed_of(session);
+            .adopt_queued_of(session, saver, adopted_at);
     }
 
     /// Whether the session's name has landed on the save target.
@@ -1018,6 +1068,19 @@ impl WaitingDisplay {
             Self::Metadata { saver, .. } => saver,
         }
     }
+
+    /// Carry `saver` from now on, content and place unchanged.
+    ///
+    /// A commit's restamp of an entry already queued, and a resume's
+    /// adoption of one: the entry keeps what it holds and where it stands,
+    /// and only the saver it will land under changes — so a write that
+    /// fails later comes back owed under the saver that is current.
+    fn restamp(&mut self, saver: Arc<crate::session::SessionSaver>) {
+        match self {
+            Self::Published(snapshot) => snapshot.saver = saver,
+            Self::Metadata { saver: held, .. } => *held = saver,
+        }
+    }
 }
 
 /// The writer's pending halves, newest-wins per session identity.
@@ -1206,8 +1269,13 @@ impl PendingSaves {
     /// On a failed write it is what goes back owed — the restamped one, not
     /// the stale clone. On a successful one the file carries the clone's
     /// saver, so an entry whose saver was swapped meanwhile is queued again
-    /// as the envelope alone, behind whatever waits; one that did not move
-    /// is simply done. Nothing is dropped on either path.
+    /// as the envelope alone, behind whatever waits — unless a save of the
+    /// session newer than this one already stands in the queue, pinned from
+    /// a saver at least as stamped, which carries that envelope and would
+    /// only be set back by it; one that did not move is simply done. A
+    /// transcript that landed retires the older transcripts the writer still
+    /// owes its session ([`retire_superseded_debt`](Self::retire_superseded_debt)).
+    /// Nothing else is dropped on either path.
     fn settle_display_write(&mut self, attempted: &WaitingDisplay, succeeded: bool) {
         let Some(current) = self.in_flight_display.first().cloned() else {
             return;
@@ -1216,19 +1284,117 @@ impl PendingSaves {
         let restamped = !Arc::ptr_eq(current.saver(), attempted.saver());
         if !succeeded {
             self.retry.push(current);
-        } else if restamped {
+            return;
+        }
+        self.retire_superseded_debt(&current);
+        if restamped && !self.newer_save_stands_for(&current) {
             let saver = Arc::clone(current.saver());
             self.push_metadata(saver);
         }
     }
 
+    /// Retire the owed transcripts of the written session that `written` supersedes.
+    ///
+    /// A transcript that reached disk retires every older transcript the
+    /// writer still owes its session: the file now holds turns past them, and
+    /// a later retry — the next arrival's resettle, a commit's requeue — would
+    /// write the older turns back over it. An envelope written alone retires
+    /// nothing: the file's content is still what stood before the failed
+    /// transcript, whose turns remain newer than the file's and still owed.
+    fn retire_superseded_debt(&mut self, written: &WaitingDisplay) {
+        let WaitingDisplay::Published(snapshot) = written else {
+            return;
+        };
+        let id = snapshot.saver.session_id();
+        self.retry
+            .retain(|owed| owed.session_id() != id || owed.stamped_at() > snapshot.saved_at);
+    }
+
+    /// Whether a save of `written`'s session stamped after it already stands in a queue half.
+    ///
+    /// What a completion's envelope is judged against: a transcript published
+    /// later, or an envelope queued later, was pinned from the saver as it
+    /// stood after the stamps the completion carries, so it already carries
+    /// them and the completion's push would only replace a newer saver with
+    /// an older one.
+    fn newer_save_stands_for(&self, written: &WaitingDisplay) -> bool {
+        self.display
+            .iter()
+            .chain(self.in_flight_display.iter())
+            .chain(self.retry.iter())
+            .any(|waiting| {
+                waiting.session_id() == written.session_id()
+                    && waiting.stamped_at() > written.stamped_at()
+            })
+    }
+
+    /// Settle what the writer holds for `session` against the saver a resume adopted it under.
+    ///
+    /// The retarget's settlement, by the stamp of the record the adoption
+    /// kept: when the session's newest queued record was that record —
+    /// its stamp at or after `adopted_at`, the file's — the adoption took
+    /// its content, and the entry is reborn as the adoption's own save: an
+    /// owed transcript is queued again under the adopted saver, an owed
+    /// envelope as a metadata save, and a waiting or in-flight entry
+    /// restamped where it stands, so the resumed session's file carries
+    /// what it resumed with even if the run publishes nothing before it
+    /// quits. Everything older the session owed is dropped: the record
+    /// adopted supersedes it. When the file was written after everything
+    /// queued, the queued entries are stale, the owed ones are dropped,
+    /// and nothing is re-queued — an entry left standing would write an
+    /// old transcript back over the file the resumed run publishes into.
+    fn adopt_queued_of(
+        &mut self,
+        session: uuid::Uuid,
+        saver: &Arc<crate::session::SessionSaver>,
+        adopted_at: chrono::DateTime<chrono::Utc>,
+    ) {
+        let newest = display_halves(self)
+            .find(|waiting| waiting.session_id() == session)
+            .map(WaitingDisplay::stamped_at);
+        let Some(newest) = newest.filter(|stamped| *stamped >= adopted_at) else {
+            self.drop_failed_of(session);
+            return;
+        };
+        let restamped = self
+            .display
+            .iter_mut()
+            .chain(self.in_flight_display.iter_mut())
+            .find(|waiting| waiting.session_id() == session && waiting.stamped_at() == newest)
+            .map(|waiting| waiting.restamp(Arc::clone(saver)));
+        if restamped.is_none()
+            && let Some(at) = self
+                .retry
+                .iter()
+                .rposition(|entry| entry.session_id() == session && entry.stamped_at() == newest)
+        {
+            match self.retry.remove(at) {
+                WaitingDisplay::Published(mut snapshot) => {
+                    snapshot.saver = Arc::clone(saver);
+                    self.display
+                        .retain(|waiting| waiting.session_id() != session);
+                    self.display.push(WaitingDisplay::Published(snapshot));
+                }
+                WaitingDisplay::Metadata { .. } => {
+                    self.display
+                        .retain(|waiting| waiting.session_id() != session);
+                    self.display.push(WaitingDisplay::Metadata {
+                        saver: Arc::clone(saver),
+                        queued_at: newest,
+                    });
+                }
+            }
+        }
+        self.drop_failed_of(session);
+    }
+
     /// Drop the owed entries of `session`.
     ///
-    /// A live resume's retarget: the resume adopted what the session owed —
-    /// the newest envelope and transcript among the owed entries are what
-    /// the adoption read — so the entries themselves are spent. Left
-    /// standing, the next arrival would have written an old transcript
-    /// back over the file the resumed run is about to publish into.
+    /// What an adoption leaves behind once its record is settled
+    /// ([`adopt_queued_of`](Self::adopt_queued_of)): the entries older than
+    /// the record adopted, or every owed entry when the file was the newer
+    /// record. The resume read took their newest into the adopted saver, so
+    /// the entries themselves are spent.
     fn drop_failed_of(&mut self, session: uuid::Uuid) {
         self.retry.retain(|entry| entry.session_id() != session);
     }
@@ -1817,8 +1983,11 @@ mod tests {
             "worker-model",
             None,
             None,
-            dch_config::SessionOverlay::new(),
-            Vec::new(),
+            AdoptedState {
+                overlay: dch_config::SessionOverlay::new(),
+                history: Vec::new(),
+                adopted_at: chrono::Utc::now(),
+            },
         );
         let pending = handle
             .pending
@@ -1970,8 +2139,11 @@ mod tests {
             "worker-model",
             None,
             None,
-            dch_config::SessionOverlay::new(),
-            Vec::new(),
+            AdoptedState {
+                overlay: dch_config::SessionOverlay::new(),
+                history: Vec::new(),
+                adopted_at: chrono::Utc::now(),
+            },
         );
         assert!(handle.is_opened(), "a retarget opens the resumed session");
         handle.send_machine(machine(vec![loopctl::message::Message::user("resumed")]));
@@ -2952,6 +3124,181 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_transcript_is_retired_by_the_newer_one_that_landed() {
+        // T0 is taken by the writer and T1 queues behind it; T0's write
+        // fails and goes back owed, T1's succeeds. The file now holds T1's
+        // turns, so T0 is spent: a later commit finds nothing of the session
+        // to put back, where a standing T0 would have written the older turns
+        // back over the file.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let id = uuid::Uuid::new_v4();
+        let handle = TranscriptHandle::handle_without_writer(Arc::new(
+            crate::session::SessionSaver::with_base_dir(
+                id,
+                "the file's model".to_string(),
+                dir.path().to_path_buf(),
+            ),
+        ));
+        handle.send(
+            vec![user("the first turn")],
+            crate::session::SessionTokens::default(),
+        );
+        let first = take_as_the_writer(&handle);
+        handle.send(
+            vec![user("the second turn")],
+            crate::session::SessionTokens::default(),
+        );
+        handle
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .settle_display_write(&first, false);
+        assert_eq!(
+            owed(&handle),
+            vec![(id, "the file's model".to_string())],
+            "the fixture: T0 is owed"
+        );
+        let second = take_as_the_writer(&handle);
+        assert!(
+            matches!(second, WaitingDisplay::Published(_)),
+            "the fixture: T1 is the write in flight"
+        );
+        handle
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .settle_display_write(&second, true);
+        assert!(
+            owed(&handle).is_empty(),
+            "the landed T1 retires the older failure"
+        );
+        assert!(
+            !handle.persist_metadata(),
+            "and a commit finds nothing of the session to put back"
+        );
+        assert!(
+            handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .display
+                .is_empty(),
+            "nothing waits: the older turns are not on their way to the file"
+        );
+    }
+
+    #[test]
+    fn an_envelope_written_alone_retires_no_failed_transcript() {
+        // The writer owes T0, failed. An envelope queued after it is written
+        // alone and succeeds; the file's content is still what stood before
+        // T0, whose turns are newer than the file's — so T0 stays owed.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let id = uuid::Uuid::new_v4();
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            id,
+            "the file's model".to_string(),
+            dir.path().to_path_buf(),
+        ));
+        let handle = TranscriptHandle::handle_without_writer(Arc::clone(&saver));
+        handle.send(
+            vec![user("the turn")],
+            crate::session::SessionTokens::default(),
+        );
+        let first = take_as_the_writer(&handle);
+        handle
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .settle_display_write(&first, false);
+        {
+            let mut pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.display.push(WaitingDisplay::Metadata {
+                saver: Arc::new(crate::session::SessionSaver::with_base_dir(
+                    id,
+                    "the newer envelope's model".to_string(),
+                    dir.path().to_path_buf(),
+                )),
+                queued_at: chrono::Utc::now(),
+            });
+        }
+        let envelope = take_as_the_writer(&handle);
+        assert!(
+            matches!(envelope, WaitingDisplay::Metadata { .. }),
+            "the fixture: the envelope is the write in flight"
+        );
+        handle
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .settle_display_write(&envelope, true);
+        assert_eq!(
+            owed(&handle),
+            vec![(id, "the file's model".to_string())],
+            "the failed transcript stays owed: the file's content is still older than its turns"
+        );
+    }
+
+    #[test]
+    fn a_completed_write_never_restamps_a_newer_queued_save() {
+        // T0 is written while a commit restamps its entry; T1 publishes
+        // behind it, pinned from the stamped saver, and a second commit
+        // restamps T1. T0's write completes carrying the first envelope,
+        // which T1's newer saver already holds — pushing it would set T1
+        // back. T1 keeps the newer envelope and the completion queues
+        // nothing.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let id = uuid::Uuid::new_v4();
+        let handle = TranscriptHandle::handle_without_writer(Arc::new(
+            crate::session::SessionSaver::with_base_dir(
+                id,
+                "the file's model".to_string(),
+                dir.path().to_path_buf(),
+            ),
+        ));
+        handle.send(
+            vec![user("the first turn")],
+            crate::session::SessionTokens::default(),
+        );
+        let first = take_as_the_writer(&handle);
+        handle.relabel_model("the first envelope");
+        assert!(
+            handle.persist_metadata(),
+            "the first commit restamps the write in flight"
+        );
+        handle.send(
+            vec![user("the second turn")],
+            crate::session::SessionTokens::default(),
+        );
+        handle.relabel_model("the second envelope");
+        assert!(
+            handle.persist_metadata(),
+            "the second commit restamps T1 where it waits"
+        );
+        handle
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .settle_display_write(&first, true);
+        let pending = handle
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(pending.in_flight_display.is_empty(), "the write settled");
+        assert_eq!(
+            pending.display.iter().map(entry_model).collect::<Vec<_>>(),
+            vec!["the second envelope".to_string()],
+            "T1 alone waits, under the newer envelope"
+        );
+        assert!(
+            matches!(pending.display.first(), Some(WaitingDisplay::Published(_))),
+            "and it is still the transcript, not an envelope the completion pushed"
+        );
+    }
+
+    #[test]
     fn a_failed_write_ows_the_entry_as_it_stands_not_the_clone() {
         let dir = tempfile::tempdir().expect("sessions tempdir");
         let id = uuid::Uuid::new_v4();
@@ -3027,7 +3374,11 @@ mod tests {
     }
 
     #[test]
-    fn a_retarget_spends_what_the_adopted_session_owed() {
+    fn a_retarget_spends_what_the_file_already_superseded() {
+        // The file on disk was written after everything the writer held for
+        // the adopted session, so the resume kept the file's record and the
+        // queued entries are stale: the owed ones are spent, nothing is
+        // re-queued, and the other session's debt stands.
         let dir = tempfile::tempdir().expect("sessions tempdir");
         let target = uuid::Uuid::new_v4();
         let other = uuid::Uuid::new_v4();
@@ -3038,6 +3389,7 @@ mod tests {
                 dir.path().to_path_buf(),
             ),
         ));
+        let queued_at = chrono::Utc::now();
         {
             let mut pending = handle
                 .pending
@@ -3050,7 +3402,7 @@ mod tests {
                         "the owed model".to_string(),
                         dir.path().to_path_buf(),
                     )),
-                    queued_at: chrono::Utc::now(),
+                    queued_at,
                 });
             }
         }
@@ -3059,14 +3411,207 @@ mod tests {
             "the adopted model",
             None,
             None,
-            dch_config::SessionOverlay::new(),
-            Vec::new(),
+            AdoptedState {
+                overlay: dch_config::SessionOverlay::new(),
+                history: Vec::new(),
+                adopted_at: queued_at + chrono::Duration::seconds(1),
+            },
         );
         assert_eq!(
             owed(&handle),
             vec![(other, "the owed model".to_string())],
             "the adopted session's debt is spent; the other session's stands"
         );
+        assert!(
+            handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .display
+                .iter()
+                .all(|waiting| waiting.session_id() != target),
+            "and nothing of the stale queue is re-queued"
+        );
+    }
+
+    #[test]
+    fn a_retarget_queues_the_record_it_adopted_under_the_adopted_saver() {
+        // B's display write failed and stayed owed — a transcript, and an
+        // envelope older than it — while A ran, and the file on disk predates
+        // both. The resume adopts the owed transcript and its envelope, and
+        // the retarget settles the debt into the adoption's own save: the
+        // transcript waits again under the adopted saver — the adopted model
+        // and the filtered layer, never the ones the failed write carried —
+        // the older envelope is superseded, and nothing of B stays owed.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let target = uuid::Uuid::new_v4();
+        let handle = TranscriptHandle::handle_without_writer(Arc::new(
+            crate::session::SessionSaver::with_base_dir(
+                uuid::Uuid::new_v4(),
+                "m".to_string(),
+                dir.path().to_path_buf(),
+            ),
+        ));
+        let mut saved_layer = dch_config::SessionOverlay::new();
+        saved_layer.set("display.theme", toml::Value::String("gruvbox".to_string()));
+        saved_layer.set(
+            "api.base_url",
+            toml::Value::String("http://saved.example/v1".to_string()),
+        );
+        let failed = Arc::new(
+            crate::session::SessionSaver::with_base_dir(
+                target,
+                "the owed model".to_string(),
+                dir.path().to_path_buf(),
+            )
+            .with_overlay(saved_layer),
+        );
+        let queued_at = chrono::Utc::now();
+        let recovered = user("B's recovered turn");
+        {
+            let mut pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.retry.push(WaitingDisplay::Metadata {
+                saver: Arc::clone(&failed),
+                queued_at: queued_at - chrono::Duration::seconds(2),
+            });
+            pending
+                .retry
+                .push(WaitingDisplay::Published(TranscriptSnapshot {
+                    messages: vec![recovered.clone()],
+                    tokens: crate::session::SessionTokens::default(),
+                    saver: Arc::clone(&failed),
+                    saved_at: queued_at,
+                }));
+        }
+        let mut adopted_layer = dch_config::SessionOverlay::new();
+        adopted_layer.set("display.theme", toml::Value::String("nord".to_string()));
+        handle.retarget(
+            target,
+            "the adopted model",
+            None,
+            None,
+            AdoptedState {
+                overlay: adopted_layer.clone(),
+                history: vec!["B's prompt".to_string()],
+                adopted_at: queued_at - chrono::Duration::seconds(1),
+            },
+        );
+        let pending = handle
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            pending
+                .retry
+                .iter()
+                .all(|entry| entry.session_id() != target),
+            "nothing of B stays owed: {:?}",
+            owed(&handle)
+        );
+        let waiting: Vec<&WaitingDisplay> = pending
+            .display
+            .iter()
+            .filter(|entry| entry.session_id() == target)
+            .collect();
+        let Some(WaitingDisplay::Published(snapshot)) = waiting.first() else {
+            panic!(
+                "the adopted transcript is the save that waits, {} found",
+                waiting.len()
+            );
+        };
+        assert_eq!(
+            waiting.len(),
+            1,
+            "one save of the adopted state, the older envelope superseded"
+        );
+        assert_eq!(
+            snapshot.messages,
+            vec![recovered],
+            "carrying the transcript the resume adopted"
+        );
+        assert_eq!(snapshot.saver.model(), "the adopted model");
+        assert_eq!(
+            snapshot.saver.overlay(),
+            &adopted_layer,
+            "under the filtered layer the adoption built, not the failed write's"
+        );
+        assert!(!handle.metadata_unsaved.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_retarget_restamps_a_waiting_record_in_place_and_spends_the_older_debt() {
+        // B's newest record is a transcript still waiting on the writer, not
+        // owed: it keeps its content and its place and takes the adopted
+        // saver; the envelope older than it, owed from an earlier failure, is
+        // superseded and spent.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let target = uuid::Uuid::new_v4();
+        let handle = TranscriptHandle::handle_without_writer(Arc::new(
+            crate::session::SessionSaver::with_base_dir(
+                uuid::Uuid::new_v4(),
+                "m".to_string(),
+                dir.path().to_path_buf(),
+            ),
+        ));
+        let stale = Arc::new(crate::session::SessionSaver::with_base_dir(
+            target,
+            "the owed model".to_string(),
+            dir.path().to_path_buf(),
+        ));
+        let queued_at = chrono::Utc::now();
+        let waiting_turn = user("B's waiting turn");
+        {
+            let mut pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.retry.push(WaitingDisplay::Metadata {
+                saver: Arc::clone(&stale),
+                queued_at: queued_at - chrono::Duration::seconds(2),
+            });
+            pending
+                .display
+                .push(WaitingDisplay::Published(TranscriptSnapshot {
+                    messages: vec![waiting_turn.clone()],
+                    tokens: crate::session::SessionTokens::default(),
+                    saver: Arc::clone(&stale),
+                    saved_at: queued_at,
+                }));
+        }
+        let adopted_layer = dch_config::SessionOverlay::new();
+        handle.retarget(
+            target,
+            "the adopted model",
+            None,
+            None,
+            AdoptedState {
+                overlay: adopted_layer.clone(),
+                history: Vec::new(),
+                adopted_at: queued_at - chrono::Duration::seconds(1),
+            },
+        );
+        let pending = handle
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(pending.retry.is_empty(), "the older debt is spent");
+        let Some(WaitingDisplay::Published(snapshot)) = pending.display.first() else {
+            panic!(
+                "the waiting transcript stays, {} entries found",
+                pending.display.len()
+            );
+        };
+        assert_eq!(
+            snapshot.messages,
+            vec![waiting_turn],
+            "content and place unchanged"
+        );
+        assert_eq!(snapshot.saver.model(), "the adopted model");
+        assert_eq!(snapshot.saver.overlay(), &adopted_layer);
+        assert_eq!(pending.display.len(), 1, "and nothing was added beside it");
     }
 
     #[test]
@@ -3427,6 +3972,7 @@ mod tests {
             runner,
             rx,
             DriverContext {
+                settled_mode: config.clone().runner.permission_mode,
                 config: config.clone(),
                 defaults: Arc::new(config),
                 defaults_hash: None,
@@ -3492,12 +4038,7 @@ mod tests {
         queue_prompt(&state, &tx, "open the second conversation");
         // The display's half of the prompt: the publish that opens the fresh session.
         transcript.send(
-            vec![dch_tui::TuiMessage::User {
-                text: "open the second conversation".to_string(),
-                timestamp: chrono::Utc::now(),
-                steered: false,
-                unsent: false,
-            }],
+            vec![user("open the second conversation")],
             crate::session::SessionTokens::default(),
         );
         drop(tx);
@@ -3517,12 +4058,7 @@ mod tests {
              cell holds"
         );
         transcript.send(
-            vec![TuiMessage::User {
-                text: "open the second conversation".to_string(),
-                timestamp: chrono::Utc::now(),
-                steered: false,
-                unsent: false,
-            }],
+            vec![user("open the second conversation")],
             crate::session::SessionTokens::default(),
         );
         let _ = driver.await;
@@ -3623,8 +4159,11 @@ mod tests {
             "m",
             None,
             None,
-            dch_config::SessionOverlay::new(),
-            vec!["the resumed session's prompt".to_string()],
+            AdoptedState {
+                overlay: dch_config::SessionOverlay::new(),
+                history: vec!["the resumed session's prompt".to_string()],
+                adopted_at: chrono::Utc::now(),
+            },
         );
         let user = |text: &str| TuiMessage::User {
             text: text.to_string(),

@@ -441,11 +441,20 @@ async fn land_session_clear<E: std::fmt::Display>(
             .unwrap_or_else(std::sync::PoisonError::into_inner) = default;
         transcript.set_overlay(context.overlay.clone());
         context.lanes.memory.adopt(Vec::new(), Vec::new(), false);
-        let selection = context
-            .lanes
-            .preset_cell
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The fresh session runs the selection its layers resolve to — the
+        // one committed before the clear, carried by the overlay — and the
+        // cell is made to say so: a `/preset` keyed while the clear waited
+        // moved the cell, and a gate seeded from it would enforce a
+        // selection the driver never accepted and is about to refuse.
+        let selection = context.config.permissions.preset.clone();
+        {
+            let mut cell = context
+                .lanes
+                .preset_cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            selection.clone_into(&mut *cell);
+        }
         reseed_config_rules_cell(
             &context.lanes.config_rules_cell,
             &context.config,
@@ -539,6 +548,7 @@ mod tests {
             runner,
             submit_rx,
             DriverContext {
+                settled_mode: dch_config::DchConfig::default().runner.permission_mode,
                 config: dch_config::DchConfig::default(),
                 defaults: Arc::new(fresh_defaults()),
                 defaults_hash: None,
@@ -616,6 +626,7 @@ mod tests {
         let mut defaults = dch_config::DchConfig::default();
         defaults.api.fallback_model = Some(String::new());
         let mut context = DriverContext {
+            settled_mode: unreachable_config().runner.permission_mode,
             config: unreachable_config(),
             defaults: Arc::new(defaults),
             defaults_hash: None,
@@ -701,6 +712,7 @@ mod tests {
         let mut defaults = dch_config::DchConfig::default();
         defaults.api.fallback_model = Some(String::new());
         let mut context = DriverContext {
+            settled_mode: unreachable_config().runner.permission_mode,
             config: unreachable_config(),
             defaults: Arc::new(defaults),
             defaults_hash: None,
@@ -768,6 +780,7 @@ mod tests {
         ));
         let (transcript, _worker) = TranscriptWorker::spawn(parked_saver);
         let context = DriverContext {
+            settled_mode: unreachable_config().runner.permission_mode,
             config: unreachable_config(),
             defaults: Arc::new(dch_config::DchConfig::default()),
             defaults_hash: None,
@@ -963,6 +976,7 @@ mod tests {
         let (_, state) = TuiObserverState::new().into_observer();
         let (session_tx, mut session_rx) = mpsc::unbounded_channel();
         let mut context = DriverContext {
+            settled_mode: unreachable_config().runner.permission_mode,
             config: unreachable_config(),
             defaults: Arc::new(dch_config::DchConfig::default()),
             defaults_hash: None,
@@ -1046,6 +1060,7 @@ mod tests {
             runner,
             submit_rx,
             DriverContext {
+                settled_mode: dch_config::DchConfig::default().runner.permission_mode,
                 config: dch_config::DchConfig::default(),
                 defaults: Arc::new(dch_config::DchConfig::default()),
                 defaults_hash: None,
@@ -1102,6 +1117,7 @@ mod tests {
         let (session_tx, mut session_rx) = mpsc::unbounded_channel();
         let refused = loopctl::error::LoopError::InvalidInput("a turn is in flight".to_string());
         let mut context = DriverContext {
+            settled_mode: dch_config::DchConfig::default().runner.permission_mode,
             config: dch_config::DchConfig::default(),
             defaults: Arc::new(dch_config::DchConfig::default()),
             defaults_hash: None,
@@ -1180,6 +1196,7 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             dch_config::PermissionMode::Interactive;
         let mut context = DriverContext {
+            settled_mode: moved.runner.permission_mode,
             config: moved,
             defaults: Arc::new(base),
             defaults_hash: None,
@@ -1282,6 +1299,7 @@ mod tests {
         let mut ended = dch_config::SessionOverlay::new();
         ended.set("display.theme", toml::Value::String("nord".to_string()));
         let mut context = DriverContext {
+            settled_mode: unreachable_config().runner.permission_mode,
             config: unreachable_config(),
             defaults: Arc::new(unreachable_config()),
             defaults_hash: None,
@@ -1349,6 +1367,7 @@ mod tests {
         let (handle, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
         let (session_tx, _session_rx) = mpsc::unbounded_channel();
         let mut context = DriverContext {
+            settled_mode: unreachable_config().runner.permission_mode,
             config: unreachable_config(),
             defaults: Arc::new(unreachable_config()),
             defaults_hash: None,
@@ -1381,6 +1400,7 @@ mod tests {
             "the cleared session runs the file default the statement retired onto"
         );
         let mut kept = DriverContext {
+            settled_mode: unreachable_config().runner.permission_mode,
             config: unreachable_config(),
             defaults: Arc::new(unreachable_config()),
             defaults_hash: None,
@@ -1424,7 +1444,7 @@ mod tests {
         // cell back to. An auto cell takes the asking posture and
         // reports it.
         let dir = tempfile::tempdir().expect("sessions tempdir");
-        let root = dir.keep();
+        let root = dir.path().to_path_buf();
         let b = uuid::Uuid::new_v4();
         let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
             b,
@@ -1438,8 +1458,9 @@ mod tests {
         let intact = std::fs::read_to_string(&path).expect("the sibling reads");
         let cut = intact.len().saturating_sub(3);
         std::fs::write(&path, intact.get(..cut).unwrap_or("")).expect("the damaged sibling writes");
-        let (handle, _worker) = TranscriptWorker::spawn(Arc::clone(&saver));
+        let (handle, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
         let mut context = DriverContext {
+            settled_mode: unreachable_config().runner.permission_mode,
             config: unreachable_config(),
             defaults: Arc::new(unreachable_config()),
             defaults_hash: None,
@@ -1470,6 +1491,7 @@ mod tests {
              cannot roll the asking cell back to the standing auto"
         );
         let mut fresh = DriverContext {
+            settled_mode: unreachable_config().runner.permission_mode,
             config: unreachable_config(),
             defaults: Arc::new(unreachable_config()),
             defaults_hash: None,
@@ -1492,6 +1514,7 @@ mod tests {
             dch_config::PermissionMode::Interactive,
             "an auto cell takes the asking posture and the verdict says so"
         );
+        worker.join();
     }
 
     #[tokio::test]
@@ -1503,7 +1526,7 @@ mod tests {
         // base config's launch-time snapshot, or the resumed session
         // inherits a mode nothing chose for it.
         let dir = tempfile::tempdir().expect("sessions tempdir");
-        let root = dir.keep();
+        let root = dir.path().to_path_buf();
         let b = uuid::Uuid::new_v4();
         let saver =
             crate::session::SessionSaver::with_base_dir(b, "test-model".to_string(), root.clone());
@@ -1527,8 +1550,9 @@ mod tests {
             "m".to_string(),
             root.clone(),
         ));
-        let (transcript, _worker) = TranscriptWorker::spawn(parked_saver);
+        let (transcript, worker) = TranscriptWorker::spawn(parked_saver);
         let mut context = DriverContext {
+            settled_mode: unreachable_config().runner.permission_mode,
             config: unreachable_config(),
             defaults: Arc::new(unreachable_config()),
             defaults_hash: None,
@@ -1575,12 +1599,13 @@ mod tests {
             dch_config::PermissionMode::Auto,
             "the loop's own config carries the file default, not the base's launch mode"
         );
+        worker.join();
     }
 
     #[tokio::test]
     async fn a_defaults_move_and_damaged_permissions_reach_the_notice_row_as_one_text() {
         let dir = tempfile::tempdir().expect("sessions tempdir");
-        let root = dir.keep();
+        let root = dir.path().to_path_buf();
         let b = uuid::Uuid::new_v4();
         let saver =
             crate::session::SessionSaver::with_base_dir(b, "test-model".to_string(), root.clone())
@@ -1618,8 +1643,9 @@ mod tests {
                 "m".to_string(),
                 root.clone(),
             ));
-            let (transcript, _worker) = TranscriptWorker::spawn(parked_saver);
+            let (transcript, worker) = TranscriptWorker::spawn(parked_saver);
             let mut context = DriverContext {
+                settled_mode: unreachable_config().runner.permission_mode,
                 config: unreachable_config(),
                 defaults: Arc::new(unreachable_config()),
                 defaults_hash: running,
@@ -1681,13 +1707,14 @@ mod tests {
                     );
                 }
             }
+            worker.join();
         }
     }
 
     #[tokio::test]
     async fn a_live_resume_refuses_the_operator_s_territory_and_never_writes_it_back() {
         let dir = tempfile::tempdir().expect("sessions tempdir");
-        let root = dir.keep();
+        let root = dir.path().to_path_buf();
         let b = uuid::Uuid::new_v4();
         let mut overlay = dch_config::SessionOverlay::new();
         overlay.set("display.theme", toml::Value::String("nord".to_string()));
@@ -1715,6 +1742,7 @@ mod tests {
         );
         crate::session::SessionSaver::with_base_dir(b, "test-model".to_string(), root.clone())
             .with_overlay(overlay)
+            .with_defaults_hash(Some(0xABCD))
             .save_at(
                 &[dch_tui::TuiMessage::User {
                     text: "the resumed turn".to_string(),
@@ -1736,9 +1764,10 @@ mod tests {
         ));
         let (transcript, worker) = TranscriptWorker::spawn(parked_saver);
         let mut context = DriverContext {
+            settled_mode: unreachable_config().runner.permission_mode,
             config: unreachable_config(),
             defaults: Arc::new(unreachable_config()),
-            defaults_hash: None,
+            defaults_hash: Some(0x1234),
             overlay: dch_config::SessionOverlay::new(),
             flags: Arc::new(dch_config::SessionOverlay::new()),
             workdir: std::path::PathBuf::from("."),
@@ -1792,12 +1821,19 @@ mod tests {
                 _ => None,
             })
             .collect();
+        // The saved hash differs from the running one, so the resume has a
+        // defaults-move notice to say as well; the notice row holds one
+        // text, and the one that stands must still name the refusals.
         assert!(
-            notices.iter().any(|text| text.contains(
-                "refused session setting(s) a saved session may not carry: api.api_key, \
-                 mcp.servers, runner.unsafe_paths"
-            )),
-            "the operator learns what the file tried to carry: {notices:?}"
+            notices.last().is_some_and(|text| {
+                text.contains(
+                    "refused session setting(s) a saved session may not carry: api.api_key, \
+                     mcp.servers, runner.unsafe_paths",
+                ) && text.contains("your defaults changed")
+                    && text.find("refused session setting(s)") < text.find("your defaults changed")
+            }),
+            "the notice that stands names the refusals the file tried to carry, then the \
+             defaults move — neither replaces the other: {notices:?}"
         );
         transcript.send(
             vec![dch_tui::TuiMessage::User {
@@ -1837,7 +1873,7 @@ mod tests {
             (Some(7), None, false),
         ] {
             let dir = tempfile::tempdir().expect("sessions tempdir");
-            let root = dir.keep();
+            let root = dir.path().to_path_buf();
             let b = uuid::Uuid::new_v4();
             let saver = crate::session::SessionSaver::with_base_dir(
                 b,
@@ -1865,8 +1901,9 @@ mod tests {
                 "m".to_string(),
                 root.clone(),
             ));
-            let (transcript, _worker) = TranscriptWorker::spawn(parked_saver);
+            let (transcript, worker) = TranscriptWorker::spawn(parked_saver);
             let mut context = DriverContext {
+                settled_mode: unreachable_config().runner.permission_mode,
                 config: unreachable_config(),
                 defaults: Arc::new(unreachable_config()),
                 defaults_hash: running,
@@ -1908,6 +1945,7 @@ mod tests {
                 "the notice stands exactly when both hashes are recorded and differ: \
                  {recorded:?} against {running:?}, notices {notices:?}"
             );
+            worker.join();
         }
     }
 
@@ -1920,7 +1958,7 @@ mod tests {
         // and a later `/setg permission_mode` would otherwise answer
         // that the session keeps its own when it never had one.
         let dir = tempfile::tempdir().expect("sessions tempdir");
-        let root = dir.keep();
+        let root = dir.path().to_path_buf();
         let b = uuid::Uuid::new_v4();
         let saver =
             crate::session::SessionSaver::with_base_dir(b, "test-model".to_string(), root.clone());
@@ -1944,8 +1982,9 @@ mod tests {
             "m".to_string(),
             root.clone(),
         ));
-        let (transcript, _worker) = TranscriptWorker::spawn(parked_saver);
+        let (transcript, worker) = TranscriptWorker::spawn(parked_saver);
         let mut context = DriverContext {
+            settled_mode: unreachable_config().runner.permission_mode,
             config: unreachable_config(),
             defaults: Arc::new(unreachable_config()),
             defaults_hash: None,
@@ -1978,6 +2017,7 @@ mod tests {
             dch_config::PermissionMode::Auto,
             "the mode still governs the loop from the retained config"
         );
+        worker.join();
     }
 
     #[tokio::test]
@@ -1989,7 +2029,7 @@ mod tests {
         // and the resolved config holds the relation — a hand-edited
         // pair can never fail the launch or half-apply.
         let dir = tempfile::tempdir().expect("sessions tempdir");
-        let root = dir.keep();
+        let root = dir.path().to_path_buf();
         let b = uuid::Uuid::new_v4();
         let saver =
             crate::session::SessionSaver::with_base_dir(b, "test-model".to_string(), root.clone());
@@ -2018,6 +2058,7 @@ mod tests {
         defaults.runner.read_max_bytes = 1_000;
         defaults.runner.max_tool_output_chars = 5_000;
         let mut context = DriverContext {
+            settled_mode: defaults.clone().runner.permission_mode,
             config: defaults.clone(),
             defaults: Arc::new(defaults),
             defaults_hash: None,
@@ -2073,7 +2114,7 @@ mod tests {
         // and contributes nothing, and the resumed session's own value
         // stands. A snapshot dated after the update is adopted.
         let dir = tempfile::tempdir().expect("sessions tempdir");
-        let root = dir.keep();
+        let root = dir.path().to_path_buf();
         let b = uuid::Uuid::new_v4();
         let saver =
             crate::session::SessionSaver::with_base_dir(b, "test-model".to_string(), root.clone());
@@ -2098,6 +2139,7 @@ mod tests {
         let mut previous = dch_config::SessionOverlay::new();
         previous.set("display.theme", toml::Value::String("dracula".to_string()));
         let mut context = DriverContext {
+            settled_mode: dch_config::DchConfig::default().runner.permission_mode,
             config: dch_config::DchConfig::default(),
             defaults: Arc::new(dch_config::DchConfig::default()),
             defaults_hash: None,
@@ -2197,6 +2239,7 @@ mod tests {
         let mut ended_config = unreachable_config();
         ended_config.runner.max_turns = 7;
         let mut context = DriverContext {
+            settled_mode: ended_config.runner.permission_mode,
             config: ended_config,
             defaults: Arc::new(unreachable_config()),
             defaults_hash: None,
@@ -2253,7 +2296,7 @@ mod tests {
         // would seat the runner on the newest conversation with the
         // older file's model and posture.
         let dir = tempfile::tempdir().expect("sessions tempdir");
-        let root = dir.keep();
+        let root = dir.path().to_path_buf();
         let b = uuid::Uuid::new_v4();
         let disk_saver =
             crate::session::SessionSaver::with_base_dir(b, "m1".to_string(), root.clone());
@@ -2307,6 +2350,7 @@ mod tests {
         let (_, state) = TuiObserverState::new().into_observer();
         let (session_tx, _session_rx) = mpsc::unbounded_channel();
         let mut context = DriverContext {
+            settled_mode: unreachable_config().runner.permission_mode,
             config: unreachable_config(),
             defaults: Arc::new(unreachable_config()),
             defaults_hash: None,
@@ -2364,7 +2408,7 @@ mod tests {
         // covers the difference instead of seeding the runner on a
         // history older than the conversation it is shown beside.
         let dir = tempfile::tempdir().expect("sessions tempdir");
-        let root = dir.keep();
+        let root = dir.path().to_path_buf();
         let b = uuid::Uuid::new_v4();
         let disk_saver = Arc::new(crate::session::SessionSaver::with_base_dir(
             b,
@@ -2404,6 +2448,7 @@ mod tests {
         let (_, state) = TuiObserverState::new().into_observer();
         let (session_tx, _session_rx) = mpsc::unbounded_channel();
         let mut context = DriverContext {
+            settled_mode: unreachable_config().runner.permission_mode,
             config: unreachable_config(),
             defaults: Arc::new(unreachable_config()),
             defaults_hash: None,
@@ -2469,6 +2514,7 @@ mod tests {
             path_glob: None,
         }];
         let mut context = DriverContext {
+            settled_mode: config.clone().runner.permission_mode,
             config: config.clone(),
             defaults: Arc::new(config.clone()),
             defaults_hash: None,
@@ -2535,13 +2581,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_preset_selection_survives_the_clear_s_fresh_adoption() {
-        // The round-4 preset-regression case on the clear lane: the
-        // boot config selected p1, a mid-session `/preset p2` recorded
-        // the swap on the lanes, and the `/clear` rotation re-seeds
-        // from the selection in effect — p2's join — so the live deny
-        // cannot silently leave the gate while the boot preset's
-        // allow returns unasked.
+    async fn a_clear_records_and_enforces_the_committed_preset_while_a_preset_command_waits() {
+        // The boot config selected p1 and nothing else was committed; a
+        // `/preset p2` keyed while the `/clear` waited moved the shared cell
+        // to p2 before the clear advanced the generation. The fresh session
+        // records and enforces one selection — the committed p1 — and the
+        // cell is made to say the same: a gate seeded from the cell alone
+        // would enforce p2's deny while the overlay and the running config
+        // say p1, a selection the driver never accepted and refuses as stale
+        // a moment later.
         let dir = tempfile::tempdir().expect("sessions tempdir");
         let id = uuid::Uuid::new_v4();
         let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
@@ -2578,6 +2626,7 @@ mod tests {
             },
         );
         let mut context = DriverContext {
+            settled_mode: config.clone().runner.permission_mode,
             config: config.clone(),
             defaults: Arc::new(config.clone()),
             defaults_hash: None,
@@ -2612,15 +2661,34 @@ mod tests {
         .await;
 
         assert_eq!(
+            context.config.permissions.preset.as_deref(),
+            Some("p1"),
+            "the fresh session's config resolves the committed selection"
+        );
+        assert!(
+            !context.overlay.contains("permissions.preset"),
+            "and the overlay carries no selection the committed one did not state"
+        );
+        assert_eq!(
+            context
+                .lanes
+                .preset_cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            Some("p1".to_string()),
+            "the cell says what the fresh session runs, not what a waiting command asked for"
+        );
+        assert_eq!(
             context
                 .lanes
                 .config_rules_cell
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
-            dch_loop::config_rules_at(&config, Some("p2")),
-            "the fresh session runs the live selection's join — the boot \
-             preset does not come back with the rotation"
+            dch_loop::config_rules_at(&config, Some("p1")),
+            "and the gate is seeded from the same selection — record and enforcement \
+             cannot part at the clear"
         );
         worker.join();
     }
@@ -2654,6 +2722,7 @@ mod tests {
             false,
         );
         let mut context = DriverContext {
+            settled_mode: dch_config::DchConfig::default().runner.permission_mode,
             config: dch_config::DchConfig::default(),
             defaults: Arc::new(dch_config::DchConfig::default()),
             defaults_hash: None,
@@ -2737,6 +2806,7 @@ mod tests {
         let mut config = base.clone();
         config.runner.permission_mode = dch_config::PermissionMode::ReadOnly;
         let mut context = DriverContext {
+            settled_mode: config.runner.permission_mode,
             config,
             defaults: Arc::new(base),
             defaults_hash: None,
@@ -2844,6 +2914,7 @@ mod tests {
             runner,
             submit_rx,
             DriverContext {
+                settled_mode: unreachable_config().runner.permission_mode,
                 config: unreachable_config(),
                 defaults: Arc::new(unreachable_config()),
                 defaults_hash: None,
@@ -2931,6 +3002,7 @@ mod tests {
             runner,
             submit_rx,
             DriverContext {
+                settled_mode: unreachable_config().runner.permission_mode,
                 config: unreachable_config(),
                 defaults: Arc::new(unreachable_config()),
                 defaults_hash: None,
@@ -3039,6 +3111,7 @@ mod tests {
             runner,
             submit_rx,
             DriverContext {
+                settled_mode: unreachable_config().runner.permission_mode,
                 config: unreachable_config(),
                 defaults: Arc::new(unreachable_config()),
                 defaults_hash: None,
@@ -3104,6 +3177,7 @@ mod tests {
             runner,
             submit_rx,
             DriverContext {
+                settled_mode: dch_config::DchConfig::default().runner.permission_mode,
                 config: dch_config::DchConfig::default(),
                 defaults: Arc::new(dch_config::DchConfig::default()),
                 defaults_hash: None,
@@ -3179,6 +3253,7 @@ mod tests {
             toml::Value::String("low".to_string()),
         );
         let mut context = DriverContext {
+            settled_mode: unreachable_config().runner.permission_mode,
             config: unreachable_config(),
             defaults: Arc::new(base),
             defaults_hash: None,
@@ -3234,7 +3309,7 @@ mod tests {
         // carried pair into B's permissions.json — the carryover made
         // durable on disk.
         let dir = tempfile::tempdir().expect("sessions tempdir");
-        let root = dir.keep();
+        let root = dir.path().to_path_buf();
         let a = uuid::Uuid::new_v4();
         let b = uuid::Uuid::new_v4();
         for (id, prefix) in [a, b].iter().zip(["cargo test", "cargo build"]) {
@@ -3269,6 +3344,7 @@ mod tests {
         let (_, state) = TuiObserverState::new().into_observer();
         let (session_tx, _session_rx) = mpsc::unbounded_channel();
         let mut context = DriverContext {
+            settled_mode: unreachable_config().runner.permission_mode,
             config: unreachable_config(),
             defaults: Arc::new(unreachable_config()),
             defaults_hash: None,
@@ -3300,7 +3376,7 @@ mod tests {
             "m".to_string(),
             root.clone(),
         ));
-        let (transcript, _worker) = TranscriptWorker::spawn(parked_saver);
+        let (transcript, worker) = TranscriptWorker::spawn(parked_saver);
         apply_session_command(
             &mut runner,
             &transcript,
@@ -3316,6 +3392,7 @@ mod tests {
             }],
             "the resumed session's own pair replaces the previous session's wholesale"
         );
+        worker.join();
     }
 
     #[tokio::test]
@@ -3329,7 +3406,7 @@ mod tests {
         // publishes the enforced mode — the display never shows a
         // posture the gate does not run.
         let dir = tempfile::tempdir().expect("sessions tempdir");
-        let root = dir.keep();
+        let root = dir.path().to_path_buf();
         let b = uuid::Uuid::new_v4();
         let saver =
             crate::session::SessionSaver::with_base_dir(b, "test-model".to_string(), root.clone());
@@ -3383,6 +3460,7 @@ mod tests {
             },
         ];
         let mut context = DriverContext {
+            settled_mode: defaults.clone().runner.permission_mode,
             config: defaults.clone(),
             defaults: Arc::new(defaults),
             defaults_hash: None,
@@ -3410,7 +3488,7 @@ mod tests {
             "m".to_string(),
             root.clone(),
         ));
-        let (transcript, _worker) = TranscriptWorker::spawn(parked_saver);
+        let (transcript, worker) = TranscriptWorker::spawn(parked_saver);
         apply_session_command(
             &mut runner,
             &transcript,
@@ -3481,6 +3559,7 @@ mod tests {
                 .any(|rule| rule.outcome == dch_permissions::PermissionOutcome::Block),
             "the target's configured tightening half stays"
         );
+        worker.join();
     }
 
     #[tokio::test]
@@ -3495,7 +3574,7 @@ mod tests {
         // repair door the posture left standing now answers
         // "nothing to repair".
         let dir = tempfile::tempdir().expect("sessions tempdir");
-        let root = dir.keep();
+        let root = dir.path().to_path_buf();
         let b = uuid::Uuid::new_v4();
         let damaged_saver =
             crate::session::SessionSaver::with_base_dir(b, "test-model".to_string(), root.clone());
@@ -3555,6 +3634,7 @@ mod tests {
             path_glob: None,
         }];
         let mut context = DriverContext {
+            settled_mode: config.clone().runner.permission_mode,
             config: config.clone(),
             defaults: Arc::new(config.clone()),
             defaults_hash: None,
@@ -3581,7 +3661,7 @@ mod tests {
             "m".to_string(),
             root.clone(),
         ));
-        let (transcript, _worker) = TranscriptWorker::spawn(parked_saver);
+        let (transcript, worker) = TranscriptWorker::spawn(parked_saver);
         apply_session_command(
             &mut runner,
             &transcript,
@@ -3629,6 +3709,7 @@ mod tests {
             "the healthy resume returns the cell to the configuration's own join — \
              the earlier damage cannot withdraw the config layer from this session"
         );
+        worker.join();
     }
 
     /// A driver parked on p1 with two sessions on disk: one that selected
@@ -3735,6 +3816,7 @@ mod tests {
         let mut live_overlay = dch_config::SessionOverlay::new();
         live_overlay.set("permissions.preset", toml::Value::String("p1".to_string()));
         let context = DriverContext {
+            settled_mode: config.clone().runner.permission_mode,
             config: config.clone(),
             defaults: Arc::new(config.clone()),
             defaults_hash: None,
@@ -3799,7 +3881,7 @@ mod tests {
         // selection into the target's saver, so the same session ran two
         // ways by the route it was opened.
         let dir = tempfile::tempdir().expect("sessions tempdir");
-        let root = dir.keep();
+        let root = dir.path().to_path_buf();
         let (session_tx, _session_rx) = mpsc::unbounded_channel();
         let (mut runner, mut context, transcript, config, own, _plain) =
             preset_resume_harness(&root).await;
@@ -3839,7 +3921,7 @@ mod tests {
         // recorded as the target's own. `/clear`, which the README
         // documents separately, keeps its carry-over.
         let dir = tempfile::tempdir().expect("sessions tempdir");
-        let root = dir.keep();
+        let root = dir.path().to_path_buf();
         let (session_tx, _session_rx) = mpsc::unbounded_channel();
         let (mut runner, mut context, transcript, config, _own, plain) =
             preset_resume_harness(&root).await;
@@ -3885,7 +3967,7 @@ mod tests {
         // config named it. The cell now takes p2's rules tightened: its
         // deny is in force, no allow is, and the mode still fails closed.
         let dir = tempfile::tempdir().expect("sessions tempdir");
-        let root = dir.keep();
+        let root = dir.path().to_path_buf();
         let (mut runner, mut context, transcript, config, own, _plain) =
             preset_resume_harness(&root).await;
         crate::session::SessionSaver::with_base_dir(own, "test-model".to_string(), root.clone())
@@ -3949,7 +4031,7 @@ mod tests {
         // runner. The launch route reads the same figure for the same
         // history.
         let dir = tempfile::tempdir().expect("sessions tempdir");
-        let root = dir.keep();
+        let root = dir.path().to_path_buf();
         let id = uuid::Uuid::new_v4();
         let mut overlay = dch_config::SessionOverlay::new();
         overlay.set("security.redact_secrets", toml::Value::Boolean(true));
@@ -3992,6 +4074,7 @@ mod tests {
         let mut running = unreachable_config();
         running.security.redact_secrets = false;
         let mut context = DriverContext {
+            settled_mode: running.runner.permission_mode,
             config: running,
             defaults: Arc::new(dch_config::DchConfig::default()),
             defaults_hash: None,
@@ -4011,7 +4094,7 @@ mod tests {
             "m".to_string(),
             root.clone(),
         ));
-        let (transcript, _worker) = TranscriptWorker::spawn(parked_saver);
+        let (transcript, worker) = TranscriptWorker::spawn(parked_saver);
         apply_session_command(
             &mut runner,
             &transcript,
@@ -4046,6 +4129,7 @@ mod tests {
             !raw,
             "the target's policy scrubbed its history before the runner took it"
         );
+        worker.join();
     }
 
     #[tokio::test]
@@ -4059,7 +4143,7 @@ mod tests {
         // damaged. The restriction cannot evaporate across a
         // save/relaunch; only `/permissions repair` clears it.
         let dir = tempfile::tempdir().expect("sessions tempdir");
-        let root = dir.keep();
+        let root = dir.path().to_path_buf();
         let b = uuid::Uuid::new_v4();
         let saver =
             crate::session::SessionSaver::with_base_dir(b, "test-model".to_string(), root.clone());
@@ -4090,6 +4174,7 @@ mod tests {
         let (_, state) = TuiObserverState::new().into_observer();
         let (session_tx, _session_rx) = mpsc::unbounded_channel();
         let mut context = DriverContext {
+            settled_mode: unreachable_config().runner.permission_mode,
             config: unreachable_config(),
             defaults: Arc::new(unreachable_config()),
             defaults_hash: None,
@@ -4136,7 +4221,7 @@ mod tests {
             "m".to_string(),
             root.clone(),
         ));
-        let (transcript, _worker) = TranscriptWorker::spawn(parked_saver);
+        let (transcript, worker) = TranscriptWorker::spawn(parked_saver);
         apply_session_command(
             &mut runner,
             &transcript,
@@ -4201,6 +4286,7 @@ mod tests {
             raw.contains("cargo fmt"),
             "the re-answer itself did land: {raw}"
         );
+        worker.join();
     }
 
     #[tokio::test]
@@ -4242,6 +4328,7 @@ mod tests {
             toml::Value::String("low".to_string()),
         );
         let mut context = DriverContext {
+            settled_mode: unreachable_config().runner.permission_mode,
             config: unreachable_config(),
             defaults: Arc::new(base),
             defaults_hash: None,
@@ -4314,6 +4401,7 @@ mod tests {
         let mut live = unreachable_config();
         live.api.model = "flag-model".to_string();
         let mut context = DriverContext {
+            settled_mode: live.runner.permission_mode,
             config: live,
             defaults: Arc::new(unreachable_config()),
             defaults_hash: None,
@@ -4358,9 +4446,9 @@ mod tests {
         let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
             uuid::Uuid::new_v4(),
             "test-model".to_string(),
-            dir.keep(),
+            dir.path().to_path_buf(),
         ));
-        let (handle, _worker) = TranscriptWorker::spawn(Arc::clone(&saver));
+        let (handle, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
         let runner = unreachable_runner().await;
         let (_, state) = TuiObserverState::new().into_observer();
         let (submit_tx, submit_rx) = mpsc::unbounded_channel();
@@ -4382,6 +4470,7 @@ mod tests {
             runner,
             submit_rx,
             DriverContext {
+                settled_mode: unreachable_config().runner.permission_mode,
                 config: unreachable_config(),
                 defaults: Arc::new(unreachable_config()),
                 defaults_hash: None,
@@ -4444,6 +4533,7 @@ mod tests {
             "the saver names the loop that actually writes the fresh session: the clear dropped \
              the switch's override, so the fresh runner was built on the defaults' model"
         );
+        worker.join();
     }
 
     #[test]

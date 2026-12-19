@@ -183,6 +183,29 @@ impl TuiApp {
         }
     }
 
+    /// Turn the side list's entry for a returned steer into the prompt it was requeued as.
+    ///
+    /// A steer the run ended without reading goes back to the queue under a
+    /// new id, and while a change is pending the `Guidance` entry it kept —
+    /// which carries no id, so no edit can reach it — becomes a `Prompt`
+    /// entry under that id, at the same position: an edit to the requeued
+    /// prompt then rewrites what the verdict replays, instead of leaving Up
+    /// offering words the queue no longer holds. Steers sharing wording are
+    /// matched in acceptance order — the first returned is the first
+    /// accepted — since the return hands them back in the order they came.
+    pub(crate) fn rekey_returned_guidance(&mut self, text: &str, id: u64) {
+        let entry = self
+            .pending_fresh_recall
+            .iter_mut()
+            .find(|entry| matches!(entry, PendingRecall::Guidance { text: kept } if kept == text));
+        if let Some(entry) = entry {
+            *entry = PendingRecall::Prompt {
+                id,
+                text: text.to_string(),
+            };
+        }
+    }
+
     /// Tell the driver that the prompt `id` was corrected after it went out.
     ///
     /// The gone-arm of a commit: the entry left the queue while its text

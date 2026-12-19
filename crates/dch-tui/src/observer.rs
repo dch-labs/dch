@@ -82,6 +82,32 @@ fn compaction_failure_text(tokens_before: u64, context_window: u64, cause: Optio
     }
 }
 
+/// One run-level failure as the display drains it.
+///
+/// The failure's text and the driver's overlay count when it was
+/// recorded — the run's own conversation, named the way every graduation
+/// names its. A drain that splits a batch at a claim partitions the
+/// failures by that count: the ones recorded under it were the outgoing
+/// run's and land on the outgoing conversation, the ones at or past it
+/// belong to the held turn and ride the hold with its prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunFailure {
+    /// The driver's overlay count when the failure was recorded.
+    ///
+    /// The conversation the failing run served: a drain that finds the
+    /// panel past this count drops the failure rather than rowing it into
+    /// the conversation that followed, and a drain that splits at a claim
+    /// reads it to say which side of the claim the run failed on.
+    pub boundary: u64,
+
+    /// The failure's message, as the row spells it.
+    ///
+    /// The driver's own wording for the run's error, or the observer's for a
+    /// compaction pass that failed; landed verbatim, one row per failure, in
+    /// the order recorded.
+    pub text: String,
+}
+
 /// One compaction event, as the display drains it.
 ///
 /// The transcript row the observer coins, riding the pass number the
@@ -108,6 +134,15 @@ pub struct CompactionEvent {
     /// the same counter a sent prompt draws from, so the display can
     /// land the two in the order they happened.
     pub seq: u64,
+
+    /// The driver's overlay count when the pass fired.
+    ///
+    /// The transcript the row belongs to, as every graduation names
+    /// its own: a pass that settled in a conversation the panel has
+    /// since left is dropped at the landing, never appended to the
+    /// one that replaced it — the sequence orders the rows of one
+    /// transcript and says nothing about which one.
+    pub boundary: u64,
 }
 
 /// One turn-end publication of the engine's committed history.
@@ -794,10 +829,13 @@ pub struct TuiObserverState {
 
     /// Run-level failures the display has not taken yet.
     ///
-    /// Written by the mode driver when a submitted task's run fails;
-    /// the display drains the buffer on redraw, surfacing each
-    /// failure as an error row in the conversation.
-    pub errors: Arc<Mutex<Vec<String>>>,
+    /// Written by the mode driver when a submitted task's run fails, and
+    /// by the observer when a compaction pass fails; each names the run
+    /// that produced it by the count it was recorded under. The display
+    /// drains the buffer on redraw, surfacing each as an error row in the
+    /// conversation that run served, and dropping the ones from a
+    /// conversation it has left.
+    pub errors: Arc<Mutex<Vec<RunFailure>>>,
 
     /// Compaction notices awaiting the conversation.
     ///
@@ -1646,9 +1684,14 @@ impl LoopObserver for TuiObserver {
             .state
             .event_seq
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let boundary = self
+            .state
+            .overlay_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
         recover(&self.state.compactions).push(CompactionEvent {
             pass,
             seq,
+            boundary,
             record: compaction_notice(
                 ctx.tokens_before,
                 ctx.tokens_after,
@@ -1668,11 +1711,18 @@ impl LoopObserver for TuiObserver {
         // The pass died: the error row is the durable record; the
         // running notice yields the same way the success row makes it.
         *recover(&self.state.health) = HealthNotice::Idle;
-        recover(&self.state.errors).push(compaction_failure_text(
-            ctx.tokens_before,
-            ctx.context_window,
-            ctx.error.as_deref(),
-        ));
+        let boundary = self
+            .state
+            .overlay_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        recover(&self.state.errors).push(RunFailure {
+            boundary,
+            text: compaction_failure_text(
+                ctx.tokens_before,
+                ctx.context_window,
+                ctx.error.as_deref(),
+            ),
+        });
         self.notify();
     }
 

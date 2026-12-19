@@ -802,7 +802,10 @@ fn reset_clears_every_buffer_and_the_private_maps() {
     observer.on_tool_call_received(&received("call-1", "Edit", json!("x")));
     observer.on_tool_pre(&pre("call-1", "Edit"));
     observer.on_stream_success(&stream(0, 10, 20));
-    kept.errors.lock().unwrap().push("run failed".to_string());
+    kept.errors.lock().unwrap().push(dch_tui::RunFailure {
+        boundary: 0,
+        text: "run failed".to_string(),
+    });
     observer.reset();
 
     assert!(kept.streaming_text.lock().unwrap().is_empty());

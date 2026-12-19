@@ -79,7 +79,12 @@ fn post_run_error(state: &TuiObserverState, err: &loopctl::error::LoopError) {
         .errors
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(err.to_string());
+        .push(dch_tui::RunFailure {
+            boundary: state
+                .overlay_generation
+                .load(std::sync::atomic::Ordering::SeqCst),
+            text: err.to_string(),
+        });
     state.render_notify.notify(1);
 }
 
@@ -185,6 +190,21 @@ pub(crate) struct DriverContext {
     /// switch, so a rebuild — a resume, a later switch — runs on the
     /// settings in effect at that moment, not the launch-time ones.
     pub(crate) config: dch_config::DchConfig,
+
+    /// The mode the session settled under, as distinct from the one in
+    /// [`config`](Self::config).
+    ///
+    /// The mode the session's start, an accepted `/mode`, a clear or a resume
+    /// installed — the one the loop runs. The configuration's own mode is
+    /// not that: a rebuild's carry
+    /// ([`carry_live_permission_mode`](crate::tui::rebuilds::carry_live_permission_mode))
+    /// overwrites it with the shared cell's value for enforcement, and the
+    /// cell holds whatever the panel last keyed, a request the driver may go
+    /// on to refuse. A stale move refused after such a switch, or a move whose
+    /// rebuild fails, rolls the cell back to this value — the mode the
+    /// session runs — never to the one it asked for, so a refusal never
+    /// loosens the gate.
+    pub(crate) settled_mode: dch_config::PermissionMode,
 
     /// The defaults the session resolves against.
     ///
@@ -632,6 +652,7 @@ pub(crate) async fn drive_submissions(
         runner,
         receiver,
         DriverContext {
+            settled_mode: dch_config::DchConfig::default().runner.permission_mode,
             config: dch_config::DchConfig::default(),
             defaults: std::sync::Arc::new(dch_config::DchConfig::default()),
             defaults_hash: None,
@@ -758,7 +779,7 @@ mod tests {
             let errors = state.errors.lock().unwrap();
             assert_eq!(errors.len(), 1, "the verbatim error row lands");
             assert!(
-                errors[0].contains("Rate-limit escalation"),
+                errors[0].text.contains("Rate-limit escalation"),
                 "the row keeps the provider's facts verbatim: {:?}",
                 errors[0]
             );
@@ -846,6 +867,7 @@ mod tests {
                 runner,
                 rx,
                 DriverContext {
+                    settled_mode: config.clone().runner.permission_mode,
                     config: config.clone(),
                     defaults: Arc::new(config.clone()),
                     defaults_hash: None,
@@ -916,7 +938,10 @@ mod tests {
         {
             let errors = state.errors.lock().unwrap();
             assert_eq!(errors.len(), 1, "exactly one failure is recorded");
-            assert!(!errors[0].is_empty(), "the failure carries its message");
+            assert!(
+                !errors[0].text.is_empty(),
+                "the failure carries its message"
+            );
         }
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(100), listener)
@@ -971,6 +996,7 @@ mod tests {
                 runner,
                 rx,
                 DriverContext {
+                    settled_mode: unreachable_config().runner.permission_mode,
                     config: unreachable_config(),
                     defaults: Arc::new(unreachable_config()),
                     defaults_hash: None,
@@ -1311,6 +1337,7 @@ mod tests {
         config.api.context_window = Some(200_000);
         let lanes = InteractiveLanes::detached().with_telemetry(handle.clone());
         let context = DriverContext {
+            settled_mode: config.clone().runner.permission_mode,
             config: config.clone(),
             defaults: Arc::new(config.clone()),
             defaults_hash: None,
@@ -1504,7 +1531,7 @@ mod tests {
         {
             let errors = state.errors.lock().expect("errors lock");
             assert_eq!(
-                errors.first().map(String::as_str),
+                errors.first().map(|failure| failure.text.as_str()),
                 Some(loopctl::error::LoopError::Cancelled.to_string().as_str()),
                 "the cancelled run records its own failure; the queued prompt's \
                  turn is the next story, not part of this one"
@@ -1877,7 +1904,7 @@ mod tests {
         assert!(
             errors
                 .iter()
-                .any(|row| row == &loopctl::error::LoopError::Cancelled.to_string()),
+                .any(|row| row.text == loopctl::error::LoopError::Cancelled.to_string()),
             "the exit's stop lands as the same cancelled record an \
              in-app cancel leaves: {errors:?}"
         );
@@ -2149,6 +2176,7 @@ mod tests {
             runner,
             rx,
             DriverContext {
+                settled_mode: config.clone().runner.permission_mode,
                 config: config.clone(),
                 defaults: Arc::new(config),
                 defaults_hash: None,
@@ -2263,7 +2291,7 @@ mod tests {
                 .lock()
                 .expect("errors lock")
                 .iter()
-                .any(|row| row == &loopctl::error::LoopError::Cancelled.to_string())
+                .any(|row| row.text == loopctl::error::LoopError::Cancelled.to_string())
             {
                 reported = true;
                 break;
@@ -2306,7 +2334,7 @@ mod tests {
                 .lock()
                 .expect("errors lock")
                 .iter()
-                .any(|row| row == &loopctl::error::LoopError::Cancelled.to_string()),
+                .any(|row| row.text == loopctl::error::LoopError::Cancelled.to_string()),
             "the stopped turn's row stands — no hushing for a foreign flag"
         );
     }
@@ -2377,7 +2405,7 @@ mod tests {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter()
-                .any(|row| row == &loopctl::error::LoopError::Cancelled.to_string())
+                .any(|row| row.text == loopctl::error::LoopError::Cancelled.to_string())
             {
                 row_appeared = true;
                 break;
@@ -2465,7 +2493,7 @@ mod tests {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter()
-                .any(|row| row == &loopctl::error::LoopError::Cancelled.to_string())
+                .any(|row| row.text == loopctl::error::LoopError::Cancelled.to_string())
             {
                 row_appeared = true;
                 break;
@@ -2552,7 +2580,7 @@ mod tests {
                 "the submission runs rather than being eaten by the stale trip"
             );
             assert_ne!(
-                errors.first().map(String::as_str),
+                errors.first().map(|failure| failure.text.as_str()),
                 Some(loopctl::error::LoopError::Cancelled.to_string().as_str()),
                 "the run must reach its provider failure, not die on a \
                  cancel nobody pressed for it"
@@ -2586,6 +2614,7 @@ mod tests {
             runner,
             rx,
             DriverContext {
+                settled_mode: context.runner.permission_mode,
                 config: context,
                 defaults: Arc::new(dch_config::DchConfig::default()),
                 defaults_hash: None,
@@ -2651,7 +2680,7 @@ mod tests {
                  eaten by the stale trip"
             );
             assert_ne!(
-                errors.first().map(String::as_str),
+                errors.first().map(|failure| failure.text.as_str()),
                 Some(loopctl::error::LoopError::Cancelled.to_string().as_str()),
                 "the run must reach its provider failure, not die on a \
                  cancel nobody pressed for it"

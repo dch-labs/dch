@@ -267,10 +267,14 @@ const REGISTRY: &[Spec] = &[
         detail: "Lays `key = value` on this session's own config layer: the \
                  value applies to the running session — display values on the \
                  spot, the permission mode through its shared cell, loop keys \
-                 through a live rebuild, and logging or terminal setup stored \
-                 for the next launch — and rides the session file, so a \
-                 resume keeps it. It does not touch your defaults file; make \
-                 a value the default with `/setg <key> <value>`. `/set model \
+                 through a live rebuild, and terminal setup stored for the \
+                 next launch — and rides the session file, so a resume keeps \
+                 it. The operator's own keys — `api_key`, `base_url`, \
+                 `copy_command`, `redact_secrets`, the logging and telemetry \
+                 setup — are not session settings: `/set` names `/setg` for \
+                 them, your defaults file being where every session reads \
+                 them. `/set` does not touch that file; make a value the \
+                 default with `/setg <key> <value>`. `/set model \
                  X` switches the live model (it is `/model X` in disguise), \
                  and `/config` lists every value with its origin marked.",
     },

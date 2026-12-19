@@ -51,6 +51,7 @@ pub use self::config::security::SecurityConfig;
 pub use self::config::telemetry::{
     CAPTURE_CONFIG_ALL, CaptureConfig, DetailConfig, LOG_LEVEL_NAMES, LangfuseTracesConfig,
     MetricsModeConfig, ProtocolConfig, SinkConfig, TelemetryConfig, is_log_level,
+    require_secure_url,
 };
 pub use self::config::{DchConfig, DchConfigError, LoadedConfig, config_dir, defaults_hash};
 

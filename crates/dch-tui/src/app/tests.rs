@@ -332,6 +332,7 @@ fn a_stale_turn_publication_never_backfills_a_later_manual_pass() {
         .lock()
         .expect("the compaction lock")
         .push(CompactionEvent {
+            boundary: 0,
             seq: 0,
             pass: 2,
             record: TuiMessage::Compacted {
@@ -383,6 +384,7 @@ fn a_late_filing_never_serves_a_later_pass() {
         .lock()
         .expect("the compaction lock")
         .push(CompactionEvent {
+            boundary: 0,
             seq: 0,
             pass: 1,
             record: compacted_row("threshold exceeded"),
@@ -414,6 +416,7 @@ fn a_late_filing_never_serves_a_later_pass() {
         .lock()
         .expect("the compaction lock")
         .push(CompactionEvent {
+            boundary: 0,
             seq: 0,
             pass: 2,
             record: compacted_row("manual"),
@@ -466,6 +469,7 @@ fn an_ordinary_message_addition_keeps_a_standing_debt_standing() {
         .lock()
         .expect("the compaction lock")
         .push(CompactionEvent {
+            boundary: 0,
             seq: 0,
             pass: 1,
             record: compacted_row("threshold exceeded"),
@@ -6631,6 +6635,7 @@ fn a_prompt_claimed_right_after_a_settled_pass_lands_after_the_compaction_row() 
         .lock()
         .expect("the compaction lock")
         .push(CompactionEvent {
+            boundary: 0,
             pass,
             seq: seq_pass,
             record: compacted_row("manual"),
@@ -6689,6 +6694,7 @@ fn a_prompt_claimed_right_after_a_settled_pass_lands_after_the_compaction_row() 
         .lock()
         .expect("the compaction lock")
         .push(CompactionEvent {
+            boundary: 0,
             pass: pass.saturating_add(1),
             seq: seq_pass,
             record: compacted_row("threshold exceeded"),

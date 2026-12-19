@@ -26,7 +26,8 @@ use super::permissions_bridge::{
     wire_permission_memory,
 };
 use super::transcript::{
-    MachineSnapshot, TranscriptHandle, TranscriptWorker, recorded_compactions, snapshot_tokens,
+    AdoptedState, MachineSnapshot, TranscriptHandle, TranscriptWorker, recorded_compactions,
+    snapshot_tokens,
 };
 
 /// Publish the resumed machine history to the shared state and the
@@ -827,8 +828,10 @@ pub(crate) fn session_driver_context(
     shutting_down: Arc<AtomicBool>,
     lanes: InteractiveLanes,
 ) -> DriverContext {
+    let settled_mode = config.runner.permission_mode;
     DriverContext {
         config,
+        settled_mode,
         defaults: Arc::new(layers.defaults.clone()),
         defaults_hash: Some(layers.defaults_hash),
         flags: Arc::new(layers.flags.clone()),
@@ -1460,7 +1463,10 @@ pub(crate) enum ResumedConfigError {
 /// precedence a launch resolution gives them. Entries the defaults refuse
 /// are dropped one by one and named (the launch path's own rule, on the
 /// live path), and the live preset selection is lane state the adoption
-/// must not withdraw.
+/// must not withdraw. What the cut refused and the defaults dropped comes
+/// back as one text rather than being posted here: the notice row holds
+/// one text, and the resume's own verdict may have more to say — a
+/// defaults move, damaged permissions — so the caller joins them.
 ///
 /// # Errors
 ///
@@ -1470,8 +1476,14 @@ pub(crate) enum ResumedConfigError {
 fn resumed_run_config(
     context: &DriverContext,
     outcome: &crate::resume::ResumeOutcome,
-    session_tx: &mpsc::UnboundedSender<SessionUpdate>,
-) -> Result<(dch_config::DchConfig, dch_config::SessionOverlay), ResumedConfigError> {
+) -> Result<
+    (
+        dch_config::DchConfig,
+        dch_config::SessionOverlay,
+        Option<String>,
+    ),
+    ResumedConfigError,
+> {
     let mut overlay = outcome.overlay.clone();
     if overlay.get("api.model").is_none() && !outcome.model.trim().is_empty() {
         overlay.set("api.model", toml::Value::String(outcome.model.clone()));
@@ -1490,28 +1502,23 @@ fn resumed_run_config(
         dropped,
     } = dch_config::adopt_resumed_overlay(&context.defaults, &context.flags, &overlay)
         .map_err(|err| ResumedConfigError::Unresolvable(err.to_string()))?;
-    if !refused.is_empty() {
-        post_session_notice(
-            session_tx,
-            format!(
-                "refused session setting(s) a saved session may not carry: {} — the rest is \
-                 your defaults file's",
-                refused.join(", ")
-            ),
-        );
-    }
-    if !dropped.is_empty() {
-        post_session_notice(
-            session_tx,
-            format!(
-                "dropped session setting(s) the current defaults refuse: {}",
-                dropped.join(", ")
-            ),
-        );
-    }
+    let refused_notice = (!refused.is_empty()).then(|| {
+        format!(
+            "refused session setting(s) a saved session may not carry: {} — the rest is \
+             your defaults file's",
+            refused.join(", ")
+        )
+    });
+    let dropped_notice = (!dropped.is_empty()).then(|| {
+        format!(
+            "dropped session setting(s) the current defaults refuse: {}",
+            dropped.join(", ")
+        )
+    });
+    let layer_notice = join_notices(refused_notice, dropped_notice);
     let config = crate::headless::resolve(&context.defaults, &overlay, &context.flags)
         .map_err(|err| ResumedConfigError::Unresolvable(err.to_string()))?;
-    Ok((config, overlay))
+    Ok((config, overlay, layer_notice))
 }
 
 /// Adopt the rebuilt runner for the resumed session, or refuse.
@@ -1654,12 +1661,14 @@ fn defaults_moved_notice(recorded: Option<u64>, running: Option<u64>) -> Option<
     .then(|| crate::resume::DEFAULTS_MOVED.to_string())
 }
 
-/// Two notices the lane could only hold one of, said in one text.
+/// Two notices the lane could only hold one of, said in one text, the first before the second.
 ///
 /// The notice row is a single slot: two posts in one verdict would leave
-/// only the second standing. Both sentences ride one text instead, the
-/// defaults move first — it explains what the session now runs under — and
-/// the damage after it, each as it would have stood alone.
+/// only the second standing. Both sentences ride one text instead, in the
+/// order the caller joins them — on a resume, what the trust boundary
+/// refused first, since it says what the file tried to carry; the defaults
+/// move next, which explains what the session now runs under; the damage
+/// last — each as it would have stood alone.
 fn join_notices(first: Option<String>, second: Option<String>) -> Option<String> {
     match (first, second) {
         (Some(first), Some(second)) => Some(format!("{first} {second}")),
@@ -1708,7 +1717,7 @@ pub(crate) async fn resume_into_session(
     };
     let resumed_history = outcome.history.clone();
     let recorded_hash = outcome.defaults_hash;
-    let (config, adopted_overlay) = match resumed_run_config(context, &outcome, session_tx) {
+    let (config, adopted_overlay, layer_notice) = match resumed_run_config(context, &outcome) {
         Ok(pieces) => pieces,
         Err(err) => {
             refuse_resume(session_tx);
@@ -1781,8 +1790,11 @@ pub(crate) async fn resume_into_session(
         &context.config.api.model,
         outcome.title.clone(),
         recorded_mode,
-        adopted_overlay.clone(),
-        resumed_history.clone(),
+        AdoptedState {
+            overlay: adopted_overlay.clone(),
+            history: resumed_history.clone(),
+            adopted_at: outcome.saved_at,
+        },
     );
     context.state.note_adoption(target);
     context
@@ -1790,7 +1802,8 @@ pub(crate) async fn resume_into_session(
         .telemetry
         .set_session_override(Some(outcome.session_id));
     let (enforced_mode, damage) = enforce_resumed_permissions(transcript, context, standing_mode);
-    if let Some(text) = join_notices(defaults_moved, damage) {
+    context.settled_mode = enforced_mode;
+    if let Some(text) = join_notices(layer_notice, join_notices(defaults_moved, damage)) {
         post_session_notice(session_tx, text);
     }
     transcript.send_machine(machine_snapshot(
@@ -2009,6 +2022,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("sessions tempdir");
         let (transcript, _worker) = TranscriptWorker::spawn(saver);
         let mut context = DriverContext {
+            settled_mode: crate::tui::test_support::unreachable_config()
+                .runner
+                .permission_mode,
             config: crate::tui::test_support::unreachable_config(),
             defaults: Arc::new(crate::tui::test_support::unreachable_config()),
             defaults_hash: None,
@@ -2865,8 +2881,11 @@ mod tests {
             "m",
             None,
             None,
-            dch_config::SessionOverlay::new(),
-            Vec::new(),
+            AdoptedState {
+                overlay: dch_config::SessionOverlay::new(),
+                history: Vec::new(),
+                adopted_at: chrono::Utc::now(),
+            },
         );
         assert_eq!(
             exit_reads(),

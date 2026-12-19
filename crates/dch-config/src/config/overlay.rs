@@ -73,8 +73,31 @@ impl SessionOverlay {
         let Some((head, tail)) = split_path(path) else {
             return;
         };
+        self.set_at(&head, &tail, value);
+    }
+
+    /// Set `value` at the keys `segments` name, creating its sections.
+    ///
+    /// The segment form of [`set`](Self::set), for a leaf a document already
+    /// spelled: each segment is one key exactly as stated, so a key holding a
+    /// dot stays one key rather than being split into a path — the cut that
+    /// keeps a saved layer writes back through this, so what it keeps keeps
+    /// its own shape.
+    fn set_segments(&mut self, segments: &[String], value: toml::Value) {
+        let Some((head, tail)) = segments.split_first() else {
+            return;
+        };
+        self.set_at(head, tail, value);
+    }
+
+    /// Set `value` at `head` and the remaining `tail`, the body of both setters.
+    ///
+    /// The one place a leaf is written: a bare head is the leaf itself, and
+    /// otherwise the head opens or replaces its table and the tail descends,
+    /// so the dotted and the segment setters differ only in how they split.
+    fn set_at(&mut self, head: &str, tail: &[String], value: toml::Value) {
         if tail.is_empty() {
-            self.root.insert(head, value);
+            self.root.insert(head.to_string(), value);
             return;
         }
         let entry = self
@@ -84,7 +107,7 @@ impl SessionOverlay {
         if !entry.is_table() {
             *entry = toml::Value::Table(toml::map::Map::new());
         }
-        set_in_table(entry, &tail, value);
+        set_in_table(entry, tail, value);
     }
 
     /// The value at the dotted `path`, or `None` when nothing stands there.
@@ -139,16 +162,21 @@ impl SessionOverlay {
     /// document tried to carry. An array the document states whole is one
     /// entry, refused or kept as a unit; a table is cut leaf by leaf, so a
     /// section holding both a session's key and the operator's keeps the one
-    /// and refuses the other. Nothing of a refused entry is kept in part.
+    /// and refuses the other. Nothing of a refused entry is kept in part. Each
+    /// leaf is judged by its own keys
+    /// ([`session_may_carry_segments`](crate::config::fields::session_may_carry_segments)),
+    /// never by the dotted spelling a notice prints, so a quoted key that
+    /// spells a path is refused rather than read as that path — and what is
+    /// kept keeps the shape it was stated in.
     #[must_use]
     pub fn session_owned(&self) -> (SessionOverlay, Vec<String>) {
         let mut kept = SessionOverlay::new();
         let mut refused = Vec::new();
-        for (path, value) in self.entries() {
-            if crate::config::fields::session_may_carry(&path) {
-                kept.set(&path, value);
+        for (segments, value) in self.leaves() {
+            if crate::config::fields::session_may_carry_segments(&segments) {
+                kept.set_segments(&segments, value);
             } else {
-                refused.push(path);
+                refused.push(segments.join("."));
             }
         }
         (kept, refused)
@@ -158,15 +186,29 @@ impl SessionOverlay {
     ///
     /// The walk a resume's per-entry adoption takes and a rendered document
     /// needs: one dotted path per leaf, sorted, whatever depth the leaf
-    /// sits at.
+    /// sits at. The dots are the notice's spelling: a key that itself holds
+    /// one prints the same as a path through it, which is why the trust
+    /// boundary judges each leaf by its own keys and not by this walk.
     #[must_use]
     pub fn entries(&self) -> Vec<(String, toml::Value)> {
-        let mut paths = Vec::new();
-        for (section, value) in &self.root {
-            collect_paths(section, value, &mut paths);
+        self.leaves()
+            .into_iter()
+            .map(|(segments, value)| (segments.join("."), value))
+            .collect()
+    }
+
+    /// Every stated leaf as its keys, one segment each, in the order its dotted spelling sorts.
+    ///
+    /// The walk the trust boundary takes: a table descends into its entries
+    /// and a scalar or an array is itself the leaf, so a key holding a dot
+    /// stays one segment and cannot be mistaken for the path it spells.
+    fn leaves(&self) -> Vec<(Vec<String>, toml::Value)> {
+        let mut leaves = Vec::new();
+        for (key, value) in &self.root {
+            collect_leaves(std::slice::from_ref(key), value, &mut leaves);
         }
-        paths.sort_by(|left, right| left.0.cmp(&right.0));
-        paths
+        leaves.sort_by_key(|(segments, _)| segments.join("."));
+        leaves
     }
 }
 
@@ -225,20 +267,25 @@ fn remove_from_table(
     removed
 }
 
-/// Collect every leaf of `value` as a dotted path prefixed by `prefix`.
+/// Collect every leaf of `value` under the keys `prefix` names.
 ///
 /// A table descends into its entries; a scalar or an array is itself the
 /// leaf at `prefix` — an array is one value the overlay states whole, the
-/// way the file spells one.
-fn collect_paths(prefix: &str, value: &toml::Value, paths: &mut Vec<(String, toml::Value)>) {
+/// way the file spells one. Each key is one segment as stated, dot or not.
+fn collect_leaves(
+    prefix: &[String],
+    value: &toml::Value,
+    leaves: &mut Vec<(Vec<String>, toml::Value)>,
+) {
     if let toml::Value::Table(entries) = value {
         for (key, inner) in entries {
-            let path = format!("{prefix}.{key}");
-            collect_paths(&path, inner, paths);
+            let mut path = prefix.to_vec();
+            path.push(key.clone());
+            collect_leaves(&path, inner, leaves);
         }
         return;
     }
-    paths.push((prefix.to_string(), value.clone()));
+    leaves.push((prefix.to_vec(), value.clone()));
 }
 
 #[cfg(test)]
@@ -266,6 +313,37 @@ mod tests {
             "the set key stands at its path"
         );
         assert!(!overlay.is_empty(), "one key set is an overlay");
+    }
+
+    #[test]
+    fn a_literal_dotted_key_is_refused_rather_than_read_as_the_nested_path() {
+        // A saved document may spell a path as one quoted key —
+        // `"display.theme" = "nord"` — which the vocabulary never writes and
+        // whose printed spelling is the nested path's own. Judged by its keys,
+        // it is a stranger and refused by name; the nested theme beside it
+        // passes, and the two never collapse into one entry of the kept layer.
+        let subject: SessionOverlay = serde_json::from_value(serde_json::json!({
+            "display.theme": "nord",
+            "display": { "theme": "gruvbox" }
+        }))
+        .expect("the document parses as an overlay");
+        let (kept, refused) = subject.session_owned();
+        assert_eq!(
+            kept.get("display.theme").and_then(toml::Value::as_str),
+            Some("gruvbox"),
+            "the nested theme is the session's, as it was stated"
+        );
+        assert_eq!(
+            kept.entries().len(),
+            1,
+            "and nothing else rides the layer: {:?}",
+            kept.entries()
+        );
+        assert_eq!(
+            refused,
+            vec!["display.theme".to_string()],
+            "the quoted key is refused by the only spelling a notice has"
+        );
     }
 
     #[test]

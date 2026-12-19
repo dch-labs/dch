@@ -1409,16 +1409,23 @@ mod tests {
     }
 
     #[test]
-    fn a_set_copy_command_takes_effect_without_a_restart() {
+    fn a_setg_copy_command_takes_effect_without_a_restart() {
         // The copier closes over the configured command at
-        // construction; the live arm rebuilds it, so a mid-session
-        // /set copy_command routes the very next copy through the new
-        // command — read off the transport factory the chain is built
-        // through, which writes nothing to the developer's clipboard.
+        // construction; the defaults reload's live arm rebuilds it, so a
+        // mid-session /setg copy_command — the operator's door, since the
+        // command is the operator's and never a session's — routes the very
+        // next copy through the new command, read off the transport factory
+        // the chain is built through, which writes nothing to the
+        // developer's clipboard.
+        let dir = tempfile::tempdir().expect("tempdir");
         let offered = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
         let mut app = app();
+        app.set_defaults_target(Some(crate::app::session_commands::DefaultsTarget {
+            source: None,
+            dir: dir.path().to_path_buf(),
+        }));
         app.set_transport_factory(recording_transports(Arc::clone(&offered)));
-        app.run_command(Command::Set {
+        app.run_command(Command::SetGlobal {
             key: "copy_command".to_string(),
             value: "cat > /dev/null".to_string(),
         });
@@ -1440,8 +1447,9 @@ mod tests {
 
     #[test]
     fn an_unset_clipboard_command_survives_an_older_running_snapshot() {
-        // The session stated a copy command; the user unset it, and the
-        // restore landed — then the older running snapshot, taken while the
+        // The layers stated a copy command — the fixture's verdict carries
+        // it, as an operator's defaults would — the user unset it, and the
+        // restore landed; then the older running snapshot, taken while the
         // command stood, arrives last. The snapshot's construction fields
         // stand, but its display keys follow the layers, which no longer
         // state a command: the next copy does not ride the unset command.

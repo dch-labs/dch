@@ -299,7 +299,7 @@ impl TuiApp {
                 .errors
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            errors.retain(|text| text != "Agent cancelled");
+            errors.retain(|failure| failure.text != "Agent cancelled");
         }
         if let Some(retained) = self.exit.kept_reasoning.as_deref() {
             let mut graduations = self
@@ -826,8 +826,14 @@ mod tests {
                 .errors
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            errors.push(loopctl::error::LoopError::Cancelled.to_string());
-            errors.push("a late unrelated failure".to_string());
+            errors.push(crate::observer::RunFailure {
+                boundary: 0,
+                text: loopctl::error::LoopError::Cancelled.to_string(),
+            });
+            errors.push(crate::observer::RunFailure {
+                boundary: 0,
+                text: "a late unrelated failure".to_string(),
+            });
         }
         app.drain_late_graduations_at_exit();
         let records = app

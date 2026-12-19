@@ -905,7 +905,8 @@ impl TuiApp {
         let mut promised = 0usize;
         self.queue.handed = None;
         for text in taken {
-            let id = self.push_queued(text);
+            let id = self.push_queued(text.clone());
+            self.rekey_returned_guidance(&text, id);
             if self.host.send_queued_id(id) {
                 promised = promised.saturating_add(1);
             }
@@ -1284,9 +1285,76 @@ mod tests {
     use crate::app::TuiApp;
     use crate::app::test_support::*;
 
+    use crate::app::PendingRecall;
     use crate::message::TuiMessage;
     use crate::observer::HealthNotice;
     use crossterm::event::KeyModifiers;
+
+    struct Owed(std::sync::Mutex<Vec<String>>);
+
+    impl crate::guidance::Guidance for Owed {
+        fn steer(&self, _text: String) -> bool {
+            true
+        }
+
+        fn take_returned(&self) -> Vec<String> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+
+    #[test]
+    fn a_returned_steer_becomes_the_prompt_it_was_requeued_as_on_the_side_list() {
+        // Two steers sharing wording were accepted while a resume was
+        // pending, each keeping a Guidance entry on the side list — no id,
+        // so no edit could reach it. The run read neither, and the return
+        // hands both back to the queue under new ids: each entry becomes a
+        // Prompt entry under its own id, in acceptance order and in place,
+        // so an edit to either requeued prompt rewrites the entry the
+        // verdict will replay rather than leaving Up offering words the
+        // queue no longer holds.
+        let mut app = app();
+        app.set_composer_history(crate::input::ComposerHistory::new());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
+        app.run_command(crate::commands::Command::Resume {
+            target: Some("11111111-1111-1111-1111-111111111111".to_string()),
+        });
+        app.recall_guidance("again");
+        app.recall_guidance("again");
+        app.set_guidance(Some(std::sync::Arc::new(Owed(std::sync::Mutex::new(
+            vec!["again".to_string(), "again".to_string()],
+        )))));
+        app.return_guidance();
+        let entries: Vec<(u64, String)> = app
+            .pending_fresh_recall
+            .iter()
+            .map(|entry| match entry {
+                PendingRecall::Prompt { id, text } => (*id, text.clone()),
+                other @ PendingRecall::Guidance { .. } => {
+                    panic!("the returned steer's entry became a prompt: {other:?}")
+                }
+            })
+            .collect();
+        assert_eq!(entries.len(), 2, "both steers keep their place on the list");
+        let (first, _) = entries[0].clone();
+        let (second, _) = entries[1].clone();
+        assert_ne!(first, second, "each requeued prompt has its own id");
+        app.rekey_pending_recall(second, "the second, edited");
+        assert_eq!(
+            app.pending_fresh_recall,
+            vec![
+                PendingRecall::Prompt {
+                    id: first,
+                    text: "again".to_string(),
+                },
+                PendingRecall::Prompt {
+                    id: second,
+                    text: "the second, edited".to_string(),
+                },
+            ],
+            "the edit reaches the second steer's entry alone, by its id"
+        );
+    }
 
     fn set_compacting(subject: &TuiApp) {
         *subject

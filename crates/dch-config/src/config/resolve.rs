@@ -140,11 +140,13 @@ pub struct AdoptedOverlay {
 /// were chosen against can change between two launches, so a key the defaults
 /// no longer accept — re-bounded, re-typed, re-validated — must not be applied
 /// half-way. Each entry is resolved against the defaults alone, in path
-/// order; the ones that fail come back named, and never reach the session. A
-/// key no field of this build reads is not among them: the loader ignores
-/// what it does not know, so the entry is adopted as it stands and does
-/// nothing, and the drop notices do not name it — a renamed key is a rename
-/// this build cannot see. The flags layer rides beside the check, because it
+/// order; the ones that fail come back named, and never reach the session.
+/// The two lists say different things: `refused` is the cut's, naming every
+/// path a session may not carry — the operator's, and a key no field of this
+/// build reads, which the vocabulary alone refuses before any resolution, so a
+/// renamed key is a refusal rather than an entry adopted to do nothing — while
+/// `dropped` is the defaults', naming session keys the defaults themselves
+/// refuse. The flags layer rides beside the check, because it
 /// outranks the overlay in the real resolution — a key it names is shadowed
 /// whatever the overlay says.
 ///
@@ -578,9 +580,37 @@ mod tests {
             "api.api_key",
             "security.redact_secrets",
             "display.colour",
+            "api.base_url",
+            "display.copy_command",
         ] {
             assert!(!session_may_carry(path), "{path} is the operator's");
         }
+    }
+
+    #[test]
+    fn a_quoted_key_spelling_a_path_is_not_the_path() {
+        // A saved document may state `"display.theme"` as one quoted key at
+        // its root, which prints exactly like the nested path the vocabulary
+        // writes. Judged by its keys, it is one segment the vocabulary never
+        // states, so the boundary refuses it; the nested theme — two keys,
+        // `display` holding `theme` — passes.
+        let quoted = ["display.theme".to_string()];
+        let nested = ["display".to_string(), "theme".to_string()];
+        assert!(
+            !crate::config::fields::session_may_carry_segments(&quoted),
+            "the quoted key is a stranger to the vocabulary"
+        );
+        assert!(
+            crate::config::fields::session_may_carry_segments(&nested),
+            "the nested theme is the session's"
+        );
+        let mut resumed = SessionOverlay::new();
+        resumed.set("display.theme", toml::Value::String("nord".to_string()));
+        let (kept, refused) = resumed.session_owned();
+        assert!(
+            refused.is_empty() && kept.contains("display.theme"),
+            "a path the vocabulary writes passes whole: {refused:?}"
+        );
     }
 
     #[test]

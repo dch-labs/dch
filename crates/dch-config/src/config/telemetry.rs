@@ -790,7 +790,7 @@ impl TelemetryConfig {
                 }
                 SinkConfig::Langfuse { host, .. } => {
                     if let Some(host) = host {
-                        require_url_scheme(host, "the langfuse sink's host")?;
+                        require_secure_url(host, "the langfuse sink's host")?;
                     }
                 }
             }
@@ -908,6 +908,56 @@ fn require_url_scheme(address: &str, what: &str) -> Result<(), DchConfigError> {
     Err(DchConfigError::Invalid(format!(
         "{what} must start with http:// or https://"
     )))
+}
+
+/// Require `https://` for `address`, or `http://` on a loopback host.
+///
+/// For an address a credential travels to — the Langfuse sink sends its
+/// public and secret keys to its host on every route — cleartext reaches
+/// only the operator's own machine: `localhost`, a `127.0.0.0/8` address,
+/// or `::1`, userinfo and port aside. Any other host over `http://` is
+/// refused by name, as `what` says, so a saved or environmental host cannot
+/// send the keys to a stranger in the clear. Applied where the sink's host
+/// is validated wherever it comes from — the table, or `LANGFUSE_HOST`.
+///
+/// # Errors
+///
+/// [`DchConfigError::Invalid`] naming the setting otherwise — never the
+/// address, which may carry a credential in its userinfo or its query and
+/// reaches the terminal through the error's text unscrubbed.
+pub fn require_secure_url(address: &str, what: &str) -> Result<(), DchConfigError> {
+    if address.starts_with("https://") {
+        return Ok(());
+    }
+    if let Some(rest) = address.strip_prefix("http://")
+        && is_loopback_host(rest)
+    {
+        return Ok(());
+    }
+    Err(DchConfigError::Invalid(format!(
+        "{what} must start with https://, or with http:// on a loopback host"
+    )))
+}
+
+/// Whether the authority beginning at `rest` names the operator's own machine.
+///
+/// The host alone decides: the path and query are cut away, a `user@`
+/// prefix is not the host, and a port is not either. `localhost` by
+/// spelling, `127.0.0.0/8` and `::1` by the address's own answer.
+fn is_loopback_host(rest: &str) -> bool {
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Every `headers_env` entry of a sink, neither side empty.
@@ -1334,9 +1384,74 @@ host = "https://us.cloud.langfuse.com"
         let message =
             refusal("[[telemetry.sinks]]\ntype = \"langfuse\"\nhost = \"cloud.langfuse.com\"\n");
         assert!(
-            message.starts_with("the langfuse sink's host must start with http:// or https://"),
+            message.starts_with("the langfuse sink's host must start with https://"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn a_langfuse_table_host_is_judged_by_the_loader_too() {
+        // The table's host reaches the loader, which applies the sink's rule
+        // where every other sink address is checked: cleartext to a
+        // stranger is refused by name, cleartext to the operator's own
+        // machine and https are loaded.
+        let message = refusal(
+            "[[telemetry.sinks]]\ntype = \"langfuse\"\nhost = \"http://langfuse.example.com\"\n",
+        );
+        assert!(
+            message.starts_with("the langfuse sink's host must start with https://"),
+            "{message}"
+        );
+        for host in ["http://localhost:3000", "https://cloud.langfuse.com"] {
+            let loaded = load(&format!(
+                "[[telemetry.sinks]]\ntype = \"langfuse\"\nhost = \"{host}\"\n"
+            ))
+            .expect("a safe host loads");
+            let SinkConfig::Langfuse { host: stated, .. } = &loaded.telemetry.sinks[0] else {
+                panic!("the first sink is the langfuse sink");
+            };
+            assert_eq!(stated.as_deref(), Some(host));
+        }
+    }
+
+    #[test]
+    fn a_langfuse_host_over_http_reaches_only_the_operator_s_own_machine() {
+        // The sink sends its keys to its host on every route, so cleartext
+        // is for the operator's own machine alone: localhost, a loopback
+        // address, with or without a port or a userinfo. Anything else over
+        // http:// is refused by name; https:// goes anywhere.
+        for host in [
+            "https://cloud.langfuse.com",
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "http://127.12.34.56",
+            "http://[::1]:3000",
+            "http://user:pass@localhost:3000/api",
+        ] {
+            assert!(
+                require_secure_url(host, "the langfuse sink's host").is_ok(),
+                "{host} carries the keys safely"
+            );
+        }
+        for host in [
+            "http://langfuse.example.com",
+            "http://10.0.0.5:3000",
+            "http://0.0.0.0:3000",
+            "http://[::]:3000",
+            "http://localhost.evil.example",
+            "http://user@localhost.evil.example",
+            "cloud.langfuse.com",
+        ] {
+            let refusal = require_secure_url(host, "the langfuse sink's host")
+                .expect_err("a stranger's host over cleartext is refused");
+            assert!(
+                refusal.to_string().contains(
+                    "the langfuse sink's host must start with https://, or with http:// on \
+                               a loopback host"
+                ) && !refusal.to_string().contains(host),
+                "{host}: the rule named, the host never echoed: {refusal}"
+            );
+        }
     }
 
     #[test]

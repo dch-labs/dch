@@ -2160,7 +2160,10 @@ fn a_turn_end_hook_fires_for_surfaced_errors() {
     kept.errors
         .lock()
         .expect("the errors lock")
-        .push("provider unreachable".to_string());
+        .push(dch_tui::RunFailure {
+            boundary: 0,
+            text: "provider unreachable".to_string(),
+        });
     let mut app = TuiApp::from_observer_state(config_with_theme("dracula"), kept);
     let snapshots: Arc<std::sync::Mutex<Snapshots>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = Arc::clone(&snapshots);
@@ -2336,7 +2339,10 @@ fn run_failures_drain_into_the_conversation_as_errors() {
     kept.errors
         .lock()
         .expect("the errors lock")
-        .push("provider unreachable".to_string());
+        .push(dch_tui::RunFailure {
+            boundary: 0,
+            text: "provider unreachable".to_string(),
+        });
     let mut app = TuiApp::from_observer_state(config_with_theme("dracula"), kept.clone());
 
     let terminal = render_to_buffer(&mut app, 80, 30);
@@ -2380,7 +2386,10 @@ fn long_error_messages_wrap_at_the_pane_width() {
         text.push(' ');
     }
     text.push_str("ENDMARK");
-    kept.errors.lock().expect("the errors lock").push(text);
+    kept.errors
+        .lock()
+        .expect("the errors lock")
+        .push(dch_tui::RunFailure { boundary: 0, text });
     let mut app = TuiApp::from_observer_state(config_with_theme("dracula"), kept);
 
     let terminal = render_to_buffer(&mut app, 40, 24);
@@ -13082,6 +13091,7 @@ fn a_publication_queued_before_its_compaction_event_still_backfills_the_summary(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(dch_tui::CompactionEvent {
+            boundary: 0,
             seq: 0,
             pass: 1,
             record: TuiMessage::Compacted {
@@ -13128,6 +13138,7 @@ fn a_published_history_backfills_the_compaction_rows_summary() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(dch_tui::CompactionEvent {
+            boundary: 0,
             seq: 0,
             pass: 1,
             record: TuiMessage::Compacted {
@@ -13995,7 +14006,10 @@ fn settle_exit_stop_does_not_duplicate_an_instant_settles_record() {
     kept.errors
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(loopctl::error::LoopError::Cancelled.to_string());
+        .push(dch_tui::RunFailure {
+            boundary: 0,
+            text: loopctl::error::LoopError::Cancelled.to_string(),
+        });
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
     app.settle_exit_stop(&mut terminal);
     let records = app

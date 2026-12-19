@@ -136,16 +136,20 @@ pub const KEYS: &[&str] = &[
 
 /// The value keys a saved session may not carry: the operator's alone, whatever wrote them.
 ///
-/// Each is in the value vocabulary — `/set` on a live session takes it with the
-/// operator's hand on the keyboard — and each is the process's authority rather
-/// than the loop's own behaviour: the credential the provider is called with, the
-/// redaction switch every tracing subscriber reads, and the logging and telemetry
-/// setup the process owns before any session starts. A session file restating one
-/// of them on resume would hand a saved document the launch's own authority, so
-/// [`session_may_carry`] refuses it before anything is built
-/// from the layer.
+/// Each is in the value vocabulary, and `/set` on a live session refuses it and
+/// names `/setg`, the operator's own door — because each is the process's
+/// authority rather than the loop's own behaviour: the credential the provider
+/// is called with, the endpoint it is sent to, the command a copy runs through
+/// a shell, the redaction switch every tracing subscriber reads, and the logging
+/// and telemetry setup the process owns before any session starts. A session
+/// file restating one of them on resume would hand a saved document the
+/// launch's own authority — the operator's key sent to a host the file chose, a
+/// command run under the operator's account — so [`session_may_carry`] refuses
+/// it before anything is built from the layer.
 pub const OPERATOR_ONLY: &[&str] = &[
     "api_key",
+    "base_url",
+    "copy_command",
     "redact_secrets",
     "log_level",
     "json_logs",
@@ -163,15 +167,36 @@ pub const OPERATOR_ONLY: &[&str] = &[
 /// opt-out, rule or preset definitions for the gate, a telemetry collector, a
 /// credential. Such an entry is refused on resume and never written back by a
 /// save, so a session file cannot hand a launch authority the command vocabulary
-/// withholds even from the operator's own `/set`.
+/// withholds even from the operator's own `/set`. The path is read by its
+/// printed spelling, which suits a vocabulary path; a saved document's own keys
+/// are judged by [`session_may_carry_segments`], which this is.
 #[must_use]
 pub fn session_may_carry(path: &str) -> bool {
-    if path == "permissions.preset" {
+    session_may_carry_segments(&path.split('.').map(str::to_string).collect::<Vec<_>>())
+}
+
+/// Whether a saved session may carry the entry a document states at `segments`, one per key.
+///
+/// The trust boundary read the way a document spells it: a vocabulary path
+/// matches only keys stated one within the other, `display` holding `theme`, so
+/// a quoted key at a document's root that spells a path — `"display.theme"`,
+/// which a file may carry and the vocabulary never writes — is a stranger to
+/// the vocabulary and refused like any other, never admitted as the nested path
+/// it prints like. The segments are joined only when a notice names the refusal.
+#[must_use]
+pub fn session_may_carry_segments(segments: &[String]) -> bool {
+    if segments == ["permissions", "preset"] {
         return true;
     }
     KEYS.iter()
         .filter(|key| !OPERATOR_ONLY.contains(key))
-        .any(|key| self::path(key) == Some(path))
+        .any(|key| {
+            self::path(key).is_some_and(|path| {
+                path.split('.')
+                    .map(str::to_string)
+                    .eq(segments.iter().cloned())
+            })
+        })
 }
 
 /// Whether the value is secret and must be masked when displayed.
