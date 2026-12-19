@@ -313,6 +313,7 @@ fn a_stale_turn_publication_never_backfills_a_later_manual_pass() {
         .expect("the turn-history lock")
         .push(TurnPublication {
             passes: 1,
+            boundary: 0,
             history: stale,
         });
     let own = std::sync::Arc::new(vec![loopctl::message::Message::user(
@@ -374,6 +375,7 @@ fn a_late_filing_never_serves_a_later_pass() {
         .expect("the turn-history lock")
         .push(TurnPublication {
             passes: 1,
+            boundary: 0,
             history: settled,
         });
     app.state
@@ -691,6 +693,7 @@ fn a_detached_pin_holds_its_anchor_over_a_drain_and_a_graduation_below() {
         .lock()
         .expect("the graduation lock")
         .push(crate::observer::Graduation::Reply {
+            boundary: 0,
             text: "the reply that finished while the pane was unfocused".to_string(),
             thinking: None,
         });
@@ -1284,14 +1287,17 @@ fn a_finished_run_stamps_its_total_onto_the_final_reply_only() {
     let mut app = app();
     let mut queue = app.state.graduations.lock().expect("the graduation lock");
     queue.push(crate::observer::Graduation::Reply {
+        boundary: 0,
         text: "checking".to_string(),
         thinking: None,
     });
     queue.push(crate::observer::Graduation::Reply {
+        boundary: 0,
         text: "done".to_string(),
         thinking: None,
     });
     queue.push(crate::observer::Graduation::RunEnded {
+        boundary: 0,
         duration_ms: 84_000,
         success: true,
     });
@@ -1326,6 +1332,7 @@ fn a_run_that_graduated_no_reply_drops_its_total() {
         .lock()
         .expect("the graduation lock")
         .push(crate::observer::Graduation::RunEnded {
+            boundary: 0,
             duration_ms: 84_000,
             success: true,
         });
@@ -2384,6 +2391,7 @@ fn the_cancel_arm_dies_with_the_run_it_was_armed_against() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(crate::observer::Graduation::RunEnded {
+            boundary: 0,
             duration_ms: 1,
             success: true,
         });
@@ -2423,6 +2431,7 @@ fn the_plan_posture_stands_across_a_run_s_end_and_a_clear() {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         graduations.push(crate::observer::Graduation::RunEnded {
+            boundary: 0,
             duration_ms: 1,
             success: true,
         });
@@ -2487,6 +2496,15 @@ fn the_first_prompt_row_fires_the_save_hook() {
         "and both rows stand in the conversation"
     );
     command_output(&mut subject, "/clear");
+    assert_eq!(
+        subject
+            .state
+            .overlay_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            .saturating_add(1),
+        1,
+        "the fixture: the driver counted the clear's adoption before claiming"
+    );
     subject
         .state
         .graduations
@@ -2497,7 +2515,7 @@ fn the_first_prompt_row_fires_the_save_hook() {
             text: "after the clear".to_string(),
             steered: false,
             session: None,
-            boundary: 0,
+            boundary: 1,
         });
     subject.drain_shared_state();
     assert_eq!(

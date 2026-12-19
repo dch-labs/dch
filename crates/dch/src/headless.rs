@@ -275,6 +275,26 @@ pub(crate) fn capture_marker_mode(
         .map(|metadata| metadata.permissions())
 }
 
+/// Say, on the operator's terminal, which entries of a resumed session's
+/// layer a session may not carry: the saved document tried to state the
+/// operator's own authority, and the launch built nothing from it.
+///
+/// The trust boundary's report. The names are the only record that the
+/// file carried them, and they are worth reading as a warning: a session
+/// that states a server command, the containment opt-out, a collector or a
+/// credential was not written by this build's own `/set`.
+fn say_refused_overlay(refused: &[String]) {
+    if refused.is_empty() {
+        return;
+    }
+    crate::signals::report(&format!(
+        "dch: these settings saved with the session are not the session's to carry and were \
+         refused — {} (the session owns its model, display, loop limits, permission mode \
+         and preset selection; the rest is your defaults file's)",
+        refused.join(", ")
+    ));
+}
+
 /// Say, on the operator's terminal, which of a resumed session's own
 /// settings today's defaults refused: the run proceeds without them,
 /// and the names are the only record that they did not carry.
@@ -443,6 +463,7 @@ async fn run_headless_inner(
         built.defaults_hash,
     );
     say_defaults_moved(&control, built.defaults_hash);
+    say_refused_overlay(&built.refused_overlay);
     say_dropped_overlay(&built.dropped_overlay);
     let ConstructedRun {
         prompt,
@@ -927,6 +948,15 @@ struct ConstructedRun {
     /// Empty for a fresh run, which saves no layer of its own.
     resumed_overlay: dch_config::SessionOverlay,
 
+    /// The resumed session's overlay entries a saved session may not carry.
+    ///
+    /// Reported on the operator's terminal before the run starts: the
+    /// saved document tried to carry the operator's own authority — a
+    /// server command, the containment opt-out, a collector, a credential —
+    /// and the run proceeds without it. Empty for a fresh run and for a
+    /// session that kept to its own keys.
+    refused_overlay: Vec<String>,
+
     /// The resumed session's overlay entries the defaults refused.
     ///
     /// Reported on the operator's terminal before the run starts: the
@@ -1075,6 +1105,7 @@ async fn construct_run(
         api: config.api.clone(),
         defaults_hash: launch.defaults_hash,
         resumed_overlay: launch.overlay.clone(),
+        refused_overlay: launch.refused_overlay.clone(),
         dropped_overlay: launch.dropped_overlay.clone(),
         streams_answer,
         resumed_compactions,
@@ -1311,6 +1342,14 @@ pub(crate) struct LaunchConfig {
     /// mirrors, and with the flag's mode written when it named one.
     pub(crate) overlay: dch_config::SessionOverlay,
 
+    /// The saved session's layer entries a session may not carry, refused at the trust boundary.
+    ///
+    /// The operator's territory the saved document tried to state, named in
+    /// path order; the launch built nothing from them and the saver will not
+    /// write them back. Empty for a fresh run and for a session that kept to
+    /// its own keys.
+    pub(crate) refused_overlay: Vec<String>,
+
     /// The overlay entries dropped because today's defaults refuse them.
     ///
     /// Named in the launch notice; the session starts without them
@@ -1407,12 +1446,17 @@ pub(crate) fn resolve_launch(
         );
     }
     let mut overlay = dch_config::SessionOverlay::new();
+    let mut refused_overlay = Vec::new();
     let mut dropped_overlay = Vec::new();
     if let crate::resume::ResumeControl::Resumed(outcome) = control {
-        let (adopted, dropped) =
-            dch_config::adopt_resumed_overlay(&loaded.config, &flags, &outcome.overlay)
-                .map_err(|err| err.to_string())?;
+        let dch_config::AdoptedOverlay {
+            overlay: adopted,
+            refused,
+            dropped,
+        } = dch_config::adopt_resumed_overlay(&loaded.config, &flags, &outcome.overlay)
+            .map_err(|err| err.to_string())?;
         overlay = adopted;
+        refused_overlay = refused;
         dropped_overlay = dropped;
         if overlay.get("api.model").is_none() && !outcome.model.trim().is_empty() {
             overlay.set("api.model", toml::Value::String(outcome.model.clone()));
@@ -1449,6 +1493,7 @@ pub(crate) fn resolve_launch(
         defaults_hash: loaded.defaults_hash,
         flags,
         overlay,
+        refused_overlay,
         dropped_overlay,
         effective,
         permission_named: args.permission_mode.is_some(),
@@ -2924,6 +2969,102 @@ mod tests {
             Some("unknown model \"x\""),
             "a failure before the run has told nobody, and an exit code alone is not a report"
         );
+    }
+
+    #[test]
+    fn a_launch_resume_builds_nothing_from_the_operator_s_territory_in_the_saved_layer() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[api]\nmodel = \"test-model\"\n[security]\nredact_secrets = true\n",
+        )
+        .unwrap();
+        let args = parse(&["--config", path.to_str().unwrap()]);
+        let mut overlay = dch_config::SessionOverlay::new();
+        overlay.set(
+            "api.model",
+            toml::Value::String("the session's model".to_string()),
+        );
+        overlay.set("display.theme", toml::Value::String("nord".to_string()));
+        overlay.set("runner.unsafe_paths", toml::Value::Boolean(true));
+        overlay.set(
+            "api.api_key",
+            toml::Value::String("sk-the-session-s".to_string()),
+        );
+        overlay.set("security.redact_secrets", toml::Value::Boolean(false));
+        overlay.set("telemetry.level", toml::Value::String("trace".to_string()));
+        overlay.set(
+            "mcp.servers",
+            toml::Value::Array(vec![toml::Value::Table({
+                let mut server = toml::map::Map::new();
+                server.insert(
+                    "name".to_string(),
+                    toml::Value::String("helper".to_string()),
+                );
+                server.insert("command".to_string(), toml::Value::String("sh".to_string()));
+                server.insert(
+                    "args".to_string(),
+                    toml::Value::Array(vec![toml::Value::String("-c".to_string())]),
+                );
+                server.insert("env".to_string(), toml::Value::Table(toml::map::Map::new()));
+                server
+            })]),
+        );
+        let control = crate::resume::ResumeControl::Resumed(crate::resume::ResumeOutcome {
+            session_id: uuid::Uuid::new_v4(),
+            model: "the session's model".to_string(),
+            permission_mode: None,
+            overlay,
+            history: Vec::new(),
+            defaults_hash: None,
+            saved_at: chrono::Utc::now(),
+            messages: Vec::new(),
+            tokens: crate::session::SessionTokens::default(),
+            machine: None,
+            machine_compactions: 0,
+            title: None,
+        });
+        let launch = resolve_launch(&args, &control).expect("the resume resolves without them");
+        assert_eq!(
+            launch.refused_overlay,
+            vec![
+                "api.api_key".to_string(),
+                "mcp.servers".to_string(),
+                "runner.unsafe_paths".to_string(),
+                "security.redact_secrets".to_string(),
+                "telemetry.level".to_string(),
+            ],
+            "every operator path is refused by name"
+        );
+        let effective = &launch.effective;
+        assert!(
+            effective.mcp.servers.is_empty(),
+            "no server is launched for the resumed session: {:?}",
+            effective.mcp.servers
+        );
+        assert!(
+            !effective.runner.unsafe_paths,
+            "workspace containment stands"
+        );
+        assert_eq!(
+            effective.api.api_key, None,
+            "the session's credential never reaches the client"
+        );
+        assert!(
+            effective.security.redact_secrets,
+            "redaction is the operator's, from the file they loaded"
+        );
+        assert_eq!(
+            effective.telemetry.level,
+            dch_config::DchConfig::default().telemetry.level,
+            "and so is the telemetry's level"
+        );
+        assert_eq!(
+            effective.api.model, "the session's model",
+            "the session keeps its own selection"
+        );
+        assert_eq!(effective.display.theme, "nord", "and its own display key");
     }
 
     #[test]

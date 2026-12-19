@@ -889,7 +889,8 @@ impl TuiApp {
     /// default, or for the model the entry the file now runs. A key
     /// nothing running reads is the next launch's, and the notice names
     /// the default dch reads then rather than calling it the one in
-    /// effect now.
+    /// effect now — on the reconciliation path too, where the file never
+    /// carried the key and the session alone adopts the file's defaults.
     fn unset_global_config_command(&mut self, key: &str) {
         let Some(path) = config_fields::path(key) else {
             self.refuse_unknown_setting(key);
@@ -927,10 +928,17 @@ impl TuiApp {
                     return;
                 }
                 if !removed {
-                    self.post_notice(format!(
-                        "{key} has no default in your file to drop; this session follows the \
-                         file as it stands"
-                    ));
+                    if config_fields::live(key) == Some(config_fields::Live::NextLaunch) {
+                        self.post_notice(format!(
+                            "{key} has no default in your file to drop; the next launch reads \
+                             the file as it stands"
+                        ));
+                    } else {
+                        self.post_notice(format!(
+                            "{key} has no default in your file to drop; this session follows \
+                             the file as it stands"
+                        ));
+                    }
                     return;
                 }
                 let shown = Self::shown_value(key, &self.config);
@@ -1655,11 +1663,8 @@ impl TuiApp {
         if let Some(history) = &self.composer_history {
             history.clear();
         }
-        for (_, prompt) in std::mem::take(&mut self.pending_fresh_recall) {
-            self.composer.input.record(prompt);
-        }
-        for text in std::mem::take(&mut self.pending_guidance) {
-            self.composer.input.record(text);
+        for entry in std::mem::take(&mut self.pending_fresh_recall) {
+            self.composer.input.record(entry.text());
         }
     }
 
@@ -2088,12 +2093,14 @@ mod tests {
     use crate::app::test_support::*;
     use crate::theme::Theme;
 
+    use crate::app::PendingRecall;
     use crate::commands::{self, Command};
     use crate::message::TuiMessage;
     use crate::observer::{CompactionEvent, TurnPublication};
     use crate::queue::{SessionCommand, SessionPick, SessionUpdate};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use loopctl::observer::LoopObserver as _;
+    use std::sync::Arc;
 
     #[test]
     fn a_live_resume_releases_the_replaced_conversation_s_debts() {
@@ -2154,7 +2161,11 @@ mod tests {
             .turn_histories
             .lock()
             .expect("the turn-history lock")
-            .push(TurnPublication { passes: 1, history });
+            .push(TurnPublication {
+                passes: 1,
+                history,
+                boundary: 0,
+            });
         app.drain_shared_state();
         match app.conversation().first() {
             Some(TuiMessage::Compacted { summary, .. }) => assert!(
@@ -2204,7 +2215,11 @@ mod tests {
             .turn_histories
             .lock()
             .expect("the turn-history lock")
-            .push(TurnPublication { passes: 1, history });
+            .push(TurnPublication {
+                passes: 1,
+                history,
+                boundary: 0,
+            });
         app.drain_shared_state();
         assert!(
             app.conversation().is_empty(),
@@ -4000,6 +4015,7 @@ mod tests {
         );
         app.state
             .push_sent(ended, "the ended conversation's prompt".to_string());
+        app.drain_shared_state();
         app.run_command(Command::Clear);
         let crate::queue::Submission::Command {
             command: SessionCommand::Clear,
@@ -4033,6 +4049,14 @@ mod tests {
             "and the editor's own recall starts on it"
         );
         app.composer.input.set_text(String::new());
+        assert_eq!(
+            app.state
+                .overlay_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .saturating_add(1),
+            1,
+            "the fixture: the driver counted the adoption before claiming the prompt"
+        );
         app.state
             .push_sent(fresh, "the fresh session's prompt".to_string());
         app.drain_shared_state();
@@ -4090,6 +4114,14 @@ mod tests {
             cleared: true,
             generation: 1,
         });
+        assert_eq!(
+            app.state
+                .overlay_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .saturating_add(1),
+            1,
+            "the fixture: the driver counted the adoption before claiming the prompt"
+        );
         app.state
             .push_sent(fresh, "the fresh session's prompt".to_string());
         app.drain_shared_state();
@@ -4144,6 +4176,14 @@ mod tests {
             "the editor recalls the prompt whatever its list evicted"
         );
         app.composer.input.set_text(String::new());
+        assert_eq!(
+            app.state
+                .overlay_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .saturating_add(1),
+            1,
+            "the fixture: the driver counted the adoption before claiming the prompt"
+        );
         app.state
             .push_sent(fresh, "the fresh session's prompt".to_string());
         app.drain_shared_state();
@@ -4168,6 +4208,7 @@ mod tests {
         app.set_submit_tx(tx);
         app.submit_text("again".to_string());
         app.state.push_sent(ended, "again".to_string());
+        app.drain_shared_state();
         app.run_command(Command::Clear);
         app.submit_text("again".to_string());
         let fresh = uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222")
@@ -4186,6 +4227,14 @@ mod tests {
             "the editor recalls the prompt the de-duplication never recorded"
         );
         app.composer.input.set_text(String::new());
+        assert_eq!(
+            app.state
+                .overlay_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .saturating_add(1),
+            1,
+            "the fixture: the driver counted the adoption before claiming the prompt"
+        );
         app.state.push_sent(fresh, "again".to_string());
         app.drain_shared_state();
         assert_eq!(
@@ -4330,6 +4379,22 @@ mod tests {
             out.contains("this session follows it") && !out.contains("next launch"),
             "a display key's /setg still says the session follows it: {out:?}"
         );
+
+        let (_dir, _file, bare) = file_target("[display]\ntheme = \"dch\"\n");
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_defaults_target(Some(bare));
+        app.config_state.defaults.display.mouse_capture = false;
+        let out = command_output(&mut app, "/unsetg mouse_capture");
+        assert!(
+            out.contains("has no default in your file to drop; the next launch reads the file")
+                && !out.contains("this session follows"),
+            "the reconciliation of a next-launch key names the launch that reads the file, not a \
+             session following it: {out:?}"
+        );
+        assert!(
+            app.config_state.defaults.display.mouse_capture,
+            "and the session still adopts the file's defaults"
+        );
     }
 
     #[test]
@@ -4472,6 +4537,7 @@ mod tests {
         };
         app.state
             .push_sent(held, "the current session's prompt".to_string());
+        app.drain_shared_state();
         app.run_command(Command::Resume {
             target: Some("11111111-1111-1111-1111-111111111111".to_string()),
         });
@@ -4590,11 +4656,22 @@ mod tests {
         );
         assert_eq!(
             app.pending_fresh_recall,
-            vec![(id, "the edited wording".to_string())],
+            vec![PendingRecall::Prompt {
+                id,
+                text: "the edited wording".to_string()
+            }],
             "the edit rewrites the side list's entry in place"
         );
         let resumed = uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111")
             .expect("the verdict names a session");
+        assert_eq!(
+            app.state
+                .overlay_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .saturating_add(1),
+            1,
+            "the fixture: the driver counted the adoption before claiming the prompt"
+        );
         app.state
             .push_sent(resumed, "the edited wording".to_string());
         app.drain_shared_state();
@@ -4624,7 +4701,7 @@ mod tests {
             permission_mode: dch_config::PermissionMode::default(),
             overlay: dch_config::SessionOverlay::new(),
             history: vec!["B's earlier prompt".to_string()],
-            generation: 0,
+            generation: 1,
         });
         assert_eq!(
             app.session_history(),
@@ -4698,6 +4775,14 @@ mod tests {
         );
         let fresh = uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222")
             .expect("the verdict names a session");
+        assert_eq!(
+            app.state
+                .overlay_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .saturating_add(1),
+            1,
+            "the fixture: the driver counted the rotation before claiming the prompt"
+        );
         app.state
             .push_sent(fresh, "keyed behind the clear".to_string());
         app.drain_shared_state();
@@ -4909,6 +4994,1072 @@ mod tests {
         );
     }
 
+    fn assistant_rows(app: &TuiApp) -> Vec<String> {
+        app.conversation()
+            .iter()
+            .filter_map(|message| match message {
+                TuiMessage::Assistant { blocks, .. } => {
+                    blocks.iter().find_map(|block| match block {
+                        crate::message::ContentBlock::Text { text } => Some(text.clone()),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A hook's record: one entry per call, the conversation's length and
+    /// whether a machine history rode it.
+    ///
+    /// The length says which rows the save was offered — a held turn's whole
+    /// turn, a first prompt alone — and the flag says whether the engine's
+    /// history reached the hook or the call answered `None`, as a failed
+    /// turn's or a left figure's publication must.
+    type HookCalls = Arc<std::sync::Mutex<Vec<(usize, bool)>>>;
+    type MachineHistory = Arc<Vec<loopctl::message::Message>>;
+    type RecordingHook = Box<dyn Fn(&[TuiMessage], Option<&MachineHistory>) + Send + Sync>;
+
+    fn recording_hook() -> (HookCalls, RecordingHook) {
+        let calls: HookCalls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&calls);
+        let hook: RecordingHook = Box::new(move |conversation: &[TuiMessage], machine| {
+            sink.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((conversation.len(), machine.is_some()));
+        });
+        (calls, hook)
+    }
+
+    #[test]
+    fn a_turn_claimed_before_the_verdict_holds_its_reply_and_its_save_with_it() {
+        let held = uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").expect("a uuid");
+        let resumed =
+            uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").expect("a uuid");
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_session_id(held.to_string());
+        app.set_composer_history(crate::input::ComposerHistory::new());
+        app.seed_messages(vec![TuiMessage::User {
+            text: "A's earlier turn".to_string(),
+            timestamp: chrono::Utc::now(),
+            steered: false,
+            unsent: false,
+        }]);
+        let (calls, hook) = recording_hook();
+        app.set_turn_end_hook(hook);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
+        app.run_command(Command::Resume {
+            target: Some(resumed.to_string()),
+        });
+        assert!(
+            matches!(rx.try_recv(), Ok(crate::queue::Submission::Command { .. })),
+            "the resume crosses"
+        );
+        assert_eq!(
+            app.state
+                .overlay_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .saturating_add(1),
+            1,
+            "the fixture: the driver counted the adoption before claiming"
+        );
+        app.state.push_sent(resumed, "B's prompt".to_string());
+        app.state
+            .graduations
+            .lock()
+            .expect("the graduation lock")
+            .extend([
+                crate::observer::Graduation::Reply {
+                    boundary: 1,
+                    text: "B's reply".to_string(),
+                    thinking: None,
+                },
+                crate::observer::Graduation::RunEnded {
+                    boundary: 1,
+                    duration_ms: 1_000,
+                    success: true,
+                },
+            ]);
+        app.state
+            .turn_histories
+            .lock()
+            .expect("the history lock")
+            .push(crate::observer::TurnPublication {
+                passes: 0,
+                boundary: 1,
+                history: std::sync::Arc::new(vec![loopctl::message::Message::user(
+                    "B's engine history",
+                )]),
+            });
+
+        app.drain_shared_state();
+        assert_eq!(
+            user_rows(&app),
+            vec!["A's earlier turn".to_string()],
+            "nothing of B's turn reaches A's transcript before the verdict"
+        );
+        assert!(
+            assistant_rows(&app).iter().all(|text| text != "B's reply"),
+            "and neither does its reply: {:?}",
+            assistant_rows(&app)
+        );
+        assert!(
+            calls.lock().expect("the hook's record").is_empty(),
+            "no save publishes a turn whose prompt the file never got"
+        );
+
+        app.apply_session_update(SessionUpdate::Resumed {
+            id: resumed.to_string(),
+            transcript: vec![TuiMessage::User {
+                text: "B's saved turn".to_string(),
+                timestamp: chrono::Utc::now(),
+                steered: false,
+                unsent: false,
+            }],
+            tokens: crate::queue::ResumedTokens {
+                cumulative_input: 0,
+                cumulative_output: 0,
+                last_input: 0,
+                context_tokens: 0,
+            },
+            permission_mode: dch_config::PermissionMode::default(),
+            overlay: dch_config::SessionOverlay::new(),
+            history: vec!["B's earlier prompt".to_string()],
+            generation: 1,
+        });
+        assert_eq!(
+            user_rows(&app),
+            vec!["B's saved turn".to_string(), "B's prompt".to_string()],
+            "the verdict installs B's transcript and the held prompt lands on it"
+        );
+        assert_eq!(
+            assistant_rows(&app),
+            vec!["B's reply".to_string()],
+            "with the held reply under the prompt"
+        );
+        assert_eq!(
+            *calls.lock().expect("the hook's record"),
+            vec![(3, true)],
+            "and the held turn's save fires once, after the verdict, with the engine history"
+        );
+        assert_eq!(
+            app.session_history(),
+            Some(vec![
+                "B's earlier prompt".to_string(),
+                "B's prompt".to_string()
+            ]),
+            "the recall lands with the row, on the re-seeded cell"
+        );
+    }
+
+    #[test]
+    fn a_batch_split_at_the_claim_leaves_the_outgoing_run_s_history_and_failures_out_of_the_hold() {
+        // A's run ends and fails in the frame B is claimed: the batch splits
+        // at B's claim. A's failure row lands on A's conversation, where it
+        // belongs; the engine history and the failures taken with the batch
+        // were published before the claim, so they stay with the outgoing
+        // rows — carried into the hold, the history would have been written
+        // under B's saver at the replay and the failure spliced into B's
+        // transcript. B's turn replays with no machine history of A's riding
+        // it: the driver publishes each run's machine history itself.
+        let held = uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").expect("a uuid");
+        let resumed =
+            uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").expect("a uuid");
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_session_id(held.to_string());
+        app.seed_messages(vec![
+            TuiMessage::User {
+                text: "A's earlier turn".to_string(),
+                timestamp: chrono::Utc::now(),
+                steered: false,
+                unsent: false,
+            },
+            TuiMessage::Assistant {
+                blocks: vec![crate::message::ContentBlock::Text {
+                    text: "A's reply in flight".to_string(),
+                }],
+                timestamp: chrono::Utc::now(),
+                duration_ms: None,
+            },
+        ]);
+        let (calls, hook) = recording_hook();
+        app.set_turn_end_hook(hook);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
+        app.run_command(Command::Resume {
+            target: Some(resumed.to_string()),
+        });
+        assert!(
+            matches!(rx.try_recv(), Ok(crate::queue::Submission::Command { .. })),
+            "the resume crosses"
+        );
+        assert_eq!(
+            app.state
+                .overlay_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .saturating_add(1),
+            1,
+            "the fixture: the driver counted the adoption before claiming"
+        );
+        app.state
+            .graduations
+            .lock()
+            .expect("the graduation lock")
+            .extend([
+                crate::observer::Graduation::RunEnded {
+                    duration_ms: 2_000,
+                    success: false,
+                    boundary: 0,
+                },
+                crate::observer::Graduation::Sent {
+                    text: "B's prompt".to_string(),
+                    steered: false,
+                    session: Some(resumed),
+                    boundary: 1,
+                    seq: 0,
+                },
+                crate::observer::Graduation::RunEnded {
+                    duration_ms: 1_000,
+                    success: true,
+                    boundary: 1,
+                },
+            ]);
+        app.state
+            .errors
+            .lock()
+            .expect("the error lock")
+            .push("A's late failure".to_string());
+        app.state
+            .turn_histories
+            .lock()
+            .expect("the history lock")
+            .push(crate::observer::TurnPublication {
+                passes: 0,
+                boundary: 0,
+                history: std::sync::Arc::new(vec![loopctl::message::Message::user(
+                    "A's engine history",
+                )]),
+            });
+
+        app.drain_shared_state();
+        let texts: Vec<String> = app
+            .conversation()
+            .iter()
+            .filter_map(|message| match message {
+                TuiMessage::Error { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec!["A's late failure".to_string()],
+            "A's failure row lands on A's conversation, where it was recorded"
+        );
+        assert_eq!(
+            user_rows(&app),
+            vec!["A's earlier turn".to_string()],
+            "and nothing of B's turn lands before the verdict"
+        );
+        assert!(
+            calls.lock().expect("the hook's record").is_empty(),
+            "no save fires for the outgoing rows: the saver has already moved"
+        );
+
+        app.apply_session_update(SessionUpdate::Resumed {
+            id: resumed.to_string(),
+            transcript: vec![TuiMessage::User {
+                text: "B's saved turn".to_string(),
+                timestamp: chrono::Utc::now(),
+                steered: false,
+                unsent: false,
+            }],
+            tokens: crate::queue::ResumedTokens {
+                cumulative_input: 0,
+                cumulative_output: 0,
+                last_input: 0,
+                context_tokens: 0,
+            },
+            permission_mode: dch_config::PermissionMode::default(),
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            generation: 1,
+        });
+        assert_eq!(
+            user_rows(&app),
+            vec!["B's saved turn".to_string(), "B's prompt".to_string()],
+            "B's prompt lands on B's transcript at the verdict"
+        );
+        assert!(
+            app.conversation()
+                .iter()
+                .all(|message| !matches!(message, TuiMessage::Error { text, .. } if text == "A's late failure")),
+            "and A's failure is not spliced into B's transcript"
+        );
+        assert_eq!(
+            *calls.lock().expect("the hook's record"),
+            vec![(2, false)],
+            "B's turn saves once, with no engine history of A's riding it"
+        );
+    }
+
+    #[test]
+    fn a_reply_drained_in_a_later_batch_than_its_held_claim_waits_with_it() {
+        // The claim is held in one drain; its reply and run end reach the
+        // panel in a later one, still before the verdict. By stamp they are
+        // ahead like their claim, so they wait with it rather than land in
+        // a conversation whose prompt has not — and the verdict replays the
+        // whole turn, oldest batch first, into the conversation it names.
+        let held = uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").expect("a uuid");
+        let resumed =
+            uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").expect("a uuid");
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_session_id(held.to_string());
+        app.seed_messages(vec![TuiMessage::User {
+            text: "A's earlier turn".to_string(),
+            timestamp: chrono::Utc::now(),
+            steered: false,
+            unsent: false,
+        }]);
+        let (calls, hook) = recording_hook();
+        app.set_turn_end_hook(hook);
+        assert_eq!(
+            app.state
+                .overlay_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .saturating_add(1),
+            1,
+            "the fixture: the driver counted the adoption before claiming"
+        );
+        app.state.push_sent(resumed, "B's prompt".to_string());
+        app.drain_shared_state();
+        assert_eq!(
+            user_rows(&app),
+            vec!["A's earlier turn".to_string()],
+            "the claim waits in the first drain"
+        );
+        app.state
+            .graduations
+            .lock()
+            .expect("the graduation lock")
+            .extend([
+                crate::observer::Graduation::Reply {
+                    text: "B's reply".to_string(),
+                    thinking: None,
+                    boundary: 1,
+                },
+                crate::observer::Graduation::RunEnded {
+                    duration_ms: 1_000,
+                    success: true,
+                    boundary: 1,
+                },
+            ]);
+        app.drain_shared_state();
+        assert!(
+            assistant_rows(&app).is_empty(),
+            "the reply waits in the second: {:?}",
+            assistant_rows(&app)
+        );
+        assert!(
+            calls.lock().expect("the hook's record").is_empty(),
+            "and no save fires before the verdict"
+        );
+
+        app.apply_session_update(SessionUpdate::Resumed {
+            id: resumed.to_string(),
+            transcript: Vec::new(),
+            tokens: crate::queue::ResumedTokens {
+                cumulative_input: 0,
+                cumulative_output: 0,
+                last_input: 0,
+                context_tokens: 0,
+            },
+            permission_mode: dch_config::PermissionMode::default(),
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            generation: 1,
+        });
+        assert_eq!(
+            user_rows(&app),
+            vec!["B's prompt".to_string()],
+            "the verdict replays the claim into the conversation it names"
+        );
+        assert_eq!(
+            assistant_rows(&app),
+            vec!["B's reply".to_string()],
+            "and the reply from the later batch under it"
+        );
+        assert_eq!(
+            *calls.lock().expect("the hook's record"),
+            vec![(1, false), (2, false)],
+            "the first prompt saves at its landing and the turn's end after it, both into the \
+             resumed session"
+        );
+    }
+
+    #[test]
+    fn a_history_published_before_the_claim_settles_no_summary_in_the_conversation_that_followed() {
+        // A's run folds and ends, and its publication is queued before B is
+        // claimed; B's run folds too, under its claim, and fails before it
+        // publishes anything. The batch splits at B's claim: A's pass row
+        // lands in A's conversation, and A's publication stays behind with
+        // those rows. At the replay B's pass row owes its summary, and the
+        // only publication that could answer it is A's — carried into the
+        // hold, it would splice A's fold into B's transcript. The hold takes
+        // the histories published under its claim and none other, so the row
+        // keeps its debt.
+        let held = uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").expect("a uuid");
+        let resumed =
+            uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").expect("a uuid");
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_session_id(held.to_string());
+        let pass_row = |tokens: u64| TuiMessage::Compacted {
+            tokens_before: tokens,
+            tokens_after: 5,
+            reason: "threshold exceeded".to_string(),
+            evicted: 3,
+            duration_ms: 100,
+            compactor: Some("structured".to_string()),
+            compression_ratio: Some(2.0),
+            summary: None,
+            timestamp: chrono::Utc::now(),
+        };
+        let seq_a = app
+            .state
+            .event_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        app.state
+            .compactions
+            .lock()
+            .expect("the compaction lock")
+            .push(crate::observer::CompactionEvent {
+                seq: seq_a,
+                pass: 1,
+                record: pass_row(10),
+            });
+        app.state
+            .turn_histories
+            .lock()
+            .expect("the history lock")
+            .push(crate::observer::TurnPublication {
+                passes: 1,
+                boundary: 0,
+                history: std::sync::Arc::new(vec![loopctl::message::Message::user(
+                    "## Conversation summary (compacted)\n- A's fold",
+                )]),
+            });
+        app.state
+            .graduations
+            .lock()
+            .expect("the graduation lock")
+            .push(crate::observer::Graduation::RunEnded {
+                duration_ms: 2_000,
+                success: true,
+                boundary: 0,
+            });
+        assert_eq!(
+            app.state
+                .overlay_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .saturating_add(1),
+            1,
+            "the fixture: the driver counted the adoption before claiming"
+        );
+        app.state.push_sent(resumed, "B's prompt".to_string());
+        let seq_b = app
+            .state
+            .event_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(seq_b > seq_a, "B's pass queues after A's, under B's claim");
+        app.state
+            .compactions
+            .lock()
+            .expect("the compaction lock")
+            .push(crate::observer::CompactionEvent {
+                seq: seq_b,
+                pass: 1,
+                record: pass_row(20),
+            });
+        app.state
+            .graduations
+            .lock()
+            .expect("the graduation lock")
+            .push(crate::observer::Graduation::RunEnded {
+                duration_ms: 1_000,
+                success: false,
+                boundary: 1,
+            });
+        app.drain_shared_state();
+        let passes_before: Vec<u64> = app
+            .conversation()
+            .iter()
+            .filter_map(|message| match message {
+                TuiMessage::Compacted {
+                    tokens_before,
+                    summary,
+                    ..
+                } => Some((*tokens_before, summary.clone())),
+                _ => None,
+            })
+            .map(|(tokens, _)| tokens)
+            .collect();
+        assert_eq!(
+            passes_before,
+            vec![10],
+            "A's pass row lands in A's conversation before the claim"
+        );
+
+        app.apply_session_update(SessionUpdate::Resumed {
+            id: resumed.to_string(),
+            transcript: Vec::new(),
+            tokens: crate::queue::ResumedTokens {
+                cumulative_input: 0,
+                cumulative_output: 0,
+                last_input: 0,
+                context_tokens: 0,
+            },
+            permission_mode: dch_config::PermissionMode::default(),
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            generation: 1,
+        });
+        let passes_after: Vec<(u64, Option<String>)> = app
+            .conversation()
+            .iter()
+            .filter_map(|message| match message {
+                TuiMessage::Compacted {
+                    tokens_before,
+                    summary,
+                    ..
+                } => Some((*tokens_before, summary.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            user_rows(&app),
+            vec!["B's prompt".to_string()],
+            "the replay lands B's claim"
+        );
+        assert_eq!(
+            passes_after,
+            vec![(20, None)],
+            "and B's own pass row, its summary still owed: A's publication, \
+             published before the claim, settles nothing in the conversation \
+             that followed"
+        );
+    }
+
+    #[test]
+    fn a_live_claim_after_a_dropped_one_in_the_same_batch_opens_its_own_turn() {
+        // The ended conversation's claim and its turn's rows, then the fresh
+        // conversation's claim and its turn's rows, all in one batch drained
+        // after the verdict: the first claim is dropped with its turn, the
+        // second lands and its reply lands under it — the dropped turn does
+        // not swallow the rows of the turn that follows it in the batch.
+        let ended = uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").expect("a uuid");
+        let fresh = uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").expect("a uuid");
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_session_id(ended.to_string());
+        let (calls, hook) = recording_hook();
+        app.set_turn_end_hook(hook);
+        app.state
+            .push_sent(ended, "the ended run's prompt".to_string());
+        app.state
+            .graduations
+            .lock()
+            .expect("the graduation lock")
+            .extend([
+                crate::observer::Graduation::Reply {
+                    text: "the ended run's reply".to_string(),
+                    thinking: None,
+                    boundary: 0,
+                },
+                crate::observer::Graduation::RunEnded {
+                    duration_ms: 2_000,
+                    success: true,
+                    boundary: 0,
+                },
+            ]);
+        assert_eq!(
+            app.state
+                .overlay_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .saturating_add(1),
+            1,
+            "the fixture: the driver counted the clear before claiming"
+        );
+        app.state
+            .push_sent(fresh, "the fresh session's prompt".to_string());
+        app.state
+            .graduations
+            .lock()
+            .expect("the graduation lock")
+            .extend([
+                crate::observer::Graduation::Reply {
+                    text: "the fresh session's reply".to_string(),
+                    thinking: None,
+                    boundary: 1,
+                },
+                crate::observer::Graduation::RunEnded {
+                    duration_ms: 1_000,
+                    success: true,
+                    boundary: 1,
+                },
+            ]);
+        app.apply_session_update(SessionUpdate::SessionId {
+            id: fresh.to_string(),
+            cleared: true,
+            generation: 1,
+        });
+        app.drain_shared_state();
+        assert_eq!(
+            user_rows(&app),
+            vec!["the fresh session's prompt".to_string()],
+            "the dropped claim leaves no row; the live one lands"
+        );
+        assert_eq!(
+            assistant_rows(&app),
+            vec!["the fresh session's reply".to_string()],
+            "and the live turn's reply lands under it, not swallowed by the dropped turn"
+        );
+        assert_eq!(
+            *calls.lock().expect("the hook's record"),
+            vec![(2, false)],
+            "the live turn saves once: its prompt and its reply, and nothing of the dropped turn"
+        );
+    }
+
+    #[test]
+    fn a_claim_dropped_by_its_session_takes_its_turn_s_rows_with_it() {
+        // The one drop the stamp cannot see: a claim made for a session
+        // the verdict that catches up does not name. Its reply and run end
+        // carry the same figure the verdict applied, so by stamp alone they
+        // would land — in a conversation whose prompt was just dropped. The
+        // dropped claim takes its turn's rows with it, and no save fires for
+        // a turn whose prompt never landed; the session's own turn, claimed
+        // under it, lands and saves as any turn does.
+        let held = uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").expect("a uuid");
+        let claimed =
+            uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").expect("a uuid");
+        let resumed =
+            uuid::Uuid::parse_str("33333333-3333-3333-3333-333333333333").expect("a uuid");
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_session_id(held.to_string());
+        let (calls, hook) = recording_hook();
+        app.set_turn_end_hook(hook);
+        assert_eq!(
+            app.state
+                .overlay_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .saturating_add(1),
+            1,
+            "the fixture: the driver counted the adoption before claiming"
+        );
+        app.state.push_sent(
+            claimed,
+            "the claim for a session the verdict will not name".to_string(),
+        );
+        app.state
+            .graduations
+            .lock()
+            .expect("the graduation lock")
+            .extend([
+                crate::observer::Graduation::Reply {
+                    text: "the dropped claim's reply".to_string(),
+                    thinking: None,
+                    boundary: 1,
+                },
+                crate::observer::Graduation::RunEnded {
+                    duration_ms: 1_000,
+                    success: true,
+                    boundary: 1,
+                },
+            ]);
+        app.state
+            .turn_histories
+            .lock()
+            .expect("the history lock")
+            .push(crate::observer::TurnPublication {
+                passes: 0,
+                boundary: 1,
+                history: std::sync::Arc::new(vec![loopctl::message::Message::user(
+                    "the dropped claim's engine history",
+                )]),
+            });
+        app.apply_session_update(SessionUpdate::Resumed {
+            id: resumed.to_string(),
+            transcript: Vec::new(),
+            tokens: crate::queue::ResumedTokens {
+                cumulative_input: 0,
+                cumulative_output: 0,
+                last_input: 0,
+                context_tokens: 0,
+            },
+            permission_mode: dch_config::PermissionMode::default(),
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            generation: 1,
+        });
+        app.drain_shared_state();
+        assert!(
+            user_rows(&app).is_empty() && assistant_rows(&app).is_empty(),
+            "the dropped claim's turn lands nowhere: {:?} / {:?}",
+            user_rows(&app),
+            assistant_rows(&app)
+        );
+        assert!(
+            calls.lock().expect("the hook's record").is_empty(),
+            "and no save fires for a turn whose prompt never landed"
+        );
+
+        app.state
+            .push_sent(resumed, "the resumed session's prompt".to_string());
+        app.state
+            .graduations
+            .lock()
+            .expect("the graduation lock")
+            .extend([
+                crate::observer::Graduation::Reply {
+                    text: "the resumed session's reply".to_string(),
+                    thinking: None,
+                    boundary: 1,
+                },
+                crate::observer::Graduation::RunEnded {
+                    duration_ms: 500,
+                    success: true,
+                    boundary: 1,
+                },
+            ]);
+        app.drain_shared_state();
+        assert_eq!(
+            user_rows(&app),
+            vec!["the resumed session's prompt".to_string()],
+            "the resumed session's own claim lands"
+        );
+        assert_eq!(
+            assistant_rows(&app),
+            vec!["the resumed session's reply".to_string()],
+            "and its turn with it"
+        );
+        assert_eq!(
+            calls.lock().expect("the hook's record").len(),
+            1,
+            "saved once, as any turn"
+        );
+    }
+
+    #[test]
+    fn a_verdict_landing_before_the_drain_drops_the_left_conversation_s_last_rows() {
+        // The other order the run loop allows: the resume's verdict is
+        // applied before the panel drains, so A's final reply and run end
+        // arrive with no claim ahead of them to hold — straight into a
+        // conversation that is already B's. Stamped under the count the
+        // panel has passed, they are dropped: never spliced into B's
+        // transcript, never saved under B at its next turn end, and no save
+        // fires for them either. What the new session produces afterwards
+        // carries the new count and lands.
+        let held = uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").expect("a uuid");
+        let resumed =
+            uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").expect("a uuid");
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_session_id(held.to_string());
+        app.seed_messages(vec![TuiMessage::User {
+            text: "A's earlier turn".to_string(),
+            timestamp: chrono::Utc::now(),
+            steered: false,
+            unsent: false,
+        }]);
+        let (calls, hook) = recording_hook();
+        app.set_turn_end_hook(hook);
+        assert_eq!(
+            app.state
+                .overlay_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .saturating_add(1),
+            1,
+            "the fixture: the driver counted the adoption"
+        );
+        app.state
+            .graduations
+            .lock()
+            .expect("the graduation lock")
+            .extend([
+                crate::observer::Graduation::Reply {
+                    text: "A's final reply".to_string(),
+                    thinking: None,
+                    boundary: 0,
+                },
+                crate::observer::Graduation::RunEnded {
+                    duration_ms: 2_000,
+                    success: true,
+                    boundary: 0,
+                },
+            ]);
+        app.state
+            .turn_histories
+            .lock()
+            .expect("the history lock")
+            .push(crate::observer::TurnPublication {
+                passes: 0,
+                boundary: 0,
+                history: std::sync::Arc::new(vec![loopctl::message::Message::user(
+                    "A's engine history",
+                )]),
+            });
+        app.apply_session_update(SessionUpdate::Resumed {
+            id: resumed.to_string(),
+            transcript: vec![TuiMessage::User {
+                text: "B's saved turn".to_string(),
+                timestamp: chrono::Utc::now(),
+                steered: false,
+                unsent: false,
+            }],
+            tokens: crate::queue::ResumedTokens {
+                cumulative_input: 0,
+                cumulative_output: 0,
+                last_input: 0,
+                context_tokens: 0,
+            },
+            permission_mode: dch_config::PermissionMode::default(),
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            generation: 1,
+        });
+        assert_eq!(
+            user_rows(&app),
+            vec!["B's saved turn".to_string()],
+            "the verdict installs B's transcript alone"
+        );
+        app.drain_shared_state();
+        assert!(
+            assistant_rows(&app)
+                .iter()
+                .all(|text| text != "A's final reply"),
+            "A's final reply, stamped under the count the panel has passed, lands nowhere: {:?}",
+            assistant_rows(&app)
+        );
+        assert!(
+            calls.lock().expect("the hook's record").is_empty(),
+            "and no save fires for a turn whose conversation the verdict replaced"
+        );
+        app.state
+            .turn_histories
+            .lock()
+            .expect("the history lock")
+            .push(crate::observer::TurnPublication {
+                passes: 0,
+                boundary: 0,
+                history: std::sync::Arc::new(vec![loopctl::message::Message::user(
+                    "A's history, drained on its own after the verdict",
+                )]),
+            });
+        app.drain_shared_state();
+        assert!(
+            calls.lock().expect("the hook's record").is_empty(),
+            "nor for a history the left conversation published, drained alone"
+        );
+
+        app.state
+            .graduations
+            .lock()
+            .expect("the graduation lock")
+            .extend([
+                crate::observer::Graduation::Reply {
+                    text: "B's reply".to_string(),
+                    thinking: None,
+                    boundary: 1,
+                },
+                crate::observer::Graduation::RunEnded {
+                    duration_ms: 500,
+                    success: true,
+                    boundary: 1,
+                },
+            ]);
+        app.drain_shared_state();
+        assert_eq!(
+            assistant_rows(&app),
+            vec!["B's reply".to_string()],
+            "the new session's own rows carry the new count and land"
+        );
+        assert_eq!(
+            calls.lock().expect("the hook's record").len(),
+            1,
+            "and their save fires"
+        );
+    }
+
+    #[test]
+    fn a_held_first_prompt_saves_the_session_when_it_lands() {
+        let ended = uuid::Uuid::new_v4();
+        let fresh = uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").expect("a uuid");
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_session_id(ended.to_string());
+        let (calls, hook) = recording_hook();
+        app.set_turn_end_hook(hook);
+        app.seed_messages(vec![TuiMessage::User {
+            text: "the ended conversation's turn".to_string(),
+            timestamp: chrono::Utc::now(),
+            steered: false,
+            unsent: false,
+        }]);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
+        app.run_command(Command::Clear);
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Ok(crate::queue::Submission::Command {
+                    command: SessionCommand::Clear
+                })
+            ),
+            "the clear crosses"
+        );
+        assert_eq!(
+            app.state
+                .overlay_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .saturating_add(1),
+            1,
+            "the fixture: the driver counted the rotation before claiming"
+        );
+        app.state
+            .push_sent(fresh, "the fresh session's first prompt".to_string());
+        app.drain_shared_state();
+        assert!(
+            calls.lock().expect("the hook's record").is_empty(),
+            "the held first prompt fires no save before the verdict"
+        );
+
+        app.apply_session_update(SessionUpdate::SessionId {
+            id: fresh.to_string(),
+            cleared: true,
+            generation: 1,
+        });
+        assert_eq!(
+            user_rows(&app),
+            vec!["the fresh session's first prompt".to_string()],
+            "the emptied conversation takes the held prompt as its first row"
+        );
+        assert_eq!(
+            *calls.lock().expect("the hook's record"),
+            vec![(1, false)],
+            "and the save it owes fires at its landing, against the fresh conversation"
+        );
+    }
+
+    #[test]
+    fn a_turn_of_a_conversation_the_panel_left_is_dropped_with_it() {
+        let ended = uuid::Uuid::new_v4();
+        let fresh = uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").expect("a uuid");
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_session_id(ended.to_string());
+        let (calls, hook) = recording_hook();
+        app.set_turn_end_hook(hook);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
+        app.state
+            .push_sent(ended, "the ended run's prompt".to_string());
+        app.state
+            .graduations
+            .lock()
+            .expect("the graduation lock")
+            .extend([
+                crate::observer::Graduation::Reply {
+                    boundary: 0,
+                    text: "the ended run's reply".to_string(),
+                    thinking: None,
+                },
+                crate::observer::Graduation::RunEnded {
+                    boundary: 0,
+                    duration_ms: 1_000,
+                    success: true,
+                },
+            ]);
+        app.state
+            .turn_histories
+            .lock()
+            .expect("the history lock")
+            .push(crate::observer::TurnPublication {
+                passes: 0,
+                boundary: 0,
+                history: std::sync::Arc::new(vec![loopctl::message::Message::user(
+                    "the ended run's engine history",
+                )]),
+            });
+        app.run_command(Command::Clear);
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Ok(crate::queue::Submission::Command {
+                    command: SessionCommand::Clear
+                })
+            ),
+            "the clear crosses behind the run's rows, before the panel drains them"
+        );
+        app.apply_session_update(SessionUpdate::SessionId {
+            id: fresh.to_string(),
+            cleared: true,
+            generation: 1,
+        });
+        assert_eq!(
+            app.state
+                .overlay_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .saturating_add(1),
+            1,
+            "the fixture: the fresh session's claim carries the rotated count"
+        );
+        app.state
+            .push_sent(fresh, "the fresh session's prompt".to_string());
+        app.drain_shared_state();
+        assert_eq!(
+            user_rows(&app),
+            vec!["the fresh session's prompt".to_string()],
+            "the ended run's rows never reach the fresh conversation"
+        );
+        assert!(
+            assistant_rows(&app)
+                .iter()
+                .all(|text| text != "the ended run's reply"),
+            "and neither does its reply: {:?}",
+            assistant_rows(&app)
+        );
+        assert_eq!(
+            *calls.lock().expect("the hook's record"),
+            vec![(1, false)],
+            "the one save is the fresh prompt's own, at its landing — the ended turn's engine \
+             history never rides it, and no second save fires for that turn"
+        );
+
+        app.state
+            .graduations
+            .lock()
+            .expect("the graduation lock")
+            .extend([
+                crate::observer::Graduation::Reply {
+                    boundary: 1,
+                    text: "the fresh reply".to_string(),
+                    thinking: None,
+                },
+                crate::observer::Graduation::RunEnded {
+                    boundary: 1,
+                    duration_ms: 500,
+                    success: true,
+                },
+            ]);
+        app.drain_shared_state();
+        assert_eq!(
+            assistant_rows(&app),
+            vec!["the fresh reply".to_string()],
+            "the fresh session's own turn lands after it: the panel never stopped landing"
+        );
+        assert_eq!(
+            *calls.lock().expect("the hook's record"),
+            vec![(1, false), (2, false)],
+            "and its turn's save fires after it"
+        );
+    }
+
     #[test]
     fn guidance_read_under_a_session_the_panel_has_not_adopted_waits_for_its_verdict() {
         let (observer, state) = crate::observer::TuiObserverState::new().into_observer();
@@ -5048,6 +6199,14 @@ mod tests {
             "the editor recalls the side list newest first, the dropped prompt among them"
         );
         app.composer.input.set_text(String::new());
+        assert_eq!(
+            app.state
+                .overlay_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .saturating_add(1),
+            1,
+            "the fixture: the driver counted the adoption before claiming the prompt"
+        );
         for text in ["first behind the clear", "second behind the clear"] {
             app.state.push_sent(fresh, text.to_string());
         }

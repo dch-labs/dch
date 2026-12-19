@@ -639,6 +639,12 @@ pub(crate) async fn run_tui_session(
     {
         crate::signals::report(&format!("dch: {}", crate::resume::DEFAULTS_MOVED));
     }
+    if !launch.refused_overlay.is_empty() {
+        crate::signals::report(&format!(
+            "dch: refused session setting(s) a saved session may not carry: {}",
+            launch.refused_overlay.join(", ")
+        ));
+    }
     if !launch.dropped_overlay.is_empty() {
         crate::signals::report(&format!(
             "dch: dropped session setting(s) the current defaults refuse: {}",
@@ -1299,7 +1305,13 @@ fn adopt_queued_snapshots(
     }
     outcome.model = queued.model;
     outcome.permission_mode = queued.permission_mode;
-    outcome.overlay = queued.overlay;
+    let (owned, refused) = queued.overlay.session_owned();
+    debug_assert!(
+        refused.is_empty(),
+        "the saver's layer is the adopted one and can hold only what a session may carry: \
+         {refused:?}"
+    );
+    outcome.overlay = owned;
     outcome.history = queued.history;
     outcome.defaults_hash = queued.defaults_hash;
     if queued.title.is_some() {
@@ -1378,8 +1390,10 @@ fn adopt_resumed_permission_mode(
 /// waiting on the writer is adopted in place of the stale file, and the
 /// envelope of any queued save — a commit the writer has not landed —
 /// over the file's own, whatever the writer's timing. The disk machine
-/// snapshot is judged stale against the queued transcript's stamp when
-/// one waits, and against the file's own when none does.
+/// snapshot is judged against the transcript the resume keeps, chosen by
+/// the same rule before the machine file is read: the queued transcript's
+/// stamp when the queue is the newer record, the disk's own when the disk
+/// was written after the queued envelope.
 fn load_resumable_session(
     id: &str,
     transcript: &TranscriptHandle,
@@ -1394,12 +1408,15 @@ fn load_resumable_session(
         return None;
     };
     let queued = transcript.latest_queued_for(target);
-    let machine_floor = queued
-        .as_ref()
-        .and_then(|queued| queued.transcript.as_ref())
-        .map(|transcript| transcript.saved_at);
+    let stamps = queued.as_ref().map(|queued| crate::resume::QueuedStamps {
+        envelope: queued.saved_at,
+        transcript: queued
+            .transcript
+            .as_ref()
+            .map(|transcript| transcript.saved_at),
+    });
     let Ok(mut outcome) =
-        crate::resume::load_for_resume_in_with_floor(target, sessions_root, machine_floor)
+        crate::resume::load_for_resume_in_with_floor(target, sessions_root, stamps.as_ref())
     else {
         post_session_notice(
             session_tx,
@@ -1434,12 +1451,16 @@ pub(crate) enum ResumedConfigError {
 /// Resolve the resumed session's own layer over the defaults, with this
 /// run's flags above it.
 ///
-/// The session's choices ride the adoption; the mirrors seed what the
-/// overlay lacks; a flag outranks them both — the same precedence a
-/// launch resolution gives them. Entries the defaults refuse are dropped
-/// one by one and named (the launch path's own rule, on the live path),
-/// and the live preset selection is lane state the adoption must not
-/// withdraw.
+/// The trust boundary runs first, as it does at a launch: a path a saved
+/// session may not carry — a server command, the containment opt-out, a
+/// rule or preset definition, a credential — is refused by name before the
+/// defaults see the layer, and nothing of it reaches the runner or the
+/// saver. The session's choices that remain ride the adoption; the mirrors
+/// seed what the overlay lacks; a flag outranks them both — the same
+/// precedence a launch resolution gives them. Entries the defaults refuse
+/// are dropped one by one and named (the launch path's own rule, on the
+/// live path), and the live preset selection is lane state the adoption
+/// must not withdraw.
 ///
 /// # Errors
 ///
@@ -1463,9 +1484,22 @@ fn resumed_run_config(
             toml::Value::String(mode.as_str().to_string()),
         );
     }
-    let (overlay, dropped) =
-        dch_config::adopt_resumed_overlay(&context.defaults, &context.flags, &overlay)
-            .map_err(|err| ResumedConfigError::Unresolvable(err.to_string()))?;
+    let dch_config::AdoptedOverlay {
+        overlay,
+        refused,
+        dropped,
+    } = dch_config::adopt_resumed_overlay(&context.defaults, &context.flags, &overlay)
+        .map_err(|err| ResumedConfigError::Unresolvable(err.to_string()))?;
+    if !refused.is_empty() {
+        post_session_notice(
+            session_tx,
+            format!(
+                "refused session setting(s) a saved session may not carry: {} — the rest is \
+                 your defaults file's",
+                refused.join(", ")
+            ),
+        );
+    }
     if !dropped.is_empty() {
         post_session_notice(
             session_tx,
@@ -1531,26 +1565,29 @@ async fn adopt_resumed_runner(
 /// the engine will actually run under replaces the resumed standing
 /// in the session's config, and the repair notice — worded once here
 /// — says what stands until `/permissions` repair.
+/// Enforce the resumed session's permissions, and say so when its saved permissions are damaged.
+///
+/// The gate's half of the adoption. A damaged record drops the remembered
+/// rules and tightens to the configured ones, with side effects asking,
+/// until `/permissions repair`: the notice is answered for the caller to
+/// post beside whatever else the adoption has to say, since the notice row
+/// holds one text and a second post would replace the first.
 fn enforce_resumed_permissions(
     transcript: &TranscriptHandle,
     context: &mut DriverContext,
     standing_mode: dch_config::PermissionMode,
-    session_tx: &mpsc::UnboundedSender<SessionUpdate>,
-) -> dch_config::PermissionMode {
+) -> (dch_config::PermissionMode, Option<String>) {
     let (enforced_mode, permissions_damaged) =
         adopt_resumed_permissions(transcript, context, standing_mode);
-    if permissions_damaged {
+    let damage = permissions_damaged.then(|| {
         context.config.runner.permission_mode = enforced_mode;
-        post_session_notice(
-            session_tx,
-            "the saved permissions are damaged — remembered rules were dropped; \
-             side effects ask, and the configured rules stay tightened, until \
-             /permissions repair (the damage marker rides inside the permissions \
-             file — hand-fixing the file leaves it standing)"
-                .to_string(),
-        );
-    }
-    enforced_mode
+        "the saved permissions are damaged — remembered rules were dropped; \
+         side effects ask, and the configured rules stay tightened, until \
+         /permissions repair (the damage marker rides inside the permissions \
+         file — hand-fixing the file leaves it standing)"
+            .to_string()
+    });
+    (enforced_mode, damage)
 }
 
 /// The display's report of a resume that happened.
@@ -1596,26 +1633,38 @@ fn refuse_resume(session_tx: &mpsc::UnboundedSender<SessionUpdate>) {
     }
 }
 
-/// Say, on the notice row, that the defaults file moved under a resumed session.
+/// The notice that says the defaults file moved under a resumed session, when it did.
 ///
 /// The launch statement's wording for the live path
-/// ([`DEFAULTS_MOVED`](crate::resume::DEFAULTS_MOVED)): a target saved
-/// against a different defaults file than the one the session runs on is
-/// resumed with the current defaults, and the display keys and limits the
-/// target never set follow them from here on — an override is how one value
-/// is pinned. Posted once the adoption stands, and only when both the saved
-/// record and the running session carry a hash and the two differ: an older
-/// session that recorded no hash says nothing, since nothing was recorded to
-/// move from, and neither does a session whose defaults were never hashed.
-fn say_defaults_moved(
-    session_tx: &mpsc::UnboundedSender<SessionUpdate>,
-    recorded: Option<u64>,
-    running: Option<u64>,
-) {
-    if let (Some(recorded), Some(running)) = (recorded, running)
-        && recorded != running
-    {
-        post_session_notice(session_tx, crate::resume::DEFAULTS_MOVED.to_string());
+/// ([`DEFAULTS_MOVED`](crate::resume::DEFAULTS_MOVED)): a target saved against
+/// a different defaults file than the one the session runs on is resumed
+/// with the current defaults, and the notice row says so — the display keys
+/// and limits the target never set follow them from here on, an override is
+/// how one value is pinned. Answered only when both the saved record and
+/// the running session carry a hash and the two differ: an older session
+/// that recorded no hash says nothing, since nothing was recorded to move
+/// from, and neither does a session whose defaults were never hashed. The
+/// caller posts it, joined with whatever else the adoption has to say: the
+/// notice row holds one text, and a second post would replace the first.
+fn defaults_moved_notice(recorded: Option<u64>, running: Option<u64>) -> Option<String> {
+    (matches!(
+        (recorded, running),
+        (Some(recorded), Some(running)) if recorded != running
+    ))
+    .then(|| crate::resume::DEFAULTS_MOVED.to_string())
+}
+
+/// Two notices the lane could only hold one of, said in one text.
+///
+/// The notice row is a single slot: two posts in one verdict would leave
+/// only the second standing. Both sentences ride one text instead, the
+/// defaults move first — it explains what the session now runs under — and
+/// the damage after it, each as it would have stood alone.
+fn join_notices(first: Option<String>, second: Option<String>) -> Option<String> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(format!("{first} {second}")),
+        (Some(only), None) | (None, Some(only)) => Some(only),
+        (None, None) => None,
     }
 }
 
@@ -1634,8 +1683,9 @@ fn say_defaults_moved(
 /// and its newer stamp hands a later resume the wrong pair. Once the
 /// runner stands, a target saved against a different defaults file than
 /// the running session's is said to have moved under it
-/// ([`say_defaults_moved`]) — the adoption goes through on the current
-/// defaults either way. Only then
+/// ([`defaults_moved_notice`]) — the adoption goes through on the current
+/// defaults either way — and that sentence and the damage notice, when
+/// both apply, ride one text: the notice row holds a single notice. Only then
 /// does the loaded transcript travel to the display, which re-seeds
 /// from it. Every failure — a malformed id, an unreadable session, a
 /// refused rebuild — posts a notice and leaves the loop exactly as it
@@ -1712,7 +1762,7 @@ pub(crate) async fn resume_into_session(
     *runner = built;
     adopt_live_runner(&context.state, runner);
     super::rebuilds::commit_running_config(context, config);
-    say_defaults_moved(session_tx, recorded_hash, context.defaults_hash);
+    let defaults_moved = defaults_moved_notice(recorded_hash, context.defaults_hash);
     context.overlay = adopted_overlay.clone();
     context
         .state
@@ -1739,7 +1789,10 @@ pub(crate) async fn resume_into_session(
         .lanes
         .telemetry
         .set_session_override(Some(outcome.session_id));
-    let enforced_mode = enforce_resumed_permissions(transcript, context, standing_mode, session_tx);
+    let (enforced_mode, damage) = enforce_resumed_permissions(transcript, context, standing_mode);
+    if let Some(text) = join_notices(defaults_moved, damage) {
+        post_session_notice(session_tx, text);
+    }
     transcript.send_machine(machine_snapshot(
         adopted,
         recorded_compactions(&outcome.messages),
@@ -1898,6 +1951,15 @@ mod tests {
         );
     }
 
+    fn user(text: &str) -> dch_tui::TuiMessage {
+        dch_tui::TuiMessage::User {
+            text: text.to_string(),
+            timestamp: chrono::Utc::now(),
+            steered: false,
+            unsent: false,
+        }
+    }
+
     #[tokio::test]
     async fn every_transition_names_the_adopted_session() {
         let mut runner = crate::tui::test_support::unreachable_runner().await;
@@ -1915,6 +1977,7 @@ mod tests {
             defaults_hash: 0,
             flags: dch_config::SessionOverlay::new(),
             overlay: dch_config::SessionOverlay::new(),
+            refused_overlay: Vec::new(),
             dropped_overlay: Vec::new(),
             effective: crate::tui::test_support::unreachable_config(),
             permission_named: false,
@@ -2018,6 +2081,110 @@ mod tests {
             transcript.current_session_id(),
             target,
             "the same one the save target now stands on"
+        );
+    }
+
+    #[test]
+    fn the_machine_floor_follows_the_transcript_the_resume_keeps() {
+        let base = tempfile::tempdir().expect("sessions tempdir");
+        let id = uuid::Uuid::new_v4();
+        let saver = crate::session::SessionSaver::with_base_dir(
+            id,
+            "the model".to_string(),
+            base.path().to_path_buf(),
+        );
+        let handle = TranscriptHandle::handle_without_writer(Arc::new(
+            crate::session::SessionSaver::with_base_dir(
+                id,
+                "the model".to_string(),
+                base.path().to_path_buf(),
+            ),
+        ));
+        let now = chrono::Utc::now();
+        handle.send(
+            vec![user("T1's turn")],
+            crate::session::SessionTokens::default(),
+        );
+        saver
+            .save_at(
+                &[user("T2's completed turn")],
+                crate::session::SessionTokens::default(),
+                now + chrono::Duration::hours(1),
+            )
+            .expect("the disk record is the newer");
+        saver
+            .save_machine(
+                &[loopctl::message::Message::user("M1's history")],
+                now + chrono::Duration::minutes(30),
+                0,
+            )
+            .expect("the machine snapshot lands between the two");
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_, outcome) =
+            load_resumable_session(&id.to_string(), &handle, base.path(), &tx).expect("it loads");
+        assert!(
+            outcome
+                .messages
+                .iter()
+                .any(|message| matches!(message, dch_tui::TuiMessage::User { text, .. } if text == "T2's completed turn")),
+            "the disk transcript is the one the resume keeps"
+        );
+        assert!(
+            outcome.machine.is_none(),
+            "so M1, fresh against the set-aside T1, is stale against the transcript the resume keeps"
+        );
+
+        let queued_base = tempfile::tempdir().expect("sessions tempdir");
+        let queued_id = uuid::Uuid::new_v4();
+        let queued_saver = crate::session::SessionSaver::with_base_dir(
+            queued_id,
+            "the model".to_string(),
+            queued_base.path().to_path_buf(),
+        );
+        let queued_handle = TranscriptHandle::handle_without_writer(Arc::new(
+            crate::session::SessionSaver::with_base_dir(
+                queued_id,
+                "the model".to_string(),
+                queued_base.path().to_path_buf(),
+            ),
+        ));
+        queued_saver
+            .save_at(
+                &[user("the older disk turn")],
+                crate::session::SessionTokens::default(),
+                now - chrono::Duration::hours(1),
+            )
+            .expect("the disk record is the older");
+        queued_handle.send(
+            vec![user("T1's newer turn")],
+            crate::session::SessionTokens::default(),
+        );
+        queued_saver
+            .save_machine(
+                &[loopctl::message::Message::user("M1's history")],
+                now + chrono::Duration::seconds(1),
+                0,
+            )
+            .expect("the machine snapshot lands after the queued publish");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_, outcome) = load_resumable_session(
+            &queued_id.to_string(),
+            &queued_handle,
+            queued_base.path(),
+            &tx,
+        )
+        .expect("it loads");
+        assert!(
+            outcome
+                .messages
+                .iter()
+                .any(|message| matches!(message, dch_tui::TuiMessage::User { text, .. } if text == "T1's newer turn")),
+            "the queued transcript is the one the resume keeps"
+        );
+        assert!(
+            outcome.machine.is_some_and(|machine| !machine.is_empty()),
+            "and M1, fresh against it, is adopted with it"
         );
     }
 
@@ -2221,6 +2388,7 @@ mod tests {
             defaults_hash: 7,
             flags: dch_config::SessionOverlay::new(),
             overlay: adopted,
+            refused_overlay: Vec::new(),
             dropped_overlay: vec!["runner.max_turns".to_string()],
             effective: crate::tui::test_support::unreachable_config(),
             permission_named: false,

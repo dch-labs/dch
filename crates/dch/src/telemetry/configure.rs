@@ -759,7 +759,9 @@ enum Flush {
 /// never runs over a push its caller did not make, and never before the
 /// push it follows has landed. The settled state's lock is held only to
 /// claim and to store, and the gate is never held across `finish`. A later
-/// flush finds the operation done and answers its result.
+/// flush finds the operation done and answers its result. Should the
+/// owner's operation panic, the state is settled with a failure before the
+/// unwind resumes, so no waiter is left blocked on a thread that is gone.
 #[cfg(feature = "telemetry-otel")]
 fn arm_metrics_push(
     push: MetricsPush,
@@ -816,29 +818,59 @@ fn arm_metrics_push(
                 }
             }
         }
-        if let Some(abort) = periodic
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            abort.abort();
-        }
-        before_final();
-        {
-            let mut stopped = stopped
+        let operation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(abort) = periodic
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *stopped = true;
-            push();
-        }
-        let result = finish();
-        let (settled, settled_signal) = &*flush;
-        *settled
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Flush::Done(result.clone());
-        settled_signal.notify_all();
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                abort.abort();
+            }
+            before_final();
+            {
+                let mut stopped = stopped
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *stopped = true;
+                push();
+            }
+            finish()
+        }));
+        let result = match operation {
+            Ok(result) => result,
+            Err(payload) => {
+                settle_flush(&flush, Err(FLUSH_PANICKED.to_string()));
+                std::panic::resume_unwind(payload)
+            }
+        };
+        settle_flush(&flush, result.clone());
         result
     })
+}
+
+/// What a waiter answers when the owner's operation panicked before it settled.
+///
+/// The failure the state is settled with before the owner's unwind resumes:
+/// the shutdown never ran to its own answer, so there is no exporter result
+/// to pass on, and the wording names what happened rather than guessing at
+/// a cause. Every later caller of the flush finds the same text.
+#[cfg(feature = "telemetry-otel")]
+const FLUSH_PANICKED: &str = "the exporter's final operation panicked before it settled";
+
+/// Store the operation's outcome for every caller, and wake the ones waiting on it.
+///
+/// The one write that ends the flush: the state goes to `Done` under the
+/// lock the waiters read it under, and every waiter is woken, so a caller
+/// that arrived during the operation and the one that ran it read the same
+/// answer. Called with the shutdown's result, or with the panic's failure
+/// when the owner unwound before it settled.
+#[cfg(feature = "telemetry-otel")]
+fn settle_flush(flush: &Arc<(Mutex<Flush>, std::sync::Condvar)>, result: Result<(), String>) {
+    let (settled, settled_signal) = &**flush;
+    *settled
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Flush::Done(result);
+    settled_signal.notify_all();
 }
 
 /// The Langfuse exporter as `configure` built it.
@@ -3096,7 +3128,7 @@ mod tests {
                 shut.lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .push("shut down".to_string());
-                Ok(())
+                Err("the exporter's shutdown refused".to_string())
             },
         );
         landed_rx
@@ -3116,15 +3148,20 @@ mod tests {
         let second_flush = Arc::clone(&flush);
         let second_returned = Arc::clone(&returned);
         let (second_tx, second_rx) = std::sync::mpsc::channel();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
         std::thread::spawn(move || {
+            let _ = started_tx.send(());
             let answer = second_flush(std::time::Duration::from_secs(5));
             second_returned.store(true, std::sync::atomic::Ordering::SeqCst);
             let _ = second_tx.send(answer);
         });
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the second caller has arrived at the flush");
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(
             !returned.load(std::sync::atomic::Ordering::SeqCst),
-            "the second flush waits while the first is parked in its push"
+            "the second flush, arrived, waits while the first is parked in its push"
         );
 
         go_tx.send(()).expect("the parked push is still listening");
@@ -3134,8 +3171,15 @@ mod tests {
         let first = first_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("the first answers its own operation");
-        first.expect("the first flush's shutdown answers Ok");
-        second.expect("the second answers the first's result");
+        assert_eq!(
+            first,
+            Err("the exporter's shutdown refused".to_string()),
+            "the first flush answers its own shutdown's refusal"
+        );
+        assert_eq!(
+            second, first,
+            "and the second answers that very result — a waiter that answered Ok would not"
+        );
         assert_eq!(
             *landed
                 .lock()
@@ -3146,6 +3190,68 @@ mod tests {
                 "shut down".to_string()
             ],
             "the final push lands, then the shutdown, once"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "telemetry-otel")]
+    fn an_owner_panicking_in_its_final_push_releases_the_waiter_with_its_failure() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_time()
+            .build()
+            .expect("the pin's runtime");
+        let _entered = runtime.enter();
+        let (landed_tx, landed_rx) = std::sync::mpsc::channel::<()>();
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel::<()>();
+        let park_final = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let push: MetricsPush = {
+            let park_final = Arc::clone(&park_final);
+            Arc::new(move || {
+                if park_final.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    let _ = parked_tx.send(());
+                    panic!("the scripted final push panics");
+                }
+                let _ = landed_tx.send(());
+            })
+        };
+        let flush = arm_metrics_push(push, std::time::Duration::from_secs(10), || {}, || Ok(()));
+        landed_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the periodic task's first push lands");
+        park_final.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let owner = Arc::clone(&flush);
+        let (owner_tx, owner_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = owner_tx.send(owner(std::time::Duration::from_secs(5)));
+        });
+        parked_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the owner is parked inside its final push");
+        let waiter = Arc::clone(&flush);
+        let (waiter_tx, waiter_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = waiter_tx.send(waiter(std::time::Duration::from_secs(5)));
+        });
+        let answer = waiter_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the waiter is released once the owner's thread unwinds");
+        assert_eq!(
+            answer,
+            Err("the exporter's final operation panicked before it settled".to_string()),
+            "and answers the failure, not a hang and not Ok"
+        );
+        assert!(
+            owner_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .is_err(),
+            "the owner's own thread never answered: the panic resumed its course"
+        );
+        assert_eq!(
+            flush(std::time::Duration::from_secs(5)),
+            Err("the exporter's final operation panicked before it settled".to_string()),
+            "and a later caller finds the operation settled with that failure"
         );
     }
 

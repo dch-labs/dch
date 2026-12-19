@@ -2,6 +2,7 @@
 //! placement the frame shares with the editor, and the paste
 //! normalizations the sheet and the queue agree on.
 
+use super::PendingRecall;
 use super::TuiApp;
 use super::caches::InputWrapCache;
 use std::sync::Arc;
@@ -112,7 +113,10 @@ impl TuiApp {
     pub(crate) fn recall_prompt(&mut self, id: u64, text: &str) {
         self.composer.input.record(text.to_string());
         if self.pending_clear || self.pending_resume {
-            self.pending_fresh_recall.push((id, text.to_string()));
+            self.pending_fresh_recall.push(PendingRecall::Prompt {
+                id,
+                text: text.to_string(),
+            });
         }
     }
 
@@ -146,14 +150,17 @@ impl TuiApp {
     /// recorded once each and a steer the run ends without reading — handed
     /// back to the queue unsent — leaves no entry behind. While a `/clear`
     /// or a `/resume` is pending the words also join
-    /// [`pending_guidance`](Self::pending_guidance): the verdict re-seeds
-    /// the editor, and a steer has no queue id to ride the prompts' side
-    /// list, so this is what keeps Up offering it in the session the run
-    /// that took it belonged to.
+    /// [`pending_fresh_recall`](Self::pending_fresh_recall), in the order
+    /// they were accepted beside the prompts queued around them: the
+    /// verdict re-seeds the editor, and this is what keeps Up offering the
+    /// steer in the session the run that took it belonged to, under the
+    /// prompts keyed after it and above the ones keyed before.
     pub(crate) fn recall_guidance(&mut self, text: &str) {
         self.composer.input.record(text.to_string());
         if self.pending_clear || self.pending_resume {
-            self.pending_guidance.push(text.to_string());
+            self.pending_fresh_recall.push(PendingRecall::Guidance {
+                text: text.to_string(),
+            });
         }
     }
 
@@ -164,8 +171,13 @@ impl TuiApp {
     /// carry the wording the claim will read — the original beside it would
     /// recall a prompt the session never sent.
     pub(crate) fn rekey_pending_recall(&mut self, id: u64, text: &str) {
-        for (queued, kept) in &mut self.pending_fresh_recall {
-            if *queued == id {
+        for entry in &mut self.pending_fresh_recall {
+            if let PendingRecall::Prompt {
+                id: queued,
+                text: kept,
+            } = entry
+                && *queued == id
+            {
                 *kept = text.to_string();
             }
         }

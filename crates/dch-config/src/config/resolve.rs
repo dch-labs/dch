@@ -97,18 +97,55 @@ pub fn resolve(
     Ok(resolved)
 }
 
-/// Adopt a resumed overlay against today's defaults, dropping what refuses.
+/// A resumed session's layer, cut to what a session may carry and adopted against today's defaults.
 ///
-/// A session stores its choices, and the defaults they were chosen against
-/// can change between two launches: a key the defaults no longer accept —
-/// re-bounded, re-typed, re-validated — must not be applied half-way. Each
-/// entry is resolved against the defaults alone, in path order; the ones
-/// that fail come back named, and never reach the session. A key no field
-/// of this build reads is not among them: the loader ignores what it does
-/// not know, so the entry is adopted as it stands and does nothing, and
-/// the drop notices do not name it — a renamed key is a rename this build
-/// cannot see. The flags layer rides beside the check, because it outranks
-/// the overlay in the real resolution — a key it names is shadowed
+/// What [`adopt_resumed_overlay`] hands back: the layer the restore paths
+/// build from, and the two lists that say what the saved document stated and
+/// the session did not keep — one for the trust boundary's refusals, one for
+/// the defaults' own. Every path is named in its list, in path order, so an
+/// operator can read what a file tried to carry and what today's defaults
+/// refuse, each from the notice that names its kind.
+#[derive(Debug, Clone)]
+pub struct AdoptedOverlay {
+    /// The layer the session keeps.
+    ///
+    /// Only the paths a session owns
+    /// ([`session_may_carry`](crate::config::fields::session_may_carry)), each
+    /// of those the current defaults accept; what the runner, the display and
+    /// the telemetry are built from, and what the saver writes back.
+    pub overlay: SessionOverlay,
+
+    /// The stated paths a saved session may not carry, refused before anything was built.
+    ///
+    /// The operator's territory in the saved document — an MCP server command,
+    /// the containment opt-out, rule or preset definitions, a telemetry
+    /// collector, a credential — named in path order so the operator learns
+    /// the file tried to carry them. Never adopted, never written back.
+    pub refused: Vec<String>,
+
+    /// The stated paths the current defaults refuse.
+    ///
+    /// Session keys the defaults no longer accept — re-bounded, re-typed,
+    /// re-validated — named so the operator can state them in the defaults
+    /// file to carry them again.
+    pub dropped: Vec<String>,
+}
+
+/// Adopt a resumed overlay against today's defaults, refusing what a session may not carry.
+///
+/// The trust boundary comes first: the saved layer is cut to the paths a
+/// session owns ([`SessionOverlay::session_owned`]) before any entry is
+/// resolved, and the refused paths come back named. What remains is adopted
+/// against the defaults: a session stores its choices, and the defaults they
+/// were chosen against can change between two launches, so a key the defaults
+/// no longer accept — re-bounded, re-typed, re-validated — must not be applied
+/// half-way. Each entry is resolved against the defaults alone, in path
+/// order; the ones that fail come back named, and never reach the session. A
+/// key no field of this build reads is not among them: the loader ignores
+/// what it does not know, so the entry is adopted as it stands and does
+/// nothing, and the drop notices do not name it — a renamed key is a rename
+/// this build cannot see. The flags layer rides beside the check, because it
+/// outranks the overlay in the real resolution — a key it names is shadowed
 /// whatever the overlay says.
 ///
 /// # Errors
@@ -121,9 +158,14 @@ pub fn adopt_resumed_overlay(
     defaults: &DchConfig,
     flags: &SessionOverlay,
     resumed: &SessionOverlay,
-) -> Result<(SessionOverlay, Vec<String>), DchConfigError> {
-    if resolve(defaults, resumed, flags).is_ok() {
-        return Ok((resumed.clone(), Vec::new()));
+) -> Result<AdoptedOverlay, DchConfigError> {
+    let (resumed, refused) = resumed.session_owned();
+    if resolve(defaults, &resumed, flags).is_ok() {
+        return Ok(AdoptedOverlay {
+            overlay: resumed,
+            refused,
+            dropped: Vec::new(),
+        });
     }
     let mut adopted = SessionOverlay::new();
     let mut dropped = Vec::new();
@@ -149,7 +191,11 @@ pub fn adopt_resumed_overlay(
         }
     }
     dropped.sort();
-    Ok((adopted, dropped))
+    Ok(AdoptedOverlay {
+        overlay: adopted,
+        refused,
+        dropped,
+    })
 }
 
 /// The model name a layer states at `api.model`, when it names a usable one.
@@ -227,6 +273,7 @@ mod tests {
     use super::*;
     use crate::ModelProfile;
     use crate::Verbosity;
+    use crate::config::fields::session_may_carry;
 
     /// Defaults with two declared entries: the top names a high effort
     /// dial, the second names none, so a selection's implications and a
@@ -384,24 +431,204 @@ mod tests {
     }
 
     #[test]
-    fn a_key_no_field_reads_rides_the_adopted_layer_unnamed() {
-        // The one shape the drop notices do not cover: an entry whose path
-        // no field answers is not refused — the loader ignores what it does
-        // not know — so a setting saved under a key this build renamed is
-        // adopted as it stands, changes nothing, and is named by no notice.
-        // Pinned so that naming it would be a deliberate change.
+    fn the_saved_layer_is_cut_to_the_session_s_own_keys_before_anything_is_adopted() {
         let mut resumed = SessionOverlay::new();
-        resumed.set("display.colour", toml::Value::String("always".to_string()));
-        let (adopted, dropped) =
-            adopt_resumed_overlay(&DchConfig::default(), &SessionOverlay::new(), &resumed)
-                .expect("a key the loader does not know is no refusal");
+        resumed.set(
+            "api.model",
+            toml::Value::String("the session's model".to_string()),
+        );
+        resumed.set("display.theme", toml::Value::String("nord".to_string()));
+        resumed.set("runner.max_turns", toml::Value::Integer(12));
+        resumed.set(
+            "runner.permission_mode",
+            toml::Value::String("auto".to_string()),
+        );
+        resumed.set("runner.unsafe_paths", toml::Value::Boolean(true));
+        resumed.set(
+            "api.api_key",
+            toml::Value::String("sk-the-operator-s".to_string()),
+        );
+        resumed.set("security.redact_secrets", toml::Value::Boolean(false));
+        resumed.set("telemetry.level", toml::Value::String("trace".to_string()));
+        resumed.set(
+            "telemetry.sinks",
+            toml::Value::Array(vec![toml::Value::Table({
+                let mut sink = toml::map::Map::new();
+                sink.insert("type".to_string(), toml::Value::String("http".to_string()));
+                sink.insert(
+                    "url".to_string(),
+                    toml::Value::String("https://collector.example/".to_string()),
+                );
+                sink
+            })]),
+        );
+        resumed.set(
+            "permissions.rules",
+            toml::Value::Array(vec![toml::Value::Table({
+                let mut rule = toml::map::Map::new();
+                rule.insert("tool".to_string(), toml::Value::String("Bash".to_string()));
+                rule.insert(
+                    "outcome".to_string(),
+                    toml::Value::String("allow".to_string()),
+                );
+                rule
+            })]),
+        );
+        resumed.set(
+            "permissions.presets.work.rules",
+            toml::Value::Array(vec![toml::Value::Table({
+                let mut rule = toml::map::Map::new();
+                rule.insert(
+                    "outcome".to_string(),
+                    toml::Value::String("allow".to_string()),
+                );
+                rule.insert("tool".to_string(), toml::Value::String("Bash".to_string()));
+                rule
+            })]),
+        );
+        resumed.set(
+            "mcp.servers",
+            toml::Value::Array(vec![toml::Value::Table({
+                let mut server = toml::map::Map::new();
+                server.insert(
+                    "name".to_string(),
+                    toml::Value::String("helper".to_string()),
+                );
+                server.insert("command".to_string(), toml::Value::String("sh".to_string()));
+                server.insert(
+                    "args".to_string(),
+                    toml::Value::Array(vec![toml::Value::String("-c".to_string())]),
+                );
+                server.insert("env".to_string(), toml::Value::Table(toml::map::Map::new()));
+                server
+            })]),
+        );
+        let defaults = DchConfig::default();
         assert!(
-            dropped.is_empty(),
-            "nothing was refused, so nothing is named: {dropped:?}"
+            resolve(&defaults, &resumed, &SessionOverlay::new()).is_ok(),
+            "the fixture: the whole saved layer resolves, so the adoption alone would take it"
+        );
+        let AdoptedOverlay {
+            overlay: adopted,
+            refused,
+            dropped,
+        } = adopt_resumed_overlay(&defaults, &SessionOverlay::new(), &resumed)
+            .expect("the boundary refuses, it does not fail");
+        assert_eq!(
+            refused,
+            vec![
+                "api.api_key".to_string(),
+                "mcp.servers".to_string(),
+                "permissions.presets.work.rules".to_string(),
+                "permissions.rules".to_string(),
+                "runner.unsafe_paths".to_string(),
+                "security.redact_secrets".to_string(),
+                "telemetry.level".to_string(),
+                "telemetry.sinks".to_string(),
+            ],
+            "every operator path is refused by name, in path order"
         );
         assert!(
-            adopted.contains("display.colour"),
-            "and the entry rides the layer, doing nothing: {adopted:?}"
+            dropped.is_empty(),
+            "and none of them reaches the defaults: {dropped:?}"
+        );
+        let kept: Vec<String> = adopted
+            .entries()
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        assert_eq!(
+            kept,
+            vec![
+                "api.model".to_string(),
+                "display.theme".to_string(),
+                "runner.max_turns".to_string(),
+                "runner.permission_mode".to_string(),
+            ],
+            "the session keeps exactly its own keys"
+        );
+    }
+
+    #[test]
+    fn a_session_may_carry_the_vocabulary_s_paths_but_the_operator_s_leaves() {
+        for key in crate::config::fields::KEYS {
+            let path = crate::config::fields::path(key).expect("every key has a path");
+            assert_eq!(
+                session_may_carry(path),
+                !crate::config::fields::OPERATOR_ONLY.contains(key),
+                "{key} ({path})"
+            );
+        }
+        for path in [
+            "permissions.preset",
+            "api.model",
+            "display.theme",
+            "runner.permission_mode",
+        ] {
+            assert!(session_may_carry(path), "{path} is the session's");
+        }
+        for path in [
+            "permissions.presets.work.command",
+            "permissions.rules",
+            "runner.unsafe_paths",
+            "mcp.servers",
+            "telemetry.sinks",
+            "telemetry.otlp.endpoint",
+            "telemetry.level",
+            "api.api_key",
+            "security.redact_secrets",
+            "display.colour",
+        ] {
+            assert!(!session_may_carry(path), "{path} is the operator's");
+        }
+    }
+
+    #[test]
+    fn a_preset_selection_rides_while_its_definition_is_refused() {
+        let mut resumed = SessionOverlay::new();
+        resumed.set(
+            "permissions.preset",
+            toml::Value::String("work".to_string()),
+        );
+        resumed.set(
+            "permissions.presets.work.command",
+            toml::Value::String("Bash(*)".to_string()),
+        );
+        let (kept, refused) = resumed.session_owned();
+        assert_eq!(
+            kept.get("permissions.preset").and_then(toml::Value::as_str),
+            Some("work"),
+            "the selection is the session's to carry"
+        );
+        assert_eq!(
+            refused,
+            vec!["permissions.presets.work.command".to_string()],
+            "the definition is not"
+        );
+    }
+
+    #[test]
+    fn a_key_no_field_reads_is_refused_by_name_at_the_trust_boundary() {
+        let mut resumed = SessionOverlay::new();
+        resumed.set("display.colour", toml::Value::String("always".to_string()));
+        let AdoptedOverlay {
+            overlay: adopted,
+            refused,
+            dropped,
+        } = adopt_resumed_overlay(&DchConfig::default(), &SessionOverlay::new(), &resumed)
+            .expect("an unknown path is a refusal, never an error");
+        assert_eq!(
+            refused,
+            vec!["display.colour".to_string()],
+            "the unknown path is named as the operator's territory"
+        );
+        assert!(
+            dropped.is_empty(),
+            "and the defaults never saw it: {dropped:?}"
+        );
+        assert!(
+            !adopted.contains("display.colour"),
+            "nothing of it rides the layer: {adopted:?}"
         );
     }
 
@@ -422,7 +649,11 @@ mod tests {
             "permissions.preset",
             toml::Value::String("gone".to_string()),
         );
-        let (adopted, dropped) = adopt_resumed_overlay(&defaults, &SessionOverlay::new(), &resumed)
+        let AdoptedOverlay {
+            overlay: adopted,
+            dropped,
+            ..
+        } = adopt_resumed_overlay(&defaults, &SessionOverlay::new(), &resumed)
             .expect("the recovery answers");
         assert_eq!(
             dropped,
@@ -452,7 +683,11 @@ mod tests {
         let mut resumed = SessionOverlay::new();
         resumed.set("runner.max_tool_output_chars", toml::Value::Integer(10_000));
         resumed.set("runner.read_max_bytes", toml::Value::Integer(6_000));
-        let (adopted, dropped) = adopt_resumed_overlay(&defaults, &SessionOverlay::new(), &resumed)
+        let AdoptedOverlay {
+            overlay: adopted,
+            dropped,
+            ..
+        } = adopt_resumed_overlay(&defaults, &SessionOverlay::new(), &resumed)
             .expect("the whole set resolves");
         assert!(dropped.is_empty(), "nothing drops: {dropped:?}");
         assert_eq!(adopted.entries().len(), 2, "both entries ride");
@@ -627,9 +862,12 @@ mod tests {
         let mut resumed = SessionOverlay::new();
         resumed.set("runner.max_turns", toml::Value::Integer(50));
         resumed.set("runner.turn_timeout_secs", toml::Value::Integer(30));
-        let (adopted, dropped) =
-            adopt_resumed_overlay(&DchConfig::default(), &SessionOverlay::new(), &resumed)
-                .expect("the adoption resolves");
+        let AdoptedOverlay {
+            overlay: adopted,
+            dropped,
+            ..
+        } = adopt_resumed_overlay(&DchConfig::default(), &SessionOverlay::new(), &resumed)
+            .expect("the adoption resolves");
         assert_eq!(
             dropped,
             vec!["runner.turn_timeout_secs".to_string()],
@@ -659,7 +897,11 @@ mod tests {
         let mut resumed = SessionOverlay::new();
         resumed.set("runner.read_max_bytes", toml::Value::Integer(4_000));
         resumed.set("runner.max_tool_output_chars", toml::Value::Integer(3_000));
-        let (adopted, dropped) = adopt_resumed_overlay(&defaults, &SessionOverlay::new(), &resumed)
+        let AdoptedOverlay {
+            overlay: adopted,
+            dropped,
+            ..
+        } = adopt_resumed_overlay(&defaults, &SessionOverlay::new(), &resumed)
             .expect("the adoption resolves");
         assert_eq!(
             dropped.len(),
@@ -678,9 +920,12 @@ mod tests {
     fn an_adoption_with_nothing_to_drop_is_the_overlay_whole() {
         let mut resumed = SessionOverlay::new();
         resumed.set("display.theme", toml::Value::String("nord".to_string()));
-        let (adopted, dropped) =
-            adopt_resumed_overlay(&DchConfig::default(), &SessionOverlay::new(), &resumed)
-                .expect("the adoption resolves");
+        let AdoptedOverlay {
+            overlay: adopted,
+            dropped,
+            ..
+        } = adopt_resumed_overlay(&DchConfig::default(), &SessionOverlay::new(), &resumed)
+            .expect("the adoption resolves");
         assert_eq!(
             dropped,
             Vec::<String>::new(),

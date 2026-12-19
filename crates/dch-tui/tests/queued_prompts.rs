@@ -1796,6 +1796,7 @@ fn a_run_ending_leaves_the_waiting_prompts_alone() {
     let text = claim(&kept, first).expect("the front prompt");
     claim_sent(&mut app, &kept, text);
     kept.graduations.lock().unwrap().push(Graduation::Reply {
+        boundary: 0,
         text: "an answer".to_string(),
         thinking: None,
     });
@@ -1891,6 +1892,7 @@ fn a_prompt_claimed_after_an_answer_lands_below_it() {
     let (mut app, kept, mut rx) = app_with_waiting(&["asks again"]);
     let id = run_id(rx.try_recv().expect("the submission was sent"));
     kept.graduations.lock().unwrap().push(Graduation::Reply {
+        boundary: 0,
         text: "an answer to the prompt before it".to_string(),
         thinking: None,
     });
@@ -1918,6 +1920,7 @@ fn rows_keep_the_order_they_happened_in_however_they_arrive() {
     let first_text = claim(&kept, first).expect("the front prompt");
     claim_sent(&mut app, &kept, first_text);
     kept.graduations.lock().unwrap().push(Graduation::Reply {
+        boundary: 0,
         text: "the first answer".to_string(),
         thinking: None,
     });

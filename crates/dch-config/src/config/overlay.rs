@@ -130,6 +130,30 @@ impl SessionOverlay {
         removed
     }
 
+    /// Keep the entries a saved session may carry, refusing the rest by name.
+    ///
+    /// The trust boundary's cut, in path order: each stated leaf is read
+    /// against [`session_may_carry`](crate::config::fields::session_may_carry)
+    /// — the session keeps its own keys and loses the operator's — and the
+    /// refused paths come back named, so a resume can say what the saved
+    /// document tried to carry. An array the document states whole is one
+    /// entry, refused or kept as a unit; a table is cut leaf by leaf, so a
+    /// section holding both a session's key and the operator's keeps the one
+    /// and refuses the other. Nothing of a refused entry is kept in part.
+    #[must_use]
+    pub fn session_owned(&self) -> (SessionOverlay, Vec<String>) {
+        let mut kept = SessionOverlay::new();
+        let mut refused = Vec::new();
+        for (path, value) in self.entries() {
+            if crate::config::fields::session_may_carry(&path) {
+                kept.set(&path, value);
+            } else {
+                refused.push(path);
+            }
+        }
+        (kept, refused)
+    }
+
     /// Every stated path with its value, in path order.
     ///
     /// The walk a resume's per-entry adoption takes and a rendered document

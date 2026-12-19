@@ -2045,6 +2045,7 @@ fn a_turn_end_hook_receives_the_graduated_reply() {
         .lock()
         .expect("the queue lock")
         .push(dch_tui::Graduation::Reply {
+            boundary: 0,
             text: "the finished reply".to_string(),
             thinking: None,
         });
@@ -2083,6 +2084,7 @@ fn a_turn_end_hook_receives_the_newest_turn_end_history() {
         .lock()
         .expect("the queue lock")
         .push(dch_tui::Graduation::Reply {
+            boundary: 0,
             text: "mid-run reply".to_string(),
             thinking: None,
         });
@@ -2097,10 +2099,12 @@ fn a_turn_end_hook_receives_the_newest_turn_end_history() {
         .extend([
             dch_tui::TurnPublication {
                 passes: 0,
+                boundary: 0,
                 history: older,
             },
             dch_tui::TurnPublication {
                 passes: 0,
+                boundary: 0,
                 history: newer,
             },
         ]);
@@ -2130,6 +2134,7 @@ fn a_history_without_display_events_still_fires_the_hook() {
         .expect("the histories lock")
         .push(dch_tui::TurnPublication {
             passes: 0,
+            boundary: 0,
             history: Arc::new(vec![loopctl::message::Message::user("the prompt")]),
         });
     let mut app = TuiApp::from_observer_state(config_with_theme("dracula"), kept);
@@ -2303,6 +2308,7 @@ fn a_quiet_frame_does_not_fire_the_turn_end_hook() {
         .lock()
         .expect("the queue lock")
         .push(dch_tui::Graduation::Reply {
+            boundary: 0,
             text: "a late reply".to_string(),
             thinking: None,
         });
@@ -5559,16 +5565,19 @@ fn a_tool_graduation_fires_the_turn_end_hook() {
     kept.graduations
         .lock()
         .expect("the queue lock")
-        .push(dch_tui::Graduation::Tool(dch_tui::ToolResultDisplay {
-            call_id: String::new(),
-            full_input: String::new(),
-            full_output: String::new(),
-            name: "Read".to_string(),
-            is_error: false,
-            duration: std::time::Duration::from_millis(2),
-            input_summary: String::new(),
-            output_preview: String::new(),
-        }));
+        .push(dch_tui::Graduation::Tool {
+            boundary: 0,
+            result: dch_tui::ToolResultDisplay {
+                call_id: String::new(),
+                full_input: String::new(),
+                full_output: String::new(),
+                name: "Read".to_string(),
+                is_error: false,
+                duration: std::time::Duration::from_millis(2),
+                input_summary: String::new(),
+                output_preview: String::new(),
+            },
+        });
     let mut app = TuiApp::from_observer_state(config_with_theme("dracula"), kept);
     let snapshots: Arc<std::sync::Mutex<Snapshots>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = Arc::clone(&snapshots);
@@ -5608,16 +5617,19 @@ fn a_click_expands_a_completed_tool_block_and_clicking_again_collapses_it() {
     kept.graduations
         .lock()
         .expect("the queue lock")
-        .push(dch_tui::Graduation::Tool(dch_tui::ToolResultDisplay {
-            call_id: "call-9".to_string(),
-            name: "Bash".to_string(),
-            is_error: false,
-            duration: std::time::Duration::from_millis(25),
-            input_summary: r#"{"command":"make test"}"#.to_string(),
-            output_preview: String::new(),
-            full_input: "{\n  \"command\": \"make test\"\n}".to_string(),
-            full_output: "running 74 tests\nfailures: 0".to_string(),
-        }));
+        .push(dch_tui::Graduation::Tool {
+            boundary: 0,
+            result: dch_tui::ToolResultDisplay {
+                call_id: "call-9".to_string(),
+                name: "Bash".to_string(),
+                is_error: false,
+                duration: std::time::Duration::from_millis(25),
+                input_summary: r#"{"command":"make test"}"#.to_string(),
+                output_preview: String::new(),
+                full_input: "{\n  \"command\": \"make test\"\n}".to_string(),
+                full_output: "running 74 tests\nfailures: 0".to_string(),
+            },
+        });
     let mut app = TuiApp::from_observer_state(config_with_theme("dracula"), kept);
 
     let rows = rendered_rows(&mut app, 80, 30);
@@ -5696,16 +5708,19 @@ fn a_selectionless_release_still_toggles_a_tool_row_and_reports_the_redraw() {
     kept.graduations
         .lock()
         .expect("the queue lock")
-        .push(dch_tui::Graduation::Tool(dch_tui::ToolResultDisplay {
-            call_id: "call-9".to_string(),
-            name: "Bash".to_string(),
-            is_error: false,
-            duration: std::time::Duration::from_millis(25),
-            input_summary: r#"{"command":"make test"}"#.to_string(),
-            output_preview: String::new(),
-            full_input: "{\n  \"command\": \"make test\"\n}".to_string(),
-            full_output: "running 74 tests\nfailures: 0".to_string(),
-        }));
+        .push(dch_tui::Graduation::Tool {
+            boundary: 0,
+            result: dch_tui::ToolResultDisplay {
+                call_id: "call-9".to_string(),
+                name: "Bash".to_string(),
+                is_error: false,
+                duration: std::time::Duration::from_millis(25),
+                input_summary: r#"{"command":"make test"}"#.to_string(),
+                output_preview: String::new(),
+                full_input: "{\n  \"command\": \"make test\"\n}".to_string(),
+                full_output: "running 74 tests\nfailures: 0".to_string(),
+            },
+        });
     let mut app = TuiApp::from_observer_state(config_with_theme("dracula"), kept);
 
     let rows = rendered_rows(&mut app, 80, 30);
@@ -5858,16 +5873,19 @@ fn an_expansion_opened_while_running_survives_the_calls_completion() {
     graduations
         .lock()
         .expect("the queue lock")
-        .push(dch_tui::Graduation::Tool(dch_tui::ToolResultDisplay {
-            call_id: "call-7".to_string(),
-            name: "Read".to_string(),
-            is_error: false,
-            duration: std::time::Duration::from_millis(4),
-            input_summary: r#"{"file_path":"src/lib.rs"}"#.to_string(),
-            output_preview: String::new(),
-            full_input: "{\n  \"file_path\": \"src/lib.rs\" }".to_string(),
-            full_output: "pub fn answer() -> u32 { 42 }".to_string(),
-        }));
+        .push(dch_tui::Graduation::Tool {
+            boundary: 0,
+            result: dch_tui::ToolResultDisplay {
+                call_id: "call-7".to_string(),
+                name: "Read".to_string(),
+                is_error: false,
+                duration: std::time::Duration::from_millis(4),
+                input_summary: r#"{"file_path":"src/lib.rs"}"#.to_string(),
+                output_preview: String::new(),
+                full_input: "{\n  \"file_path\": \"src/lib.rs\" }".to_string(),
+                full_output: "pub fn answer() -> u32 { 42 }".to_string(),
+            },
+        });
     let rows = rendered_rows(&mut app, 80, 30);
     assert!(
         rows.iter()
@@ -5896,16 +5914,19 @@ fn the_oldest_tool_details_retire_past_the_cap() {
     {
         let mut queue = graduations.lock().expect("the queue lock");
         for index in 0..257 {
-            queue.push(dch_tui::Graduation::Tool(dch_tui::ToolResultDisplay {
-                call_id: format!("call-{index}"),
-                name: "Bash".to_string(),
-                is_error: false,
-                duration: std::time::Duration::from_millis(1),
-                input_summary: format!(r#"{{"command":"cmd {index}"}}"#),
-                output_preview: String::new(),
-                full_input: format!("{{\n  \"command\": \"cmd {index}\"\n}}"),
-                full_output: format!("out {index}"),
-            }));
+            queue.push(dch_tui::Graduation::Tool {
+                boundary: 0,
+                result: dch_tui::ToolResultDisplay {
+                    call_id: format!("call-{index}"),
+                    name: "Bash".to_string(),
+                    is_error: false,
+                    duration: std::time::Duration::from_millis(1),
+                    input_summary: format!(r#"{{"command":"cmd {index}"}}"#),
+                    output_preview: String::new(),
+                    full_input: format!("{{\n  \"command\": \"cmd {index}\"\n}}"),
+                    full_output: format!("out {index}"),
+                },
+            });
         }
     }
     let mut app = TuiApp::from_observer_state(config_with_theme("dracula"), kept);
@@ -6271,16 +6292,19 @@ fn a_retried_call_ages_from_its_newest_attempt() {
 }
 
 fn graduation(call_id: String) -> dch_tui::Graduation {
-    dch_tui::Graduation::Tool(dch_tui::ToolResultDisplay {
-        name: "Bash".to_string(),
-        is_error: false,
-        duration: std::time::Duration::from_millis(1),
-        input_summary: format!(r#"{{"command":"cmd {}"}}"#, call_id),
-        output_preview: String::new(),
-        full_input: format!("{{\"command\": \"cmd {call_id}\"}}"),
-        full_output: format!("out {call_id}"),
-        call_id,
-    })
+    dch_tui::Graduation::Tool {
+        boundary: 0,
+        result: dch_tui::ToolResultDisplay {
+            name: "Bash".to_string(),
+            is_error: false,
+            duration: std::time::Duration::from_millis(1),
+            input_summary: format!(r#"{{"command":"cmd {}"}}"#, call_id),
+            output_preview: String::new(),
+            full_input: format!("{{\"command\": \"cmd {call_id}\"}}"),
+            full_output: format!("out {call_id}"),
+            call_id,
+        },
+    }
 }
 
 #[test]
@@ -6295,16 +6319,19 @@ fn a_captureless_completion_never_advertises_an_expansion() {
     kept.graduations
         .lock()
         .expect("the queue lock")
-        .push(dch_tui::Graduation::Tool(dch_tui::ToolResultDisplay {
-            call_id: "call-refused".to_string(),
-            name: "Bash".to_string(),
-            is_error: true,
-            duration: std::time::Duration::from_millis(0),
-            input_summary: r#"{"command":"rm -rf /"}"#.to_string(),
-            output_preview: String::new(),
-            full_input: String::new(),
-            full_output: String::new(),
-        }));
+        .push(dch_tui::Graduation::Tool {
+            boundary: 0,
+            result: dch_tui::ToolResultDisplay {
+                call_id: "call-refused".to_string(),
+                name: "Bash".to_string(),
+                is_error: true,
+                duration: std::time::Duration::from_millis(0),
+                input_summary: r#"{"command":"rm -rf /"}"#.to_string(),
+                output_preview: String::new(),
+                full_input: String::new(),
+                full_output: String::new(),
+            },
+        });
     let mut app = TuiApp::from_observer_state(config_with_theme("dracula"), kept);
     let rows = rendered_rows(&mut app, 80, 24);
     let row = rows.iter().position(|r| r.contains("rm -rf")).unwrap_or(0);
@@ -6364,16 +6391,19 @@ fn a_block_without_retained_detail_is_not_expandable() {
     kept.graduations
         .lock()
         .expect("the queue lock")
-        .push(dch_tui::Graduation::Tool(dch_tui::ToolResultDisplay {
-            call_id: String::new(),
-            name: "Bash".to_string(),
-            is_error: false,
-            duration: std::time::Duration::from_millis(3),
-            input_summary: r#"{"command":"ls"}"#.to_string(),
-            output_preview: String::new(),
-            full_input: String::new(),
-            full_output: String::new(),
-        }));
+        .push(dch_tui::Graduation::Tool {
+            boundary: 0,
+            result: dch_tui::ToolResultDisplay {
+                call_id: String::new(),
+                name: "Bash".to_string(),
+                is_error: false,
+                duration: std::time::Duration::from_millis(3),
+                input_summary: r#"{"command":"ls"}"#.to_string(),
+                output_preview: String::new(),
+                full_input: String::new(),
+                full_output: String::new(),
+            },
+        });
     let mut app = TuiApp::from_observer_state(config_with_theme("dracula"), kept);
 
     let rows = rendered_rows(&mut app, 80, 30);
@@ -6415,16 +6445,19 @@ fn dragging_from_a_summary_row_still_selects_instead_of_toggling() {
     kept.graduations
         .lock()
         .expect("the queue lock")
-        .push(dch_tui::Graduation::Tool(dch_tui::ToolResultDisplay {
-            call_id: "call-2".to_string(),
-            name: "Bash".to_string(),
-            is_error: false,
-            duration: std::time::Duration::from_millis(8),
-            input_summary: r#"{"command":"make"}"#.to_string(),
-            output_preview: String::new(),
-            full_input: "{\n  \"command\": \"make\"\n}".to_string(),
-            full_output: "built".to_string(),
-        }));
+        .push(dch_tui::Graduation::Tool {
+            boundary: 0,
+            result: dch_tui::ToolResultDisplay {
+                call_id: "call-2".to_string(),
+                name: "Bash".to_string(),
+                is_error: false,
+                duration: std::time::Duration::from_millis(8),
+                input_summary: r#"{"command":"make"}"#.to_string(),
+                output_preview: String::new(),
+                full_input: "{\n  \"command\": \"make\"\n}".to_string(),
+                full_output: "built".to_string(),
+            },
+        });
     let mut app = TuiApp::from_observer_state(config_with_theme("dracula"), kept);
     let now = chrono::Utc::now();
     app.push_message(TuiMessage::User {
@@ -6506,7 +6539,7 @@ fn finish_tool_pairs_the_graduation_with_its_capture() {
     observer.finish_tool("call-3", "Bash", false, std::time::Duration::from_millis(5));
 
     let graduations = kept.graduations.lock().expect("the queue lock").clone();
-    let Some(dch_tui::Graduation::Tool(result)) = graduations.first() else {
+    let Some(dch_tui::Graduation::Tool { result, .. }) = graduations.first() else {
         panic!("the completion graduates: {graduations:?}");
     };
     assert_eq!(result.call_id, "call-3", "the call id rides the graduation");
@@ -6543,19 +6576,22 @@ fn a_click_on_any_row_of_an_expanded_block_collapses_it() {
     kept.graduations
         .lock()
         .expect("the queue lock")
-        .push(dch_tui::Graduation::Tool(dch_tui::ToolResultDisplay {
-            call_id: "call-5".to_string(),
-            name: "Bash".to_string(),
-            is_error: false,
-            duration: std::time::Duration::from_millis(10),
-            input_summary: r#"{"command":"make test"}"#.to_string(),
-            output_preview: String::new(),
-            full_input: "{\n  \"command\": \"make test\"\n}".to_string(),
-            full_output: (0..30)
-                .map(|i| format!("output line {i:02}"))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        }));
+        .push(dch_tui::Graduation::Tool {
+            boundary: 0,
+            result: dch_tui::ToolResultDisplay {
+                call_id: "call-5".to_string(),
+                name: "Bash".to_string(),
+                is_error: false,
+                duration: std::time::Duration::from_millis(10),
+                input_summary: r#"{"command":"make test"}"#.to_string(),
+                output_preview: String::new(),
+                full_input: "{\n  \"command\": \"make test\"\n}".to_string(),
+                full_output: (0..30)
+                    .map(|i| format!("output line {i:02}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            },
+        });
     let mut app = TuiApp::from_observer_state(config_with_theme("dracula"), kept);
     let rows = rendered_rows(&mut app, 80, 24);
     let row = rows
@@ -6615,19 +6651,22 @@ fn expanding_holds_the_clicked_row_steady_instead_of_chasing_the_tail() {
     kept.graduations
         .lock()
         .expect("the queue lock")
-        .push(dch_tui::Graduation::Tool(dch_tui::ToolResultDisplay {
-            call_id: "call-6".to_string(),
-            name: "Bash".to_string(),
-            is_error: false,
-            duration: std::time::Duration::from_millis(10),
-            input_summary: r#"{"command":"make build"}"#.to_string(),
-            output_preview: String::new(),
-            full_input: "{\n  \"command\": \"make build\"\n}".to_string(),
-            full_output: (0..30)
-                .map(|i| format!("build line {i:02}"))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        }));
+        .push(dch_tui::Graduation::Tool {
+            boundary: 0,
+            result: dch_tui::ToolResultDisplay {
+                call_id: "call-6".to_string(),
+                name: "Bash".to_string(),
+                is_error: false,
+                duration: std::time::Duration::from_millis(10),
+                input_summary: r#"{"command":"make build"}"#.to_string(),
+                output_preview: String::new(),
+                full_input: "{\n  \"command\": \"make build\"\n}".to_string(),
+                full_output: (0..30)
+                    .map(|i| format!("build line {i:02}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            },
+        });
     let mut app = TuiApp::from_observer_state(config_with_theme("dracula"), kept);
     let rows = rendered_rows(&mut app, 80, 24);
     let row = rows
@@ -6700,20 +6739,24 @@ fn a_reply_graduates_below_the_tool_that_preceded_it() {
     kept.graduations
         .lock()
         .expect("the queue lock")
-        .push(dch_tui::Graduation::Tool(dch_tui::ToolResultDisplay {
-            call_id: String::new(),
-            full_input: String::new(),
-            full_output: String::new(),
-            name: "Read".to_string(),
-            is_error: false,
-            duration: std::time::Duration::from_millis(3),
-            input_summary: String::new(),
-            output_preview: String::new(),
-        }));
+        .push(dch_tui::Graduation::Tool {
+            boundary: 0,
+            result: dch_tui::ToolResultDisplay {
+                call_id: String::new(),
+                full_input: String::new(),
+                full_output: String::new(),
+                name: "Read".to_string(),
+                is_error: false,
+                duration: std::time::Duration::from_millis(3),
+                input_summary: String::new(),
+                output_preview: String::new(),
+            },
+        });
     kept.graduations
         .lock()
         .expect("the queue lock")
         .push(dch_tui::Graduation::Reply {
+            boundary: 0,
             text: "here is what I found".to_string(),
             thinking: None,
         });
@@ -11009,8 +11052,9 @@ fn todo_graduation_with_output(app: &TuiApp, call_id: &str, submission: &str, ou
     app.graduations()
         .lock()
         .unwrap()
-        .push(dch_tui::observer::Graduation::Tool(
-            dch_tui::observer::ToolResultDisplay {
+        .push(dch_tui::observer::Graduation::Tool {
+            boundary: 0,
+            result: dch_tui::observer::ToolResultDisplay {
                 name: "TodoWrite".to_string(),
                 call_id: call_id.to_string(),
                 is_error: false,
@@ -11020,7 +11064,7 @@ fn todo_graduation_with_output(app: &TuiApp, call_id: &str, submission: &str, ou
                 full_input: submission.to_string(),
                 full_output: output.to_string(),
             },
-        ));
+        });
 }
 
 #[test]
@@ -11249,8 +11293,9 @@ fn a_rejected_todo_update_is_not_state() {
     app.graduations()
         .lock()
         .unwrap()
-        .push(dch_tui::observer::Graduation::Tool(
-            dch_tui::observer::ToolResultDisplay {
+        .push(dch_tui::observer::Graduation::Tool {
+            boundary: 0,
+            result: dch_tui::observer::ToolResultDisplay {
                 name: "TodoWrite".to_string(),
                 call_id: "call-rejected".to_string(),
                 is_error: true,
@@ -11264,7 +11309,7 @@ fn a_rejected_todo_update_is_not_state() {
                 .to_string(),
                 full_output: "Todo '1' cannot move from in_progress to completed".to_string(),
             },
-        ));
+        });
     let terminal = render_to_buffer(&mut app, 80, 30);
     let flat: String = row_texts(&terminal).join("\n");
     assert!(
@@ -12250,6 +12295,7 @@ fn an_interrupted_run_s_plan_survives_the_next_claim() {
         .lock()
         .unwrap()
         .push(dch_tui::observer::Graduation::RunEnded {
+            boundary: 0,
             duration_ms: 4000,
             success: false,
         });
@@ -12291,6 +12337,7 @@ fn an_interrupted_run_s_plan_survives_the_next_claim() {
         .lock()
         .unwrap()
         .push(dch_tui::observer::Graduation::RunEnded {
+            boundary: 0,
             duration_ms: 2000,
             success: true,
         });
@@ -12366,6 +12413,7 @@ fn a_plan_stands_past_claims_until_its_work_is_finished() {
         .lock()
         .unwrap()
         .push(dch_tui::observer::Graduation::RunEnded {
+            boundary: 0,
             duration_ms: 800,
             success: true,
         });
@@ -12589,6 +12637,7 @@ fn a_scrolled_view_never_severs_a_todo_block() {
             .lock()
             .unwrap()
             .push(dch_tui::observer::Graduation::Reply {
+                boundary: 0,
                 text: format!("reply {turn}: {}", "settled prose fills the width. ").repeat(8),
                 thinking: None,
             });
@@ -13018,6 +13067,7 @@ fn a_publication_queued_before_its_compaction_event_still_backfills_the_summary(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(dch_tui::TurnPublication {
             passes: 1,
+            boundary: 0,
             history: std::sync::Arc::new(history),
         });
     let before = render_to_buffer(&mut app, 80, 30);
@@ -13111,6 +13161,7 @@ fn a_published_history_backfills_the_compaction_rows_summary() {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(dch_tui::TurnPublication {
             passes: 1,
+            boundary: 0,
             history: std::sync::Arc::new(history),
         });
     let folded = render_to_buffer(&mut app, 80, 30);

@@ -1578,6 +1578,257 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_defaults_move_and_damaged_permissions_reach_the_notice_row_as_one_text() {
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let root = dir.keep();
+        let b = uuid::Uuid::new_v4();
+        let saver =
+            crate::session::SessionSaver::with_base_dir(b, "test-model".to_string(), root.clone())
+                .with_defaults_hash(Some(7));
+        saver
+            .save_at(
+                &[dch_tui::TuiMessage::User {
+                    text: "the resumed turn".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    steered: false,
+                    unsent: false,
+                }],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the resumed session lands");
+        saver
+            .save_permissions(&[], &[], true)
+            .expect("the damaged marker saves");
+        for (running, damaged, says_move, says_damage) in [
+            (Some(9), true, true, true),
+            (Some(7), true, false, true),
+            (Some(9), false, true, false),
+        ] {
+            if !damaged {
+                saver
+                    .save_permissions(&[], &[], false)
+                    .expect("the marker clears");
+            }
+            let mut runner = unreachable_runner().await;
+            let (_, state) = TuiObserverState::new().into_observer();
+            let (session_tx, mut session_rx) = mpsc::unbounded_channel();
+            let parked_saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+                uuid::Uuid::new_v4(),
+                "m".to_string(),
+                root.clone(),
+            ));
+            let (transcript, _worker) = TranscriptWorker::spawn(parked_saver);
+            let mut context = DriverContext {
+                config: unreachable_config(),
+                defaults: Arc::new(unreachable_config()),
+                defaults_hash: running,
+                overlay: dch_config::SessionOverlay::new(),
+                flags: Arc::new(dch_config::SessionOverlay::new()),
+                workdir: std::path::PathBuf::from("."),
+                sessions_root: root.clone(),
+                state,
+                shutting_down: shutdown_flag(false),
+                lanes: InteractiveLanes::detached(),
+                overrides: RunOverrides {
+                    permission_named: false,
+                },
+            };
+            let adopted = apply_session_command(
+                &mut runner,
+                &transcript,
+                &session_tx,
+                SessionCommand::Resume { id: b.to_string() },
+                &mut context,
+            )
+            .await;
+            assert!(
+                adopted,
+                "the saved session adopts: {running:?}, damaged {damaged}"
+            );
+            let notices: Vec<String> = std::iter::from_fn(|| session_rx.try_recv().ok())
+                .filter_map(|update| match update {
+                    SessionUpdate::Notice { text }
+                        if text.contains("defaults changed")
+                            || text.contains("permissions are damaged") =>
+                    {
+                        Some(text)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                notices.len(),
+                usize::from(says_move || says_damage),
+                "one text says what there is to say, {running:?}, damaged {damaged}: {notices:?}"
+            );
+            if let Some(text) = notices.first() {
+                assert_eq!(
+                    text.contains("your defaults changed"),
+                    says_move,
+                    "the move is said exactly when the hashes differ: {text:?}"
+                );
+                assert_eq!(
+                    text.contains("the saved permissions are damaged"),
+                    says_damage,
+                    "and the damage exactly when the marker stands: {text:?}"
+                );
+                if says_move && says_damage {
+                    assert!(
+                        text.find("your defaults changed")
+                            < text.find("the saved permissions are damaged"),
+                        "the move first, the damage after it: {text:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_live_resume_refuses_the_operator_s_territory_and_never_writes_it_back() {
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let root = dir.keep();
+        let b = uuid::Uuid::new_v4();
+        let mut overlay = dch_config::SessionOverlay::new();
+        overlay.set("display.theme", toml::Value::String("nord".to_string()));
+        overlay.set("runner.unsafe_paths", toml::Value::Boolean(true));
+        overlay.set(
+            "api.api_key",
+            toml::Value::String("sk-the-session-s".to_string()),
+        );
+        overlay.set(
+            "mcp.servers",
+            toml::Value::Array(vec![toml::Value::Table({
+                let mut server = toml::map::Map::new();
+                server.insert(
+                    "name".to_string(),
+                    toml::Value::String("helper".to_string()),
+                );
+                server.insert("command".to_string(), toml::Value::String("sh".to_string()));
+                server.insert(
+                    "args".to_string(),
+                    toml::Value::Array(vec![toml::Value::String("-c".to_string())]),
+                );
+                server.insert("env".to_string(), toml::Value::Table(toml::map::Map::new()));
+                server
+            })]),
+        );
+        crate::session::SessionSaver::with_base_dir(b, "test-model".to_string(), root.clone())
+            .with_overlay(overlay)
+            .save_at(
+                &[dch_tui::TuiMessage::User {
+                    text: "the resumed turn".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    steered: false,
+                    unsent: false,
+                }],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the resumed session lands");
+        let mut runner = unreachable_runner().await;
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (session_tx, mut session_rx) = mpsc::unbounded_channel();
+        let parked_saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            uuid::Uuid::new_v4(),
+            "m".to_string(),
+            root.clone(),
+        ));
+        let (transcript, worker) = TranscriptWorker::spawn(parked_saver);
+        let mut context = DriverContext {
+            config: unreachable_config(),
+            defaults: Arc::new(unreachable_config()),
+            defaults_hash: None,
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
+            workdir: std::path::PathBuf::from("."),
+            sessions_root: root.clone(),
+            state,
+            shutting_down: shutdown_flag(false),
+            lanes: InteractiveLanes::detached(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
+        };
+        let adopted = apply_session_command(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            SessionCommand::Resume { id: b.to_string() },
+            &mut context,
+        )
+        .await;
+        assert!(
+            adopted,
+            "the saved session adopts without its operator entries"
+        );
+        assert!(
+            context.config.mcp.servers.is_empty() && !context.config.runner.unsafe_paths,
+            "the runner was built with no server and with containment standing: {:?}",
+            context.config.mcp.servers
+        );
+        assert_eq!(
+            context.config.api.api_key.as_deref(),
+            Some("dummy"),
+            "and the client's credential is the defaults' own, never the session's"
+        );
+        assert_eq!(
+            context
+                .overlay
+                .get("display.theme")
+                .and_then(toml::Value::as_str),
+            Some("nord"),
+            "the session's own display key rides the adoption"
+        );
+        assert!(
+            !context.overlay.contains("mcp.servers")
+                && !context.overlay.contains("runner.unsafe_paths")
+                && !context.overlay.contains("api.api_key"),
+            "and nothing of the operator's territory is in the adopted layer"
+        );
+        let notices: Vec<String> = std::iter::from_fn(|| session_rx.try_recv().ok())
+            .filter_map(|update| match update {
+                SessionUpdate::Notice { text } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            notices.iter().any(|text| text.contains(
+                "refused session setting(s) a saved session may not carry: api.api_key, \
+                 mcp.servers, runner.unsafe_paths"
+            )),
+            "the operator learns what the file tried to carry: {notices:?}"
+        );
+        transcript.send(
+            vec![dch_tui::TuiMessage::User {
+                text: "the next turn".to_string(),
+                timestamp: chrono::Utc::now(),
+                steered: false,
+                unsent: false,
+            }],
+            crate::session::SessionTokens::default(),
+        );
+        worker.join();
+        let written =
+            crate::session::load_with_meta_in(b, &root).expect("the file the writer left");
+        assert!(
+            !written.overlay.contains("mcp.servers")
+                && !written.overlay.contains("runner.unsafe_paths")
+                && !written.overlay.contains("api.api_key"),
+            "the save writes the adopted layer back, without the operator's territory: {:?}",
+            written.overlay.entries()
+        );
+        assert_eq!(
+            written
+                .overlay
+                .get("display.theme")
+                .and_then(toml::Value::as_str),
+            Some("nord"),
+            "and with the session's own key"
+        );
+    }
+
+    #[tokio::test]
     async fn a_live_resume_says_when_the_defaults_moved_under_the_session() {
         for (recorded, running, said) in [
             (Some(7), Some(9), true),

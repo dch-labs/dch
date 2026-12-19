@@ -503,15 +503,43 @@ pub(crate) fn load_for_resume_in(id: Uuid, base: &Path) -> Result<ResumeOutcome,
     load_for_resume_in_with_floor(id, base, None)
 }
 
-/// Load one saved session for resuming, with a freshness floor the
-/// machine snapshot is judged against.
+/// The stamps a live resume holds for its target, to judge the disk machine snapshot against.
 ///
-/// The floor exists for the live resume: when the adopting host holds
-/// a queued snapshot of the target newer than the file on disk, the
-/// disk machine is stale the moment the queued display becomes the
-/// adopted truth, so the caller passes the queued display's stamp and
-/// a machine that predates it reads as absent — the derive walk over
-/// the adopted transcript covers the difference.
+/// What the save lane still holds for the session when the disk is read: the
+/// newest display save's stamp, and the publish moment of a transcript still
+/// queued. The two decide which transcript the resume keeps, and the machine
+/// snapshot must be judged against that one — never against a transcript the
+/// resume is about to set aside.
+pub(crate) struct QueuedStamps {
+    /// When the newest queued display save of the session was handed to the writer.
+    ///
+    /// The envelope's stamp: a disk record written after it already carries
+    /// that envelope, so the record stands whole and its own content is the
+    /// adopted transcript.
+    pub(crate) envelope: chrono::DateTime<chrono::Utc>,
+
+    /// The publish moment of the queued transcript, when one stands.
+    ///
+    /// The adopted content's stamp whenever the queue is the newer record;
+    /// `None` when the queue holds the envelope alone and the disk keeps
+    /// the content.
+    pub(crate) transcript: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Load one saved session for resuming, with the machine snapshot judged against the transcript the resume keeps.
+///
+/// The live resume's freshness rule, decided before the machine file is
+/// read. With nothing queued the disk transcript is the adopted one and its
+/// own stamp is the floor, as at a launch. With a queued state the record
+/// the resume keeps is chosen the way the adoption chooses it: a disk record
+/// written after the queued envelope's stamp already carries that envelope,
+/// so the disk stands whole and the floor is the disk transcript's stamp; a
+/// newer queued state adopts the queued transcript, and the floor is its
+/// publish moment, or the disk's own when the queue holds the envelope
+/// alone. A machine snapshot that predates the floor reads as absent — the
+/// derive walk over the adopted transcript covers the difference — so the
+/// runner never continues a history older than the transcript the panel
+/// shows.
 ///
 /// # Errors
 ///
@@ -522,9 +550,14 @@ pub(crate) fn load_for_resume_in(id: Uuid, base: &Path) -> Result<ResumeOutcome,
 pub(crate) fn load_for_resume_in_with_floor(
     id: Uuid,
     base: &Path,
-    machine_floor: Option<chrono::DateTime<chrono::Utc>>,
+    queued: Option<&QueuedStamps>,
 ) -> Result<ResumeOutcome, ResumeError> {
     let loaded = crate::session::load_with_meta_in(id, base)?;
+    let machine_floor = match queued {
+        Some(queued) if loaded.saved_at > queued.envelope => loaded.saved_at,
+        Some(queued) => queued.transcript.unwrap_or(loaded.saved_at),
+        None => loaded.saved_at,
+    };
     let messages: Vec<TuiMessage> = loaded
         .messages
         .into_iter()
@@ -536,7 +569,7 @@ pub(crate) fn load_for_resume_in_with_floor(
         })
         .collect();
     let (machine, machine_compactions) =
-        match crate::session::load_machine_in(id, base, machine_floor.unwrap_or(loaded.saved_at)) {
+        match crate::session::load_machine_in(id, base, machine_floor) {
             Some((messages, compactions)) => (
                 Some(dch_loop::history_without_nudge(&messages)),
                 compactions,

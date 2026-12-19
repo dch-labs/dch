@@ -1379,8 +1379,9 @@ mod tests {
             .graduations
             .lock()
             .expect("the graduation lock")
-            .push(crate::observer::Graduation::Tool(
-                crate::observer::ToolResultDisplay {
+            .push(crate::observer::Graduation::Tool {
+                boundary: 0,
+                result: crate::observer::ToolResultDisplay {
                     name: "Edit".to_string(),
                     call_id: "call_live".to_string(),
                     is_error: false,
@@ -1390,7 +1391,7 @@ mod tests {
                     full_input: "{\"k\":1}".to_string(),
                     full_output: receipt,
                 },
-            ));
+            });
         subject.drain_shared_state();
         assert!(
             subject.expansion.expanded_tools.contains("call_live"),

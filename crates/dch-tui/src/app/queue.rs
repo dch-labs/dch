@@ -812,7 +812,10 @@ impl TuiApp {
     /// words. The queue-originated fallbacks use it — the steer of a
     /// saved prompt and the correction whose channel refused — so a
     /// saved `/clear` reaches the model as prompt text rather than
-    /// clearing the session.
+    /// clearing the session. A taken send recalls the words on the editor
+    /// under the id it queued them, as [`submit_text`](Self::submit_text)
+    /// does: the fallback is the rewording's own submission, and Up must
+    /// offer the wording that left rather than the one it replaced.
     pub(crate) fn submit_literal(&mut self, text: String) {
         if self.host.submit_tx.is_some() {
             let was_empty = self.queued_len() == 0;
@@ -820,6 +823,7 @@ impl TuiApp {
             self.queue.handed = None;
             let id = self.push_queued(text.clone());
             if self.host.send_queued_id(id) {
+                self.recall_prompt(id, &text);
                 if was_empty && a_hop_away {
                     self.queue.handed = Some(id);
                 }
@@ -1276,11 +1280,13 @@ pub(crate) enum QueueMode {
 
 #[cfg(test)]
 mod tests {
+    use super::QueueMode;
     use crate::app::TuiApp;
     use crate::app::test_support::*;
 
     use crate::message::TuiMessage;
     use crate::observer::HealthNotice;
+    use crossterm::event::KeyModifiers;
 
     fn set_compacting(subject: &TuiApp) {
         *subject
@@ -1512,6 +1518,37 @@ mod tests {
             app.composer.input.text(),
             "dropped while waiting",
             "and still offers the dropped one, which the saver never took"
+        );
+    }
+
+    #[test]
+    fn a_reworded_prompt_falling_back_to_its_own_turn_is_recalled_in_its_new_words() {
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
+        app.submit_text("the original wording".to_string());
+        let crate::queue::Submission::Run { id } = rx.try_recv().expect("the prompt crosses")
+        else {
+            panic!("a prompt travels as a run")
+        };
+        app.queue.queue_mode = QueueMode::Editing { id };
+        app.composer
+            .input
+            .set_text("the reworded prompt".to_string());
+        assert!(app.steer_now(), "the chord takes the press");
+        let crate::queue::Submission::Run { .. } =
+            rx.try_recv().expect("the fallback queues a turn")
+        else {
+            panic!("the rewording travels as a run")
+        };
+        app.composer.input.handle_key(
+            crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Up, KeyModifiers::NONE),
+            80,
+        );
+        assert_eq!(
+            app.composer.input.text(),
+            "the reworded prompt",
+            "Up offers the words that left, not the ones they replaced"
         );
     }
 

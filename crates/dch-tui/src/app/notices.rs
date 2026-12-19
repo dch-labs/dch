@@ -1706,6 +1706,7 @@ mod tests {
             .expect("the turn-history lock")
             .push(TurnPublication {
                 passes: 1,
+                boundary: 0,
                 history: std::sync::Arc::clone(&folded),
             });
         app.state
@@ -1748,6 +1749,7 @@ mod tests {
             .expect("the turn-history lock")
             .push(TurnPublication {
                 passes: 1,
+                boundary: 0,
                 history: std::sync::Arc::new(vec![loopctl::message::Message::user(
                     "the original first prompt",
                 )]),

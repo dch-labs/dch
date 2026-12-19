@@ -134,6 +134,46 @@ pub const KEYS: &[&str] = &[
     "redact_secrets",
 ];
 
+/// The value keys a saved session may not carry: the operator's alone, whatever wrote them.
+///
+/// Each is in the value vocabulary — `/set` on a live session takes it with the
+/// operator's hand on the keyboard — and each is the process's authority rather
+/// than the loop's own behaviour: the credential the provider is called with, the
+/// redaction switch every tracing subscriber reads, and the logging and telemetry
+/// setup the process owns before any session starts. A session file restating one
+/// of them on resume would hand a saved document the launch's own authority, so
+/// [`session_may_carry`] refuses it before anything is built
+/// from the layer.
+pub const OPERATOR_ONLY: &[&str] = &[
+    "api_key",
+    "redact_secrets",
+    "log_level",
+    "json_logs",
+    "telemetry_detail",
+];
+
+/// Whether a saved session may carry the layer entry at `path`.
+///
+/// The session's trust boundary, read by both restore paths before the runner or
+/// the telemetry is built: a session owns its model selection, its display keys,
+/// its loop limits, its permission mode, and a preset *selection* — the value
+/// vocabulary's paths, save the operator-only leaves
+/// ([`OPERATOR_ONLY`]) — and nothing else. Every other path a saved document
+/// states is the operator's territory: an MCP server command, the containment
+/// opt-out, rule or preset definitions for the gate, a telemetry collector, a
+/// credential. Such an entry is refused on resume and never written back by a
+/// save, so a session file cannot hand a launch authority the command vocabulary
+/// withholds even from the operator's own `/set`.
+#[must_use]
+pub fn session_may_carry(path: &str) -> bool {
+    if path == "permissions.preset" {
+        return true;
+    }
+    KEYS.iter()
+        .filter(|key| !OPERATOR_ONLY.contains(key))
+        .any(|key| self::path(key) == Some(path))
+}
+
 /// Whether the value is secret and must be masked when displayed.
 ///
 /// Only `api_key` today: `/config`'s survey and the restore notices print

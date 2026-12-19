@@ -314,6 +314,7 @@ pub(crate) async fn move_mode(
             {
                 tracing::warn!("mode restore landed but the display is gone");
             }
+            publish_running_config(session_tx, context);
             let notice = if defaults.is_some() {
                 format!(
                     "the loop kept its mode: the rebuild failed ({err}) — the default was \
@@ -1029,9 +1030,7 @@ pub(crate) async fn switch_provider(
                 .state
                 .overlay_generation
                 .fetch_add(1, Ordering::SeqCst);
-            transcript.set_overlay(context.overlay.clone());
-            transcript.relabel_model(&config.api.model);
-            transcript.persist_metadata();
+            transcript.commit_model_switch(context.overlay.clone(), &config.api.model);
             post_session_notice(
                 session_tx,
                 format!(
@@ -1765,20 +1764,15 @@ mod tests {
             parked_transcript(),
             session_tx,
         )));
-        let mut notice = None;
-        for _ in 0..3 {
+        let notice = loop {
             let update = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
                 .await
-                .expect("the driver answers the command")
+                .expect("the driver answers the command, its notice within the bound")
                 .expect("the session channel is open when the command lands");
             if let SessionUpdate::Notice { text } = update {
-                notice = Some(text);
-                break;
+                break text;
             }
-        }
-        let notice = notice.unwrap_or_else(|| {
-            panic!("a failed rebuild posts a notice, not a silent drop");
-        });
+        };
         assert!(
             notice.contains("the loop kept its mode"),
             "the notice names the mode still enforced: {notice}"
@@ -1799,7 +1793,11 @@ mod tests {
         mode_cell: &dch_config::SharedPermissionMode,
         requested: dch_config::PermissionMode,
         generation: &Arc<std::sync::atomic::AtomicU64>,
-    ) -> (dch_config::SessionOverlay, dch_config::PermissionMode) {
+    ) -> (
+        dch_config::SessionOverlay,
+        dch_config::PermissionMode,
+        Option<toml::Value>,
+    ) {
         // The panel flips the cell before the command dispatches.
         *mode_cell
             .lock()
@@ -1817,6 +1815,7 @@ mod tests {
             .expect("driver channel open");
         let mut restored = None;
         let mut told = None;
+        let mut running = None;
         let mut rolled_back_to = None;
         loop {
             let update = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
@@ -1837,6 +1836,7 @@ mod tests {
                     restored = Some(overlay);
                 }
                 SessionUpdate::PermissionMode { mode } => told = Some(mode),
+                SessionUpdate::RunningConfig { config } => running = Some(config),
                 SessionUpdate::Notice { text } if text.contains("the loop kept its mode") => {
                     break;
                 }
@@ -1876,6 +1876,7 @@ mod tests {
         (
             restored.expect("a failed move restores the layers to the display"),
             told.expect("a failed move tells the display the mode the loop runs"),
+            running,
         )
     }
 
@@ -1930,7 +1931,7 @@ mod tests {
         )));
         let standing = Some(toml::Value::String("read_only".to_string()));
 
-        let (restored, told) = drive_one_failed_mode_move(
+        let (restored, told, running) = drive_one_failed_mode_move(
             &submit_tx,
             &mut session_rx,
             &mode_cell,
@@ -1948,8 +1949,22 @@ mod tests {
             dch_config::PermissionMode::ReadOnly,
             "the display is told the mode the loop still runs, not the default"
         );
+        let running = dch_config::DchConfig::from_toml_value(
+            running.expect("a failed move publishes the configuration the retained runner runs"),
+        )
+        .expect("the running document re-reads");
+        assert_eq!(
+            running.runner.permission_mode,
+            dch_config::PermissionMode::ReadOnly,
+            "so `/config` shows the mode the loop runs, not the layers' refused one"
+        );
+        assert_eq!(
+            running.api.fallback_model.as_deref(),
+            Some(""),
+            "with the retained runner's own construction fields"
+        );
 
-        let (restored, told) = drive_one_failed_mode_move(
+        let (restored, told, _running) = drive_one_failed_mode_move(
             &submit_tx,
             &mut session_rx,
             &mode_cell,
@@ -2070,7 +2085,7 @@ mod tests {
         // FIFO: the value command is fully applied before the failed
         // move below is even dispatched, so the rollback target is
         // whatever that commit left in the retained config.
-        let (_, told) = drive_one_failed_mode_move(
+        let (_, told, _running) = drive_one_failed_mode_move(
             &submit_tx,
             &mut session_rx,
             &mode_cell,

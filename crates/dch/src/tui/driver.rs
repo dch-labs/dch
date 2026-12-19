@@ -1426,6 +1426,7 @@ mod tests {
                 defaults_hash: 0,
                 flags: dch_config::SessionOverlay::new(),
                 overlay: dch_config::SessionOverlay::new(),
+                refused_overlay: Vec::new(),
                 dropped_overlay: Vec::new(),
                 effective: dch_config::DchConfig::default(),
                 permission_named: args.permission_mode.is_some(),

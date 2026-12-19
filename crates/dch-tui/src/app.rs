@@ -56,6 +56,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::Graduation;
+use crate::ToolResultDisplay;
 use crate::cells::str_width;
 use crate::events::InputQuiesce;
 use crate::guidance::Guidance;
@@ -360,48 +361,152 @@ impl Sections {
     }
 }
 
-/// A sent graduation held whole until the panel catches up with it.
+/// One drain's take from the shared lanes, kept in the order the lanes were read.
 ///
-/// What the drain set aside: the row's text and steer flag, the session the
-/// claim named, the figure it was stamped with, and the moment it was made —
-/// so it lands through the unchanged [`land_sent_prompt`](TuiApp::land_sent_prompt)
-/// with the stamp its claim carried, not the stamp of its landing.
-struct HeldSent {
-    /// The text as the run that took it received it.
+/// What a frame moves out of the observer's buffers in one go, so the same
+/// landing serves a frame that lands it now and a frame that must hold it:
+/// a claim made past the panel's adoption takes its whole turn with it —
+/// the reply, the tool rows, the run's end, the compaction rows and the
+/// engine history the save reads — and nothing of that turn reaches the
+/// outgoing conversation or its file. A held batch is replayed through the
+/// unchanged landing once the verdict catches up, so the turn's save fires
+/// there with the conversation the verdict left standing.
+struct SharedBatch {
+    /// The moment of the drain, for the rows' own stamps.
     ///
-    /// The whole prompt, carried verbatim through the holding so the row
-    /// that lands is the one the claim would have written — an edit saved
-    /// before the claim reads as its edit here as it does in the drain.
-    text: String,
-
-    /// Whether a steer carried this text rather than a driver's claim.
-    ///
-    /// Read by the landing exactly as the drain reads it: a steered row is
-    /// no run boundary, so the plan a claim retires stands through it, and
-    /// a held steer lands as the steer it was, however late.
-    steered: bool,
-
-    /// The session the driver's save target named at the claim.
-    ///
-    /// `None` for a steer before any launch named a session, and for a row
-    /// a test pushed without one: those land on the figure alone. A
-    /// graduation naming a session keeps waiting until the panel holds it,
-    /// whatever figure it carries — the belt beneath the figure.
-    session: Option<uuid::Uuid>,
-
-    /// The driver's overlay count at the claim.
-    ///
-    /// What the drain compared with the panel's figure to hold the row, and
-    /// what the landing compares again: the row lands on the first update
-    /// that applies a figure at least this high.
-    boundary: u64,
-
-    /// When the claim was made, for the row's own stamp.
-    ///
-    /// Taken by the drain as it held the row, so the transcript shows the
-    /// prompt at the moment it reached the run — not at the moment the
-    /// verdict let it land, which can be a transition later.
+    /// One clock reading for everything a batch lands, held with the batch:
+    /// a held turn's rows carry the time the drain took them rather than
+    /// the time the verdict happened to land them, and a reply and its run's
+    /// end share a stamp however the batch was divided.
     now: chrono::DateTime<chrono::Utc>,
+
+    /// The retry episode lines the observer queued.
+    ///
+    /// A run's retry attempts and their wording, landed onto the episode's
+    /// own row: a held batch carries them so that row waits with the turn
+    /// they belong to.
+    retry_lines: Vec<crate::observer::RetryLine>,
+
+    /// The finalized replies, tool completions, sent prompts and run ends, in event order.
+    ///
+    /// The ordered lane the display drains: a sent prompt is where the
+    /// landing may part from the take, since a claim made past the panel's
+    /// adoption holds everything queued behind it in this list with it.
+    graduations: Vec<Graduation>,
+
+    /// The settled compaction rows, in draw order.
+    ///
+    /// Sorted by the draw each event took as it was queued, so the landing
+    /// reads them as the passes happened. A batch held at a claim lands the
+    /// ones queued under the claim's draw before the claim's row and carries
+    /// the rest with the turn, so a pass that settled behind the claim
+    /// stands behind it in the transcript too.
+    compactions: Vec<CompactionEvent>,
+
+    /// The turn-end engine histories the observer published.
+    ///
+    /// One publication per successful turn, each stamped with the driver's
+    /// overlay count at its push. A batch split at an ahead claim divides
+    /// them by that stamp: the ones published before the claim were the
+    /// outgoing run's and stay behind with those rows, and the ones under
+    /// it are the held turn's own, riding the hold to the save that reads
+    /// them.
+    turn_histories: Vec<TurnPublication>,
+
+    /// The run failures the mode driver recorded.
+    ///
+    /// Each one its own error row when it lands, in the order recorded. A
+    /// batch that dropped a turn lands none of them — the failures were that
+    /// turn's, and the rows would stand in a conversation the run never
+    /// served — and a batch split at a claim lands the ones taken with it
+    /// before the hold, on the outgoing conversation, where they were made.
+    errors: Vec<String>,
+
+    /// The plan entries the runner's claims retired, with their generations.
+    ///
+    /// Published at the claim edge, ahead of the run; a held batch keeps them
+    /// so the plan rows a held claim retires leave the section when its row
+    /// lands, not a frame before the prompt is in the transcript.
+    retired: Vec<crate::observer::RetiredPlanEntry>,
+}
+
+impl SharedBatch {
+    /// Take everything the observer finished since the last frame.
+    ///
+    /// The one take a frame performs: each buffer is emptied under its own
+    /// lock, a poisoned one recovered as the observer's policy has it, and
+    /// the compaction rows are put in draw order here so the landing reads
+    /// them in the order they were emitted.
+    fn take(state: &TuiObserverState) -> Self {
+        let mut compactions = take_locked(&state.compactions);
+        compactions.sort_by_key(|event| event.seq);
+        Self {
+            now: chrono::Utc::now(),
+            retry_lines: take_locked(&state.retry_lines),
+            graduations: take_locked(&state.graduations),
+            compactions,
+            turn_histories: take_locked(&state.turn_histories),
+            errors: take_locked(&state.errors),
+            retired: take_locked(&state.retired_plan_entries),
+        }
+    }
+}
+
+/// One entry of the side list a pending session change keeps for the editor's recall.
+///
+/// The list is the editor's alone and keeps acceptance order, so the two
+/// kinds of entry replay in the order Up recalls them: a prompt queued behind
+/// the change and guidance the run took while it was pending land newest
+/// last, as they happened, rather than every prompt above every steer.
+#[derive(Debug, PartialEq)]
+pub(crate) enum PendingRecall {
+    /// A prompt queued behind the change, under its queue id.
+    ///
+    /// The id is the edit's handle: a prompt reworded while it waited has
+    /// its entry rewritten in place, so the editor recalls the wording the
+    /// run received and never the draft it replaced.
+    Prompt {
+        /// The queue id the prompt was submitted under.
+        ///
+        /// What an edit rewrites the entry through while the prompt waits:
+        /// the id of the queue's own slot, so a reworded prompt keeps one
+        /// entry and the list never carries the draft it replaced.
+        id: u64,
+        /// The prompt's wording as the run will receive it.
+        ///
+        /// The queued text rather than the composer's: an edit rewrites it
+        /// in place, so the editor's recall names the words the driver will
+        /// claim and never the draft it replaced.
+        text: String,
+    },
+
+    /// Guidance the run took while the change was pending.
+    ///
+    /// Carries no queue id — a steer leaves no slot to edit — and no shared
+    /// record: the saved recall takes the words when the steered row lands,
+    /// so unread guidance never becomes a saved prompt.
+    Guidance {
+        /// The steered wording.
+        ///
+        /// The words as the run took them, kept for the editor's recall
+        /// alone: guidance leaves no queue slot, so nothing rewords it while
+        /// it waits, and the saved recall takes it only when the steered row
+        /// lands.
+        text: String,
+    },
+}
+
+impl PendingRecall {
+    /// The entry's wording, for the editor's record.
+    ///
+    /// Both kinds spell the same way to the editor's history, so the replay
+    /// pushes one list of words in acceptance order and never asks which
+    /// lane an entry came from.
+    fn text(self) -> String {
+        match self {
+            Self::Prompt { text, .. } | Self::Guidance { text } => text,
+        }
+    }
 }
 
 /// The main TUI application.
@@ -555,49 +660,56 @@ pub struct TuiApp {
     /// after the rotation actually landed.
     pub(crate) pending_clear: bool,
 
-    /// The prompts keyed behind a pending `/clear` or `/resume`, kept for the editor's recall.
+    /// The prompts and guidance keyed behind a pending `/clear` or `/resume`, kept for the editor's recall.
     ///
     /// A prompt submitted while the change is pending is recorded on the
     /// recall lists like any other — Up recalls it at once — and here,
     /// keyed by its queue id: the lists evict their oldest at the cap and
     /// drop a consecutive duplicate, so a full list or a prompt that repeats
     /// the ended conversation's last one would not survive the verdict's
-    /// re-seed. When the verdict lands, the editor is re-seeded and this
-    /// side list is replayed into it alone — the shared cell takes each
-    /// prompt from the driver's claim, never from here — and an edit saved
-    /// while the prompt waited rewrites its entry, so the editor recalls
-    /// the wording the run received. When the change is refused, the list is
-    /// dropped, the editor never having lost a thing. Empty whenever no
-    /// change is pending.
-    pub(crate) pending_fresh_recall: Vec<(u64, String)>,
+    /// re-seed. Guidance the run takes meanwhile joins the same list, in the
+    /// order it was accepted, so Up recalls the two kinds as they happened.
+    /// When the verdict lands, the editor is re-seeded and this side list is
+    /// replayed into it alone — the shared cell takes each prompt from the
+    /// driver's claim, never from here — and an edit saved while a prompt
+    /// waited rewrites its entry, so the editor recalls the wording the run
+    /// received. When the change is refused, the list is dropped, the editor
+    /// never having lost a thing. Empty whenever no change is pending.
+    pub(crate) pending_fresh_recall: Vec<PendingRecall>,
 
-    /// Sent graduations made past the adoption boundary the panel has applied.
+    /// The turns claimed past the adoption boundary the panel has applied, held for their verdict.
     ///
-    /// A graduation carries the driver's overlay count at the claim and, for
-    /// a driver's claim, the session it was made under; one stamped past the
-    /// count the panel has applied, or naming a session the panel does not
-    /// hold, was made after a transition the panel has not taken — the
+    /// A sent graduation carries the driver's overlay count at the claim and,
+    /// for a driver's claim, the session it was made under; one stamped past
+    /// the count the panel has applied, or naming a session the panel does
+    /// not hold, was made after a transition the panel has not taken — the
     /// driver moved the saver and started the next run before the verdict
     /// landed. Its row would join the outgoing conversation, to be replaced
     /// or emptied by the verdict, and its recall would be lost to the
-    /// re-seed, so it waits here whole, in arrival order, and lands after
-    /// the verdict that applies its count
-    /// ([`land_held_graduations`](Self::land_held_graduations)). Every one
-    /// of them is a post-transition claim, so none is in the snapshot the
-    /// verdict re-seeds from: the two sets never overlap. A graduation the
-    /// panel is caught up with never comes here.
-    pending_graduations: Vec<HeldSent>,
+    /// re-seed; and everything the run goes on to produce — the reply, the
+    /// tool rows, the turn-end save — would be published through the saver
+    /// the driver already moved, under a session whose prompt the file
+    /// never got. So the drain holds the whole turn from that claim on, as
+    /// the batches it took, in arrival order, and replays them after the
+    /// verdict that applies the count
+    /// ([`land_held_turn`](Self::land_held_turn)). Every held claim is a
+    /// post-transition one, so none is in the snapshot the verdict re-seeds
+    /// from: the two sets never overlap. A turn the panel is caught up with
+    /// never comes here, and a hold ends only with a verdict — a panel
+    /// torn down mid-hold loses the held rows, as it loses every lane it
+    /// had not drained.
+    held_turn: Vec<SharedBatch>,
 
-    /// Guidance accepted on the editor while a session change is pending.
+    /// Whether the drain is holding a turn, from an ahead claim until the verdict.
     ///
-    /// A steer is the editor's from the moment the run takes it, and a
-    /// verdict's re-seed of the editor would drop it — it has no queue id,
-    /// so the prompts' side list does not carry it. Kept here for the
-    /// session the change brings and replayed into the editor beside that
-    /// list when the verdict lands; the shared recall still waits for the
-    /// steered row, so unread guidance never becomes a saved prompt. A
-    /// refusal drops it, the editor never having lost the entry.
-    pending_guidance: Vec<String>,
+    /// Set when a sent graduation is found past the figure or under a
+    /// session the panel does not hold, and read for every batch after it:
+    /// while it stands, a whole batch joins [`held_turn`](Self::held_turn)
+    /// untouched, and a batch that meets the ahead claim mid-way is split
+    /// there — what preceded the claim lands on the outgoing conversation,
+    /// the rest waits with it. Cleared when the verdict replays the held
+    /// turn, and set again by the replay if the verdict did not catch up.
+    turn_held: bool,
 
     /// Whether a live `/resume` is waiting for the driver's verdict.
     ///
@@ -779,8 +891,8 @@ impl TuiApp {
             composer_history: None,
             pending_clear: false,
             pending_fresh_recall: Vec::new(),
-            pending_graduations: Vec::new(),
-            pending_guidance: Vec::new(),
+            held_turn: Vec::new(),
+            turn_held: false,
             pending_resume: false,
             compaction_publications_held: Vec::new(),
             queue: QueueState::default(),
@@ -904,8 +1016,8 @@ impl TuiApp {
     /// session's transcript, and the driver's notices. A model or provider
     /// fact lands on the session's own layer as it arrives — the moment
     /// is the loop's verdict, never the send. Once the update's own half is
-    /// applied, the sent graduations held past the figure or the session it
-    /// moved land — whichever verdict moved them: a `SessionId`'s or a
+    /// applied, the turn held past the figure or the session it moved
+    /// replays — whichever verdict moved it: a `SessionId`'s or a
     /// `Resumed`'s re-seed, a switch's count, a restore's figure.
     pub fn apply_session_update(&mut self, update: SessionUpdate) {
         match update {
@@ -949,11 +1061,8 @@ impl TuiApp {
                     }
                 }
                 self.pending_resume = false;
-                for (_, prompt) in std::mem::take(&mut self.pending_fresh_recall) {
-                    self.composer.input.record(prompt);
-                }
-                for text in std::mem::take(&mut self.pending_guidance) {
-                    self.composer.input.record(text);
+                for entry in std::mem::take(&mut self.pending_fresh_recall) {
+                    self.composer.input.record(entry.text());
                 }
                 self.adopt_resumed_session(id, transcript, tokens);
                 self.config_state.overlay_generation = generation;
@@ -984,12 +1093,10 @@ impl TuiApp {
             SessionUpdate::ResumeRefused => {
                 self.pending_resume = false;
                 self.pending_fresh_recall.clear();
-                self.pending_guidance.clear();
             }
             SessionUpdate::ClearRefused => {
                 self.pending_clear = false;
                 self.pending_fresh_recall.clear();
-                self.pending_guidance.clear();
             }
             SessionUpdate::RunningConfig { config } => {
                 match dch_config::DchConfig::from_toml_value(config) {
@@ -1017,7 +1124,7 @@ impl TuiApp {
             SessionUpdate::Notice { text } => self.post_notice(text),
             SessionUpdate::SessionCatalog { rows } => self.open_session_picker(rows),
         }
-        self.land_held_graduations();
+        self.land_held_turn();
     }
 
     /// The session's own overlay, as the value commands hold it.
@@ -3069,7 +3176,7 @@ impl TuiApp {
         self.settle_compaction_summary(&held);
     }
 
-    /// Take what the observer finished since the last frame.
+    /// Take what the observer finished since the last frame, and land it or hold it.
     ///
     /// Finalized replies and completed tool calls alike move into
     /// the conversation as assistant messages; run failures
@@ -3090,47 +3197,162 @@ impl TuiApp {
     /// compaction queued under a lower draw lands first — a manual pass
     /// settles before the driver claims the prompt waiting behind it,
     /// and the conversation must read that way, not by queue.
+    ///
+    /// A claim made past the panel's adoption is where the landing parts
+    /// from the take: from that claim on, the batch — and every batch after
+    /// it — is held for the verdict ([`land_shared_batch`](Self::land_shared_batch)),
+    /// and nothing of that turn lands here. The returned guidance is
+    /// returned as before the landing: it is the queue's, not the
+    /// conversation's, and a run that ended never held it.
     fn drain_shared_state(&mut self) {
-        let graduations = take_locked(&self.state.graduations);
-        let mut pending_compactions = take_locked(&self.state.compactions);
-        pending_compactions.sort_by_key(|event| event.seq);
-        let now = chrono::Utc::now();
-        self.land_retry_lines(take_locked(&self.state.retry_lines), now);
+        let batch = SharedBatch::take(&self.state);
         if !self.state.agent_running.load(Ordering::SeqCst) {
             self.return_guidance();
         }
-        let mut turn_ended = graduations
-            .iter()
-            .any(|graduation| !matches!(graduation, Graduation::Sent { .. }));
+        self.land_shared_batch(batch);
+    }
+
+    /// Land a completed tool call's row, with the detail the row keeps.
+    ///
+    /// The call's full input and output are retained for the detail view,
+    /// a diff receipt the write tools return expands the row in place, and a
+    /// plan the run wrote graduates here so the section follows the run's
+    /// own writes. The row joins the conversation as an assistant message
+    /// carrying the tool block, its success and elapsed time stamped.
+    fn land_tool_completion(
+        &mut self,
+        result: ToolResultDisplay,
+        now: chrono::DateTime<chrono::Utc>,
+    ) {
+        let mut todo_armed: Option<String> = None;
+        self.retain_tool_detail(&result.call_id, &result.full_input, &result.full_output);
+        if matches!(result.name.as_str(), "Edit" | "MultiEdit" | "Write")
+            && crate::diff::parse_receipt(&result.full_output).is_some()
+        {
+            self.expansion.expanded_tools.insert(result.call_id.clone());
+        }
+        if result.name == "TodoWrite" && !result.is_error {
+            todo_armed = self.graduate_todo_plan(&result);
+        }
+        self.push_message(TuiMessage::Assistant {
+            blocks: vec![ContentBlock::Tool {
+                name: result.name,
+                call_id: result.call_id,
+                input_preview: result.input_summary,
+                success: !result.is_error,
+                elapsed_secs: result.duration.as_secs_f64(),
+                output_preview: result.output_preview,
+                retained_input: result.full_input,
+            }],
+            timestamp: now,
+            duration_ms: None,
+        });
+        if let Some(id) = todo_armed {
+            self.expansion.auto_expanded_todo = Some(id);
+        }
+    }
+
+    /// Land one drain's take, or hold it from an ahead claim on.
+    ///
+    /// While a turn is held, a whole batch joins the hold untouched. A
+    /// batch that meets an ahead row mid-way is split there: the rows
+    /// before it land on the outgoing conversation, the compaction rows
+    /// queued under a lower draw than an ahead claim land before it as they
+    /// would have, and the claim with everything behind it — the rest of the
+    /// graduations, the compactions, the plan retirements — waits as a
+    /// batch of its own. The engine histories divide at the same place,
+    /// each by its own stamp: the ones published before the claim were the
+    /// outgoing run's — the held turn's run was still in flight when they
+    /// were published — and stay behind with those rows, because a history
+    /// carried across the verdict would be written under the session that
+    /// followed, or settle a summary in its transcript; the ones published
+    /// under the claim are the held turn's own and go with it. The outgoing
+    /// rows' own save does not fire either — the saver has already moved,
+    /// and a publish now would file them under that session — the driver
+    /// having published the run's machine history itself. A row stamped
+    /// under a figure the panel has already passed was produced in a
+    /// conversation it has left, and is dropped rather than landed in the
+    /// one that followed, whichever order the verdict and the drain arrived
+    /// in — and a claim dropped by its session takes the rows of its turn
+    /// with it, whatever their stamps: they were made for a conversation
+    /// the panel does not hold. A batch landed whole closes as the drain
+    /// always did: the failure rows, the remaining compactions, the
+    /// compaction summaries, the retired plan rows, and the turn-end hook
+    /// on a turn that ended or a conversation's first prompt. The hook is
+    /// what the hold carries for the save: a held turn saves when it lands,
+    /// against the conversation the verdict left, with its own engine
+    /// history.
+    fn land_shared_batch(&mut self, batch: SharedBatch) {
+        if self.turn_held {
+            self.held_turn.push(batch);
+            return;
+        }
+        let SharedBatch {
+            now,
+            retry_lines,
+            graduations,
+            mut compactions,
+            turn_histories,
+            mut errors,
+            retired,
+        } = batch;
+        self.land_retry_lines(retry_lines, now);
+        let mut turn_ended = false;
         let mut first_prompt = false;
-        let turn_histories = take_locked(&self.state.turn_histories);
-        let machine_history = turn_histories
-            .last()
-            .map(|publication| Arc::clone(&publication.history));
-        turn_ended |= machine_history.is_some();
-        for graduation in graduations {
+        let mut remaining: std::collections::VecDeque<Graduation> = graduations.into();
+        let mut stale_turn_seen = false;
+        let mut dropped_turn = false;
+        while let Some(graduation) = remaining.pop_front() {
+            let stamp = Self::stamped_under(&graduation);
+            if let Graduation::Sent { seq, .. } = &graduation
+                && self.sent_is_ahead(stamp)
+            {
+                self.land_compactions_before(*seq, &mut compactions);
+                self.land_failure_rows(std::mem::take(&mut errors), now);
+                self.turn_held = true;
+                let first_under_the_claim = turn_histories
+                    .iter()
+                    .position(|publication| publication.boundary >= stamp)
+                    .unwrap_or(turn_histories.len());
+                let turn_histories: Vec<_> = turn_histories
+                    .into_iter()
+                    .skip(first_under_the_claim)
+                    .collect();
+                remaining.push_front(graduation);
+                self.held_turn.push(SharedBatch {
+                    now,
+                    retry_lines: Vec::new(),
+                    graduations: remaining.into_iter().collect(),
+                    compactions,
+                    turn_histories,
+                    errors,
+                    retired,
+                });
+                return;
+            }
+            if self.sent_is_stale(&graduation, stamp) {
+                stale_turn_seen = true;
+                dropped_turn = true;
+                continue;
+            }
+            if matches!(graduation, Graduation::Sent { .. }) {
+                dropped_turn = false;
+            } else if dropped_turn {
+                continue;
+            }
+            turn_ended |= !matches!(graduation, Graduation::Sent { .. });
             match graduation {
                 Graduation::Sent {
-                    text,
-                    steered,
-                    session,
-                    boundary,
-                    seq,
+                    text, steered, seq, ..
                 } => {
-                    if self.sent_is_ahead(session, boundary) {
-                        self.pending_graduations.push(HeldSent {
-                            text,
-                            steered,
-                            session,
-                            boundary,
-                            now,
-                        });
-                        continue;
-                    }
-                    self.land_compactions_before(seq, &mut pending_compactions);
+                    self.land_compactions_before(seq, &mut compactions);
                     first_prompt |= self.land_sent_prompt(text, steered, now);
                 }
-                Graduation::Reply { text, thinking } => {
+                Graduation::Reply {
+                    text,
+                    thinking,
+                    boundary: _,
+                } => {
                     let mut blocks = Vec::new();
                     blocks.extend(thinking);
                     if !text.is_empty() {
@@ -3145,6 +3367,7 @@ impl TuiApp {
                 Graduation::RunEnded {
                     duration_ms,
                     success,
+                    boundary: _,
                 } => {
                     self.plan.plan_interrupted = !success;
                     self.exit.cancel_arm = false;
@@ -3157,59 +3380,37 @@ impl TuiApp {
                         self.bake.bump_generation();
                     }
                 }
-                Graduation::Tool(result) => {
-                    let mut todo_armed: Option<String> = None;
-                    self.retain_tool_detail(
-                        &result.call_id,
-                        &result.full_input,
-                        &result.full_output,
-                    );
-                    if matches!(result.name.as_str(), "Edit" | "MultiEdit" | "Write")
-                        && crate::diff::parse_receipt(&result.full_output).is_some()
-                    {
-                        self.expansion.expanded_tools.insert(result.call_id.clone());
-                    }
-                    if result.name == "TodoWrite" && !result.is_error {
-                        todo_armed = self.graduate_todo_plan(&result);
-                    }
-                    self.push_message(TuiMessage::Assistant {
-                        blocks: vec![ContentBlock::Tool {
-                            name: result.name,
-                            call_id: result.call_id,
-                            input_preview: result.input_summary,
-                            success: !result.is_error,
-                            elapsed_secs: result.duration.as_secs_f64(),
-                            output_preview: result.output_preview,
-                            retained_input: result.full_input,
-                        }],
-                        timestamp: now,
-                        duration_ms: None,
-                    });
-                    if let Some(id) = todo_armed {
-                        self.expansion.auto_expanded_todo = Some(id);
-                    }
+                Graduation::Tool {
+                    result,
+                    boundary: _,
+                } => {
+                    self.land_tool_completion(result, now);
                 }
             }
         }
-        let errors = take_locked(&self.state.errors);
-        turn_ended |= !errors.is_empty();
-        for text in errors {
-            self.push_message(TuiMessage::Error {
-                text,
-                timestamp: now,
-            });
+        let machine_history = turn_histories
+            .last()
+            .filter(|publication| {
+                !stale_turn_seen && publication.boundary >= self.config_state.overlay_generation
+            })
+            .map(|publication| Arc::clone(&publication.history));
+        turn_ended |= machine_history.is_some();
+        turn_ended |= !errors.is_empty() && !stale_turn_seen;
+        if !stale_turn_seen {
+            self.land_failure_rows(errors, now);
         }
-        for event in pending_compactions.drain(..) {
+        for event in compactions.drain(..) {
             self.land_compaction_event(event);
         }
-        self.settle_compaction_summary(&turn_histories);
+        if !stale_turn_seen {
+            self.settle_compaction_summary(&turn_histories);
+        }
         if let Some(latest) = self.copy.drain_newest_verdict() {
             let wording = copy_verdict_notice(latest);
             if !wording.is_empty() {
                 self.post_notice(wording.to_string());
             }
         }
-        let retired = take_locked(&self.state.retired_plan_entries);
         if !retired.is_empty() {
             self.plan.latest_todos.retain(|row| {
                 !matches!(row.status, todo_view::TodoStatus::Pending)
@@ -3257,6 +3458,22 @@ impl TuiApp {
                 let index = self.conversation.len().saturating_sub(1);
                 self.tools.retry_row_index.insert(line.episode, index);
             }
+        }
+    }
+
+    /// Land the mode driver's run failures as error rows, in the order recorded.
+    ///
+    /// A failed run's own record on the transcript: each failure its own
+    /// row, stamped as it lands. Called with whatever failures a landing
+    /// owes — a batch landed whole owes all of its own, and a batch split at
+    /// an ahead claim owes the ones taken with it, which were the outgoing
+    /// run's: the held turn's run was still in flight when they were taken.
+    fn land_failure_rows(&mut self, errors: Vec<String>, now: chrono::DateTime<chrono::Utc>) {
+        for text in errors {
+            self.push_message(TuiMessage::Error {
+                text,
+                timestamp: now,
+            });
         }
     }
 
@@ -3317,18 +3534,48 @@ impl TuiApp {
         first
     }
 
-    /// Whether a sent graduation was made past the adoption the panel has applied.
+    /// The figure a graduation was produced under, whichever kind it is.
     ///
-    /// Two readings of one fact. The figure: a graduation stamped with the
-    /// driver's overlay count above the one the panel has applied was made
-    /// after a transition — a resume, a clear, a switch — whose verdict has
-    /// not landed, and the conversation and the cell are still the outgoing
-    /// session's. The session is the belt beneath it: a graduation naming a
-    /// session the panel does not hold waits for the same reason, whatever
-    /// its figure. A steer names no session and reads the figure alone.
-    fn sent_is_ahead(&self, session: Option<uuid::Uuid>, boundary: u64) -> bool {
-        boundary > self.config_state.overlay_generation
-            || session.is_some_and(|session| !self.holds_session(session))
+    /// Every row carries the driver's overlay count at its push, so the
+    /// landing judges a reply or a run's end against the figure the panel
+    /// has applied, by the same rule as a claim, never by its position in
+    /// a batch alone. Only a claim is ever ahead: every row of its turn
+    /// carries its count or a later one and waits with it, batch by batch.
+    fn stamped_under(graduation: &Graduation) -> u64 {
+        match graduation {
+            Graduation::Sent { boundary, .. }
+            | Graduation::Reply { boundary, .. }
+            | Graduation::RunEnded { boundary, .. }
+            | Graduation::Tool { boundary, .. } => *boundary,
+        }
+    }
+
+    /// Whether a graduation was made past the adoption the panel has applied.
+    ///
+    /// Read off the figure alone: a claim stamped with the driver's overlay
+    /// count above the one the panel has applied was made after a
+    /// transition — a resume, a clear, a switch — whose verdict has not
+    /// landed, and the conversation and the cell are still the outgoing
+    /// session's. The verdict that applies the count is coming, so the turn
+    /// waits for it.
+    fn sent_is_ahead(&self, stamp: u64) -> bool {
+        stamp > self.config_state.overlay_generation
+    }
+
+    /// Whether a graduation was produced in a conversation the panel has left.
+    ///
+    /// The stamp decides: a row from under a lower count than the panel has
+    /// applied was made before a transition that has landed, and the
+    /// conversation it belonged to is gone — emptied by a `/clear`, replaced
+    /// by a resume, or, for a same-session resume, reloaded from a file that
+    /// already carries it. Such a row is dropped, never landed in the one
+    /// that followed and never held for a verdict that already came. A claim
+    /// adds the session as the belt beneath the stamp: one naming a session
+    /// the panel does not hold is dropped at its own figure too, since the
+    /// verdict that would adopt it has not.
+    fn sent_is_stale(&self, graduation: &Graduation, stamp: u64) -> bool {
+        stamp < self.config_state.overlay_generation
+            || matches!(graduation, Graduation::Sent { session: Some(session), .. } if !self.holds_session(*session))
     }
 
     /// Whether `session` is the one the panel holds.
@@ -3342,32 +3589,29 @@ impl TuiApp {
             .is_some_and(|held| uuid::Uuid::parse_str(held) == Ok(session))
     }
 
-    /// Land the held graduations the panel is now caught up with, oldest first.
+    /// Replay the held turn, oldest batch first, now that a verdict has landed.
     ///
     /// Called at the end of every update, after the update's own half — the
-    /// `/clear`'s emptying or the resume's re-seed of the cell, the figure
-    /// a verdict assigns, the session it names — so a held row joins the
-    /// conversation the panel now holds and its recall lands on the cell as
-    /// that verdict left it. A graduation still ahead, by figure or by
-    /// session, keeps its place for the verdict that catches up with it.
-    /// The rows land directly, outside the drain: the compaction rows a
-    /// held graduation was queued behind have landed already, by the drain
-    /// that held it, and a verdict replaces or empties the conversation the
-    /// ordering was about. A held graduation is a claim made after the
-    /// transition the verdict applied, so it is never one of the prompts the
-    /// verdict's own history carries — the two sets are disjoint. A first
-    /// prompt landing here fires no turn-end hook: the idle exit's own flush
-    /// saves the session.
-    fn land_held_graduations(&mut self) {
-        let mut kept = Vec::new();
-        for held in std::mem::take(&mut self.pending_graduations) {
-            if self.sent_is_ahead(held.session, held.boundary) {
-                kept.push(held);
-            } else {
-                self.land_sent_prompt(held.text, held.steered, held.now);
-            }
+    /// `/clear`'s emptying or the resume's re-seed of the conversation and
+    /// the cell, the figure a verdict assigns, the session it names — so a
+    /// held claim's row joins the conversation the panel now holds, its
+    /// recall lands on the cell as the verdict left it, and the turn's own
+    /// rows and save follow it through the unchanged landing: the reply
+    /// under the prompt, the turn-end hook against the conversation the
+    /// verdict left standing, a first prompt's save at its landing. The
+    /// replay re-holds from any claim still ahead, by figure or by session,
+    /// and every batch behind it waits with it for the verdict that catches
+    /// up. A held claim is a claim made after the transition the verdict
+    /// applied, so it is never one of the prompts the verdict's own history
+    /// carries — the two sets are disjoint.
+    fn land_held_turn(&mut self) {
+        if self.held_turn.is_empty() {
+            return;
         }
-        self.pending_graduations = kept;
+        self.turn_held = false;
+        for batch in std::mem::take(&mut self.held_turn) {
+            self.land_shared_batch(batch);
+        }
     }
 
     /// Flatten the conversation into styled lines for the given width.

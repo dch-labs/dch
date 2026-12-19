@@ -113,11 +113,16 @@ pub struct CompactionEvent {
 /// One turn-end publication of the engine's committed history.
 ///
 /// The history a successful turn ended with, stamped with the count
-/// of compaction passes the observer had noted when the turn ended.
-/// The stamp is the whole attribution gate: a marked head settles the
+/// of compaction passes the observer had noted when the turn ended,
+/// and with the driver's overlay count at the publication. The pass
+/// stamp is the whole attribution gate: a marked head settles the
 /// row of exactly the pass whose number the stamp equals, because the
 /// count cannot hold that number until the pass has happened and
-/// cannot still hold it once a later pass has folded.
+/// cannot still hold it once a later pass has folded. The boundary
+/// stamp is the publication's session attribution: a drain that holds
+/// a claim made past the panel's figure gives the hold the histories
+/// published under that claim's count and no other, so a held turn's
+/// save carries its own engine history and never the run before it.
 #[derive(Debug, Clone)]
 pub struct TurnPublication {
     /// Compaction passes noted when the turn ended.
@@ -126,6 +131,14 @@ pub struct TurnPublication {
     /// publication answers the pass numbered exactly this and no
     /// other.
     pub passes: u64,
+
+    /// The driver's overlay count at the publication.
+    ///
+    /// The same count every graduation carries at its push: the run
+    /// that published this history ran under it, and a drain splitting
+    /// a batch at an ahead claim reads it to say which histories were
+    /// the held turn's.
+    pub boundary: u64,
 
     /// The committed history as the turn ended.
     ///
@@ -261,6 +274,14 @@ pub enum Graduation {
         /// `None` for turns that streamed no reasoning; the block
         /// carries the concatenated text and its redaction marker.
         thinking: Option<ContentBlock>,
+
+        /// The driver's overlay count when the reply was graduated.
+        ///
+        /// The stamp every graduation carries, so the display can judge
+        /// each row against the figure it has applied: one stamped under a
+        /// lower count was produced in a conversation the panel has since
+        /// left, and is dropped rather than landed in the one that followed.
+        boundary: u64,
     },
 
     /// A prompt entering the transcript at the moment its text reached a run.
@@ -328,8 +349,24 @@ pub enum Graduation {
     /// A completed tool call.
     ///
     /// Carries the input summary stashed at dispatch, so the
-    /// graduated line humanizes without re-deriving the input.
-    Tool(ToolResultDisplay),
+    /// graduated line humanizes without re-deriving the input, and the
+    /// figure it was produced under, as every graduation does.
+    Tool {
+        /// The call's display payload, with the detail the row keeps.
+        ///
+        /// What the transcript row is painted from — the call's name, its
+        /// input summary as dispatch stashed it, whether it failed — carried
+        /// whole so the landing humanizes the line without re-deriving the
+        /// input or reaching into display state.
+        result: ToolResultDisplay,
+
+        /// The driver's overlay count when the call completed.
+        ///
+        /// The stamp every graduation carries: a row from under a lower
+        /// count than the panel has applied belongs to a conversation it has
+        /// left, and is dropped rather than landed in the one that followed.
+        boundary: u64,
+    },
 
     /// A finished run's total wall time.
     ///
@@ -354,6 +391,14 @@ pub enum Graduation {
         /// because the work it names is still the work the session
         /// owes.
         success: bool,
+
+        /// The driver's overlay count when the run ended.
+        ///
+        /// The stamp every graduation carries: a run that ended under a
+        /// lower count than the panel has applied belongs to a conversation
+        /// it has left, and its end lands nowhere — not on the one that
+        /// followed, and not in the save that conversation's hook would make.
+        boundary: u64,
     },
 }
 
@@ -1412,16 +1457,23 @@ impl TuiObserver {
         if name == "TodoWrite" && !is_error {
             self.state.note_todo_plan_graduated();
         }
-        recover(&self.state.graduations).push(Graduation::Tool(ToolResultDisplay {
-            name: name.to_string(),
-            call_id: call_id.to_string(),
-            is_error,
-            duration,
-            input_summary,
-            output_preview: full_output.clone(),
-            full_input,
-            full_output,
-        }));
+        let boundary = self
+            .state
+            .overlay_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        recover(&self.state.graduations).push(Graduation::Tool {
+            boundary,
+            result: ToolResultDisplay {
+                name: name.to_string(),
+                call_id: call_id.to_string(),
+                is_error,
+                duration,
+                input_summary,
+                output_preview: full_output.clone(),
+                full_input,
+                full_output,
+            },
+        });
         self.notify();
     }
 
@@ -1510,7 +1562,12 @@ impl LoopObserver for TuiObserver {
             }
         };
         if !ctx.text.is_empty() || thinking.is_some() {
+            let boundary = self
+                .state
+                .overlay_generation
+                .load(std::sync::atomic::Ordering::SeqCst);
             recover(&self.state.graduations).push(Graduation::Reply {
+                boundary,
                 text: ctx.text.clone(),
                 thinking,
             });
@@ -1732,7 +1789,12 @@ impl LoopObserver for TuiObserver {
             };
             recover(&self.state.streaming_text).clear();
             if let Some(block) = thinking {
+                let boundary = self
+                    .state
+                    .overlay_generation
+                    .load(std::sync::atomic::Ordering::SeqCst);
                 recover(&self.state.graduations).push(Graduation::Reply {
+                    boundary,
                     text: String::new(),
                     thinking: Some(block),
                 });
@@ -1757,9 +1819,14 @@ impl LoopObserver for TuiObserver {
                 .state
                 .compaction_passes
                 .load(std::sync::atomic::Ordering::SeqCst);
+            let boundary = self
+                .state
+                .overlay_generation
+                .load(std::sync::atomic::Ordering::SeqCst);
             recover(&self.state.turn_histories).push(TurnPublication {
                 passes,
                 history: Arc::clone(&history),
+                boundary,
             });
             *recover(&self.state.machine_history) = Some(history);
         }
@@ -1786,7 +1853,12 @@ impl LoopObserver for TuiObserver {
         // already settles at its own cue; this is the belt for the one
         // that cannot.
         *recover(&self.state.health) = HealthNotice::Idle;
+        let boundary = self
+            .state
+            .overlay_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
         recover(&self.state.graduations).push(Graduation::RunEnded {
+            boundary,
             duration_ms: ctx.duration_ms,
             success: ctx.success,
         });
@@ -1828,6 +1900,7 @@ mod tests {
         assert_eq!(
             state.graduations.lock().unwrap().clone(),
             vec![Graduation::RunEnded {
+                boundary: 0,
                 duration_ms: 84_000,
                 success: true,
             }],

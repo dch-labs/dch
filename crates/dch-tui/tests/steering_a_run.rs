@@ -763,6 +763,61 @@ fn guidance_accepted_behind_a_pending_resume_stays_in_the_editor_s_recall() {
 }
 
 #[test]
+fn guidance_and_prompts_behind_a_pending_resume_recall_in_the_order_they_were_accepted() {
+    let (mut app, _kept, mut rx, guidance, _observer) = app_steerable_with_observer();
+    app.set_composer_history(dch_tui::input::ComposerHistory::new());
+    guidance.live.store(true, Ordering::SeqCst);
+    submit(&mut app, "/resume 11111111-1111-1111-1111-111111111111");
+    assert!(
+        matches!(
+            rx.try_recv(),
+            Ok(dch_tui::Submission::Command {
+                command: dch_tui::SessionCommand::Resume { .. }
+            })
+        ),
+        "the resume is keyed"
+    );
+    steer(&mut app, "steer behind the resume");
+    submit(&mut app, "prompt keyed after the steer");
+    assert!(
+        matches!(rx.try_recv(), Ok(dch_tui::Submission::Run { .. })),
+        "the prompt crosses behind the resume"
+    );
+    app.apply_session_update(dch_tui::SessionUpdate::Resumed {
+        id: "11111111-1111-1111-1111-111111111111".to_string(),
+        transcript: Vec::new(),
+        tokens: dch_tui::ResumedTokens {
+            cumulative_input: 0,
+            cumulative_output: 0,
+            last_input: 0,
+            context_tokens: 0,
+        },
+        permission_mode: dch_config::PermissionMode::default(),
+        overlay: dch_config::SessionOverlay::new(),
+        history: vec!["B's earlier prompt".to_string()],
+        generation: 0,
+    });
+    press(&mut app, &plain(KeyCode::Up));
+    assert_eq!(
+        app.input(),
+        "prompt keyed after the steer",
+        "the newest entry first"
+    );
+    press(&mut app, &plain(KeyCode::Up));
+    assert_eq!(
+        app.input(),
+        "steer behind the resume",
+        "the steer under the prompt keyed after it — not above it"
+    );
+    press(&mut app, &plain(KeyCode::Up));
+    assert_eq!(
+        app.input(),
+        "B's earlier prompt",
+        "and the history below both"
+    );
+}
+
+#[test]
 fn s_refuses_to_guide_when_nothing_is_running() {
     let (mut app, kept, _rx, guidance) = app_steerable();
     // A slot that would take the text: the refusal has to come from the
@@ -1050,6 +1105,7 @@ fn a_steered_row_lands_below_a_reply_that_came_first() {
         .lock()
         .unwrap()
         .push(dch_tui::Graduation::Reply {
+            boundary: 0,
             text: "an answer finished before the key press".to_string(),
             thinking: None,
         });
@@ -1106,6 +1162,7 @@ fn a_waiting_steer_carries_its_chrome_at_the_edge_and_keeps_it_when_it_lands() {
         .lock()
         .unwrap()
         .push(dch_tui::Graduation::Reply {
+            boundary: 0,
             text: "an earlier answer bakes below before the steer                    lands, so the guided row is not the only content \
                    the pane holds"
                 .to_string(),
@@ -1152,6 +1209,7 @@ fn a_waiting_steer_carries_its_chrome_at_the_edge_and_keeps_it_when_it_lands() {
         .lock()
         .unwrap()
         .push(dch_tui::Graduation::Reply {
+            boundary: 0,
             text: "the answer that followed".to_string(),
             thinking: None,
         });
