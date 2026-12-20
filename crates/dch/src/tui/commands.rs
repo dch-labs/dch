@@ -2387,7 +2387,8 @@ mod tests {
             .machine_history
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .as_ref()
+            .map(|cached| std::sync::Arc::clone(&cached.messages))
             .expect("the resumed runner seeds from the adopted history");
         assert!(
             format!("{history:?}").contains("the newer engine turn")
@@ -2472,7 +2473,8 @@ mod tests {
             .machine_history
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .as_ref()
+            .map(|cached| std::sync::Arc::clone(&cached.messages))
             .expect("the resumed runner seeds from the adopted history");
         assert!(
             format!("{history:?}").contains("the newer queued turn")
@@ -2739,6 +2741,16 @@ mod tests {
             dch_config::PermissionMode::Interactive,
             "the clear makes the fresh session's mode the settled baseline"
         );
+        // The clear's own updates are checked and drained here, so the move
+        // below is judged on what it sends and nothing the clear queued.
+        let cleared: Vec<SessionUpdate> =
+            std::iter::from_fn(|| session_rx.try_recv().ok()).collect();
+        assert!(
+            cleared.iter().any(|update| matches!(update,
+                SessionUpdate::PermissionMode { mode }
+                    if *mode == dch_config::PermissionMode::Interactive)),
+            "the clear tells the display the fresh session's mode: {cleared:?}"
+        );
         let generation = context.state.overlay_generation.load(Ordering::SeqCst);
         let mut runner = unreachable_runner().await;
         *mode_cell
@@ -2766,19 +2778,20 @@ mod tests {
             dch_config::PermissionMode::Interactive,
             "the failed move restores the fresh session's mode, never the ended one's"
         );
-        let told =
-            std::iter::from_fn(|| session_rx.try_recv().ok()).find_map(|update| match update {
-                SessionUpdate::PermissionMode { mode }
-                    if mode != dch_config::PermissionMode::ReadOnly =>
-                {
-                    Some(mode)
-                }
-                _ => None,
-            });
+        let sent: Vec<SessionUpdate> = std::iter::from_fn(|| session_rx.try_recv().ok()).collect();
+        let told = sent.iter().find_map(|update| match update {
+            SessionUpdate::PermissionMode { mode } => Some(*mode),
+            _ => None,
+        });
         assert_eq!(
             told,
             Some(dch_config::PermissionMode::Interactive),
-            "and the display is told the same"
+            "the move itself tells the display the mode it restored: {sent:?}"
+        );
+        assert!(
+            sent.iter().any(|update| matches!(update,
+                SessionUpdate::Notice { text } if text.contains("the loop kept its mode"))),
+            "and names its own failure: {sent:?}"
         );
         worker.join();
     }
@@ -3187,6 +3200,7 @@ mod tests {
 
         let runner = unreachable_runner().await;
         let (_, state) = TuiObserverState::new().into_observer();
+        let state_after = state.clone();
         let (submit_tx, submit_rx) = mpsc::unbounded_channel();
         let (session_tx, mut session_rx) = mpsc::unbounded_channel();
         submit_tx
@@ -3235,6 +3249,17 @@ mod tests {
                 .join("machine.json")
                 .is_file(),
             "the adopted machine lands beside the resumed session's transcript"
+        );
+        let cached = state_after
+            .machine_history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .expect("the resume stored the adopted history");
+        assert_eq!(
+            cached.session,
+            Some(target),
+            "stored under the resumed session"
         );
         assert!(
             !dir.path()
@@ -4202,7 +4227,8 @@ mod tests {
             .machine_history
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .as_ref()
+            .map(|cached| std::sync::Arc::clone(&cached.messages))
             .expect("the resume stored the adopted history");
         let raw = machine
             .iter()

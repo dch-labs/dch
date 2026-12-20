@@ -934,7 +934,12 @@ mod tests {
         // reports a cancel.
         let mut both_answered = false;
         for _ in 0..3600 {
-            let history = state.machine_history.lock().expect("history lock").clone();
+            let history = state
+                .machine_history
+                .lock()
+                .expect("history lock")
+                .as_ref()
+                .map(|cached| std::sync::Arc::clone(&cached.messages));
             let answered = history.is_some_and(|messages| {
                 let texts = assistant_texts(&messages[..]);
                 texts.iter().any(|text| text.as_str() == "second answered")
@@ -954,8 +959,8 @@ mod tests {
                 .lock()
                 .expect("history lock")
                 .as_ref()
-                .map(|messages| {
-                    assistant_texts(&messages[..])
+                .map(|cached| {
+                    assistant_texts(&cached.messages[..])
                         .iter()
                         .map(|text| text.as_str())
                         .collect::<Vec<_>>()

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+use dch_tui::MachineHistory;
 use dch_tui::ResumedTokens;
 use dch_tui::SessionUpdate;
 use dch_tui::TerminalGuard;
@@ -48,7 +49,7 @@ fn seed_resumed_machine(
         return;
     };
     let adopted = filtered_machine_history(&std::sync::Arc::new(machine.to_vec()));
-    store_machine_history(state, &adopted);
+    store_machine_history(state, Some(transcript.session_id()), &adopted);
     let compactions = recorded_compactions(conversation);
     transcript.send_machine(machine_snapshot(adopted, compactions));
 }
@@ -103,16 +104,27 @@ fn machine_snapshot(
     }
 }
 
-/// Publish the adopted machine history into the shared state.
+/// Publish a machine history into the shared state under the session it belongs to.
 ///
-/// The cell both resume paths hand the display and the driver to read
-/// the engine's history from; the filter is the caller's, so what
-/// stands in the cell is exactly what the caller adopted.
-fn store_machine_history(state: &TuiObserverState, adopted: &Arc<Vec<loopctl::message::Message>>) {
+/// The cell both resume paths and every run resolution hand the display
+/// and the driver to read the engine's history from; the filter is the
+/// caller's, so what stands in the cell is exactly what the caller adopted.
+/// `session` names the save target the history stands for — the one the
+/// driver is about to move onto, for a live resume's store, which precedes
+/// the retarget; the panel reads the cache under that session alone
+/// ([`MachineHistory`]).
+pub(crate) fn store_machine_history(
+    state: &TuiObserverState,
+    session: Option<uuid::Uuid>,
+    adopted: &Arc<Vec<loopctl::message::Message>>,
+) {
     *state
         .machine_history
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(adopted));
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(MachineHistory {
+        session,
+        messages: Arc::clone(adopted),
+    });
 }
 
 /// Cancel the runner the session ends on, through the shared cell.
@@ -847,8 +859,7 @@ pub(crate) fn session_driver_context(
     }
 }
 
-/// Join the writer inside the deaf window, then print the exit lines
-/// as one write.
+/// Join the writer inside the deaf window, then print the exit lines as one write.
 ///
 /// The transcript writer joins with fatal signals deaf so a straggler
 /// interrupt cannot take the process out mid-join, and before the
@@ -863,7 +874,11 @@ pub(crate) fn session_driver_context(
 /// session the LAST save wrote, whatever a `/clear` rotation or a
 /// `/resume` retarget left in the cell, never the id the session
 /// started under. A target no prompt opened has no file: there is no
-/// session to resume, and the exit prints nothing.
+/// session to resume, and the exit prints no command for it. What the
+/// writer still owed after the join's one last ask is said beside
+/// whatever else is printed — an accepted setting or a finished turn
+/// the storage refused is otherwise lost in silence, and the next
+/// resume reads the file without it ([`session_exit_text`]).
 fn restore_and_print_exit(
     transcript_worker: TranscriptWorker,
     guard: dch_tui::TerminalGuard,
@@ -871,16 +886,31 @@ fn restore_and_print_exit(
     todos_undone: Option<usize>,
 ) {
     dch_tui::enter_signal_deaf_window();
-    transcript_worker.join();
+    let lines = exit_text_after_join(transcript_worker, saver, todos_undone);
     dch_tui::exit_signal_deaf_window();
     dch_tui::ignore_fatal_signals();
     drop(guard);
+    if let Some(lines) = lines {
+        print_session_exit(&lines);
+    }
+}
+
+/// The exit text, composed once the writer has joined.
+///
+/// The join's own answer — the saves it still owed after its one ask —
+/// rides into the text beside the resume command and the plan's figure
+/// ([`session_exit_text`]), read off the save target as it stands after the
+/// last write.
+fn exit_text_after_join(
+    transcript_worker: TranscriptWorker,
+    saver: &Arc<std::sync::Mutex<Arc<crate::session::SessionSaver>>>,
+    todos_undone: Option<usize>,
+) -> Option<String> {
+    let owed = transcript_worker.join();
     let saver = saver
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(lines) = session_exit_line_for(&saver, todos_undone) {
-        print_session_exit(&lines);
-    }
+    session_exit_text(&saver, todos_undone, owed)
 }
 
 /// Assemble the session's runner builder with every host axis attached.
@@ -1112,20 +1142,36 @@ pub(crate) async fn tear_down_driver_bounded(driver: tokio::task::JoinHandle<()>
 
 /// Install the session's turn-end persistence hook.
 ///
-/// Every hook fire publishes the conversation and then the machine
-/// half beside it — display first, machine second, so the machine
-/// stamp stays the newer of the pair — and each taken publish replays
-/// the permission write-through after it when something stands to
-/// write: the opening one, the first prompt's, lands a rule remembered
-/// before that prompt and withheld, the target having no file, and the
-/// pair as it stands is written then.
+/// Every hook fire publishes one completion — the conversation and the
+/// machine half beside it — under one saver, pinned once under the saver
+/// lock: the target's own while it still stands on the panel's session,
+/// otherwise the saver the retarget retired, so a completion that drains
+/// after a resume is filed under the conversation that produced it
+/// instead of dropped, and never under the session that followed. A
+/// rotation's window is not this publish's: the clear empties the view
+/// at its keystroke and nothing of it is published until the verdict.
+/// Both halves enter the queue in that one
+/// locked step; with each half taking its own pin, a resume landing
+/// between the two filed the outgoing session's history under the
+/// incoming one's saver. The publish stamps the display half first and
+/// the machine half never before it, so the pair rule on resume reads
+/// the engine half as the newer of the pair. The publish that opens the
+/// target replays the permission write-through after it when something
+/// stands to write — the first prompt's lands a rule remembered before
+/// that prompt and withheld, the target having no file, and the pair as
+/// it stands is written then; a resumed target is opened by the retarget,
+/// so a completion filed under a retired saver never replays it.
 /// The engine truth comes from the
 /// fire's own history when a turn end just graduated, and otherwise
-/// from the newest history however it was last known: a run's
+/// from the newest history however it was last known — only under the
+/// panel's own session: the driver stores a resumed session's history
+/// before the verdict moves the panel, and that cache is never filed
+/// under the conversation the panel still holds. A run's
 /// trailing error rows re-stamp the display half after the engine
 /// half's own publish, and without a re-stamp beside them the pair
 /// rule would read the engine half stale and the next resume would
-/// pair as it stands is written then. A settings commit is no publish of
+/// derive from the display transcript instead of adopting.
+/// A settings commit is no publish of
 /// this hook's: its envelope reaches the file through the saver's own
 /// metadata save, with no live history or totals read for it, so a
 /// verdict taken after a resume moved the saver can never carry the
@@ -1145,32 +1191,25 @@ fn install_turn_end_hook(
             .panel_session
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(published) = transcript_handle.send_as(
+        let history = machine
+            .map(Arc::clone)
+            .or_else(|| hook_state.cached_machine_history());
+        let machine = history.map(|history| MachineSnapshot {
+            messages: filtered_machine_history(&history),
+            saved_at: chrono::Utc::now(),
+            compactions: recorded_compactions(conversation),
+            saver: None,
+        });
+        let Some(published) = transcript_handle.send_pair_as(
             panel_session,
             conversation.to_vec(),
             snapshot_tokens(&hook_tokens),
+            machine,
         ) else {
             return;
         };
         if published && !was_opened && memory.stands_to_write() {
             memory.persist_now();
-        }
-        let history = machine.map(Arc::clone).or_else(|| {
-            hook_state
-                .machine_history
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()
-        });
-        if let Some(history) = history {
-            let compactions = recorded_compactions(conversation);
-            let snapshot = MachineSnapshot {
-                messages: filtered_machine_history(&history),
-                saved_at: chrono::Utc::now(),
-                compactions,
-                saver: None,
-            };
-            transcript_handle.send_machine(snapshot);
         }
     }));
 }
@@ -1199,11 +1238,12 @@ pub(crate) fn filtered_machine_history(
 /// A `Resume with:` label, then the copy-pasteable command on its own
 /// line — and, when the session ends with unfinished plan entries, a
 /// third line stating that work as a fact (`N todo item(s) left
-/// unfinished`). Nothing else, so the exit leaves exactly the
-/// instruction and the standing work behind. Printed after the
-/// transcript writer joins and the terminal is restored, on clean
-/// exits and failures alike, and only for a session whose file stands
-/// ([`session_exit_line_for`]).
+/// unfinished`). Nothing else of its own — a save the writer still owed
+/// is said beside these lines by [`session_exit_text`] — so the exit
+/// leaves exactly the instruction and the standing work behind.
+/// Printed after the transcript writer joins and the terminal is
+/// restored, on clean exits and failures alike, and only for a session
+/// whose file stands ([`session_exit_line_for`]).
 fn session_exit_line(session_id: uuid::Uuid, todos_undone: Option<usize>) -> String {
     let resume = format!("Resume with:\ndch --resume {session_id}");
     match todos_undone {
@@ -1234,6 +1274,46 @@ fn session_exit_line_for(
     saver
         .exists()
         .then(|| session_exit_line(saver.session_id(), todos_undone))
+}
+
+/// The exit text: the session's lines, then any saves still owed at the join.
+///
+/// A session whose file stands is named with the plan's figure beside
+/// the command; one whose file does not is not — and a save the writer
+/// still owed is said either way, since a write the session accepted
+/// and the storage refused is otherwise lost in silence, whichever
+/// session it belonged to. `None` when there is nothing to say.
+fn session_exit_text(
+    saver: &crate::session::SessionSaver,
+    todos_undone: Option<usize>,
+    owed: usize,
+) -> Option<String> {
+    let mut lines = session_exit_line_for(saver, todos_undone).unwrap_or_default();
+    if owed > 0 {
+        if !lines.is_empty() {
+            lines.push('\n');
+        }
+        lines.push_str(&unsaved_save_verdict(owed));
+    }
+    (!lines.is_empty()).then_some(lines)
+}
+
+/// The exit line for the saves the writer still owed when the process quit.
+///
+/// Names the count the join answered
+/// ([`TranscriptWorker::join`](crate::tui::transcript::TranscriptWorker::join)):
+/// what the session accepted and ran with, and what the file does not hold.
+/// The next resume is the reader that meets the gap, so the line says where
+/// it shows.
+fn unsaved_save_verdict(owed: usize) -> String {
+    match owed {
+        1 => "1 session save could not be written; the next resume reads the file without it"
+            .to_string(),
+        n => format!(
+            "{n} session saves could not be written; the next resume reads the files without \
+             them"
+        ),
+    }
 }
 
 /// Print the exit lines as one write, once the terminal is restored.
@@ -1794,7 +1874,7 @@ pub(crate) async fn resume_into_session(
         .unwrap_or_else(std::sync::PoisonError::into_inner) = standing_mode;
     seed_token_counters(&context.state, outcome.tokens);
     let adopted = filtered_machine_history(&Arc::new(machine));
-    store_machine_history(&context.state, &adopted);
+    store_machine_history(&context.state, Some(target), &adopted);
     transcript.retarget(
         target,
         &context.config.api.model,
@@ -2810,12 +2890,63 @@ mod tests {
     }
 
     #[test]
-    fn a_completion_drained_before_the_resume_verdict_never_saves_under_the_resumed_session() {
+    fn the_exit_says_what_the_writer_still_owed_at_the_join() {
+        // The writer's last ask leaves a save owed: the exit names it,
+        // beside the resume command when the file stands and on its own when
+        // it does not; nothing owed adds nothing.
+        let (saver, dir, id) = crate::tui::test_support::worker_saver();
+        assert_eq!(
+            session_exit_text(&saver, Some(0), 1),
+            Some(
+                "1 session save could not be written; the next resume reads the file without \
+                 it"
+                .to_string(),
+            ),
+            "a file-less session's exit is the verdict alone"
+        );
+        saver
+            .save_at(
+                &[],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the save");
+        assert_eq!(
+            session_exit_text(&saver, Some(2), 0),
+            Some(session_exit_line(id, Some(2))),
+            "nothing owed: the exit lines stand as they were"
+        );
+        assert_eq!(
+            session_exit_text(&saver, Some(2), 3),
+            Some(format!(
+                "{}\n3 session saves could not be written; the next resume reads the files \
+                 without them",
+                session_exit_line(id, Some(2))
+            )),
+            "the verdict follows the plan's figure"
+        );
+        drop(dir);
+    }
+
+    #[test]
+    fn a_completion_drained_before_the_resume_verdict_is_saved_under_its_own_session() {
+        // A's reply drains after the saver moved onto B: filed under the
+        // saver the retarget kept for A, rows and engine history both, never
+        // under B, and the history adoptable under the pair rule.
         let (saver, dir, first) = crate::tui::test_support::worker_saver();
         let (handle, worker) = TranscriptWorker::spawn(saver);
         let memory = dch_tui::PermissionMemory::default();
         let state = TuiObserverState::new();
         state.note_panel_session(Some(first));
+        *state
+            .machine_history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(MachineHistory {
+            session: Some(first),
+            messages: Arc::new(vec![loopctl::message::Message::user(
+                "A's question, as the engine holds it",
+            )]),
+        });
         let mut app = TuiApp::from_observer_state(
             crate::tui::test_support::unreachable_config(),
             state.clone(),
@@ -2873,11 +3004,33 @@ mod tests {
             unsent: false,
         });
         app.flush_turn_end();
-        worker.join();
         assert_eq!(
-            crate::tui::test_support::saved_messages(dir.path(), first).len(),
-            1,
-            "A's file carries its opening publish alone"
+            worker.join(),
+            0,
+            "every save lands: A's under the saver kept for it, B's under its own"
+        );
+        let saved_a = crate::tui::test_support::saved_messages(dir.path(), first);
+        assert_eq!(
+            saved_a.len(),
+            2,
+            "A's file carries its opening publish and the reply that drained after the saver \
+             moved: {saved_a:?}"
+        );
+        assert!(
+            saved_a
+                .iter()
+                .any(|row| format!("{row:?}").contains("A's reply")),
+            "A's reply rows reach A's file, filed under the saver kept for A"
+        );
+        let loaded = crate::session::load_with_meta_in(first, dir.path()).expect("A's file stands");
+        let (machine, _) = crate::session::load_machine_in(first, dir.path(), loaded.saved_at)
+            .expect(
+                "A's history is filed under A, stamped no earlier than the rows beside it: \
+                 the pair rule keeps it adoptable",
+            );
+        assert!(
+            format!("{machine:?}").contains("as the engine holds it"),
+            "under A's saver, the engine history the hook published: {machine:?}"
         );
         let saved_b = crate::tui::test_support::saved_messages(dir.path(), second);
         assert_eq!(
@@ -2889,7 +3042,337 @@ mod tests {
             !saved_b
                 .iter()
                 .any(|row| format!("{row:?}").contains("A's reply")),
-            "A's reply, refused at its own drain, never reaches B's file"
+            "A's reply, filed under its own session, never reaches B's file"
+        );
+        assert!(
+            !dir.path()
+                .join(second.to_string())
+                .join("machine.json")
+                .exists(),
+            "and nothing of A's engine history reaches B's: the exit's own publish reads the \
+             cache under the panel's session alone"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_exit_text_carries_what_the_join_still_owed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // The join runs inside the exit's composition: a save the storage
+        // still refused at the quit is named in the text, beside the resume
+        // command the standing file earns; a writer that owes nothing adds
+        // nothing.
+        let (saver, dir, id) = crate::tui::test_support::worker_saver();
+        let (handle, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
+        handle.send(
+            vec![dch_tui::TuiMessage::User {
+                text: "the only turn".to_string(),
+                timestamp: chrono::Utc::now(),
+                steered: false,
+                unsent: false,
+            }],
+            crate::session::SessionTokens::default(),
+        );
+        let session_dir = dir.path().join(id.to_string());
+        for _ in 0..2000 {
+            if session_dir.join("session.json").exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::fs::set_permissions(&session_dir, std::fs::Permissions::from_mode(0o555))
+            .expect("the session directory goes read-only");
+        handle.relabel_model("the committed model");
+        assert!(handle.persist_metadata(), "the commit queues its save");
+        drop(handle);
+        let cell = Arc::new(std::sync::Mutex::new(Arc::clone(&saver)));
+        let text = exit_text_after_join(worker, &cell, Some(0)).expect("the file stands");
+        let _ = std::fs::set_permissions(&session_dir, std::fs::Permissions::from_mode(0o755));
+        assert!(
+            text.contains(&format!("dch --resume {id}")),
+            "the standing file still earns its command: {text}"
+        );
+        assert!(
+            text.contains(
+                "1 session save could not be written; the next resume reads the file \
+                           without it"
+            ),
+            "and the save the join still owed is named: {text}"
+        );
+
+        let (saver, dir, id) = crate::tui::test_support::worker_saver();
+        let (handle, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
+        handle.send(
+            vec![dch_tui::TuiMessage::User {
+                text: "the only turn".to_string(),
+                timestamp: chrono::Utc::now(),
+                steered: false,
+                unsent: false,
+            }],
+            crate::session::SessionTokens::default(),
+        );
+        drop(handle);
+        let cell = Arc::new(std::sync::Mutex::new(Arc::clone(&saver)));
+        let text = exit_text_after_join(worker, &cell, Some(0)).expect("the file stands");
+        assert!(
+            text.contains(&format!("dch --resume {id}")) && !text.contains("could not be written"),
+            "nothing owed names nothing: {text}"
+        );
+        drop(dir);
+    }
+
+    #[test]
+    fn a_launch_resume_stores_the_adopted_history_under_the_session_it_seeds() {
+        // The launch's seed is the first store the panel reads, stamped with
+        // the session the worker stands on — the resumed one — so the
+        // panel's substitution finds it from the first turn on.
+        let (saver, _dir, id) = crate::tui::test_support::worker_saver();
+        let (handle, worker) = TranscriptWorker::spawn(saver);
+        let state = TuiObserverState::new();
+        seed_resumed_machine(
+            Some(&[loopctl::message::Message::user("resumed")]),
+            &state,
+            &[],
+            &handle,
+        );
+        let cached = state
+            .machine_history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .expect("the launch stored the adopted history");
+        assert_eq!(
+            cached.session,
+            Some(id),
+            "under the session the worker stands on"
+        );
+        assert_eq!(cached.messages.len(), 1, "with the history itself");
+        drop(handle);
+        assert_eq!(worker.join(), 0, "every save lands");
+    }
+
+    #[test]
+    fn a_cache_stored_for_the_resumed_session_is_not_published_under_the_panel_s() {
+        // The driver stored the resumed session's history before the panel
+        // applied the verdict; the panel's transcript still belongs to the
+        // session it left. A publish the hook takes in that window files the
+        // rows under their own session and no history from a cache stored
+        // for another.
+        let (saver, dir, first) = crate::tui::test_support::worker_saver();
+        let (handle, worker) = TranscriptWorker::spawn(saver);
+        let memory = dch_tui::PermissionMemory::default();
+        let state = TuiObserverState::new();
+        state.note_panel_session(Some(first));
+        let second = uuid::Uuid::new_v4();
+        *state
+            .machine_history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(MachineHistory {
+            session: Some(second),
+            messages: Arc::new(vec![loopctl::message::Message::user("B's resumed history")]),
+        });
+        let mut app = TuiApp::from_observer_state(
+            crate::tui::test_support::unreachable_config(),
+            state.clone(),
+        );
+        install_turn_end_hook(&mut app, &state, handle, &memory);
+        app.seed_messages(vec![dch_tui::TuiMessage::User {
+            text: "A's last question".to_string(),
+            timestamp: chrono::Utc::now(),
+            steered: false,
+            unsent: false,
+        }]);
+        app.flush_turn_end();
+        assert_eq!(worker.join(), 0, "the rows land");
+        assert_eq!(
+            crate::tui::test_support::saved_messages(dir.path(), first).len(),
+            1,
+            "A's rows are filed under A"
+        );
+        assert!(
+            !dir.path()
+                .join(first.to_string())
+                .join("machine.json")
+                .exists(),
+            "and no engine history is filed under A: the cache belongs to the session the \
+             driver moved on to"
+        );
+    }
+
+    /// A session with its turn on disk, its hook installed, and a `/clear` keyed and pending.
+    fn cleared_view_with_a_late_turn_end() -> (
+        tempfile::TempDir,
+        uuid::Uuid,
+        TranscriptHandle,
+        TranscriptWorker,
+        TuiApp,
+    ) {
+        let (saver, dir, first) = crate::tui::test_support::worker_saver();
+        let (handle, worker) = TranscriptWorker::spawn(saver);
+        let memory = dch_tui::PermissionMemory::default();
+        let state = TuiObserverState::new();
+        state.note_panel_session(Some(first));
+        let mut app = TuiApp::from_observer_state(
+            crate::tui::test_support::unreachable_config(),
+            state.clone(),
+        );
+        install_turn_end_hook(&mut app, &state, handle.clone(), &memory);
+        app.seed_messages(vec![
+            dch_tui::TuiMessage::User {
+                text: "A's first question".to_string(),
+                timestamp: chrono::Utc::now(),
+                steered: false,
+                unsent: false,
+            },
+            dch_tui::TuiMessage::Assistant {
+                blocks: vec![dch_tui::message::ContentBlock::Text {
+                    text: "A's answer".to_string(),
+                }],
+                timestamp: chrono::Utc::now(),
+                duration_ms: None,
+            },
+        ]);
+        app.flush_turn_end();
+        let file = dir.path().join(first.to_string()).join("session.json");
+        for _ in 0..2000 {
+            if file.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            crate::tui::test_support::saved_messages(dir.path(), first).len(),
+            2,
+            "the fixture: the ended conversation's file holds its turn"
+        );
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
+        app.run_command(dch_tui::Command::Clear);
+        assert!(
+            app.conversation().is_empty(),
+            "the view empties as the command is keyed"
+        );
+        // A run end, its publication, and the reply that completed as the
+        // clear was keyed: the turn end that drains behind the keystroke.
+        state
+            .graduations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(dch_tui::Graduation::RunEnded {
+                duration_ms: 1_000,
+                success: true,
+                boundary: 0,
+            });
+        state
+            .turn_histories
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(dch_tui::TurnPublication {
+                passes: 0,
+                boundary: 0,
+                history: Arc::new(vec![loopctl::message::Message::user("A's question")]),
+            });
+        state
+            .graduations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(dch_tui::Graduation::Reply {
+                text: "A's late reply, completed as the clear was keyed".to_string(),
+                thinking: None,
+                boundary: 0,
+            });
+        (dir, first, handle, worker, app)
+    }
+
+    fn the_ended_file_stands_as_its_turn_left_it(dir: &tempfile::TempDir, first: uuid::Uuid) {
+        let saved = crate::tui::test_support::saved_messages(dir.path(), first);
+        assert_eq!(
+            saved.len(),
+            2,
+            "the ended conversation's file stands as its last turn left it, never the emptied \
+             view: {saved:?}"
+        );
+        assert!(
+            saved
+                .iter()
+                .any(|row| format!("{row:?}").contains("A's first question")),
+            "and still holds the turn's prompt"
+        );
+    }
+
+    #[test]
+    fn a_refused_clear_leaves_the_file_whole_through_the_next_publish() {
+        // The driver refuses the rewind: the session stands, the keystroke's
+        // emptied rows come back, and the turn end drained after it
+        // publishes the conversation — its late reply included — over a file
+        // that still holds the turn, never an emptied view over it.
+        let (dir, first, _handle, worker, mut app) = cleared_view_with_a_late_turn_end();
+        app.apply_session_update(dch_tui::SessionUpdate::ClearRefused);
+        app.drain_late_graduations_at_exit();
+        assert_eq!(worker.join(), 0, "every save lands");
+        let saved = crate::tui::test_support::saved_messages(dir.path(), first);
+        assert_eq!(
+            saved.len(),
+            3,
+            "the turn, its late reply, nothing dropped: {saved:?}"
+        );
+        assert!(
+            saved
+                .iter()
+                .any(|row| format!("{row:?}").contains("A's first question")),
+            "and the turn's prompt is still there"
+        );
+        assert!(
+            saved
+                .iter()
+                .any(|row| format!("{row:?}").contains("A's late reply")),
+            "with the reply that completed as the clear was keyed"
+        );
+    }
+
+    #[test]
+    fn a_turn_end_drained_while_a_clear_is_pending_publishes_nothing_over_the_ended_file() {
+        // The clear empties the view at its keystroke; a run that ended
+        // just before drains its turn end after it, and the hook would
+        // publish the emptied view — a late reply alone, or nothing — over
+        // the ended conversation's file. The publish is withheld until the
+        // verdict.
+        let (dir, first, _handle, worker, mut app) = cleared_view_with_a_late_turn_end();
+        app.drain_late_graduations_at_exit();
+        assert_eq!(worker.join(), 0, "every save lands");
+        the_ended_file_stands_as_its_turn_left_it(&dir, first);
+    }
+
+    #[test]
+    fn the_exit_s_flush_during_a_pending_clear_publishes_nothing_over_the_ended_file() {
+        // The exit does not wait for a frame: it fires the hook itself, and
+        // a clear keyed just before it has already emptied the view. The
+        // same withholding holds — the ended conversation's file stands as
+        // its last turn left it.
+        let (dir, first, _handle, worker, mut app) = cleared_view_with_a_late_turn_end();
+        app.flush_turn_end();
+        assert_eq!(worker.join(), 0, "every save lands");
+        the_ended_file_stands_as_its_turn_left_it(&dir, first);
+    }
+
+    #[test]
+    fn a_turn_end_drained_after_the_rotation_but_before_its_verdict_publishes_nothing_either() {
+        // The driver rotated meanwhile — the saver the hook would file the
+        // completion under is the one it retired — and the verdict has not
+        // reached the panel: the same withholding holds, and the fresh
+        // session's file is not opened by the ended conversation's rows.
+        let (dir, first, handle, worker, mut app) = cleared_view_with_a_late_turn_end();
+        let fresh = handle.rotate("m");
+        app.drain_late_graduations_at_exit();
+        assert_eq!(worker.join(), 0, "every save lands");
+        the_ended_file_stands_as_its_turn_left_it(&dir, first);
+        let fresh = uuid::Uuid::parse_str(&fresh).expect("the rotation mints an id");
+        assert!(
+            !dir.path()
+                .join(fresh.to_string())
+                .join("session.json")
+                .exists(),
+            "and the fresh session's file is not opened by the ended conversation's rows"
         );
     }
 
@@ -3023,7 +3506,7 @@ mod tests {
         // on the way in.
         let (_observer, state) = TuiObserverState::new().into_observer();
         let adopted = std::sync::Arc::new(Vec::new());
-        store_machine_history(&state, &adopted);
+        store_machine_history(&state, None, &adopted);
         let cell = state
             .machine_history
             .lock()
@@ -3031,7 +3514,7 @@ mod tests {
             .clone()
             .expect("the publish lands");
         assert!(
-            std::sync::Arc::ptr_eq(&cell, &adopted),
+            std::sync::Arc::ptr_eq(&cell.messages, &adopted),
             "the shared cell hands back exactly the history adopted — no copy, no filter"
         );
     }

@@ -1363,6 +1363,168 @@ mod tests {
     }
 
     #[test]
+    fn a_read_and_a_return_in_one_drain_bind_the_return_to_the_unread_acceptance() {
+        // The run read the first of two steers spelling the same and
+        // returned the second; both reach one drain, where the return is
+        // matched before the row lands. The return must bind to the second
+        // acceptance and leave the first read.
+        let mut app = app();
+        app.set_composer_history(crate::input::ComposerHistory::new());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
+        app.run_command(crate::commands::Command::Resume {
+            target: Some("11111111-1111-1111-1111-111111111111".to_string()),
+        });
+        app.recall_guidance("again");
+        app.recall_guidance("a different steer between them");
+        app.recall_guidance("again");
+        app.state
+            .graduations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(crate::Graduation::Sent {
+                text: "again".to_string(),
+                steered: true,
+                session: None,
+                boundary: 0,
+                seq: 0,
+            });
+        app.set_guidance(Some(std::sync::Arc::new(Owed(std::sync::Mutex::new(
+            vec!["again".to_string()],
+        )))));
+        app.drain_shared_state();
+        let entries = app.pending_fresh_recall.clone();
+        let [
+            PendingRecall::Guidance {
+                text: first,
+                read: first_read,
+            },
+            PendingRecall::Guidance {
+                text: between,
+                read: between_read,
+            },
+            PendingRecall::Prompt { id, text: requeued },
+        ] = entries.as_slice()
+        else {
+            panic!("the read steer, the one between and the returned one: {entries:?}")
+        };
+        assert_eq!(first, "again", "the first acceptance keeps its words");
+        assert!(
+            *first_read,
+            "and says the run read it: the read was reconciled before the return was matched"
+        );
+        assert_eq!(between, "a different steer between them");
+        assert!(
+            !*between_read,
+            "the entry between was not read and not returned"
+        );
+        assert_eq!(
+            requeued, "again",
+            "the returned steer's entry is the second acceptance, never the first"
+        );
+        app.rekey_pending_recall(*id, "the second, edited");
+        assert_eq!(
+            app.pending_fresh_recall,
+            vec![
+                PendingRecall::Guidance {
+                    text: "again".to_string(),
+                    read: true,
+                },
+                PendingRecall::Guidance {
+                    text: "a different steer between them".to_string(),
+                    read: false,
+                },
+                PendingRecall::Prompt {
+                    id: *id,
+                    text: "the second, edited".to_string(),
+                },
+            ],
+            "the edit reaches the second acceptance's entry alone"
+        );
+    }
+
+    #[test]
+    fn a_steered_row_held_for_a_verdict_is_marked_read_at_the_take() {
+        // A steer the run read was claimed past the figure the panel holds:
+        // its row waits for the verdict, but the run read it all the same,
+        // and the acceptance says so at the take — before the row lands, so
+        // a return drained meanwhile cannot bind to it.
+        let mut app = app();
+        app.set_composer_history(crate::input::ComposerHistory::new());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
+        app.run_command(crate::commands::Command::Resume {
+            target: Some("11111111-1111-1111-1111-111111111111".to_string()),
+        });
+        app.recall_guidance("again");
+        app.state
+            .graduations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(crate::Graduation::Sent {
+                text: "again".to_string(),
+                steered: true,
+                session: None,
+                boundary: 1,
+                seq: 0,
+            });
+        app.drain_shared_state();
+        assert!(
+            app.conversation().is_empty(),
+            "the row is held for the verdict: {:?}",
+            app.conversation()
+        );
+        let [PendingRecall::Guidance { text, read }] = app.pending_fresh_recall.as_slice() else {
+            panic!(
+                "the acceptance keeps its entry: {:?}",
+                app.pending_fresh_recall
+            )
+        };
+        assert_eq!(text, "again");
+        assert!(*read, "and says the run read it, before the row lands");
+    }
+
+    #[test]
+    fn a_steered_row_the_landing_drops_as_stale_marks_no_acceptance() {
+        // A steer claimed for a session the panel does not hold is dropped
+        // by the landing as stale; the read it carries belongs to a
+        // conversation the panel never adopted, so it marks no acceptance —
+        // the entry stays unread for the return that may still come.
+        let mut app = app();
+        app.set_composer_history(crate::input::ComposerHistory::new());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
+        app.run_command(crate::commands::Command::Resume {
+            target: Some("11111111-1111-1111-1111-111111111111".to_string()),
+        });
+        app.recall_guidance("again");
+        app.state
+            .graduations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(crate::Graduation::Sent {
+                text: "again".to_string(),
+                steered: true,
+                session: Some(uuid::Uuid::new_v4()),
+                boundary: 0,
+                seq: 0,
+            });
+        app.drain_shared_state();
+        assert!(
+            app.conversation().is_empty(),
+            "the row is dropped as stale: {:?}",
+            app.conversation()
+        );
+        let [PendingRecall::Guidance { read, .. }] = app.pending_fresh_recall.as_slice() else {
+            panic!(
+                "the acceptance keeps its entry: {:?}",
+                app.pending_fresh_recall
+            )
+        };
+        assert!(!*read, "and the dropped row's read marks nothing");
+    }
+
+    #[test]
     fn a_returned_steer_becomes_the_prompt_it_was_requeued_as_on_the_side_list() {
         // Two steers sharing wording were accepted while a resume was
         // pending, each keeping a Guidance entry on the side list — no id,

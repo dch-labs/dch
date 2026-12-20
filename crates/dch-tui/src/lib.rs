@@ -55,8 +55,8 @@ pub use markdown::cells;
 pub use markdown::cells::{char_cells, display_width, for_display, str_width};
 pub use message::{ActiveTool, ContentBlock, TokenCounts, TuiMessage};
 pub use observer::{
-    CompactionEvent, CompactionFiling, Graduation, HealthNotice, RunFailure, ToolResultDisplay,
-    TuiObserver, TuiObserverState, TurnPublication,
+    CompactionEvent, CompactionFiling, Graduation, HealthNotice, MachineHistory, RunFailure,
+    ToolResultDisplay, TuiObserver, TuiObserverState, TurnPublication,
 };
 pub use permission::PermissionRequest;
 pub use question::{QuestionChoice, QuestionPrompt};

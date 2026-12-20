@@ -551,11 +551,11 @@ pub(crate) async fn run_driver_loop(
             compactions: 0,
             saver: None,
         });
-        *context
-            .state
-            .machine_history
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(resolved);
+        super::session::store_machine_history(
+            &context.state,
+            Some(transcript.session_id()),
+            &resolved,
+        );
         context.state.record_todos_undone(runner.todo_undone());
         if let Err(err) = &result {
             context
@@ -1017,12 +1017,20 @@ mod tests {
         )
         .await
         .expect("the loop ends once the channel closes");
-        let history = state
+        let cached = state
             .machine_history
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
             .expect("the correction's turn published the history");
+        assert_eq!(
+            cached.session,
+            Some(b),
+            "the turn-end store is stamped with the session the driver's save target stands on — \
+             the one the panel's transcript belongs to once the resume's verdict lands, and the \
+             only one it reads the cache under"
+        );
+        let history = cached.messages;
         assert_eq!(
             history.len(),
             2,

@@ -1990,6 +1990,33 @@ mod tests {
     }
 
     #[test]
+    fn help_unsetg_names_the_next_launch_exception_and_keeps_the_live_wording() {
+        // A default dropped for a launch-only setting changes the next
+        // launch, not the open terminal; the help says so where it used to
+        // promise the inherited value at once. A session override dropped
+        // for a live setting still reads as applied on the spot.
+        let (unsetg, _) = detail_for("unsetg").expect("unsetg explains the drop");
+        assert!(
+            unsetg
+                .detail
+                .contains("changes the next launch, not the open terminal"),
+            "the help names the launch-only exception: {}",
+            unsetg.detail
+        );
+        assert!(
+            !unsetg.detail.contains("on the spot"),
+            "and no longer promises a drop at once for every key: {}",
+            unsetg.detail
+        );
+        let (unset, _) = detail_for("unset").expect("unset explains the override");
+        assert!(
+            unset.detail.contains("applied to the running session"),
+            "a live setting's drop is still worded as applied at once: {}",
+            unset.detail
+        );
+    }
+
+    #[test]
     fn config_keys_is_a_shared_nonempty_list() {
         let keys = config_keys();
         assert!(!keys.is_empty(), "there is something to set");

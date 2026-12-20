@@ -142,8 +142,11 @@ pub struct AdoptedOverlay {
 /// half-way. The output cap and the read limit, which the loader bounds
 /// against each other, are resolved together first, so a session that
 /// lowered both beneath the defaults' own limit keeps the pair; each other
-/// entry is resolved against the defaults alone, in path order, and the ones
-/// that fail come back named, never reaching the session.
+/// entry is resolved on top of the entries already accepted — the candidate
+/// layer as it stands, with the launch flags still active — in path order,
+/// and the ones that fail come back named, never reaching the session. The
+/// distinction matters when the defaults would accept a read limit that
+/// conflicts with a cap already retained during recovery.
 /// The two lists say different things: `refused` is the cut's, naming every
 /// path a session may not carry — the operator's, and a key no field of this
 /// build reads, which the vocabulary alone refuses before any resolution, so a

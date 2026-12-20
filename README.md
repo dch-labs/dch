@@ -708,8 +708,9 @@ the spans, at `detail = "full"` or `"trace"` alone (`prompts` and
 `output.value` — listed alone, neither leaves; `tool_io` a tool call's
 arguments and result; each cut as the file's records are, and scrubbed when
 `[security] redact_secrets` is on — a `/setg redact_secrets` moves the
-spans' scrubbing at once, the rebuilt loop reading the new default, while
-the file recorder keeps the policy it started with until the next start;
+spans' scrubbing once the rebuilt loop commits its new default, and leaves
+it standing if the rebuild fails, while the file recorder keeps the policy
+it started with until the next start;
 `/set` refuses the key, redaction being the operator's and never a
 session's — the raw `query`
 never sent) and whether the prompt rides the shared

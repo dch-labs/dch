@@ -1858,7 +1858,10 @@ mod tests {
         *app.state
             .machine_history
             .lock()
-            .expect("the machine-history lock") = Some(std::sync::Arc::clone(&stale));
+            .expect("the machine-history lock") = Some(crate::observer::MachineHistory {
+            session: None,
+            messages: std::sync::Arc::clone(&stale),
+        });
         app.state
             .compactions
             .lock()

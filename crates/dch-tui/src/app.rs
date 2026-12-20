@@ -702,6 +702,15 @@ pub struct TuiApp {
     /// after the rotation actually landed.
     pub(crate) pending_clear: bool,
 
+    /// The conversation a pending `/clear` emptied, kept until its verdict.
+    ///
+    /// The view empties when the command is keyed; a refused rotation puts
+    /// the rows back, whatever landed meanwhile behind them, and the verdict
+    /// that lands the rotation drops them.
+    /// Nothing of the emptied view is published while the clear is pending,
+    /// so the ended conversation's file stands as its last turn left it.
+    pub(crate) cleared_view: Option<Vec<TuiMessage>>,
+
     /// The prompts and guidance keyed behind a pending `/clear` or `/resume`, kept for the editor's recall.
     ///
     /// A prompt submitted while the change is pending is recorded on the
@@ -957,6 +966,7 @@ impl TuiApp {
             },
             composer_history: None,
             pending_clear: false,
+            cleared_view: None,
             pending_fresh_recall: Vec::new(),
             held_turn: Vec::new(),
             turn_held: false,
@@ -1177,7 +1187,6 @@ impl TuiApp {
                 let _adopted = self.adopt_effective_config("config");
                 self.apply_display_state();
                 self.config_state.overlay_generation = generation;
-                self.sync_preset_cells();
             }
             SessionUpdate::ResumeRefused => {
                 self.pending_resume = false;
@@ -1186,6 +1195,10 @@ impl TuiApp {
             SessionUpdate::ClearRefused => {
                 self.pending_clear = false;
                 self.pending_fresh_recall.clear();
+                if let Some(mut rows) = self.cleared_view.take() {
+                    rows.append(&mut self.conversation);
+                    self.replace_conversation_with(rows, BakeCause::Resume);
+                }
             }
             SessionUpdate::RunningConfig { config } => {
                 match dch_config::DchConfig::from_toml_value(config) {
@@ -1208,8 +1221,9 @@ impl TuiApp {
                 }
             }
             SessionUpdate::OverlayCommitted { generation } => {
+                // No cell write: the driver's commit wrote both before it
+                // queued this, and the panel's config may lag it by a resume.
                 self.config_state.overlay_generation = generation;
-                self.sync_preset_cells();
             }
             SessionUpdate::Notice { text } => self.post_notice(text),
             SessionUpdate::SessionCatalog { rows } => self.open_session_picker(rows),
@@ -1522,18 +1536,18 @@ impl TuiApp {
     /// turn's end — but a run wedged on a silent stream never ends,
     /// and the exit must not wait for it: this fires the same hook
     /// with the conversation as it stands (the claim rows the run
-    /// already wrote) and whatever machine history is newest, so the
+    /// already wrote) and the newest machine history that stands for the
+    /// panel's session, read as the drain reads it, so the
     /// session file carries everything the user saw at the moment of
     /// leaving. Idempotent with the drain's own firing — the worker
-    /// keeps the newest save.
+    /// keeps the newest save — and withheld for the drain's own reasons: a
+    /// clear pending leaves the ended conversation's file as its last turn
+    /// wrote it.
     pub fn flush_turn_end(&mut self) {
-        if let Some(hook) = &self.host.turn_end_hook {
-            let machine = self
-                .state
-                .machine_history
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
+        if let Some(hook) = &self.host.turn_end_hook
+            && !self.pending_clear
+        {
+            let machine = self.state.cached_machine_history();
             hook(&self.conversation, machine.as_ref());
         }
     }
@@ -3278,7 +3292,11 @@ impl TuiApp {
     /// the conversation snapshot beside the newest engine history,
     /// the host's save point — and the moment the conversation's first
     /// user row lands, since a session exists once a prompt has been
-    /// submitted and that row is what opens it. A poisoned lock is
+    /// submitted and that row is what opens it. Not while a clear is
+    /// pending: the view was emptied when the command was keyed, and the
+    /// ended conversation's file stands as its last turn left it until the
+    /// verdict — the hook would publish that emptied view, a late reply
+    /// alone or nothing, over it. A poisoned lock is
     /// recovered — the same policy the observer writes with — so
     /// finalized data still graduates.
     ///
@@ -3297,6 +3315,17 @@ impl TuiApp {
     /// conversation's, and a run that ended never held it.
     fn drain_shared_state(&mut self) {
         let batch = SharedBatch::take(&self.state);
+        for graduation in &batch.graduations {
+            if let Graduation::Sent {
+                text,
+                steered: true,
+                ..
+            } = graduation
+                && !self.sent_is_stale(graduation, Self::stamped_under(graduation))
+            {
+                self.mark_guidance_read(text);
+            }
+        }
         if !self.state.agent_running.load(Ordering::SeqCst) {
             self.return_guidance();
         }
@@ -3557,6 +3586,7 @@ impl TuiApp {
             });
         }
         if (turn_ended || first_prompt)
+            && !self.pending_clear
             && let Some(hook) = &self.host.turn_end_hook
         {
             hook(&self.conversation, machine_history.as_ref());
@@ -3572,7 +3602,11 @@ impl TuiApp {
     /// newest committed one — the shared cache the driver writes at every
     /// resolution in commit order, the manual compaction's fold included,
     /// which no publication carries — and the publication's own history
-    /// stands in only before any turn has resolved. A publication from
+    /// stands in only before any turn has resolved, or when the cache was
+    /// stored for another session: the driver stores a resumed session's
+    /// history before the panel applies the verdict, and a publication
+    /// drained in that window belongs to the conversation the cache has
+    /// already left, so it keeps its own history. A publication from
     /// under the epoch was published in a conversation the panel has left
     /// and ends nothing. The publications come back for the compaction
     /// summaries they may still owe.
@@ -3587,11 +3621,9 @@ impl TuiApp {
         let published = turn_histories.last().filter(|publication| {
             !stale_turn_seen && publication.boundary >= self.transcript_epoch
         });
+        let cached = self.state.cached_machine_history();
         let machine_history = published.map(|publication| {
-            self.state
-                .machine_history
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
+            cached
                 .clone()
                 .unwrap_or_else(|| Arc::clone(&publication.history))
         });
@@ -3675,8 +3707,7 @@ impl TuiApp {
         }
     }
 
-    /// Land a sent prompt's row, and say whether it is the conversation's
-    /// first.
+    /// Land a sent prompt's row, and say whether it is the conversation's first.
     ///
     /// The row joins the conversation, and the shared recall takes the prompt
     /// with it — the driver's claim is what makes a queued prompt one the
@@ -3688,7 +3719,10 @@ impl TuiApp {
     /// the time a row lands, the conversation and the cell are the session's
     /// the claim names. The plan a non-steered prompt interrupts is retired.
     /// The answer is `true` when no user row stood before it: the first
-    /// prompt is the save point that opens the session.
+    /// prompt is the save point that opens the session. A steered row's
+    /// acceptance was marked read when the drain took it
+    /// ([`drain_shared_state`](Self::drain_shared_state)), before any return
+    /// was matched against the side list.
     fn land_sent_prompt(
         &mut self,
         text: String,
@@ -3701,9 +3735,6 @@ impl TuiApp {
             .any(|message| matches!(message, TuiMessage::User { .. }));
         if let Some(history) = &self.composer_history {
             history.push(text.clone());
-        }
-        if steered {
-            self.mark_guidance_read(&text);
         }
         self.push_message(TuiMessage::User {
             text,

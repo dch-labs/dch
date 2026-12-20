@@ -561,6 +561,29 @@ impl ThinkingStream {
     }
 }
 
+/// The newest engine-truth history with the session it was written under.
+///
+/// What [`machine_history`](TuiObserverState::machine_history) holds: the
+/// history as a coherent committed set, and the session the driver's save
+/// target stood on — or was about to stand on, for a live resume's store —
+/// when it was stored. The panel substitutes it for a publication's own
+/// history only while the session is the one its transcript belongs to.
+#[derive(Clone, Debug)]
+pub struct MachineHistory {
+    /// The session the driver's save target stood on when the history was stored.
+    ///
+    /// `None` when no session had been named — a standalone app's, or a
+    /// test's — which a panel naming no session reads as its own.
+    pub session: Option<uuid::Uuid>,
+
+    /// The engine's committed history at the store, as one coherent set.
+    ///
+    /// Shared behind the `Arc` the observer or the driver published under,
+    /// so a store never clones the conversation and a re-stamp never claims
+    /// more truth than the history has.
+    pub messages: Arc<Vec<loopctl::message::Message>>,
+}
+
 /// Shared, thread-safe state exchanged between the observer and the
 /// display.
 ///
@@ -697,7 +720,12 @@ pub struct TuiObserverState {
     /// display transcript instead of adopting the snapshot. The
     /// content is always a coherent committed set, so a re-stamp
     /// never claims more truth than the history has.
-    pub machine_history: Arc<Mutex<Option<Arc<Vec<loopctl::message::Message>>>>>,
+    ///
+    /// The session is the driver's own ([`MachineHistory`]): the panel reads
+    /// the cache only while it names the session the panel's transcript
+    /// belongs to ([`panel_session`](Self::panel_session)), so a publication
+    /// drained before a resume's verdict keeps its own history.
+    pub machine_history: Arc<Mutex<Option<MachineHistory>>>,
 
     /// The folded feeds manual compaction passes filed, stamped with
     /// the pass each answers, oldest first.
@@ -1118,6 +1146,25 @@ impl TuiObserverState {
             .adopted_session
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(session);
+    }
+
+    /// The newest machine history, when it stands for the session the panel's transcript belongs to.
+    ///
+    /// The one read of the shared cache every publish path makes — the
+    /// display's drain, the exit's own flush, and the turn-end hook's
+    /// fallback — so a history the driver stored for a session the panel has
+    /// not adopted yet is never handed to the hook under the panel's own.
+    pub fn cached_machine_history(&self) -> Option<Arc<Vec<loopctl::message::Message>>> {
+        let panel_session = *self
+            .panel_session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.machine_history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|cached| cached.session == panel_session)
+            .map(|cached| Arc::clone(&cached.messages))
     }
 
     /// Name the session the panel's conversation belongs to, or that it names none.
@@ -1901,7 +1948,12 @@ impl LoopObserver for TuiObserver {
                 history: Arc::clone(&history),
                 boundary,
             });
-            *recover(&self.state.machine_history) = Some(history);
+            // Read before the cache's lock: the two are never held together.
+            let session = *recover(&self.state.adopted_session);
+            *recover(&self.state.machine_history) = Some(MachineHistory {
+                session,
+                messages: history,
+            });
         }
         if let Some(window) = ctx.context_window {
             self.state

@@ -898,11 +898,11 @@ pub(crate) async fn apply_manual_compaction(
         Ok((true, figures)) => {
             compaction_outcome("applied");
             let folded = filtered_machine_history(&Arc::new(runner.committed_history()));
-            *context
-                .state
-                .machine_history
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&folded));
+            super::session::store_machine_history(
+                &context.state,
+                Some(transcript.session_id()),
+                &folded,
+            );
             context
                 .state
                 .compaction_publications
@@ -1437,7 +1437,20 @@ mod tests {
             .lock()
             .expect("the machine-history lock")
             .as_ref()
-            .map(|history| history.len());
+            .map(|cached| cached.messages.len());
+        let cached_session = context
+            .state
+            .machine_history
+            .lock()
+            .expect("the machine-history lock")
+            .as_ref()
+            .and_then(|cached| cached.session);
+        assert_eq!(
+            cached_session,
+            Some(id),
+            "the fold is cached under the session the driver's save target stands on — the one \
+             the panel reads the cache under"
+        );
         let filed = context
             .state
             .compaction_publications
@@ -1480,9 +1493,11 @@ mod tests {
 
         let cached = state.machine_history.lock().expect("history lock").clone();
         assert!(
-            cached.as_ref().is_some_and(|history| history.len() < 20),
+            cached
+                .as_ref()
+                .is_some_and(|cached| cached.messages.len() < 20),
             "the cached machine history is the folded one: {:?}",
-            cached.as_ref().map(|history| history.len())
+            cached.as_ref().map(|cached| cached.messages.len())
         );
         let outcome = crate::resume::load_for_resume_in(id, &root)
             .expect("the session pair loads after the pass");
