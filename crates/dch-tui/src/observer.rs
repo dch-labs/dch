@@ -805,6 +805,16 @@ pub struct TuiObserverState {
     /// held with another.
     pub adopted_session: std::sync::Arc<std::sync::Mutex<Option<uuid::Uuid>>>,
 
+    /// The session the panel's conversation belongs to, as its last verdict named it.
+    ///
+    /// The panel's side of [`adopted_session`](Self::adopted_session): the
+    /// driver names the session its saver stands on, the panel names the one
+    /// its transcript does, and the turn-end hook compares the two under the
+    /// saver lock before it publishes — a completion the panel drained before
+    /// the verdict of a transition belongs to a conversation the saver has
+    /// already left, and is never filed under the session that followed.
+    pub panel_session: std::sync::Arc<std::sync::Mutex<Option<uuid::Uuid>>>,
+
     /// Plan entries left not completed when the driver's last run
     /// settled.
     ///
@@ -1110,6 +1120,18 @@ impl TuiObserverState {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(session);
     }
 
+    /// Name the session the panel's conversation belongs to, or that it names none.
+    ///
+    /// Called by the panel whenever its identity changes — the launch's
+    /// name, a clear's fresh id, a resume's — so the turn-end hook can
+    /// refuse a snapshot whose conversation the saver has already left.
+    pub fn note_panel_session(&self, session: Option<uuid::Uuid>) {
+        *self
+            .panel_session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = session;
+    }
+
     /// Mark a run as started, stamping when.
     ///
     /// The display's live elapsed line reads the stamp; call this at
@@ -1221,6 +1243,7 @@ impl TuiObserverState {
             correction_cancel: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
             live_claim: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
             adopted_session: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            panel_session: std::sync::Arc::new(std::sync::Mutex::new(None)),
             todos_undone_at_exit: Arc::new(std::sync::atomic::AtomicUsize::new(
                 Self::UNDONE_NOT_CAPTURED,
             )),

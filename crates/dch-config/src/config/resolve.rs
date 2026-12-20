@@ -139,8 +139,11 @@ pub struct AdoptedOverlay {
 /// against the defaults: a session stores its choices, and the defaults they
 /// were chosen against can change between two launches, so a key the defaults
 /// no longer accept — re-bounded, re-typed, re-validated — must not be applied
-/// half-way. Each entry is resolved against the defaults alone, in path
-/// order; the ones that fail come back named, and never reach the session.
+/// half-way. The output cap and the read limit, which the loader bounds
+/// against each other, are resolved together first, so a session that
+/// lowered both beneath the defaults' own limit keeps the pair; each other
+/// entry is resolved against the defaults alone, in path order, and the ones
+/// that fail come back named, never reaching the session.
 /// The two lists say different things: `refused` is the cut's, naming every
 /// path a session may not carry — the operator's, and a key no field of this
 /// build reads, which the vocabulary alone refuses before any resolution, so a
@@ -171,7 +174,30 @@ pub fn adopt_resumed_overlay(
     }
     let mut adopted = SessionOverlay::new();
     let mut dropped = Vec::new();
-    for (path, value) in resumed.entries() {
+    let entries = resumed.entries();
+    let related = ["runner.max_tool_output_chars", "runner.read_max_bytes"];
+    let pair: Vec<(String, toml::Value)> = entries
+        .iter()
+        .filter(|(path, _)| related.contains(&path.as_str()))
+        .cloned()
+        .collect();
+    let mut pair_adopted = false;
+    if pair.len() == 2 {
+        let mut candidate = adopted.clone();
+        for (path, value) in &pair {
+            candidate.set(path, value.clone());
+        }
+        if resolve(defaults, &candidate, flags).is_ok() {
+            for (path, value) in pair {
+                adopted.set(&path, value);
+            }
+            pair_adopted = true;
+        }
+    }
+    for (path, value) in entries {
+        if pair_adopted && related.contains(&path.as_str()) {
+            continue;
+        }
         let mut candidate = adopted.clone();
         candidate.set(path.as_str(), value.clone());
         if resolve(defaults, &candidate, flags).is_ok() {
@@ -943,6 +969,41 @@ mod tests {
         assert!(
             resolved.runner.read_max_bytes <= resolved.runner.max_tool_output_chars,
             "the relation holds in whatever survived"
+        );
+    }
+
+    #[test]
+    fn a_lowered_cap_and_read_limit_ride_together_when_the_preset_beside_them_leaves() {
+        let mut defaults = DchConfig::default();
+        defaults.runner.read_max_bytes = 4_000;
+        defaults.runner.max_tool_output_chars = 5_000;
+        let mut resumed = SessionOverlay::new();
+        resumed.set(
+            "permissions.preset",
+            toml::Value::String("gone".to_string()),
+        );
+        resumed.set("runner.max_tool_output_chars", toml::Value::Integer(3_000));
+        resumed.set("runner.read_max_bytes", toml::Value::Integer(2_000));
+        let AdoptedOverlay {
+            overlay: adopted,
+            dropped,
+            ..
+        } = adopt_resumed_overlay(&defaults, &SessionOverlay::new(), &resumed)
+            .expect("the adoption resolves");
+        assert_eq!(
+            dropped,
+            vec!["permissions.preset".to_string()],
+            "the preset the defaults no longer define is the one entry that leaves"
+        );
+        let resolved = resolve(&defaults, &adopted, &SessionOverlay::new())
+            .expect("the adopted set resolves — the launch cannot fail on it");
+        assert_eq!(
+            (
+                resolved.runner.read_max_bytes,
+                resolved.runner.max_tool_output_chars
+            ),
+            (2_000, 3_000),
+            "the lowered pair rides together, as the session set it"
         );
     }
 

@@ -445,20 +445,23 @@ impl TuiApp {
     ///
     /// Bare lists the configured presets and marks the live selection; a
     /// name swaps the session's selection. The swap is session state,
-    /// like `/mode`: it lands on the session's overlay and the shared
-    /// rules cell — the loop's policy re-reads the preset join per
-    /// evaluation — and never reaches the configuration file, so a
-    /// resume keeps it while the defaults file never hears of it. The
-    /// selection also rides the shared preset cell, so the driver's
-    /// fresh adoptions — a `/clear`, a healthy resume — re-seed at the
-    /// selection in effect, never the boot one. While a damage verdict
-    /// stands the swap records the
-    /// selection and holds: the config layer stays tightened until
-    /// `/permissions repair` re-seeds it as chosen. The swap runs
-    /// under the driver's adoption guard — the same lock a live
-    /// adoption holds across its whole motion — so the two can never
-    /// interleave: a damaged adoption cannot land between the swap's
-    /// damage check and its rules write.
+    /// like `/mode`: it lands on the session's overlay and, once the loop
+    /// has taken it, the shared rules cell — the loop's policy re-reads
+    /// the preset join per evaluation — and never reaches the
+    /// configuration file, so a resume keeps it while the defaults file
+    /// never hears of it. The cells follow the driver's verdict rather than
+    /// the keystroke ([`sync_preset_cells`](Self::sync_preset_cells)): a
+    /// `/model` committing between the key and the verdict makes the
+    /// selection stale, the driver refuses it, and the gate keeps reading
+    /// the selection the driver kept. The selection also rides the shared
+    /// preset cell, so the driver's fresh adoptions — a `/clear`, a healthy
+    /// resume — re-seed at the selection in effect, never the boot one.
+    /// While a damage verdict stands the swap records the selection and
+    /// holds: the config layer stays tightened until `/permissions repair`
+    /// re-seeds it as chosen. The swap and the sync both run under the
+    /// driver's adoption guard — the same lock a live adoption holds across
+    /// its whole motion — so the two can never interleave: a damaged
+    /// adoption cannot land between a damage check and its rules write.
     pub(crate) fn preset_command(&mut self, name: Option<&str>) {
         if let Some(flag_preset) = name.and_then(|_| {
             self.config_state
@@ -537,10 +540,8 @@ impl TuiApp {
             ));
             return;
         }
-        if let Some(cell) = &self.permission.permission_preset_cell {
-            *cell
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(selected.to_string());
+        if self.permission.permission_config_rules_cell.is_none() {
+            self.post_notice("the loop adopts the selection on its next rebuild".to_string());
         }
         if damaged {
             self.post_notice(format!(
@@ -548,18 +549,47 @@ impl TuiApp {
             ));
             return;
         }
+        self.post_notice(format!(
+            "preset {selected:?} selected — its rules join the config layer as the loop takes \
+             it, and this \
+             session keeps it"
+        ));
+    }
+
+    /// Make the shared preset cells say the selection the session's layers resolve to.
+    ///
+    /// The panel's half of a preset verdict, acceptance or refusal alike:
+    /// the cells are lane state the gate reads per dispatch, and they follow
+    /// the selection the driver kept — the one the session's layer resolves
+    /// to as the verdict left it — never the one the panel keyed, which the
+    /// driver may have refused as stale. A refusal restores the layer of the
+    /// selection still in force, so a newer selection keyed meanwhile is
+    /// neither confirmed nor undone here; its own verdict syncs the cells.
+    /// Run under the adoption guard with the damage check beside the rules
+    /// write: while the remembered rules are damaged the rules cell is left
+    /// alone, and `/permissions repair` adopts the selection on its own.
+    pub(crate) fn sync_preset_cells(&mut self) {
+        let adoption = self.permission.permission_adoption_guard.clone();
+        let _held = adoption.as_ref().map(|guard| {
+            guard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        let selection = self.config.permissions.preset.clone();
+        if let Some(cell) = &self.permission.permission_preset_cell {
+            *cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = selection;
+        }
+        if self.permission.permission_memory.damage_standing() {
+            return;
+        }
         let rules = self.config.permissions.engine_rules();
         if let Some(cell) = &self.permission.permission_config_rules_cell {
             cell.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone_from(&rules);
-        } else {
-            self.post_notice("the loop adopts the selection on its next rebuild".to_string());
         }
-        self.post_notice(format!(
-            "preset {selected:?} selected — its rules join the config layer, and this \
-             session keeps it"
-        ));
     }
 
     /// `/mode` — the permission mode's own short door.
@@ -932,6 +962,7 @@ impl TuiApp {
                     self.post_notice(format!("{key} has no default in your file to drop"));
                     return;
                 }
+                let before = (!removed).then(|| Self::shown_value(key, &self.config));
                 if let Err(why) = self.send_reconfigure(
                     key,
                     self.config_state.overlay.clone(),
@@ -946,28 +977,32 @@ impl TuiApp {
                     return;
                 }
                 if !removed {
-                    // The file was reloaded, the named key untouched; what
-                    // the session runs under is judged as the removal judges
-                    // it — a flag, then the session's own value, then the
-                    // file — never by the reload alone.
                     let prefix = format!(
-                        "{key} has no default in your file to drop — the file was reloaded as \
-                         it stands and {key} itself did not change"
+                        "{key} has no default in your file to drop — nothing was written; the \
+                         file was reloaded as it stands"
                     );
                     let shown = Self::shown_value(key, &self.config);
+                    let moved = match before {
+                        Some(before) if before != shown => {
+                            format!("; reloading it moved {key} from {before} to {shown}")
+                        }
+                        _ => String::new(),
+                    };
                     if self.config_state.flags.contains(path) {
                         self.post_notice(format!(
-                            "{prefix}; this session keeps the launch flag's value"
+                            "{prefix}{moved}; this session keeps the launch flag's value"
                         ));
                     } else if self.config_state.overlay.contains(path) {
-                        self.post_notice(format!("{prefix}; this session keeps its own {shown}"));
+                        self.post_notice(format!(
+                            "{prefix}{moved}; this session keeps its own {shown}"
+                        ));
                     } else if config_fields::live(key) == Some(config_fields::Live::NextLaunch) {
                         self.post_notice(format!(
-                            "{prefix}; the next launch reads the file as it stands"
+                            "{prefix}{moved}; the next launch reads the file as it stands"
                         ));
                     } else {
                         self.post_notice(format!(
-                            "{prefix}; this session follows the file as it stands"
+                            "{prefix}{moved}; this session follows the file as it stands"
                         ));
                     }
                     return;
@@ -1656,13 +1691,20 @@ impl TuiApp {
         self.post_notice("session cleared — starting a fresh one".to_string());
     }
 
-    /// The panel half of a landed `/clear`: drop the ended session's
-    /// overlay and recall, keeping the preset selection (lane state the
-    /// rotation does not withdraw).
+    /// The panel half of a landed `/clear`: empty the transcript again, drop the
+    /// ended session's overlay and recall, keeping the preset selection (lane
+    /// state the rotation does not withdraw).
     ///
     /// Driven by the driver's confirmation — the fresh id published
     /// after the rotation — so a refused rewind leaves the session
-    /// standing with its recall list and its layers intact. The rotation
+    /// standing with its recall list and its layers intact. The transcript
+    /// is emptied a second time because the view was emptied when the
+    /// command was keyed and the verdict was out for a while: a reply the
+    /// ended conversation completed in that window drains under the count
+    /// the panel still held and lands in the emptied view, and nothing but
+    /// the verdict's own replacement takes it back out. Prompts claimed for
+    /// the fresh session wait for this verdict in the hold and land after
+    /// it, so the replacement touches none of them. The rotation
     /// is a driver-side change to the overlay, so it is counted as one:
     /// a value command keyed before the confirmation carries an older
     /// count and is not adopted over the fresh session's layers. The
@@ -1674,6 +1716,8 @@ impl TuiApp {
     /// were the ended session's run's to read, and their saved record is
     /// the steered row's, as any steer's is.
     pub(crate) fn land_clear_on_the_panel(&mut self) {
+        self.replace_conversation_with(Vec::new(), BakeCause::Clear);
+        self.sync_preset_cells();
         self.count_driver_overlay_change();
         let live_preset = self.config_state.overlay.get("permissions.preset").cloned();
         self.config_state.overlay = dch_config::SessionOverlay::new();
@@ -2500,6 +2544,9 @@ mod tests {
         app.set_permission_adoption_guard(Some(std::sync::Arc::clone(&adoption_guard)));
 
         app.preset_command(Some("p2"));
+        app.apply_session_update(SessionUpdate::OverlayCommitted {
+            generation: app.config_state.overlay_generation,
+        });
 
         let held_join = config.permissions.engine_rules_at(Some("p2"));
         assert_eq!(
@@ -2507,7 +2554,7 @@ mod tests {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
             held_join,
-            "a healthy swap joins the new preset's rules at once"
+            "a healthy swap joins the new preset's rules as the loop takes it"
         );
         assert_eq!(
             *preset_cell
@@ -2521,6 +2568,9 @@ mod tests {
             .adopt(Vec::new(), Vec::new(), true);
 
         app.preset_command(Some("p1"));
+        app.apply_session_update(SessionUpdate::OverlayCommitted {
+            generation: app.config_state.overlay_generation,
+        });
 
         assert_eq!(
             *rules_cell
@@ -2576,6 +2626,77 @@ mod tests {
             adoption_guard.try_lock().is_ok(),
             "a finished swap always releases the adoption guard — a leak \
              would deadlock the next adoption"
+        );
+    }
+
+    #[test]
+    fn a_preset_the_driver_refuses_as_stale_leaves_the_cells_on_the_selection_it_kept() {
+        let mut config = dch_config::DchConfig::default();
+        config.permissions.preset = Some("p1".to_string());
+        config.permissions.presets.insert(
+            "p1".to_string(),
+            dch_permissions::Preset {
+                rules: vec![dch_config::PermissionRuleConfig {
+                    id: None,
+                    outcome: dch_config::PermissionRuleOutcome::Allow,
+                    tool: Some("Bash".to_string()),
+                    shell_prefix: None,
+                    path_glob: None,
+                }],
+            },
+        );
+        config.permissions.presets.insert(
+            "p2".to_string(),
+            dch_permissions::Preset {
+                rules: vec![dch_config::PermissionRuleConfig {
+                    id: Some("no-push".to_string()),
+                    outcome: dch_config::PermissionRuleOutcome::Deny,
+                    tool: None,
+                    shell_prefix: Some("git push".to_string()),
+                    path_glob: None,
+                }],
+            },
+        );
+        let mut app = TuiApp::new(config.clone());
+        let rules_cell =
+            std::sync::Arc::new(std::sync::Mutex::new(config.permissions.engine_rules()));
+        let preset_cell =
+            std::sync::Arc::new(std::sync::Mutex::new(config.permissions.preset.clone()));
+        app.set_permission_config_rules_cell(Some(std::sync::Arc::clone(&rules_cell)));
+        app.set_permission_preset_cell(Some(std::sync::Arc::clone(&preset_cell)));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
+        app.preset_command(Some("p2"));
+        assert!(
+            matches!(rx.try_recv(), Ok(crate::queue::Submission::Command { .. })),
+            "the selection crosses to the driver"
+        );
+        assert_eq!(
+            *preset_cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            Some("p1".to_string()),
+            "and the cells wait for the verdict: the keystroke alone moves nothing"
+        );
+        let kept = dch_config::SessionOverlay::new();
+        app.apply_session_update(SessionUpdate::ConfigRestored {
+            overlay: kept,
+            defaults: None,
+            generation: 1,
+        });
+        assert_eq!(
+            *preset_cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            Some("p1".to_string()),
+            "the refusal reconciles the cell to the selection the driver kept"
+        );
+        assert_eq!(
+            *rules_cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            config.permissions.engine_rules_at(Some("p1")),
+            "and the gate reads that selection's rules, never p2's deny"
         );
     }
 
@@ -2639,6 +2760,9 @@ mod tests {
         held_rx.recv().expect("the holder has the guard");
         app.preset_command(Some("p2"));
         holder.join().expect("the holder finishes");
+        app.apply_session_update(SessionUpdate::OverlayCommitted {
+            generation: app.config_state.overlay_generation,
+        });
         assert_eq!(
             *rules_cell
                 .lock()
@@ -2652,8 +2776,9 @@ mod tests {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
             Some("p2".to_string()),
-            "the selection is recorded for the repair to seed from"
+            "the selection is recorded for the repair to seed from, as the loop takes it"
         );
+
         let notice = app
             .transient_notice
             .as_ref()
@@ -4477,9 +4602,6 @@ mod tests {
 
     #[test]
     fn an_unsetg_of_an_absent_key_names_what_the_session_keeps_before_saying_it_follows_the_file() {
-        // Each scenario starts from a session whose defaults differ from
-        // the file's, so each drop is a reload; the directory owner rides
-        // beside the app so the file stands through the scenario.
         let reload = || {
             let (dir, _file, target) = file_target("[display]\ntheme = \"nord\"\n");
             let mut app = TuiApp::new(dch_config::DchConfig::default());
@@ -4496,7 +4618,7 @@ mod tests {
         let out = command_output(&mut app, "/unsetg verbosity");
         assert!(
             out.contains("verbosity has no default in your file to drop")
-                && out.contains("verbosity itself did not change")
+                && out.contains("nothing was written")
                 && out.contains("this session keeps the launch flag's value")
                 && !out.contains("follows the file"),
             "a flag holding the key outranks the reloaded file: {out:?}"
@@ -4514,8 +4636,36 @@ mod tests {
         let (_kept, mut app) = reload();
         let out = command_output(&mut app, "/unsetg verbosity");
         assert!(
-            out.contains("this session follows the file as it stands"),
-            "an unshadowed live key does follow the file: {out:?}"
+            out.contains("this session follows the file as it stands") && !out.contains("moved"),
+            "an unshadowed live key does follow the file, and nothing moved: {out:?}"
+        );
+    }
+
+    #[test]
+    fn an_unsetg_that_wrote_nothing_names_the_value_the_reload_moved() {
+        let (_dir, _file, target) = file_target("[display]\nverbosity = \"quiet\"\n");
+        let mut inherited = dch_config::DchConfig::default();
+        inherited.display.theme = "nord".to_string();
+        let mut app = TuiApp::new(inherited);
+        app.set_defaults_target(Some(target));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
+        assert_eq!(
+            TuiApp::shown_value("theme", &app.config),
+            "nord",
+            "the fixture: the session inherited nord, the file no longer says it"
+        );
+        let out = command_output(&mut app, "/unsetg theme");
+        assert!(
+            out.contains("theme has no default in your file to drop")
+                && out.contains("nothing was written")
+                && out.contains("reloading it moved theme from nord to dch")
+                && out.contains("this session follows the file as it stands"),
+            "the notice names the write it did not do and the move the reload made: {out:?}"
+        );
+        assert!(
+            !out.contains("did not change"),
+            "and never claims the value stood: {out:?}"
         );
     }
 
@@ -5976,9 +6126,13 @@ mod tests {
             "and its save carries the history that waited for it"
         );
         assert!(
-            app.ahead_publications.is_empty(),
-            "the stash is spent: {:?}",
-            app.ahead_publications.len()
+            app.ahead.publications.is_empty()
+                && app.ahead.compactions.is_empty()
+                && app.ahead.failures.is_empty(),
+            "the stash is spent: {} / {} / {}",
+            app.ahead.publications.len(),
+            app.ahead.compactions.len(),
+            app.ahead.failures.len()
         );
     }
 
@@ -6060,6 +6214,279 @@ mod tests {
             vec![20],
             "the reloaded session's own pass lands, across a model switch that kept the \
              conversation"
+        );
+    }
+
+    #[test]
+    fn a_reply_drained_into_the_emptied_view_leaves_with_the_clear_verdict() {
+        let held = uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").expect("a uuid");
+        let fresh = uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").expect("a uuid");
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_session_id(held.to_string());
+        app.seed_messages(vec![TuiMessage::User {
+            text: "A's prompt".to_string(),
+            timestamp: chrono::Utc::now(),
+            steered: false,
+            unsent: false,
+        }]);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
+        app.run_command(Command::Clear);
+        assert!(
+            matches!(rx.try_recv(), Ok(crate::queue::Submission::Command { .. })),
+            "the clear crosses"
+        );
+        assert!(
+            app.conversation().is_empty(),
+            "the view empties as the command is keyed"
+        );
+        app.state
+            .graduations
+            .lock()
+            .expect("the graduation lock")
+            .push(crate::observer::Graduation::Reply {
+                text: "A's reply, completed while the verdict was out".to_string(),
+                thinking: None,
+                boundary: 0,
+            });
+        app.drain_shared_state();
+        assert_eq!(
+            assistant_rows(&app),
+            vec!["A's reply, completed while the verdict was out".to_string()],
+            "the fixture: the reply drained into the emptied view under the old count"
+        );
+
+        app.state
+            .overlay_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        app.state
+            .push_sent(fresh, "the fresh session's prompt".to_string());
+        app.apply_session_update(SessionUpdate::SessionId {
+            id: fresh.to_string(),
+            cleared: true,
+            generation: 1,
+        });
+        app.drain_shared_state();
+        assert_eq!(
+            user_rows(&app),
+            vec!["the fresh session's prompt".to_string()],
+            "the verdict empties the transcript and replays the held prompt into it"
+        );
+        assert!(
+            assistant_rows(&app).is_empty(),
+            "and the ended conversation's reply is gone with it: {:?}",
+            assistant_rows(&app)
+        );
+    }
+
+    #[test]
+    fn an_ahead_compaction_outcome_waits_for_its_verdict() {
+        let held = uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").expect("a uuid");
+        let resumed =
+            uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").expect("a uuid");
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_session_id(held.to_string());
+        let (calls, hook) = recording_hook();
+        app.set_turn_end_hook(hook);
+        app.seed_messages(vec![TuiMessage::User {
+            text: "A's earlier turn".to_string(),
+            timestamp: chrono::Utc::now(),
+            steered: false,
+            unsent: false,
+        }]);
+        app.state
+            .compactions
+            .lock()
+            .expect("the compaction lock")
+            .push(crate::observer::CompactionEvent {
+                seq: 0,
+                pass: 1,
+                boundary: 1,
+                record: TuiMessage::Compacted {
+                    tokens_before: 10,
+                    tokens_after: 5,
+                    reason: "threshold exceeded".to_string(),
+                    evicted: 3,
+                    duration_ms: 100,
+                    compactor: Some("structured".to_string()),
+                    compression_ratio: Some(2.0),
+                    summary: None,
+                    timestamp: chrono::Utc::now(),
+                },
+            });
+        app.state
+            .errors
+            .lock()
+            .expect("the error lock")
+            .push(crate::observer::RunFailure {
+                boundary: 1,
+                text: "the resumed session's pass failed".to_string(),
+            });
+        app.drain_shared_state();
+        assert_eq!(
+            user_rows(&app),
+            vec!["A's earlier turn".to_string()],
+            "nothing of the ahead outcome lands in the outgoing transcript"
+        );
+        assert!(
+            app.conversation()
+                .iter()
+                .all(|message| !matches!(message, TuiMessage::Compacted { .. })),
+            "no compaction row: {:?}",
+            app.conversation().len()
+        );
+        assert!(
+            calls.lock().expect("the hook's record").is_empty(),
+            "and no save fires for a failure of a turn not yet landed"
+        );
+
+        app.apply_session_update(SessionUpdate::Resumed {
+            id: resumed.to_string(),
+            transcript: Vec::new(),
+            tokens: crate::queue::ResumedTokens {
+                cumulative_input: 0,
+                cumulative_output: 0,
+                last_input: 0,
+                context_tokens: 0,
+            },
+            permission_mode: dch_config::PermissionMode::default(),
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            generation: 1,
+        });
+        app.drain_shared_state();
+        assert!(
+            app.conversation()
+                .iter()
+                .any(|message| matches!(message, TuiMessage::Compacted { .. })),
+            "the deferred pass row lands in the transcript the verdict installed"
+        );
+        assert!(
+            app.conversation().iter().any(|message| matches!(
+                message,
+                TuiMessage::Error { text, .. } if text == "the resumed session's pass failed"
+            )),
+            "and its failure beside it"
+        );
+        assert_eq!(
+            calls.lock().expect("the hook's record").len(),
+            1,
+            "one save for the resumed transcript's own outcome"
+        );
+    }
+
+    #[test]
+    fn a_current_failure_is_not_suppressed_by_a_stale_claim_in_the_same_batch() {
+        let held = uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").expect("a uuid");
+        let left = uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").expect("a uuid");
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_session_id(held.to_string());
+        let (calls, hook) = recording_hook();
+        app.set_turn_end_hook(hook);
+        app.apply_session_update(SessionUpdate::Resumed {
+            id: held.to_string(),
+            transcript: vec![TuiMessage::User {
+                text: "the held session's saved turn".to_string(),
+                timestamp: chrono::Utc::now(),
+                steered: false,
+                unsent: false,
+            }],
+            tokens: crate::queue::ResumedTokens {
+                cumulative_input: 0,
+                cumulative_output: 0,
+                last_input: 0,
+                context_tokens: 0,
+            },
+            permission_mode: dch_config::PermissionMode::default(),
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            generation: 1,
+        });
+        app.state
+            .push_sent(left, "the left session's claim".to_string());
+        app.state
+            .graduations
+            .lock()
+            .expect("the graduation lock")
+            .push(crate::observer::Graduation::RunEnded {
+                duration_ms: 1_000,
+                success: false,
+                boundary: 1,
+            });
+        app.state
+            .errors
+            .lock()
+            .expect("the error lock")
+            .push(crate::observer::RunFailure {
+                boundary: 1,
+                text: "the current run failed".to_string(),
+            });
+        app.drain_shared_state();
+        assert_eq!(
+            user_rows(&app),
+            vec!["the held session's saved turn".to_string()],
+            "the left session's claim lands nowhere"
+        );
+        assert!(
+            app.conversation().iter().any(|message| matches!(
+                message,
+                TuiMessage::Error { text, .. } if text == "the current run failed"
+            )),
+            "and the current run's failure lands in the current transcript"
+        );
+        assert_eq!(
+            calls.lock().expect("the hook's record").len(),
+            1,
+            "the turn's save fires for its own end, whatever else the batch held"
+        );
+    }
+
+    #[test]
+    fn the_saved_machine_history_is_the_newest_committed_one_not_the_drained_publication() {
+        let held = uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").expect("a uuid");
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_session_id(held.to_string());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<
+            Option<Arc<Vec<loopctl::message::Message>>>,
+        >::new()));
+        let sink = Arc::clone(&seen);
+        app.set_turn_end_hook(Box::new(move |_, machine| {
+            sink.lock().expect("the record").push(machine.cloned());
+        }));
+        app.state
+            .push_sent(held, "the prompt before the fold".to_string());
+        app.state
+            .graduations
+            .lock()
+            .expect("the graduation lock")
+            .push(crate::observer::Graduation::RunEnded {
+                duration_ms: 1_000,
+                success: true,
+                boundary: 0,
+            });
+        app.state
+            .turn_histories
+            .lock()
+            .expect("the history lock")
+            .push(crate::observer::TurnPublication {
+                passes: 0,
+                boundary: 0,
+                history: Arc::new(vec![loopctl::message::Message::user(
+                    "the turn as it ended, before the fold",
+                )]),
+            });
+        *app.state.machine_history.lock().expect("the cache") =
+            Some(Arc::new(vec![loopctl::message::Message::user(
+                "## Conversation summary (compacted) — the fold",
+            )]));
+        app.drain_shared_state();
+        let seen = seen.lock().expect("the record").clone();
+        assert_eq!(seen.len(), 1, "one save for the turn");
+        let history = seen[0].clone().expect("the hook reads a history");
+        assert_eq!(
+            history[0].text_content(),
+            "## Conversation summary (compacted) — the fold",
+            "the newest committed history, the cache's"
         );
     }
 

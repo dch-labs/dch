@@ -160,6 +160,7 @@ impl TuiApp {
         if self.pending_clear || self.pending_resume {
             self.pending_fresh_recall.push(PendingRecall::Guidance {
                 text: text.to_string(),
+                read: false,
             });
         }
     }
@@ -183,21 +184,41 @@ impl TuiApp {
         }
     }
 
+    /// Mark the first unread acceptance of a steer spelling `text` as read.
+    ///
+    /// Called as the steered row lands: the run read that steer, and the
+    /// entry that recorded its acceptance says so — the first unread one
+    /// with those words, since the rows land in the order the steers were
+    /// read. A return later hands back the unread ones alone, and each
+    /// finds its own entry.
+    pub(crate) fn mark_guidance_read(&mut self, text: &str) {
+        for entry in &mut self.pending_fresh_recall {
+            if let PendingRecall::Guidance { text: kept, read } = entry
+                && kept == text
+                && !*read
+            {
+                *read = true;
+                return;
+            }
+        }
+    }
+
     /// Turn the side list's entry for a returned steer into the prompt it was requeued as.
     ///
     /// A steer the run ended without reading goes back to the queue under a
     /// new id, and while a change is pending the `Guidance` entry it kept —
     /// which carries no id, so no edit can reach it — becomes a `Prompt`
     /// entry under that id, at the same position: an edit to the requeued
-    /// prompt then rewrites what the verdict replays, instead of leaving Up
-    /// offering words the queue no longer holds. Steers sharing wording are
-    /// matched in acceptance order — the first returned is the first
-    /// accepted — since the return hands them back in the order they came.
+    /// prompt then rewrites what the verdict will replay, instead of leaving Up
+    /// offering words the queue no longer holds. The entry is the next
+    /// unread acceptance with those words — the return hands the steers back
+    /// in the order they were accepted, and the ones the run read are marked
+    /// — so a second steer spelling the same as a read one binds to its own
+    /// acceptance, never the first entry that spells the same.
     pub(crate) fn rekey_returned_guidance(&mut self, text: &str, id: u64) {
-        let entry = self
-            .pending_fresh_recall
-            .iter_mut()
-            .find(|entry| matches!(entry, PendingRecall::Guidance { text: kept } if kept == text));
+        let entry = self.pending_fresh_recall.iter_mut().find(|entry| {
+            matches!(entry, PendingRecall::Guidance { text: kept, read: false } if kept == text)
+        });
         if let Some(entry) = entry {
             *entry = PendingRecall::Prompt {
                 id,

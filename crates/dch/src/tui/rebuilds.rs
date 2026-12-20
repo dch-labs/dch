@@ -305,6 +305,7 @@ pub(crate) async fn move_mode(
             {
                 tracing::warn!("mode restore landed but the display is gone");
             }
+            publish_running_config(session_tx, context);
             if session_tx
                 .send(SessionUpdate::PermissionMode {
                     mode: context.settled_mode,
@@ -313,7 +314,6 @@ pub(crate) async fn move_mode(
             {
                 tracing::warn!("mode restore landed but the display is gone");
             }
-            publish_running_config(session_tx, context);
             let notice = if defaults.is_some() {
                 format!(
                     "the loop kept its mode: the rebuild failed ({err}) — the default was \
@@ -835,19 +835,26 @@ fn announce_overlay_committed(
     }
 }
 
-/// Tell the display the configuration the loop actually runs on.
+/// Tell the display the configuration the loop actually runs on, under the mode it settled under.
 ///
 /// Sent when the engine kept a configuration the display's own layers do
 /// not resolve to — a clear or a rebuild that could not stand left the
 /// engine on what it was built on — so the panel shows and re-resolves
 /// from that, not from a configuration no runner can be built from. The
 /// display assigns it and repaints; identity and recall are not its
-/// concern, and stay as the verdicts before this one left them.
+/// concern, and stay as the verdicts before this one left them. The
+/// configuration's permission mode is the settled one
+/// ([`DriverContext::settled_mode`]), never the one a rebuild's carry left
+/// in the configuration: that one names the shared cell's pending value for
+/// enforcement, and a display restored to it would show a mode the gate
+/// does not run.
 pub(crate) fn publish_running_config(
     session_tx: &mpsc::UnboundedSender<SessionUpdate>,
     context: &DriverContext,
 ) {
-    let Some(document) = restored_defaults_document(&context.config) else {
+    let mut config = context.config.clone();
+    config.runner.permission_mode = context.settled_mode;
+    let Some(document) = restored_defaults_document(&config) else {
         return;
     };
     if session_tx
@@ -1998,6 +2005,87 @@ mod tests {
         );
         drop(submit_tx);
         let _ = driver.await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_mode_move_publishes_the_settled_mode_in_the_restored_configuration_before_the_mode()
+     {
+        let mut runner = unreachable_runner().await;
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (session_tx, mut session_rx) = mpsc::unbounded_channel();
+        let lanes = InteractiveLanes::detached();
+        let mode_cell = Arc::clone(&lanes.mode_cell);
+        let mut base = unreachable_config();
+        base.api.fallback_model = Some(String::new());
+        let mut context = base.clone();
+        context.runner.permission_mode = dch_config::PermissionMode::Auto;
+        let mut context = DriverContext {
+            settled_mode: dch_config::PermissionMode::Interactive,
+            config: context,
+            defaults: Arc::new(base),
+            defaults_hash: None,
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
+            workdir: std::path::PathBuf::from("."),
+            sessions_root: crate::session::sessions_dir(),
+            state,
+            shutting_down: shutdown_flag(false),
+            lanes,
+            overrides: RunOverrides {
+                permission_named: false,
+            },
+        };
+        *mode_cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            dch_config::PermissionMode::ReadOnly;
+        move_mode(
+            &mut runner,
+            &parked_transcript(),
+            &session_tx,
+            &mut context,
+            ModeMove {
+                mode: dch_config::PermissionMode::ReadOnly,
+                stated: true,
+                generation: 0,
+                defaults: None,
+                defaults_hash: None,
+            },
+        )
+        .await;
+        let mut running_at = None;
+        let mut mode_at = None;
+        let mut published_mode = None;
+        for (index, update) in std::iter::from_fn(|| session_rx.try_recv().ok()).enumerate() {
+            match update {
+                SessionUpdate::RunningConfig { config: document } => {
+                    running_at = Some(index);
+                    let config = dch_config::DchConfig::from_toml_value(document)
+                        .expect("the published document parses");
+                    published_mode = Some(config.runner.permission_mode);
+                }
+                SessionUpdate::PermissionMode { mode } => mode_at = Some((index, mode)),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            published_mode,
+            Some(dch_config::PermissionMode::Interactive),
+            "the restored configuration carries the settled mode, not the carried one"
+        );
+        let (mode_index, told) = mode_at.expect("the mode verdict is sent");
+        assert!(
+            running_at.is_some_and(|running| running < mode_index),
+            "the running configuration is published before the mode verdict"
+        );
+        assert_eq!(told, dch_config::PermissionMode::Interactive);
+        assert_eq!(
+            *mode_cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            dch_config::PermissionMode::Interactive,
+            "and the cell keeps the settled mode"
+        );
     }
 
     #[tokio::test]

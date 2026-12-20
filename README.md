@@ -707,8 +707,11 @@ the spans, at `detail = "full"` or `"trace"` alone (`prompts` and
 `responses` together the turn's input and reply as `input.value` and
 `output.value` — listed alone, neither leaves; `tool_io` a tool call's
 arguments and result; each cut as the file's records are, and scrubbed when
-`[security] redact_secrets` is on — a `/set redact_secrets` moves the
-spans' scrubbing at once, the file's at its next start — the raw `query`
+`[security] redact_secrets` is on — a `/setg redact_secrets` moves the
+spans' scrubbing at once, the rebuilt loop reading the new default, while
+the file recorder keeps the policy it started with until the next start;
+`/set` refuses the key, redaction being the operator's and never a
+session's — the raw `query`
 never sent) and whether the prompt rides the shared
 events every sink records, the file's among them; the third, the run as a
 Langfuse trace with its scores, filed under the session's id — a resumed

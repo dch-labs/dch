@@ -3315,19 +3315,6 @@ mod tests {
     #[test]
     #[cfg(feature = "telemetry-otel")]
     fn a_panicking_final_push_still_gets_its_shutdown_attempted_once() {
-        // The final push panics after the exporter's slot was cleared and
-        // the shutdown callback became the exporter's one holder: left
-        // unattempted, the shutdown would never run — a later flush answers
-        // the cached failure. The shutdown is attempted once before the
-        // failure is published, the owner's own panic is the one resumed,
-        // and a shutdown that panics in turn is neither retried nor allowed
-        // to replace the owner's.
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_time()
-            .build()
-            .expect("the pin's runtime");
-        let _entered = runtime.enter();
         for shutdown_panics in [false, true] {
             let park_final = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let push: MetricsPush = {
@@ -3764,7 +3751,7 @@ mod tests {
     /// a built exporter never leaves the machine.
     fn a_langfuse_table() -> DchConfig {
         config_with(
-            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"langfuse\"\nhost = \"http://127.0.0.1:1\"\n",
+            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"langfuse\"\nhost = \"https://127.0.0.1:1\"\n",
         )
     }
 
@@ -3957,8 +3944,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("a config dir");
         let instance = instance_under(dir.path());
         let config = config_with(
-            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"langfuse\"\nhost = \"http://127.0.0.1:1\"\n\
-             \n[[telemetry.sinks]]\ntype = \"langfuse\"\nhost = \"http://127.0.0.1:2\"\n",
+            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"langfuse\"\nhost = \"https://127.0.0.1:1\"\n\
+             \n[[telemetry.sinks]]\ntype = \"langfuse\"\nhost = \"https://127.0.0.1:2\"\n",
         );
         let options = options_from(&config, &flags(&[]), &instance);
         let (handle, install) = {
@@ -4018,7 +4005,7 @@ mod tests {
             }
         };
         let (host, route) = route_of(&a_langfuse_table());
-        assert_eq!(host.as_deref(), Some("http://127.0.0.1:1"));
+        assert_eq!(host.as_deref(), Some("https://127.0.0.1:1"));
         assert_eq!(
             route,
             TraceRoute::Ingest,
@@ -4026,12 +4013,12 @@ mod tests {
         );
         let carrying = config_with(
             "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"langfuse\"\n\
-             host = \"http://127.0.0.1:1\"\ntraces = \"otel\"\n",
+             host = \"https://127.0.0.1:1\"\ntraces = \"otel\"\n",
         );
         let (host, route) = route_of(&carrying);
         assert_eq!(
             host.as_deref(),
-            Some("http://127.0.0.1:1"),
+            Some("https://127.0.0.1:1"),
             "the knob moves nothing else"
         );
         assert_eq!(
@@ -4044,12 +4031,6 @@ mod tests {
     #[cfg(feature = "telemetry-langfuse")]
     #[test]
     fn a_langfuse_host_is_judged_wherever_it_comes_from() {
-        // LANGFUSE_HOST never passes the config loader, so the sink's host
-        // rule runs where the environment is read: cleartext to a stranger's
-        // host is refused before the exporter is built, on either trace
-        // route, while the operator's own machine and https go through. The
-        // table's host is judged by the same rule on the same spot, so the
-        // two routes cannot part on it.
         fn with_host(host: &'static str) -> impl Fn(&str) -> Result<String, std::env::VarError> {
             let lookup = keys(Some("pk-lf-host-marker"), Some("sk-lf-host-marker"));
             move |variable| match variable {
@@ -4057,28 +4038,40 @@ mod tests {
                 other => lookup(other),
             }
         }
-        for host in ["http://localhost:3000", "https://cloud.langfuse.com"] {
+        for host in ["https://127.0.0.1:3000", "https://cloud.langfuse.com"] {
             let built = langfuse_config_of(None, &with_host(host)).expect("both keys set");
             assert_eq!(built.host, host, "{host} carries the keys safely");
         }
-        let refusal = langfuse_config_of(None, &with_host("http://langfuse.example.com"))
-            .expect_err("a stranger's host over cleartext is refused");
-        assert!(
-            refusal.contains("the langfuse sink's host must start with https://")
-                && !refusal.contains("langfuse.example.com"),
-            "the rule named, the host never echoed: {refusal}"
+        for (host, needle) in [
+            ("http://langfuse.example.com", "langfuse.example"),
+            ("https://:3000", ":3000"),
+            ("http://[::1", "::1"),
+        ] {
+            let refusal = langfuse_config_of(None, &with_host(host))
+                .expect_err("cleartext, hostless or malformed is refused");
+            assert!(
+                refusal.contains("the langfuse sink's host must be an https:// URL naming a host")
+                    && !refusal.contains(needle),
+                "the rule named, the host never echoed: {refusal}"
+            );
+        }
+        let loopback = "http://127.0.0.1:3000";
+        assert_eq!(
+            langfuse_config_of(Some(loopback), &with_host("https://cloud.langfuse.com")).is_ok(),
+            dch_config::require_secure_url(loopback, "the langfuse sink's host").is_ok(),
+            "a cleartext loopback host follows the proxy answer, the table's and the environment's \
+             alike"
         );
         let lookup = keys(Some("pk-lf-host-marker"), Some("sk-lf-host-marker"));
         assert!(
-            langfuse_config_of(Some("http://127.0.0.1:1"), &lookup).is_ok(),
-            "the table's loopback host goes through"
-        );
-        assert!(
-            langfuse_config_of(Some("http://elsewhere.example"), &lookup).is_err(),
-            "and the table's stranger over cleartext is refused"
+            langfuse_config_of(Some("http://127.0.0.1:1"), &lookup).is_err()
+                || dch_config::require_secure_url("http://127.0.0.1:1", "the langfuse sink's host")
+                    .is_ok(),
+            "and a refused table host is refused for the rule's reason alone"
         );
     }
 
+    #[cfg(feature = "telemetry-langfuse")]
     #[test]
     fn an_omitted_langfuse_host_takes_the_environment_s_then_the_exporter_s_default() {
         // The order Langfuse's own SDK reads them in: the table's host when
@@ -4087,12 +4080,12 @@ mod tests {
         // and the reference promised the opposite.
         let lookup = keys(Some("pk-lf-host-marker"), Some("sk-lf-host-marker"));
         let with_host = |variable: &str| match variable {
-            "LANGFUSE_HOST" => Ok("http://127.0.0.1:9".to_string()),
+            "LANGFUSE_HOST" => Ok("https://127.0.0.1:9".to_string()),
             other => lookup(other),
         };
         let from_environment = langfuse_config_of(None, &with_host).expect("both keys set");
         assert_eq!(
-            from_environment.host, "http://127.0.0.1:9",
+            from_environment.host, "https://127.0.0.1:9",
             "an omitted host takes LANGFUSE_HOST"
         );
         let blank = |variable: &str| match variable {
@@ -4128,18 +4121,18 @@ mod tests {
         let options = options_from(&config, &flags(&[]), &instance);
         let printed = format!("{options:?}");
         assert!(
-            printed.contains("http://127.0.0.1:1"),
+            printed.contains("https://127.0.0.1:1"),
             "the host prints: {printed}"
         );
         let lookup = keys(Some(public), Some(secret));
         let with_host = move |variable: &str| match variable {
-            "LANGFUSE_HOST" => Ok("http://127.0.0.1:9".to_string()),
+            "LANGFUSE_HOST" => Ok("https://127.0.0.1:9".to_string()),
             other => lookup(other),
         };
         let config =
-            langfuse_config_of(Some("http://127.0.0.1:1"), &with_host).expect("both keys set");
+            langfuse_config_of(Some("https://127.0.0.1:1"), &with_host).expect("both keys set");
         assert_eq!(
-            config.host, "http://127.0.0.1:1",
+            config.host, "https://127.0.0.1:1",
             "the table's host, as given, over `LANGFUSE_HOST`"
         );
         let printed = format!("{config:?}");

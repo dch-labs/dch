@@ -1303,6 +1303,66 @@ mod tests {
     }
 
     #[test]
+    fn a_returned_steer_binds_to_its_own_acceptance_not_the_first_entry_with_its_words() {
+        let mut app = app();
+        app.set_composer_history(crate::input::ComposerHistory::new());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
+        app.run_command(crate::commands::Command::Resume {
+            target: Some("11111111-1111-1111-1111-111111111111".to_string()),
+        });
+        app.recall_guidance("again");
+        app.recall_guidance("again");
+        app.state
+            .graduations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(crate::Graduation::Sent {
+                text: "again".to_string(),
+                steered: true,
+                session: None,
+                boundary: 0,
+                seq: 0,
+            });
+        app.drain_shared_state();
+        app.set_guidance(Some(std::sync::Arc::new(Owed(std::sync::Mutex::new(
+            vec!["again".to_string()],
+        )))));
+        app.return_guidance();
+        let entries = app.pending_fresh_recall.clone();
+        let [
+            PendingRecall::Guidance { text, read },
+            PendingRecall::Prompt { id, text: requeued },
+        ] = entries.as_slice()
+        else {
+            panic!(
+                "the read steer keeps its entry and the returned one became a prompt: {entries:?}"
+            );
+        };
+        assert_eq!(text, "again", "the read acceptance keeps its words");
+        assert!(read, "and says the run read it");
+        assert_eq!(
+            requeued, "again",
+            "the returned steer's entry is the second acceptance"
+        );
+        app.rekey_pending_recall(*id, "the second, edited");
+        assert_eq!(
+            app.pending_fresh_recall,
+            vec![
+                PendingRecall::Guidance {
+                    text: "again".to_string(),
+                    read: true,
+                },
+                PendingRecall::Prompt {
+                    id: *id,
+                    text: "the second, edited".to_string(),
+                },
+            ],
+            "the edit reaches the second acceptance's entry alone"
+        );
+    }
+
+    #[test]
     fn a_returned_steer_becomes_the_prompt_it_was_requeued_as_on_the_side_list() {
         // Two steers sharing wording were accepted while a resume was
         // pending, each keeping a Guidance entry on the side list — no id,

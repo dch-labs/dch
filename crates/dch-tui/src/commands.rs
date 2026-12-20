@@ -373,7 +373,10 @@ const REGISTRY: &[Spec] = &[
                  nothing and says so. Whatever the remaining layers name takes \
                  over at once for a session that never overrode the key — your \
                  file's next spelling, a launch flag's, or the built-in default; \
-                 a session that did keeps its own. `/setg <key> <value>` puts one back.",
+                 a session that did keeps its own. `/setg <key> <value>` puts one back. \
+                 A launch-only setting — `mouse_capture`, the logging and \
+                 terminal setup — is read when dch starts, so dropping it \
+                 changes the next launch, not the open terminal.",
     },
     Spec {
         name: "compact",

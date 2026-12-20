@@ -1141,8 +1141,17 @@ fn install_turn_end_hook(
     let memory = memory.clone();
     app.set_turn_end_hook(Box::new(move |conversation, machine| {
         let was_opened = transcript_handle.is_opened();
-        let published =
-            transcript_handle.send(conversation.to_vec(), snapshot_tokens(&hook_tokens));
+        let panel_session = *hook_state
+            .panel_session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(published) = transcript_handle.send_as(
+            panel_session,
+            conversation.to_vec(),
+            snapshot_tokens(&hook_tokens),
+        ) else {
+            return;
+        };
         if published && !was_opened && memory.stands_to_write() {
             memory.persist_now();
         }
@@ -1306,6 +1315,7 @@ fn adopt_queued_snapshots(
     if outcome.saved_at > queued.saved_at {
         return;
     }
+    outcome.saved_at = queued.saved_at;
     outcome.model = queued.model;
     outcome.permission_mode = queued.permission_mode;
     let (owned, refused) = queued.overlay.session_owned();
@@ -2797,6 +2807,90 @@ mod tests {
             "a standing file is named"
         );
         drop(dir);
+    }
+
+    #[test]
+    fn a_completion_drained_before_the_resume_verdict_never_saves_under_the_resumed_session() {
+        let (saver, dir, first) = crate::tui::test_support::worker_saver();
+        let (handle, worker) = TranscriptWorker::spawn(saver);
+        let memory = dch_tui::PermissionMemory::default();
+        let state = TuiObserverState::new();
+        state.note_panel_session(Some(first));
+        let mut app = TuiApp::from_observer_state(
+            crate::tui::test_support::unreachable_config(),
+            state.clone(),
+        );
+        install_turn_end_hook(&mut app, &state, handle.clone(), &memory);
+        app.seed_messages(vec![dch_tui::TuiMessage::User {
+            text: "A's first question".to_string(),
+            timestamp: chrono::Utc::now(),
+            steered: false,
+            unsent: false,
+        }]);
+        app.flush_turn_end();
+        let second = uuid::Uuid::new_v4();
+        handle.retarget(
+            second,
+            "m",
+            None,
+            None,
+            AdoptedState {
+                overlay: dch_config::SessionOverlay::new(),
+                history: Vec::new(),
+                adopted_at: chrono::Utc::now(),
+            },
+        );
+        app.push_message(dch_tui::TuiMessage::Assistant {
+            blocks: vec![dch_tui::message::ContentBlock::Text {
+                text: "A's reply, drained after the saver moved".to_string(),
+            }],
+            timestamp: chrono::Utc::now(),
+            duration_ms: None,
+        });
+        app.flush_turn_end();
+        assert!(
+            handle.latest_queued_for(second).is_none(),
+            "nothing of A's conversation is queued for B"
+        );
+        app.apply_session_update(dch_tui::SessionUpdate::Resumed {
+            id: second.to_string(),
+            transcript: Vec::new(),
+            tokens: dch_tui::ResumedTokens {
+                cumulative_input: 0,
+                cumulative_output: 0,
+                last_input: 0,
+                context_tokens: 0,
+            },
+            permission_mode: dch_config::PermissionMode::default(),
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            generation: 1,
+        });
+        app.push_message(dch_tui::TuiMessage::User {
+            text: "B's first question".to_string(),
+            timestamp: chrono::Utc::now(),
+            steered: false,
+            unsent: false,
+        });
+        app.flush_turn_end();
+        worker.join();
+        assert_eq!(
+            crate::tui::test_support::saved_messages(dir.path(), first).len(),
+            1,
+            "A's file carries its opening publish alone"
+        );
+        let saved_b = crate::tui::test_support::saved_messages(dir.path(), second);
+        assert_eq!(
+            saved_b.len(),
+            1,
+            "B's file carries B's own publish and none of A's rows: {saved_b:?}"
+        );
+        assert!(
+            !saved_b
+                .iter()
+                .any(|row| format!("{row:?}").contains("A's reply")),
+            "A's reply, refused at its own drain, never reaches B's file"
+        );
     }
 
     #[test]

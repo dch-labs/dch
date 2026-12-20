@@ -363,6 +363,36 @@ impl Sections {
 
 /// One drain's take from the shared lanes, kept in the order the lanes were read.
 ///
+/// The rows a batch carried past the panel's figure, kept for the verdict that applies them.
+///
+/// One list per kind the landing judges by stamp, each in arrival order so
+/// the rejoin keeps the batch's own order: publications for the save hook
+/// and the compaction summaries, compaction rows for the transcript, and
+/// failures for their error rows. The panel takes them back into the next
+/// batch it lands, before that batch's own, and divides them again there.
+#[derive(Default)]
+struct AheadOfTheVerdict {
+    /// Engine histories published past the figure.
+    ///
+    /// The turn-end hook's save snapshot reads the newest of them once the
+    /// verdict has caught up, and the compaction summaries settle from them.
+    publications: Vec<TurnPublication>,
+
+    /// Compaction rows queued past the figure.
+    ///
+    /// A pass that settled in a conversation the panel has not seen the
+    /// transition out of; its row lands in the transcript the verdict
+    /// installs, with its summary debt.
+    compactions: Vec<CompactionEvent>,
+
+    /// Run failures recorded past the figure.
+    ///
+    /// Each an error row in the transcript of the run that failed, once
+    /// that transcript is the panel's; a failure recorded ahead also ends
+    /// the turn for the save, as a landed one does.
+    failures: Vec<crate::observer::RunFailure>,
+}
+
 /// What a frame moves out of the observer's buffers in one go, so the same
 /// landing serves a frame that lands it now and a frame that must hold it:
 /// a claim made past the panel's adoption takes its whole turn with it —
@@ -459,7 +489,7 @@ impl SharedBatch {
 /// kinds of entry replay in the order Up recalls them: a prompt queued behind
 /// the change and guidance the run took while it was pending land newest
 /// last, as they happened, rather than every prompt above every steer.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum PendingRecall {
     /// A prompt queued behind the change, under its queue id.
     ///
@@ -485,7 +515,11 @@ pub(crate) enum PendingRecall {
     ///
     /// Carries no queue id — a steer leaves no slot to edit — and no shared
     /// record: the saved recall takes the words when the steered row lands,
-    /// so unread guidance never becomes a saved prompt.
+    /// so unread guidance never becomes a saved prompt. It carries whether
+    /// the run has read it, so a steer the run ends without reading finds
+    /// its own entry when it goes back to the queue: two steers sharing
+    /// wording are told apart by which acceptance was read, never by the
+    /// first entry that spells the same.
     Guidance {
         /// The steered wording.
         ///
@@ -494,6 +528,13 @@ pub(crate) enum PendingRecall {
         /// it waits, and the saved recall takes it only when the steered row
         /// lands.
         text: String,
+
+        /// Whether the run read this steer — its steered row landed.
+        ///
+        /// Set as the row lands, in acceptance order among the entries that
+        /// spell the same words; a return hands back the unread ones alone,
+        /// and each binds to the next unread entry with its words.
+        read: bool,
     },
 }
 
@@ -505,7 +546,7 @@ impl PendingRecall {
     /// lane an entry came from.
     fn text(self) -> String {
         match self {
-            Self::Prompt { text, .. } | Self::Guidance { text } => text,
+            Self::Prompt { text, .. } | Self::Guidance { text, .. } => text,
         }
     }
 }
@@ -725,15 +766,17 @@ pub struct TuiApp {
     /// before any.
     transcript_epoch: u64,
 
-    /// Engine histories published ahead of the panel's figure, waiting for the verdict.
+    /// What batches carried past the panel's figure, waiting for the verdict that applies it.
     ///
-    /// The one part of a batch with no claim ahead to hold it: a publication
-    /// stamped past the figure belongs to a turn made after a transition
-    /// whose verdict has not landed, and offered to the turn-end hook now
-    /// it would be saved against the driver's current target — the file of
-    /// the session that followed. Each rejoins the next batch that lands,
-    /// where the hold divides by stamp or the verdict has caught up.
-    ahead_publications: Vec<TurnPublication>,
+    /// The one part of a batch with no claim ahead to hold it: an engine
+    /// history, a compaction row or a run failure stamped past the figure
+    /// was made after a transition whose verdict has not landed. Landed now,
+    /// the row would stand in the outgoing conversation, and a history
+    /// offered to the turn-end hook would be saved against the driver's
+    /// current target — the file of the session that followed. Each rejoins
+    /// the next batch that lands, where the hold divides by stamp or the
+    /// verdict has caught up.
+    ahead: AheadOfTheVerdict,
 
     /// Whether a live `/resume` is waiting for the driver's verdict.
     ///
@@ -918,7 +961,7 @@ impl TuiApp {
             held_turn: Vec::new(),
             turn_held: false,
             transcript_epoch: 0,
-            ahead_publications: Vec::new(),
+            ahead: AheadOfTheVerdict::default(),
             pending_resume: false,
             compaction_publications_held: Vec::new(),
             queue: QueueState::default(),
@@ -1020,6 +1063,21 @@ impl TuiApp {
     /// carries it.
     pub fn set_session_id(&mut self, id: String) {
         self.host.session_id = Some(id);
+        self.note_panel_session();
+    }
+
+    /// Tell the shared state which session the conversation belongs to.
+    ///
+    /// The panel's identity for the turn-end hook: whatever the status bar
+    /// names, parsed as the session it names — an id that is no uuid names
+    /// none, and the hook publishes as before any session was named.
+    fn note_panel_session(&self) {
+        self.state.note_panel_session(
+            self.host
+                .session_id
+                .as_deref()
+                .and_then(|id| uuid::Uuid::parse_str(id).ok()),
+        );
     }
 
     /// Install the driver→panel channel for between-turns session updates.
@@ -1053,6 +1111,7 @@ impl TuiApp {
                 generation,
             } => {
                 self.host.session_id = Some(id);
+                self.note_panel_session();
                 if cleared {
                     self.pending_clear = false;
                     self.land_clear_on_the_panel();
@@ -1092,6 +1151,7 @@ impl TuiApp {
                     self.composer.input.record(entry.text());
                 }
                 self.adopt_resumed_session(id, transcript, tokens);
+                self.note_panel_session();
                 self.config_state.overlay_generation = generation;
                 self.transcript_epoch = generation;
             }
@@ -1117,6 +1177,7 @@ impl TuiApp {
                 let _adopted = self.adopt_effective_config("config");
                 self.apply_display_state();
                 self.config_state.overlay_generation = generation;
+                self.sync_preset_cells();
             }
             SessionUpdate::ResumeRefused => {
                 self.pending_resume = false;
@@ -1148,6 +1209,7 @@ impl TuiApp {
             }
             SessionUpdate::OverlayCommitted { generation } => {
                 self.config_state.overlay_generation = generation;
+                self.sync_preset_cells();
             }
             SessionUpdate::Notice { text } => self.post_notice(text),
             SessionUpdate::SessionCatalog { rows } => self.open_session_picker(rows),
@@ -3313,6 +3375,9 @@ impl TuiApp {
     /// what the hold carries for the save: a held turn saves when it lands,
     /// against the conversation the verdict left, with its own engine
     /// history.
+    /// Deliberately one arm: every phase of a shared batch lands in the
+    /// order the transcript reads, so the function is kept whole.
+    #[allow(clippy::too_many_lines)]
     fn land_shared_batch(&mut self, batch: SharedBatch) {
         if self.turn_held {
             self.held_turn.push(batch);
@@ -3322,21 +3387,40 @@ impl TuiApp {
             now,
             retry_lines,
             graduations,
-            mut compactions,
+            compactions,
             turn_histories,
-            mut errors,
+            errors,
             retired,
         } = batch;
-        let mut stashed = std::mem::take(&mut self.ahead_publications);
-        stashed.extend(turn_histories);
-        let turn_histories = stashed;
+        let mut ahead = std::mem::take(&mut self.ahead);
+        let figure = self.config_state.overlay_generation;
+        ahead.publications.extend(turn_histories);
+        let (turn_histories, still_ahead): (Vec<_>, Vec<_>) = ahead
+            .publications
+            .into_iter()
+            .partition(|publication| publication.boundary <= figure);
+        self.ahead.publications = still_ahead;
+        ahead.compactions.extend(compactions);
+        let (mut compactions, still_ahead): (Vec<_>, Vec<_>) = ahead
+            .compactions
+            .into_iter()
+            .partition(|event| event.boundary <= figure);
+        self.ahead.compactions = still_ahead;
         compactions.retain(|event| event.boundary >= self.transcript_epoch);
+        ahead.failures.extend(errors);
+        let (mut errors, still_ahead): (Vec<_>, Vec<_>) = ahead
+            .failures
+            .into_iter()
+            .partition(|failure| failure.boundary <= figure);
+        self.ahead.failures = still_ahead;
         self.land_retry_lines(retry_lines, now);
         let mut turn_ended = false;
         let mut first_prompt = false;
         let mut remaining: std::collections::VecDeque<Graduation> = graduations.into();
         let mut stale_turn_seen = false;
         let mut dropped_turn = false;
+        let mut dropped_by_session: Vec<u64> = Vec::new();
+        let mut landed_claims: Vec<u64> = Vec::new();
         while let Some(graduation) = remaining.pop_front() {
             let stamp = Self::stamped_under(&graduation);
             if let Graduation::Sent { seq, .. } = &graduation
@@ -3372,10 +3456,21 @@ impl TuiApp {
             if self.sent_is_stale(&graduation, stamp) {
                 stale_turn_seen = true;
                 dropped_turn = true;
+                if matches!(
+                    graduation,
+                    Graduation::Sent {
+                        session: Some(_),
+                        ..
+                    }
+                ) && stamp >= self.transcript_epoch
+                {
+                    dropped_by_session.push(stamp);
+                }
                 continue;
             }
             if matches!(graduation, Graduation::Sent { .. }) {
                 dropped_turn = false;
+                landed_claims.push(stamp);
             } else if dropped_turn {
                 continue;
             }
@@ -3429,10 +3524,16 @@ impl TuiApp {
         }
         let (settled, machine_history) = self.settle_publications(turn_histories, stale_turn_seen);
         turn_ended |= machine_history.is_some();
-        turn_ended |= !errors.is_empty() && !stale_turn_seen;
-        if !stale_turn_seen {
-            self.land_failure_rows(errors, now);
-        }
+        let eligible: Vec<_> = errors
+            .into_iter()
+            .filter(|failure| {
+                let dropped_unclaimed = dropped_by_session.contains(&failure.boundary)
+                    && !landed_claims.contains(&failure.boundary);
+                !dropped_unclaimed && failure.boundary >= self.transcript_epoch
+            })
+            .collect();
+        turn_ended |= !eligible.is_empty();
+        self.land_failure_rows(eligible, now);
         for event in compactions.drain(..) {
             self.land_compaction_event(event);
         }
@@ -3462,18 +3563,19 @@ impl TuiApp {
         }
     }
 
-    /// Divide the batch's engine histories by the panel's figure, and name the one the hook reads.
+    /// Name the machine history the hook reads, among publications the figure has caught up with.
     ///
-    /// A publication stamped past the figure belongs to a turn made after a
-    /// transition whose verdict has not landed: it is stashed in
-    /// [`ahead_publications`](Self::ahead_publications) for the batch that
-    /// lands after the verdict, never offered to the hook now — the hook
-    /// saves against the driver's current target, the file of the session
-    /// that followed. Of the rest, the newest published under the transcript
-    /// epoch is the turn's machine history when the batch dropped no turn;
-    /// one from under the epoch was published in a conversation the panel has
-    /// left and answers `None`. The settled publications come back for the
-    /// compaction summaries they may still owe.
+    /// Called with the publications already divided by the figure
+    /// ([`AheadOfTheVerdict`]). A publication under the transcript epoch, in
+    /// a batch that dropped no turn, says a turn of this conversation ended
+    /// and published; the history handed back for the save is then the
+    /// newest committed one — the shared cache the driver writes at every
+    /// resolution in commit order, the manual compaction's fold included,
+    /// which no publication carries — and the publication's own history
+    /// stands in only before any turn has resolved. A publication from
+    /// under the epoch was published in a conversation the panel has left
+    /// and ends nothing. The publications come back for the compaction
+    /// summaries they may still owe.
     fn settle_publications(
         &mut self,
         turn_histories: Vec<TurnPublication>,
@@ -3482,15 +3584,18 @@ impl TuiApp {
         Vec<TurnPublication>,
         Option<Arc<Vec<loopctl::message::Message>>>,
     ) {
-        let (settled, ahead): (Vec<_>, Vec<_>) = turn_histories
-            .into_iter()
-            .partition(|publication| publication.boundary <= self.config_state.overlay_generation);
-        self.ahead_publications.extend(ahead);
-        let machine_history = settled
-            .last()
-            .filter(|publication| !stale_turn_seen && publication.boundary >= self.transcript_epoch)
-            .map(|publication| Arc::clone(&publication.history));
-        (settled, machine_history)
+        let published = turn_histories.last().filter(|publication| {
+            !stale_turn_seen && publication.boundary >= self.transcript_epoch
+        });
+        let machine_history = published.map(|publication| {
+            self.state
+                .machine_history
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+                .unwrap_or_else(|| Arc::clone(&publication.history))
+        });
+        (turn_histories, machine_history)
     }
 
     /// Land the retry episode lines the observer queued, each onto its own row.
@@ -3596,6 +3701,9 @@ impl TuiApp {
             .any(|message| matches!(message, TuiMessage::User { .. }));
         if let Some(history) = &self.composer_history {
             history.push(text.clone());
+        }
+        if steered {
+            self.mark_guidance_read(&text);
         }
         self.push_message(TuiMessage::User {
             text,

@@ -433,6 +433,7 @@ async fn land_session_clear<E: std::fmt::Display>(
         }
         context.config = fresh;
         let default = context.config.runner.permission_mode;
+        context.settled_mode = default;
         running.runner.permission_mode = default;
         *context
             .lanes
@@ -441,11 +442,6 @@ async fn land_session_clear<E: std::fmt::Display>(
             .unwrap_or_else(std::sync::PoisonError::into_inner) = default;
         transcript.set_overlay(context.overlay.clone());
         context.lanes.memory.adopt(Vec::new(), Vec::new(), false);
-        // The fresh session runs the selection its layers resolve to — the
-        // one committed before the clear, carried by the overlay — and the
-        // cell is made to say so: a `/preset` keyed while the clear waited
-        // moved the cell, and a gate seeded from it would enforce a
-        // selection the driver never accepted and is about to refuse.
         let selection = context.config.permissions.preset.clone();
         {
             let mut cell = context
@@ -2689,6 +2685,100 @@ mod tests {
             dch_loop::config_rules_at(&config, Some("p1")),
             "and the gate is seeded from the same selection — record and enforcement \
              cannot part at the clear"
+        );
+        worker.join();
+    }
+
+    #[tokio::test]
+    async fn a_failed_mode_move_after_a_clear_rolls_back_to_the_fresh_session_s_mode() {
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let id = uuid::Uuid::new_v4();
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            id,
+            "m".to_string(),
+            dir.path().to_path_buf(),
+        ));
+        let (handle, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
+        let (session_tx, mut session_rx) = mpsc::unbounded_channel();
+        let mut defaults = unreachable_config();
+        defaults.api.fallback_model = Some(String::new());
+        defaults.runner.permission_mode = dch_config::PermissionMode::Interactive;
+        let mut config = defaults.clone();
+        config.runner.permission_mode = dch_config::PermissionMode::Auto;
+        let lanes = InteractiveLanes::detached();
+        let mode_cell = Arc::clone(&lanes.mode_cell);
+        let mut context = DriverContext {
+            settled_mode: dch_config::PermissionMode::Auto,
+            config,
+            defaults: Arc::new(defaults),
+            defaults_hash: None,
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
+            workdir: std::path::PathBuf::from("."),
+            sessions_root: dir.path().to_path_buf(),
+            state: TuiObserverState::new().into_observer().1,
+            shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            lanes,
+            overrides: RunOverrides {
+                permission_named: false,
+            },
+        };
+        *mode_cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = dch_config::PermissionMode::Auto;
+
+        land_session_clear::<loopctl::error::LoopError>(
+            Ok(2_usize),
+            &handle,
+            &session_tx,
+            &mut context,
+        )
+        .await;
+        assert_eq!(
+            context.settled_mode,
+            dch_config::PermissionMode::Interactive,
+            "the clear makes the fresh session's mode the settled baseline"
+        );
+        let generation = context.state.overlay_generation.load(Ordering::SeqCst);
+        let mut runner = unreachable_runner().await;
+        *mode_cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            dch_config::PermissionMode::ReadOnly;
+        move_mode(
+            &mut runner,
+            &handle,
+            &session_tx,
+            &mut context,
+            ModeMove {
+                mode: dch_config::PermissionMode::ReadOnly,
+                stated: true,
+                generation,
+                defaults: None,
+                defaults_hash: None,
+            },
+        )
+        .await;
+        assert_eq!(
+            *mode_cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            dch_config::PermissionMode::Interactive,
+            "the failed move restores the fresh session's mode, never the ended one's"
+        );
+        let told =
+            std::iter::from_fn(|| session_rx.try_recv().ok()).find_map(|update| match update {
+                SessionUpdate::PermissionMode { mode }
+                    if mode != dch_config::PermissionMode::ReadOnly =>
+                {
+                    Some(mode)
+                }
+                _ => None,
+            });
+        assert_eq!(
+            told,
+            Some(dch_config::PermissionMode::Interactive),
+            "and the display is told the same"
         );
         worker.join();
     }
