@@ -191,9 +191,10 @@ impl TuiApp {
     /// acceptance says so — the first unread one with those words, since the
     /// rows are taken in the order the steers were read. A return in the
     /// same drain then hands back the unread ones alone, and each finds its
-    /// own entry. A row the landing drops as stale
-    /// ([`sent_is_stale`](TuiApp::sent_is_stale)) is left alone: its read
-    /// belongs to a conversation the panel never adopted.
+    /// own entry. A row the landing holds for a verdict is marked all the
+    /// same; only one it drops as stale
+    /// ([`sent_is_stale`](TuiApp::sent_is_stale)) is left alone, its read
+    /// belonging to a conversation the panel never adopted.
     pub(crate) fn mark_guidance_read(&mut self, text: &str) {
         for entry in &mut self.pending_fresh_recall {
             if let PendingRecall::Guidance { text: kept, read } = entry

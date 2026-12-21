@@ -706,9 +706,10 @@ pub struct TuiApp {
     ///
     /// The view empties when the command is keyed; a refused rotation puts
     /// the rows back, whatever landed meanwhile behind them, and the verdict
-    /// that lands the rotation drops them.
-    /// Nothing of the emptied view is published while the clear is pending,
-    /// so the ended conversation's file stands as its last turn left it.
+    /// that lands the rotation drops them. While the clear is pending every
+    /// publish carries these rows before whatever landed since, so the
+    /// ended conversation's file takes its late rows under its own saver
+    /// and never the emptied view alone.
     pub(crate) cleared_view: Option<Vec<TuiMessage>>,
 
     /// The prompts and guidance keyed behind a pending `/clear` or `/resume`, kept for the editor's recall.
@@ -1539,17 +1540,13 @@ impl TuiApp {
     /// already wrote) and the newest machine history that stands for the
     /// panel's session, read as the drain reads it, so the
     /// session file carries everything the user saw at the moment of
-    /// leaving. Idempotent with the drain's own firing — the worker
-    /// keeps the newest save — and withheld for the drain's own reasons: a
-    /// clear pending leaves the ended conversation's file as its last turn
-    /// wrote it.
+    /// leaving. Idempotent with the drain's own firing — the worker keeps
+    /// the newest save — and the same conversation while a clear is pending:
+    /// the kept rows and whatever landed since
+    /// (`fire_turn_end_hook`), under the ended session's saver.
     pub fn flush_turn_end(&mut self) {
-        if let Some(hook) = &self.host.turn_end_hook
-            && !self.pending_clear
-        {
-            let machine = self.state.cached_machine_history();
-            hook(&self.conversation, machine.as_ref());
-        }
+        let machine = self.state.cached_machine_history();
+        self.fire_turn_end_hook(machine.as_ref());
     }
 
     /// Install a whole prior conversation as the session's starting
@@ -3292,11 +3289,12 @@ impl TuiApp {
     /// the conversation snapshot beside the newest engine history,
     /// the host's save point — and the moment the conversation's first
     /// user row lands, since a session exists once a prompt has been
-    /// submitted and that row is what opens it. Not while a clear is
-    /// pending: the view was emptied when the command was keyed, and the
-    /// ended conversation's file stands as its last turn left it until the
-    /// verdict — the hook would publish that emptied view, a late reply
-    /// alone or nothing, over it. A poisoned lock is
+    /// submitted and that row is what opens it. While a clear is pending
+    /// the hook receives the rows the keystroke kept followed by whatever
+    /// landed since — the ended conversation as it stands, never the
+    /// emptied view — and the publish is filed under the session it
+    /// belongs to ([`fire_turn_end_hook`](Self::fire_turn_end_hook)). A
+    /// poisoned lock is
     /// recovered — the same policy the observer writes with — so
     /// finalized data still graduates.
     ///
@@ -3321,9 +3319,11 @@ impl TuiApp {
                 steered: true,
                 ..
             } = graduation
-                && !self.sent_is_stale(graduation, Self::stamped_under(graduation))
             {
-                self.mark_guidance_read(text);
+                let stamp = Self::stamped_under(graduation);
+                if self.sent_is_ahead(stamp) || !self.sent_is_stale(graduation, stamp) {
+                    self.mark_guidance_read(text);
+                }
             }
         }
         if !self.state.agent_running.load(Ordering::SeqCst) {
@@ -3585,11 +3585,28 @@ impl TuiApp {
                     })
             });
         }
-        if (turn_ended || first_prompt)
-            && !self.pending_clear
-            && let Some(hook) = &self.host.turn_end_hook
-        {
-            hook(&self.conversation, machine_history.as_ref());
+        if turn_ended || first_prompt {
+            self.fire_turn_end_hook(machine_history.as_ref());
+        }
+    }
+
+    /// Fire the turn-end hook with the conversation a save persists.
+    ///
+    /// The panel's conversation, except while a clear is pending: the
+    /// keystroke emptied the view and kept the rows, and the save carries
+    /// those followed by whatever landed since, under the session the panel
+    /// still names — the ended conversation's own saver, retired by the
+    /// rotation if the driver has moved on.
+    fn fire_turn_end_hook(&mut self, machine: Option<&Arc<Vec<loopctl::message::Message>>>) {
+        let Some(hook) = &self.host.turn_end_hook else {
+            return;
+        };
+        if let Some(kept) = self.cleared_view.as_deref() {
+            let mut rows = kept.to_vec();
+            rows.extend(self.conversation.iter().cloned());
+            hook(&rows, machine);
+        } else {
+            hook(&self.conversation, machine);
         }
     }
 

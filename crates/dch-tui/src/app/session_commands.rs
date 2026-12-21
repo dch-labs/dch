@@ -980,10 +980,9 @@ impl TuiApp {
                         ));
                     } else if config_fields::live(key) == Some(config_fields::Live::NextLaunch) {
                         let moved_default = match before.as_deref() {
-                            Some(before) if before != shown => format!(
-                                "; the default moved from {before} to {shown}, and the open \
-                                 terminal keeps {before} until the next launch"
-                            ),
+                            Some(before) if before != shown => {
+                                format!("; the default moved from {before} to {shown}")
+                            }
                             _ => String::new(),
                         };
                         self.post_notice(format!(
@@ -5109,32 +5108,43 @@ mod tests {
     }
 
     #[test]
-    fn an_unsetg_that_moved_a_next_launch_key_names_the_default_and_the_unchanged_terminal() {
-        // `mouse_capture = false` at launch and the key removed by hand: the
-        // reload reads the built-in `true`, but the open terminal keeps the
-        // capture it started with, and the notice says so.
-        let (_dir, _file, target) = file_target("[display]\nverbosity = \"quiet\"\n");
-        let mut inherited = dch_config::DchConfig::default();
-        inherited.display.mouse_capture = false;
-        let mut app = TuiApp::new(inherited);
+    fn an_unsetg_that_moved_a_next_launch_key_names_the_default_s_move_and_the_next_launch_alone() {
+        // Capture on at launch; `/setg mouse_capture false` writes the file
+        // and moves the panel's config, the terminal untouched; the key is
+        // then removed by hand. The reload moves the default back to the
+        // built-in `true`, and the notice names that move and the launch
+        // that reads it — never a terminal value, which the panel does not
+        // track for these keys: the open terminal still has capture on,
+        // whatever the config said a moment ago.
+        let (_dir, file, target) = file_target("[display]\nverbosity = \"quiet\"\n");
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
         app.set_defaults_target(Some(target));
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         app.set_submit_tx(tx);
+        command_output(&mut app, "/setg mouse_capture false");
         assert_eq!(
             TuiApp::shown_value("mouse_capture", &app.config),
             "false",
-            "the fixture: the session started with capture disabled, the file no longer says it"
+            "the fixture: the panel's config followed the written default"
         );
+        let text = std::fs::read_to_string(&file).expect("the file reads");
+        let kept: Vec<&str> = text
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("mouse_capture"))
+            .collect();
+        std::fs::write(&file, format!("{}\n", kept.join("\n")))
+            .expect("the key is removed by hand");
         let out = command_output(&mut app, "/unsetg mouse_capture");
         assert!(
             out.contains("mouse_capture has no default in your file to drop")
                 && out.contains("nothing was written")
-                && out.contains(
-                    "the default moved from false to true, and the open terminal keeps false \
-                     until the next launch"
-                )
+                && out.contains("the default moved from false to true")
                 && out.contains("the next launch reads the file as it stands"),
-            "the notice names the default that moved and the terminal that did not: {out:?}"
+            "the notice names the default's move and the launch that reads it: {out:?}"
+        );
+        assert!(
+            !out.contains("terminal"),
+            "and claims nothing about the open terminal, which the panel does not track: {out:?}"
         );
         assert!(
             !out.contains("reloading it moved"),

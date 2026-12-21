@@ -64,7 +64,7 @@ fn seed_resumed_machine(
 /// definition.
 fn seed_resumed_tokens(state: &TuiObserverState, control: &ResumeControl) {
     if let ResumeControl::Resumed(outcome) = control {
-        seed_token_counters(state, outcome.tokens);
+        seed_token_counters(state, Some(outcome.session_id), outcome.tokens);
     }
 }
 
@@ -73,8 +73,18 @@ fn seed_resumed_tokens(state: &TuiObserverState, control: &ResumeControl) {
 /// The accounting core both resume paths drive — the launch through
 /// [`seed_resumed_tokens`], a mid-session `/resume` directly — so the
 /// four figures continue as one set: the cumulative totals, the last
-/// turn's input, and the context the display's bar reads.
-fn seed_token_counters(state: &TuiObserverState, from: crate::session::SessionTokens) {
+/// turn's input, and the context the display's bar reads. The seed also
+/// names the session the counters belong to, so a publish that reads them
+/// before the save target has moved can tell whose accounting it holds.
+fn seed_token_counters(
+    state: &TuiObserverState,
+    session: Option<uuid::Uuid>,
+    from: crate::session::SessionTokens,
+) {
+    *state
+        .token_session
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = session;
     let mut tokens = state
         .tokens
         .lock()
@@ -1175,7 +1185,10 @@ pub(crate) async fn tear_down_driver_bounded(driver: tokio::task::JoinHandle<()>
 /// this hook's: its envelope reaches the file through the saver's own
 /// metadata save, with no live history or totals read for it, so a
 /// verdict taken after a resume moved the saver can never carry the
-/// resumed session's counters under the ended one.
+/// resumed session's counters under the ended one. The counters are read
+/// only when they are stamped for the panel's session: a resume seeds them
+/// before it moves the saver, and a completion draining in that window is
+/// published under the session's own last totals instead.
 fn install_turn_end_hook(
     app: &mut TuiApp,
     state: &dch_tui::TuiObserverState,
@@ -1200,10 +1213,16 @@ fn install_turn_end_hook(
             compactions: recorded_compactions(conversation),
             saver: None,
         });
+        let counters_own = *hook_state
+            .token_session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let counters_are_the_panel_s =
+            counters_own.is_none_or(|owned| panel_session.is_none_or(|panel| owned == panel));
         let Some(published) = transcript_handle.send_pair_as(
             panel_session,
             conversation.to_vec(),
-            snapshot_tokens(&hook_tokens),
+            counters_are_the_panel_s.then(|| snapshot_tokens(&hook_tokens)),
             machine,
         ) else {
             return;
@@ -1872,7 +1891,7 @@ pub(crate) async fn resume_into_session(
         .mode_cell
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = standing_mode;
-    seed_token_counters(&context.state, outcome.tokens);
+    seed_token_counters(&context.state, Some(target), outcome.tokens);
     let adopted = filtered_machine_history(&Arc::new(machine));
     store_machine_history(&context.state, Some(target), &adopted);
     transcript.retarget(
@@ -3199,8 +3218,15 @@ mod tests {
         );
     }
 
-    /// A session with its turn on disk, its hook installed, and a `/clear` keyed and pending.
-    fn cleared_view_with_a_late_turn_end() -> (
+    /// A session with its turn on disk, its hook installed, a `/clear` keyed and pending, and a late reply queued.
+    ///
+    /// With `turn_end`, the reply comes behind its run end and publication,
+    /// so the drain that lands it fires the hook; without, the reply lands
+    /// alone and the drain fires nothing, leaving the save to the exit's own
+    /// flush.
+    fn cleared_view_with_a_late_row(
+        turn_end: bool,
+    ) -> (
         tempfile::TempDir,
         uuid::Uuid,
         TranscriptHandle,
@@ -3252,26 +3278,26 @@ mod tests {
             app.conversation().is_empty(),
             "the view empties as the command is keyed"
         );
-        // A run end, its publication, and the reply that completed as the
-        // clear was keyed: the turn end that drains behind the keystroke.
-        state
-            .graduations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(dch_tui::Graduation::RunEnded {
-                duration_ms: 1_000,
-                success: true,
-                boundary: 0,
-            });
-        state
-            .turn_histories
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(dch_tui::TurnPublication {
-                passes: 0,
-                boundary: 0,
-                history: Arc::new(vec![loopctl::message::Message::user("A's question")]),
-            });
+        if turn_end {
+            state
+                .graduations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(dch_tui::Graduation::RunEnded {
+                    duration_ms: 1_000,
+                    success: true,
+                    boundary: 0,
+                });
+            state
+                .turn_histories
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(dch_tui::TurnPublication {
+                    passes: 0,
+                    boundary: 0,
+                    history: Arc::new(vec![loopctl::message::Message::user("A's question")]),
+                });
+        }
         state
             .graduations
             .lock()
@@ -3284,95 +3310,291 @@ mod tests {
         (dir, first, handle, worker, app)
     }
 
-    fn the_ended_file_stands_as_its_turn_left_it(dir: &tempfile::TempDir, first: uuid::Uuid) {
+    fn the_ended_file_holds_its_turn_and_the_late_reply(
+        dir: &tempfile::TempDir,
+        first: uuid::Uuid,
+    ) {
         let saved = crate::tui::test_support::saved_messages(dir.path(), first);
+        let texts: Vec<String> = saved.iter().map(|row| format!("{row:?}")).collect();
         assert_eq!(
-            saved.len(),
-            2,
-            "the ended conversation's file stands as its last turn left it, never the emptied \
-             view: {saved:?}"
+            texts.len(),
+            3,
+            "the original prompt, its answer and the late reply: {texts:?}"
         );
         assert!(
-            saved
-                .iter()
-                .any(|row| format!("{row:?}").contains("A's first question")),
-            "and still holds the turn's prompt"
+            texts[0].contains("A's first question")
+                && texts[1].contains("A's answer")
+                && texts[2].contains("A's late reply"),
+            "in their order: {texts:?}"
+        );
+    }
+
+    fn the_fresh_file_is_not_built_from_the_ended_rows(dir: &tempfile::TempDir, fresh: uuid::Uuid) {
+        assert!(
+            !dir.path()
+                .join(fresh.to_string())
+                .join("session.json")
+                .exists(),
+            "the fresh session's file is not built from the ended conversation's rows"
         );
     }
 
     #[test]
     fn a_refused_clear_leaves_the_file_whole_through_the_next_publish() {
         // The driver refuses the rewind: the session stands, the keystroke's
-        // emptied rows come back, and the turn end drained after it
-        // publishes the conversation — its late reply included — over a file
-        // that still holds the turn, never an emptied view over it.
-        let (dir, first, _handle, worker, mut app) = cleared_view_with_a_late_turn_end();
+        // emptied rows come back with the late reply behind them, and the
+        // file holds the turn and the reply — never an emptied view.
+        let (dir, first, _handle, worker, mut app) = cleared_view_with_a_late_row(true);
         app.apply_session_update(dch_tui::SessionUpdate::ClearRefused);
         app.drain_late_graduations_at_exit();
         assert_eq!(worker.join(), 0, "every save lands");
-        let saved = crate::tui::test_support::saved_messages(dir.path(), first);
-        assert_eq!(
-            saved.len(),
-            3,
-            "the turn, its late reply, nothing dropped: {saved:?}"
-        );
+        the_ended_file_holds_its_turn_and_the_late_reply(&dir, first);
         assert!(
-            saved
-                .iter()
-                .any(|row| format!("{row:?}").contains("A's first question")),
-            "and the turn's prompt is still there"
-        );
-        assert!(
-            saved
-                .iter()
-                .any(|row| format!("{row:?}").contains("A's late reply")),
-            "with the reply that completed as the clear was keyed"
+            app.conversation().len() == 3,
+            "and the standing session's view holds them too: {:?}",
+            app.conversation()
         );
     }
 
     #[test]
-    fn a_turn_end_drained_while_a_clear_is_pending_publishes_nothing_over_the_ended_file() {
-        // The clear empties the view at its keystroke; a run that ended
-        // just before drains its turn end after it, and the hook would
-        // publish the emptied view — a late reply alone, or nothing — over
-        // the ended conversation's file. The publish is withheld until the
-        // verdict.
-        let (dir, first, _handle, worker, mut app) = cleared_view_with_a_late_turn_end();
+    fn a_turn_end_drained_while_a_clear_is_pending_saves_the_ended_conversation_as_it_stands() {
+        // The clear empties the view at its keystroke and keeps the rows; a
+        // run that ended just before drains its turn end after it. The
+        // publish carries the kept rows followed by the late reply — the
+        // ended conversation as it stands, never the emptied view alone —
+        // under the session the panel still names.
+        let (dir, first, _handle, worker, mut app) = cleared_view_with_a_late_row(true);
         app.drain_late_graduations_at_exit();
         assert_eq!(worker.join(), 0, "every save lands");
-        the_ended_file_stands_as_its_turn_left_it(&dir, first);
+        the_ended_file_holds_its_turn_and_the_late_reply(&dir, first);
     }
 
     #[test]
-    fn the_exit_s_flush_during_a_pending_clear_publishes_nothing_over_the_ended_file() {
-        // The exit does not wait for a frame: it fires the hook itself, and
-        // a clear keyed just before it has already emptied the view. The
-        // same withholding holds — the ended conversation's file stands as
-        // its last turn left it.
-        let (dir, first, _handle, worker, mut app) = cleared_view_with_a_late_turn_end();
+    fn the_landed_clear_drops_the_kept_rows_with_the_file_already_whole() {
+        // The verdict that lands the rotation lets the kept rows go: the
+        // ended session's file already holds the turn and its late reply,
+        // and the view and the stash stand empty for the fresh session.
+        let (dir, first, handle, worker, mut app) = cleared_view_with_a_late_row(true);
+        let fresh = handle.rotate("m");
+        app.drain_late_graduations_at_exit();
+        app.apply_session_update(dch_tui::SessionUpdate::SessionId {
+            id: fresh.clone(),
+            cleared: true,
+            generation: 1,
+        });
+        assert_eq!(worker.join(), 0, "every save lands");
+        the_ended_file_holds_its_turn_and_the_late_reply(&dir, first);
+        assert!(
+            app.conversation().is_empty(),
+            "the view stands empty for the fresh session: {:?}",
+            app.conversation()
+        );
+        let fresh = uuid::Uuid::parse_str(&fresh).expect("the rotation mints an id");
+        the_fresh_file_is_not_built_from_the_ended_rows(&dir, fresh);
+    }
+
+    #[test]
+    fn the_exit_s_flush_during_a_pending_clear_saves_the_ended_conversation_too() {
+        // The exit drains the late graduations and then fires the hook
+        // itself, and a clear keyed just before it has already emptied the
+        // view. The same conversation reaches the hook — the kept rows and
+        // the late reply — under the ended session's saver.
+        let (dir, first, _handle, worker, mut app) = cleared_view_with_a_late_row(true);
+        app.drain_late_graduations_at_exit();
         app.flush_turn_end();
         assert_eq!(worker.join(), 0, "every save lands");
-        the_ended_file_stands_as_its_turn_left_it(&dir, first);
+        the_ended_file_holds_its_turn_and_the_late_reply(&dir, first);
     }
 
     #[test]
-    fn a_turn_end_drained_after_the_rotation_but_before_its_verdict_publishes_nothing_either() {
-        // The driver rotated meanwhile — the saver the hook would file the
-        // completion under is the one it retired — and the verdict has not
-        // reached the panel: the same withholding holds, and the fresh
-        // session's file is not opened by the ended conversation's rows.
-        let (dir, first, handle, worker, mut app) = cleared_view_with_a_late_turn_end();
+    fn the_exit_s_flush_saves_a_late_reply_no_drain_fired_the_hook_for() {
+        let (dir, first, _handle, worker, mut app) = cleared_view_with_a_late_row(false);
+        app.drain_late_graduations_at_exit();
+        app.flush_turn_end();
+        assert_eq!(worker.join(), 0, "every save lands");
+        the_ended_file_holds_its_turn_and_the_late_reply(&dir, first);
+    }
+
+    #[test]
+    fn a_turn_end_drained_after_the_rotation_but_before_its_verdict_is_filed_under_the_retired_saver()
+     {
+        // The driver rotated meanwhile: the live saver is the fresh
+        // session's, and the publish goes through the one the rotation
+        // retired. The fresh session's file takes none of the ended rows.
+        let (dir, first, handle, worker, mut app) = cleared_view_with_a_late_row(true);
         let fresh = handle.rotate("m");
         app.drain_late_graduations_at_exit();
         assert_eq!(worker.join(), 0, "every save lands");
-        the_ended_file_stands_as_its_turn_left_it(&dir, first);
+        the_ended_file_holds_its_turn_and_the_late_reply(&dir, first);
         let fresh = uuid::Uuid::parse_str(&fresh).expect("the rotation mints an id");
-        assert!(
-            !dir.path()
-                .join(fresh.to_string())
-                .join("session.json")
-                .exists(),
-            "and the fresh session's file is not opened by the ended conversation's rows"
+        the_fresh_file_is_not_built_from_the_ended_rows(&dir, fresh);
+    }
+
+    #[test]
+    fn a_retired_completion_carries_its_own_session_s_totals_not_the_resumed_counters() {
+        // A's completion drains after the resume reseeded the shared
+        // counters with B's totals: filed under A's retired saver, it
+        // carries the totals A's last save did — the rows and their
+        // accounting stay one session's — and B's own publish carries B's.
+        let (saver, dir, first) = crate::tui::test_support::worker_saver();
+        let (handle, worker) = TranscriptWorker::spawn(saver);
+        let memory = dch_tui::PermissionMemory::default();
+        let state = TuiObserverState::new();
+        state.note_panel_session(Some(first));
+        let mut app = TuiApp::from_observer_state(
+            crate::tui::test_support::unreachable_config(),
+            state.clone(),
+        );
+        install_turn_end_hook(&mut app, &state, handle.clone(), &memory);
+        let mut counts = state
+            .tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        counts.cumulative_input = 7;
+        counts.cumulative_output = 3;
+        counts.input = 5;
+        counts.context_tokens = 11;
+        drop(counts);
+        app.seed_messages(vec![dch_tui::TuiMessage::User {
+            text: "A's first question".to_string(),
+            timestamp: chrono::Utc::now(),
+            steered: false,
+            unsent: false,
+        }]);
+        app.flush_turn_end();
+        let file = dir.path().join(first.to_string()).join("session.json");
+        for _ in 0..2000 {
+            if file.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let second = uuid::Uuid::new_v4();
+        handle.retarget(
+            second,
+            "m",
+            None,
+            None,
+            AdoptedState {
+                overlay: dch_config::SessionOverlay::new(),
+                history: Vec::new(),
+                adopted_at: chrono::Utc::now(),
+            },
+        );
+        let mut counts = state
+            .tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        counts.cumulative_input = 90;
+        counts.cumulative_output = 80;
+        counts.input = 70;
+        counts.context_tokens = 60;
+        drop(counts);
+        app.push_message(dch_tui::TuiMessage::Assistant {
+            blocks: vec![dch_tui::message::ContentBlock::Text {
+                text: "A's reply, drained after the saver moved".to_string(),
+            }],
+            timestamp: chrono::Utc::now(),
+            duration_ms: None,
+        });
+        app.flush_turn_end();
+        app.apply_session_update(dch_tui::SessionUpdate::Resumed {
+            id: second.to_string(),
+            transcript: Vec::new(),
+            tokens: dch_tui::ResumedTokens {
+                cumulative_input: 90,
+                cumulative_output: 80,
+                last_input: 70,
+                context_tokens: 60,
+            },
+            permission_mode: dch_config::PermissionMode::default(),
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            generation: 1,
+        });
+        app.seed_messages(vec![dch_tui::TuiMessage::User {
+            text: "B's first question".to_string(),
+            timestamp: chrono::Utc::now(),
+            steered: false,
+            unsent: false,
+        }]);
+        app.flush_turn_end();
+        assert_eq!(worker.join(), 0, "every save lands");
+        let a = crate::session::load_with_meta_in(first, dir.path()).expect("A's file stands");
+        assert_eq!(
+            (a.tokens.cumulative_input, a.tokens.cumulative_output),
+            (7, 3),
+            "A's late completion carries the totals A's last save did, never the resumed \
+             session's"
+        );
+        assert_eq!(
+            a.messages.len(),
+            2,
+            "A's prompt and its late reply: {:?}",
+            a.messages
+        );
+        let b = crate::session::load_with_meta_in(second, dir.path()).expect("B's file stands");
+        assert_eq!(
+            (b.tokens.cumulative_input, b.tokens.cumulative_output),
+            (90, 80),
+            "and B's own publish carries B's totals"
+        );
+        assert_eq!(b.messages.len(), 1, "B's prompt alone: {:?}", b.messages);
+    }
+
+    #[test]
+    fn a_completion_drained_before_the_target_moves_keeps_its_totals_once_the_counters_are_the_resumed_session_s()
+     {
+        let (saver, dir, first) = crate::tui::test_support::worker_saver();
+        let (handle, worker) = TranscriptWorker::spawn(saver);
+        let memory = dch_tui::PermissionMemory::default();
+        let state = TuiObserverState::new();
+        state.note_panel_session(Some(first));
+        let mut app = TuiApp::from_observer_state(
+            crate::tui::test_support::unreachable_config(),
+            state.clone(),
+        );
+        install_turn_end_hook(&mut app, &state, handle, &memory);
+        let mut counts = state
+            .tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        counts.cumulative_input = 7;
+        counts.cumulative_output = 3;
+        drop(counts);
+        app.seed_messages(vec![dch_tui::TuiMessage::User {
+            text: "A's first question".to_string(),
+            timestamp: chrono::Utc::now(),
+            steered: false,
+            unsent: false,
+        }]);
+        app.flush_turn_end();
+        let resumed = uuid::Uuid::new_v4();
+        seed_token_counters(
+            &state,
+            Some(resumed),
+            crate::session::SessionTokens {
+                cumulative_input: 90,
+                cumulative_output: 80,
+                last_input_tokens: 40,
+                context_tokens: 60,
+            },
+        );
+        app.push_message(dch_tui::TuiMessage::Assistant {
+            blocks: vec![dch_tui::message::ContentBlock::Text {
+                text: "A's reply, drained before the target moved".to_string(),
+            }],
+            timestamp: chrono::Utc::now(),
+            duration_ms: None,
+        });
+        app.flush_turn_end();
+        assert_eq!(worker.join(), 0, "every save lands");
+        let a = crate::session::load_with_meta_in(first, dir.path())
+            .expect("the outgoing session's file");
+        assert_eq!(
+            (a.tokens.cumulative_input, a.tokens.cumulative_output),
+            (7, 3),
+            "A's rows carry A's own totals, never the resumed session's"
         );
     }
 
@@ -3528,6 +3750,7 @@ mod tests {
         let (_observer, state) = TuiObserverState::new().into_observer();
         seed_token_counters(
             &state,
+            None,
             crate::session::SessionTokens {
                 cumulative_input: 11,
                 cumulative_output: 7,

@@ -85,8 +85,7 @@ impl SharedOtel {
     }
 }
 
-/// Build the exporter for `otlp` over the recorder's metrics hooks, under
-/// `policy`.
+/// Build the exporter for `otlp` over the recorder's metrics hooks, under `policy`.
 ///
 /// `policy` is the sink's own — the global one narrowed to the table's
 /// `capture` list — and every content decision is read from it: the prompt
@@ -111,7 +110,8 @@ impl SharedOtel {
 ///
 /// The exporter's own reason, in the SDK's words, when the layer cannot be
 /// built from the configuration — an endpoint it cannot parse, a client it
-/// cannot start.
+/// cannot start — and the transport refusal for an endpoint a credential
+/// rides over cleartext ([`credential_transport_refusal`]).
 #[cfg(feature = "telemetry-otel")]
 pub(crate) fn build(
     otlp: &OtlpSinkOptions,
@@ -119,6 +119,14 @@ pub(crate) fn build(
     agent: Arc<MetricsObserver>,
     registry: Arc<MetricsRegistry>,
 ) -> Result<SharedOtel, String> {
+    if let Some(refusal) = credential_transport_refusal(
+        &otlp.endpoint,
+        "the otlp sink's endpoint",
+        &otlp.headers,
+        |name| std::env::var_os(name),
+    ) {
+        return Err(refusal);
+    }
     let metrics = match otlp.metrics {
         dch_telemetry::MetricsMode::Off => None,
         dch_telemetry::MetricsMode::SpanAttributes => Some(OtelMetricsMode::SpanAttributes),
@@ -153,6 +161,36 @@ pub(crate) fn build(
         layer: Arc::new(layer),
         admits: admission(content),
     })
+}
+
+/// The transport refusal for `endpoint`, when a resolved header carries a credential to it.
+///
+/// Judged where the exporter is built, once a value rides the header — never
+/// by the loader, which reads the table before the environment does and
+/// would refuse a dormant table a launch builds no exporter from. A header
+/// a credential rides ([`dch_config::is_credential_header`]) reaches the
+/// endpoint on every export, so the endpoint must satisfy
+/// [`dch_config::require_secure_url`]: `https://`, or `http://` on a loopback
+/// host with no proxy the connection would use standing before it, the
+/// bypass list counted through `lookup`. A header set naming none of them
+/// builds on the scheme check the loader made alone. The refusal names
+/// `what`, never the endpoint, which may carry a credential in its userinfo
+/// or its query.
+pub(crate) fn credential_transport_refusal(
+    endpoint: &str,
+    what: &str,
+    headers: &[(String, String)],
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<String> {
+    headers
+        .iter()
+        .any(|(name, _)| dch_config::is_credential_header(name))
+        .then(|| {
+            dch_config::require_secure_url_from(endpoint, what, lookup)
+                .err()
+                .map(|err| err.to_string())
+        })
+        .flatten()
 }
 
 /// What the gate admits.

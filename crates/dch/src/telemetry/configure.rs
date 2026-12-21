@@ -1365,7 +1365,17 @@ fn build_sinks_with(
                 )),
             },
             SinkOptions::Http(http) => {
-                if http.unset_headers.is_empty() {
+                if let Some(refusal) = export::credential_transport_refusal(
+                    &http.url,
+                    "the http sink's url",
+                    &http.headers,
+                    |name| lookup(name).ok().map(std::ffi::OsString::from),
+                ) {
+                    said.push((
+                        "http",
+                        format!("the http sink could not be built and is skipped: {refusal}"),
+                    ));
+                } else if http.unset_headers.is_empty() {
                     #[cfg(feature = "telemetry-http")]
                     {
                         let policy = SinkOptions::Http(http.clone()).policy(&options.policy);
@@ -3732,6 +3742,152 @@ mod tests {
     /// `None` for one left unset — the shape of a key exported empty, or
     /// never exported at all.
     #[cfg(feature = "telemetry-langfuse")]
+    #[cfg(feature = "telemetry-otel")]
+    #[test]
+    fn a_credentialed_cleartext_endpoint_refuses_the_otlp_exporter_by_name() {
+        // The loader passed the table on its scheme alone; the exporter's
+        // build reads the resolved header, finds a credential riding it, and
+        // refuses the cleartext endpoint with the transport rule's words —
+        // naming the setting, never the endpoint or the credential. The
+        // same endpoint without a credential header builds as before, and
+        // its exporter is shut down after, its worker with it.
+        let _environment = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _switch = crate::telemetry::test_support::lock_prompt_switch();
+        let full = ContentPolicy::with_default_capture(Detail::Full);
+        let narrowed = |otlp: &OtlpSinkOptions| SinkOptions::Otlp(otlp.clone()).policy(&full);
+        let mut options = OtlpSinkOptions {
+            endpoint: "http://collector.example:4318?token=private-value".to_owned(),
+            service_name: "dch".to_owned(),
+            ..OtlpSinkOptions::default()
+        };
+        let exporter = export::build(
+            &options,
+            &narrowed(&options),
+            Arc::new(MetricsObserver::new()),
+            Arc::new(MetricsRegistry::default()),
+        )
+        .expect("a credential-free cleartext endpoint builds on its scheme alone");
+        let _ = exporter.shut_down();
+        options.headers = vec![(
+            "Authorization".to_string(),
+            "Basic cHJpdmF0ZQ==".to_string(),
+        )];
+        let refusal = export::build(
+            &options,
+            &narrowed(&options),
+            Arc::new(MetricsObserver::new()),
+            Arc::new(MetricsRegistry::default()),
+        )
+        .err()
+        .expect("a credentialed cleartext endpoint is refused at the build");
+        assert!(
+            refusal.contains("the otlp sink's endpoint must be an https:// URL naming a host"),
+            "in the transport rule's words: {refusal}"
+        );
+        assert!(
+            !refusal.contains("collector.example")
+                && !refusal.contains("private-value")
+                && !refusal.contains("cHJpdmF0ZQ"),
+            "naming neither the endpoint nor the credential: {refusal}"
+        );
+    }
+
+    #[test]
+    fn a_bypass_list_naming_the_loopback_host_lets_a_credentialed_exporter_build() {
+        // Behind a proxy, a credentialed loopback endpoint builds only when
+        // the bypass list names the host — then the connection is direct and
+        // nothing stands between; a list naming another host, or none,
+        // leaves the proxy between and the endpoint refused.
+        let headers = vec![(
+            "Authorization".to_string(),
+            "Basic cHJpdmF0ZQ==".to_string(),
+        )];
+        let endpoint = "http://localhost:3100/api/public/otel";
+        let behind = |no_proxy: Option<&'static str>| {
+            move |name: &str| match name {
+                "HTTP_PROXY" => Some(std::ffi::OsString::from("http://proxy.example:3128")),
+                "NO_PROXY" => no_proxy.map(std::ffi::OsString::from),
+                _ => None,
+            }
+        };
+        assert_eq!(
+            export::credential_transport_refusal(
+                endpoint,
+                "the otlp sink's endpoint",
+                &headers,
+                behind(Some("localhost"))
+            ),
+            None,
+            "the list names the host: the connection is direct"
+        );
+        let refusal = export::credential_transport_refusal(
+            endpoint,
+            "the otlp sink's endpoint",
+            &headers,
+            behind(Some("example.com")),
+        )
+        .expect("a proxy the connection would use stands between");
+        assert!(
+            refusal.contains("cleartext to a loopback host is refused while a proxy is configured"),
+            "{refusal}"
+        );
+        assert_eq!(
+            export::credential_transport_refusal(
+                endpoint,
+                "the otlp sink's endpoint",
+                &[("x-tenant".to_string(), "acme".to_string())],
+                behind(None),
+            ),
+            None,
+            "a header set without a credential keeps the scheme check alone"
+        );
+    }
+
+    #[test]
+    fn a_credentialed_cleartext_url_skips_the_http_sink_with_the_transport_wording() {
+        // The http sink's resolved headers carry a credential to a cleartext
+        // URL: the sink is skipped with one notice in the transport rule's
+        // words, naming neither the URL nor the credential, and no recorder
+        // stands over it.
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = dch_config::DchConfig::from_toml_str(concat!(
+            "[[telemetry.sinks]]\ntype = \"http\"\nurl = \"http://collector.example/x?token=private-value\"\n",
+            "headers_env = { Authorization = \"DCH_TEST_HTTP_TOKEN\" }\n"
+        ))
+        .expect("the table loads on its scheme alone");
+        let lookup = |name: &str| match name {
+            "DCH_TEST_HTTP_TOKEN" => Ok("Basic cHJpdmF0ZQ==".to_string()),
+            _ => Err(std::env::VarError::NotPresent),
+        };
+        let options = options_from_with(&config, &flags(&[]), &instance, &lookup);
+        let mut said = Vec::new();
+        let (sinks, exporter, langfuse) =
+            build_sinks_with(&options, dir.path(), &mut said, &lookup, &mut Vec::new());
+        assert!(
+            sinks.is_empty() && exporter.is_none() && langfuse.is_none(),
+            "nothing stands: {said:?}"
+        );
+        assert_eq!(said.len(), 1, "one notice: {said:?}");
+        assert_eq!(said[0].0, "http");
+        assert!(
+            said[0]
+                .1
+                .contains("the http sink's url must be an https:// URL naming a host"),
+            "in the transport rule's words: {}",
+            said[0].1
+        );
+        assert!(
+            !said[0].1.contains("collector.example")
+                && !said[0].1.contains("private-value")
+                && !said[0].1.contains("cHJpdmF0ZQ"),
+            "naming neither the URL nor the credential: {}",
+            said[0].1
+        );
+    }
+
     fn keys(
         public: Option<&str>,
         secret: Option<&str>,

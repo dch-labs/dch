@@ -129,17 +129,27 @@ pub(crate) struct TranscriptHandle {
     /// Shared by every clone, and read or written only under the saver lock.
     metadata_unsaved: Arc<AtomicBool>,
 
-    /// The saver the target just left, for a completion that drains late.
+    /// The session the target just left, for a completion that drains late.
     ///
-    /// A turn can end while the driver resumes another session, and the
-    /// panel drains that completion only after the move: its rows belong to
-    /// the conversation the outgoing saver names, so they are filed under
-    /// that saver rather than dropped, and never under the session that
-    /// followed. Set by a retarget to the saver it replaced — a rotation
-    /// sets none, the panel withholding every publish while a clear is
-    /// pending — and `None` until one has. One saver deep: a completion for
-    /// a session before the last is older than any the queue holds.
-    retired: Arc<std::sync::Mutex<Option<Arc<crate::session::SessionSaver>>>>,
+    /// A turn can end while the driver moves the target onto another
+    /// session — a resume, or a `/clear` whose view the panel emptied at
+    /// its keystroke — and the panel drains that completion only after the
+    /// move: its rows belong to the conversation the outgoing saver names,
+    /// so they are filed under that saver rather than dropped, and never
+    /// under the session that followed. Set by the rotation or the
+    /// retarget to what it replaced, and `None` until one has. One saver
+    /// deep: a completion for a session before the last is older than any
+    /// the queue holds.
+    retired: Arc<std::sync::Mutex<Option<Retired>>>,
+
+    /// The totals the target's last publish carried.
+    ///
+    /// What a transition files beside the outgoing saver
+    /// ([`retired`](Self::retired)): a completion draining after a resume
+    /// carries the totals that session last saved with, never the shared
+    /// counters, which the resume has already reseeded for the session that
+    /// followed.
+    last_tokens: Arc<std::sync::Mutex<crate::session::SessionTokens>>,
 }
 
 impl Clone for TranscriptHandle {
@@ -160,6 +170,7 @@ impl Clone for TranscriptHandle {
             history_cell: Arc::clone(&self.history_cell),
             metadata_unsaved: Arc::clone(&self.metadata_unsaved),
             retired: Arc::clone(&self.retired),
+            last_tokens: Arc::clone(&self.last_tokens),
         }
     }
 }
@@ -234,7 +245,7 @@ impl TranscriptHandle {
         messages: Vec<TuiMessage>,
         tokens: crate::session::SessionTokens,
     ) -> bool {
-        self.send_pair_as(None, messages, tokens, None)
+        self.send_pair_as(None, messages, Some(tokens), None)
             .unwrap_or(false)
     }
 
@@ -243,22 +254,28 @@ impl TranscriptHandle {
     /// The turn-end hook's publish: `session` names the session the panel's
     /// transcript belongs to, and the saver for it is pinned once, under the
     /// saver lock — the target's own while it still stands there, otherwise
-    /// the saver the retarget retired, so a completion that drains after a
-    /// resume is still filed under the conversation that produced it rather
-    /// than dropped, and never under the session that followed — a rotation
-    /// publishes nothing in its window, the panel withholding every publish
-    /// while the clear is pending. Both halves are queued in that one locked
-    /// step, so the machine history cannot take a later pin and land under
-    /// another saver. A session the target never held and did not just leave files
-    /// nothing (`None`); a session held without a saver standing for it
-    /// answers the same. `None` for `session` names no identity and pins the
+    /// the session the transition retired, so a completion that drains
+    /// after a resume or a rotation is still filed under the conversation
+    /// that produced it rather than dropped, and never under the session
+    /// that followed — with that session's last totals, never the shared
+    /// counters the move has reseeded. Both halves are queued in that one
+    /// locked step, so the machine history cannot take a later pin and land
+    /// under another saver. A session the target never held and did not
+    /// just leave files nothing (`None`); a session held without a saver
+    /// standing for it answers the same. `None` for `session` names no identity and pins the
     /// target as it stands, as [`send`](Self::send) does. A model switch
     /// keeps the session and the save with it.
+    ///
+    /// `tokens` is the shared counters as the hook read them, and `None`
+    /// when the hook could not vouch for them — seeded for a session other
+    /// than the one named: the publish then carries the named session's own
+    /// last totals, the current saver's record or the retired saver's, so no
+    /// publish files one session's rows under another's accounting.
     pub(crate) fn send_pair_as(
         &self,
         session: Option<uuid::Uuid>,
         messages: Vec<TuiMessage>,
-        tokens: crate::session::SessionTokens,
+        tokens: Option<crate::session::SessionTokens>,
         machine: Option<MachineSnapshot>,
     ) -> Option<bool> {
         let saver_cell = self
@@ -266,20 +283,22 @@ impl TranscriptHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let current = saver_cell.session_id();
-        let (pinned, opened) = match session {
-            None => (Arc::clone(&saver_cell), true),
-            Some(session) if session == current => (Arc::clone(&saver_cell), true),
-            Some(session) => {
-                let retired = self
-                    .retired
+        let retired = match session {
+            Some(session) if session != current => Some(
+                self.retired
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let retired = retired
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .as_ref()
-                    .filter(|retired| retired.session_id() == session)?;
-                (Arc::clone(retired), false)
-            }
+                    .filter(|retired| retired.saver.session_id() == session)?
+                    .clone(),
+            ),
+            _ => None,
         };
+        let opened = retired.is_none();
+        let pinned = retired.as_ref().map_or_else(
+            || Arc::clone(&saver_cell),
+            |retired| Arc::clone(&retired.saver),
+        );
         if opened && !self.opened.load(Ordering::SeqCst) {
             if !messages
                 .iter()
@@ -293,6 +312,17 @@ impl TranscriptHandle {
             self.metadata_unsaved.store(false, Ordering::SeqCst);
         }
         let saver = self.with_history_from_cell(&pinned);
+        let tokens = if let Some(retired) = retired {
+            retired.tokens
+        } else {
+            let mut last = self
+                .last_tokens
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let tokens = tokens.unwrap_or(*last);
+            *last = tokens;
+            tokens
+        };
         let saved_at = chrono::Utc::now();
         let mut machine = machine;
         if let Some(machine) = machine.as_mut() {
@@ -319,16 +349,21 @@ impl TranscriptHandle {
         Some(true)
     }
 
-    /// Keep `saver` as the one the target just left.
+    /// Keep `saver` as the session the target just left.
     ///
-    /// A retarget's first half, under the saver lock the caller holds: the
-    /// saver about to be replaced is what a completion draining after the
-    /// resume is filed under, and only the latest retired saver is kept.
+    /// A rotation's or a retarget's first half, under the saver lock the
+    /// caller holds: the saver about to be replaced is what a completion
+    /// draining after the move is filed under, with the totals the target's
+    /// last publish carried, and only the latest retired session is kept.
     fn retire(&self, saver: Arc<crate::session::SessionSaver>) {
+        let tokens = *self
+            .last_tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *self
             .retired
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(saver);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Retired { saver, tokens });
     }
 
     /// Queue the save target's envelope for its session, when it moved since a save last carried it.
@@ -540,6 +575,9 @@ impl TranscriptHandle {
             history_cell: Arc::new(std::sync::Mutex::new(None)),
             metadata_unsaved: Arc::new(AtomicBool::new(false)),
             retired: Arc::new(std::sync::Mutex::new(None)),
+            last_tokens: Arc::new(std::sync::Mutex::new(
+                crate::session::SessionTokens::default(),
+            )),
         }
     }
 
@@ -590,6 +628,7 @@ impl TranscriptHandle {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.hold_history_to(saver.session_id());
         self.pin_metadata(&saver);
+        self.retire(Arc::clone(&saver));
         let fresh = saver
             .with_identity(uuid::Uuid::new_v4(), model.to_string())
             .with_title(None)
@@ -1031,6 +1070,29 @@ struct TranscriptSnapshot {
     /// earlier, whatever the system clock did in between. In-process
     /// supersession reads this; the file's own stamp stays `saved_at`.
     revision: u64,
+}
+
+/// The session the target just left, with the totals its last save carried.
+///
+/// What a rotation or a retarget files in
+/// [`retired`](TranscriptHandle::retired): the saver a late completion is
+/// published under and the accounting that publication carries, so the rows
+/// and their totals stay one session's.
+#[derive(Clone)]
+struct Retired {
+    /// The outgoing session's saver, the destination of a late completion.
+    ///
+    /// Taken from the saver cell at the transition's first half, under the
+    /// saver lock; the writer aims the publish at that session's file
+    /// whatever the cell holds by then.
+    saver: Arc<crate::session::SessionSaver>,
+
+    /// The totals that session's last publish carried.
+    ///
+    /// Filed beside the saver by [`retire`](TranscriptHandle::retire) and
+    /// carried by every publish under it, so the rows and their accounting
+    /// stay one session's.
+    tokens: crate::session::SessionTokens,
 }
 
 /// One machine-history snapshot: the engine's committed conversation.
@@ -1989,6 +2051,9 @@ impl TranscriptWorker {
                 history_cell: Arc::new(std::sync::Mutex::new(None)),
                 metadata_unsaved: Arc::new(AtomicBool::new(false)),
                 retired: Arc::new(std::sync::Mutex::new(None)),
+                last_tokens: Arc::new(std::sync::Mutex::new(
+                    crate::session::SessionTokens::default(),
+                )),
             },
             TranscriptWorker {
                 pending: worker_pending,
@@ -2357,7 +2422,7 @@ mod tests {
             handle.send_pair_as(
                 Some(first),
                 vec![user("A's first question")],
-                crate::session::SessionTokens::default(),
+                Some(crate::session::SessionTokens::default()),
                 Some(machine(vec![loopctl::message::Message::user(
                     "A's first history"
                 )])),
@@ -2387,7 +2452,7 @@ mod tests {
                     user("A's first question"),
                     reply("A's reply, drained after the saver moved"),
                 ],
-                crate::session::SessionTokens::default(),
+                Some(crate::session::SessionTokens::default()),
                 Some(machine(vec![loopctl::message::Message::user(
                     "A's history, both turns"
                 )])),
@@ -2399,7 +2464,7 @@ mod tests {
             handle.send_pair_as(
                 Some(uuid::Uuid::new_v4()),
                 vec![user("a stranger's prompt")],
-                crate::session::SessionTokens::default(),
+                Some(crate::session::SessionTokens::default()),
                 None,
             ),
             None,

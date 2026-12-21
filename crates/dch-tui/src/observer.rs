@@ -1004,6 +1004,17 @@ pub struct TuiObserverState {
     /// Updated from stream and turn events.
     pub tokens: Arc<Mutex<TokenCounts>>,
 
+    /// The session the token counters belong to, as the last launch or resume seeded them.
+    ///
+    /// A resume reseeds the counters with the resumed session's own totals,
+    /// and for a moment the save target still stands on the session being
+    /// left: a completion of that session draining in the window would read
+    /// the counters and carry the resumed session's accounting under the
+    /// outgoing session's rows. The stamp lets the turn-end hand the
+    /// counters to a publish only when they are the panel's session's own,
+    /// and name the session's last totals otherwise.
+    pub token_session: Arc<Mutex<Option<uuid::Uuid>>>,
+
     /// The wake-up signal.
     ///
     /// The observer notifies after every mutation; the app's loop
@@ -1305,6 +1316,7 @@ impl TuiObserverState {
             overlay_generation: Arc::new(AtomicU64::new(0)),
             todo_graduation_generation: Arc::new(AtomicU64::new(0)),
             tokens: Arc::new(Mutex::new(TokenCounts::default())),
+            token_session: Arc::new(Mutex::new(None)),
             render_notify: Arc::new(event_listener::Event::new()),
             current_turn: Arc::new(Mutex::new(None)),
             health: Arc::new(Mutex::new(HealthNotice::Idle)),

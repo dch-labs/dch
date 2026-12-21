@@ -2624,7 +2624,7 @@ mod tests {
             DriverContext {
                 settled_mode: context.runner.permission_mode,
                 config: context,
-                defaults: Arc::new(dch_config::DchConfig::default()),
+                defaults: Arc::new(unreachable_config()),
                 defaults_hash: None,
                 overlay: dch_config::SessionOverlay::new(),
                 flags: Arc::new(dch_config::SessionOverlay::new()),

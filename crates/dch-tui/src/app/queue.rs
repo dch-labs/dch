@@ -1525,6 +1525,77 @@ mod tests {
     }
 
     #[test]
+    fn a_read_steer_stamped_for_the_resumed_session_marks_its_acceptance_before_the_return() {
+        // During a resume the observer stamps the read steer with the
+        // resumed session's id and the new boundary; the panel still holds
+        // the old session, so the landing holds the row for the verdict.
+        // Its read is marked all the same before the return is matched, or
+        // a returned steer with the same words would bind to the first
+        // acceptance — the one the run read.
+        let mut app = app();
+        app.set_composer_history(crate::input::ComposerHistory::new());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
+        app.run_command(crate::commands::Command::Resume {
+            target: Some("11111111-1111-1111-1111-111111111111".to_string()),
+        });
+        app.recall_guidance("again");
+        app.recall_guidance("a different steer between them");
+        app.recall_guidance("again");
+        app.state
+            .graduations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(crate::Graduation::Sent {
+                text: "again".to_string(),
+                steered: true,
+                session: Some(
+                    uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").expect("a uuid"),
+                ),
+                boundary: 1,
+                seq: 0,
+            });
+        app.set_guidance(Some(std::sync::Arc::new(Owed(std::sync::Mutex::new(
+            vec!["again".to_string()],
+        )))));
+        app.drain_shared_state();
+        assert!(
+            app.conversation().is_empty(),
+            "the row is held for the resumed session's verdict: {:?}",
+            app.conversation()
+        );
+        let entries = app.pending_fresh_recall.clone();
+        let [
+            PendingRecall::Guidance {
+                text: first,
+                read: first_read,
+            },
+            PendingRecall::Guidance {
+                text: between,
+                read: between_read,
+            },
+            PendingRecall::Prompt { text: requeued, .. },
+        ] = entries.as_slice()
+        else {
+            panic!("the read steer, the one between and the returned one: {entries:?}")
+        };
+        assert_eq!(first, "again");
+        assert!(
+            *first_read,
+            "the held steer's read marked its acceptance before the return was matched"
+        );
+        assert_eq!(between, "a different steer between them");
+        assert!(
+            !*between_read,
+            "the entry between was neither read nor returned"
+        );
+        assert_eq!(
+            requeued, "again",
+            "the returned steer's entry is the second acceptance, never the first"
+        );
+    }
+
+    #[test]
     fn a_returned_steer_becomes_the_prompt_it_was_requeued_as_on_the_side_list() {
         // Two steers sharing wording were accepted while a resume was
         // pending, each keeping a Guidance entry on the side list — no id,
