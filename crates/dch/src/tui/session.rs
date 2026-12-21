@@ -76,7 +76,7 @@ fn seed_resumed_tokens(state: &TuiObserverState, control: &ResumeControl) {
 /// turn's input, and the context the display's bar reads. The seed also
 /// names the session the counters belong to, so a publish that reads them
 /// before the save target has moved can tell whose accounting it holds.
-fn seed_token_counters(
+pub(crate) fn seed_token_counters(
     state: &TuiObserverState,
     session: Option<uuid::Uuid>,
     from: crate::session::SessionTokens,
@@ -1903,6 +1903,8 @@ pub(crate) async fn resume_into_session(
             overlay: adopted_overlay.clone(),
             history: resumed_history.clone(),
             adopted_at: outcome.saved_at,
+            tokens: outcome.tokens,
+            filtered: layer_notice.is_some(),
         },
     );
     context.state.note_adoption(target);
@@ -2988,6 +2990,8 @@ mod tests {
                 overlay: dch_config::SessionOverlay::new(),
                 history: Vec::new(),
                 adopted_at: chrono::Utc::now(),
+                tokens: crate::session::SessionTokens::default(),
+                filtered: false,
             },
         );
         app.push_message(dch_tui::TuiMessage::Assistant {
@@ -3375,7 +3379,7 @@ mod tests {
         // ended session's file already holds the turn and its late reply,
         // and the view and the stash stand empty for the fresh session.
         let (dir, first, handle, worker, mut app) = cleared_view_with_a_late_row(true);
-        let fresh = handle.rotate("m");
+        let fresh = handle.rotate("m", crate::session::SessionTokens::default());
         app.drain_late_graduations_at_exit();
         app.apply_session_update(dch_tui::SessionUpdate::SessionId {
             id: fresh.clone(),
@@ -3422,7 +3426,7 @@ mod tests {
         // session's, and the publish goes through the one the rotation
         // retired. The fresh session's file takes none of the ended rows.
         let (dir, first, handle, worker, mut app) = cleared_view_with_a_late_row(true);
-        let fresh = handle.rotate("m");
+        let fresh = handle.rotate("m", crate::session::SessionTokens::default());
         app.drain_late_graduations_at_exit();
         assert_eq!(worker.join(), 0, "every save lands");
         the_ended_file_holds_its_turn_and_the_late_reply(&dir, first);
@@ -3479,17 +3483,20 @@ mod tests {
                 overlay: dch_config::SessionOverlay::new(),
                 history: Vec::new(),
                 adopted_at: chrono::Utc::now(),
+                tokens: crate::session::SessionTokens::default(),
+                filtered: false,
             },
         );
-        let mut counts = state
-            .tokens
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        counts.cumulative_input = 90;
-        counts.cumulative_output = 80;
-        counts.input = 70;
-        counts.context_tokens = 60;
-        drop(counts);
+        seed_token_counters(
+            &state,
+            Some(second),
+            crate::session::SessionTokens {
+                cumulative_input: 90,
+                cumulative_output: 80,
+                last_input_tokens: 70,
+                context_tokens: 60,
+            },
+        );
         app.push_message(dch_tui::TuiMessage::Assistant {
             blocks: vec![dch_tui::message::ContentBlock::Text {
                 text: "A's reply, drained after the saver moved".to_string(),
@@ -3667,7 +3674,7 @@ mod tests {
             first,
             "before any move, the opening id stands"
         );
-        let rotated = handle.rotate("m");
+        let rotated = handle.rotate("m", crate::session::SessionTokens::default());
         worker.join();
         assert_eq!(
             exit_reads().to_string(),
@@ -3684,6 +3691,8 @@ mod tests {
                 overlay: dch_config::SessionOverlay::new(),
                 history: Vec::new(),
                 adopted_at: chrono::Utc::now(),
+                tokens: crate::session::SessionTokens::default(),
+                filtered: false,
             },
         );
         assert_eq!(

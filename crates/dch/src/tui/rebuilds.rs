@@ -4863,7 +4863,7 @@ mod tests {
             "the move records the session's standing override"
         );
 
-        let fresh = handle.rotate("m");
+        let fresh = handle.rotate("m", crate::session::SessionTokens::default());
         assert_ne!(fresh, id.to_string(), "the rotation mints a fresh id");
         assert_eq!(
             handle

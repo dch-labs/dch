@@ -136,19 +136,22 @@ pub(crate) struct TranscriptHandle {
     /// its keystroke — and the panel drains that completion only after the
     /// move: its rows belong to the conversation the outgoing saver names,
     /// so they are filed under that saver rather than dropped, and never
-    /// under the session that followed. Set by the rotation or the
-    /// retarget to what it replaced, and `None` until one has. One saver
-    /// deep: a completion for a session before the last is older than any
-    /// the queue holds.
+    /// under the session that followed, with the accounting the transition
+    /// filed beside it whenever the hook could not vouch for the shared
+    /// counters by then. Set by the rotation or the retarget to what it
+    /// replaced, and `None` until one has. One saver deep: a completion for
+    /// a session before the last is older than any the queue holds.
     retired: Arc<std::sync::Mutex<Option<Retired>>>,
 
     /// The totals the target's last publish carried.
     ///
     /// What a transition files beside the outgoing saver
-    /// ([`retired`](Self::retired)): a completion draining after a resume
-    /// carries the totals that session last saved with, never the shared
-    /// counters, which the resume has already reseeded for the session that
-    /// followed.
+    /// ([`retired`](Self::retired)) when it is a retarget, and what the
+    /// target's own publishes fall back to when the hook could not vouch for
+    /// the shared counters: the totals that session last published with — at
+    /// a retarget the resumed session's seed, at a rotation zero — never the
+    /// counters, which the transition has reseeded or left for the session
+    /// that followed.
     last_tokens: Arc<std::sync::Mutex<crate::session::SessionTokens>>,
 }
 
@@ -177,12 +180,15 @@ impl Clone for TranscriptHandle {
 
 /// The state a live resume adopted, as the retarget takes it.
 ///
-/// The three things the resume read into the saver — the filtered layer, the
-/// saved recall, and the stamp of the record it kept — travel together
-/// because they are one record: the layer and the recall are what the file
-/// will carry, and the stamp says whether the queue or the disk was the
-/// record adopted, which settles what the writer still holds for the
-/// session ([`PendingSaves::adopt_queued_of`]).
+/// What the resume read into the saver — the filtered layer, the saved
+/// recall, the stamp of the record it kept, and the resumed session's own
+/// accounting — travels together because it is one record: the layer and the
+/// recall are what the file will carry, the stamp says whether the queue or
+/// the disk was the record adopted, which settles what the writer still
+/// holds for the session ([`PendingSaves::adopt_queued_of`]), and the
+/// accounting is what the target's publishes fall back to when the shared
+/// counters cannot be vouched for. Whether the adoption filtered the layer
+/// decides if the file needs the adopted envelope's own save.
 #[derive(Debug, Clone)]
 pub(crate) struct AdoptedState {
     /// The session's layer, cut to what a session may carry and adopted against today's defaults.
@@ -204,6 +210,21 @@ pub(crate) struct AdoptedState {
     /// queued record at or after it was the record adopted and is re-queued
     /// under the adopted saver, one before it is stale and dropped.
     pub(crate) adopted_at: chrono::DateTime<chrono::Utc>,
+
+    /// The resumed session's own totals, as the resume seeded the shared counters.
+    ///
+    /// What the target's publishes carry when the hook could not vouch for
+    /// the shared counters: the accounting the session started this run
+    /// with, never the one the session before it left behind.
+    pub(crate) tokens: crate::session::SessionTokens,
+
+    /// Whether the adoption refused or dropped entries of the saved layer.
+    ///
+    /// The file still carries the layer as it was saved, with every entry
+    /// the user was told was refused; the retarget queues the adopted
+    /// envelope's own save, so the file states the adoption without waiting
+    /// for a publish or a commit that may never come.
+    pub(crate) filtered: bool,
 }
 
 impl TranscriptHandle {
@@ -270,7 +291,11 @@ impl TranscriptHandle {
     /// when the hook could not vouch for them — seeded for a session other
     /// than the one named: the publish then carries the named session's own
     /// last totals, the current saver's record or the retired saver's, so no
-    /// publish files one session's rows under another's accounting.
+    /// publish files one session's rows under another's accounting. A
+    /// vouched set always rides the publish, the retired saver's included:
+    /// the counters were the panel's session's when the hook read them, and
+    /// hold the completed turn's final figures, where the retired entry's
+    /// were captured at the move.
     pub(crate) fn send_pair_as(
         &self,
         session: Option<uuid::Uuid>,
@@ -313,7 +338,7 @@ impl TranscriptHandle {
         }
         let saver = self.with_history_from_cell(&pinned);
         let tokens = if let Some(retired) = retired {
-            retired.tokens
+            tokens.unwrap_or(retired.tokens)
         } else {
             let mut last = self
                 .last_tokens
@@ -353,13 +378,15 @@ impl TranscriptHandle {
     ///
     /// A rotation's or a retarget's first half, under the saver lock the
     /// caller holds: the saver about to be replaced is what a completion
-    /// draining after the move is filed under, with the totals the target's
-    /// last publish carried, and only the latest retired session is kept.
-    fn retire(&self, saver: Arc<crate::session::SessionSaver>) {
-        let tokens = *self
-            .last_tokens
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    /// draining after the move is filed under, with the accounting the
+    /// caller names — the ended session's final usage at a rotation, its
+    /// last publish's at a retarget — and only the latest retired session
+    /// is kept.
+    fn retire(
+        &self,
+        saver: Arc<crate::session::SessionSaver>,
+        tokens: crate::session::SessionTokens,
+    ) {
         *self
             .retired
             .lock()
@@ -619,16 +646,20 @@ impl TranscriptHandle {
     /// session's envelope is queued for its own file whenever a stamp
     /// moved it since its last save ([`pin_metadata`](Self::pin_metadata)),
     /// so an accepted setting does not depend on a later publish to reach
-    /// the file. Returns the new session id as the status bar renders it,
-    /// so the driver can publish it to the display.
-    pub(crate) fn rotate(&self, model: &str) -> String {
+    /// the file. `final_usage` is the ended session's accounting as the
+    /// shared counters stand at the rotation: it is filed beside the retired
+    /// saver for a completion that drains late, and the fresh session's
+    /// fallback starts at zero, so no publish of the one carries the other's
+    /// totals. Returns the new session id as the status bar renders it, so
+    /// the driver can publish it to the display.
+    pub(crate) fn rotate(&self, model: &str, final_usage: crate::session::SessionTokens) -> String {
         let mut saver = self
             .saver
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.hold_history_to(saver.session_id());
         self.pin_metadata(&saver);
-        self.retire(Arc::clone(&saver));
+        self.retire(Arc::clone(&saver), final_usage);
         let fresh = saver
             .with_identity(uuid::Uuid::new_v4(), model.to_string())
             .with_title(None)
@@ -636,6 +667,11 @@ impl TranscriptHandle {
             .with_history(Vec::new());
         let id = fresh.session_id().to_string();
         *saver = Arc::new(fresh);
+        *self
+            .last_tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            crate::session::SessionTokens::default();
         self.metadata_unsaved.store(false, Ordering::SeqCst);
         self.opened.store(false, Ordering::SeqCst);
         id
@@ -669,6 +705,14 @@ impl TranscriptHandle {
     /// stale and the owed ones are dropped, since an entry left standing
     /// would write an old transcript back over the file the resumed run
     /// publishes into.
+    ///
+    /// When the adoption refused or dropped entries of the saved layer, the
+    /// adopted envelope's own save is queued before the target is let go:
+    /// the file still carries the layer as it was saved, every refused entry
+    /// included, and nothing else would write the adoption back — a run that
+    /// publishes nothing before it quits, and a clean exit that flushes
+    /// nothing, would leave the refused setting on disk to take effect on a
+    /// later resume under defaults that accept it.
     /// Returns the id as the status bar renders it, so the driver can
     /// publish it to the display.
     pub(crate) fn retarget(
@@ -683,6 +727,8 @@ impl TranscriptHandle {
             overlay,
             history,
             adopted_at,
+            tokens,
+            filtered,
         } = adopted;
         let mut saver = self
             .saver
@@ -690,7 +736,15 @@ impl TranscriptHandle {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.hold_history_to(saver.session_id());
         self.pin_metadata(&saver);
-        self.retire(Arc::clone(&saver));
+        let last = *self
+            .last_tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.retire(Arc::clone(&saver), last);
+        *self
+            .last_tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = tokens;
         *saver = Arc::new(
             saver
                 .with_identity(id, model.to_string())
@@ -700,6 +754,10 @@ impl TranscriptHandle {
                 .with_history(history),
         );
         self.adopt_queued_of(id, &saver, adopted_at);
+        if filtered {
+            self.metadata_unsaved.store(true, Ordering::SeqCst);
+            self.pin_metadata(&saver);
+        }
         self.metadata_unsaved.store(false, Ordering::SeqCst);
         self.opened.store(true, Ordering::SeqCst);
         id.to_string()
@@ -1072,12 +1130,14 @@ struct TranscriptSnapshot {
     revision: u64,
 }
 
-/// The session the target just left, with the totals its last save carried.
+/// The session the target just left, with the accounting a late completion falls back to.
 ///
 /// What a rotation or a retarget files in
 /// [`retired`](TranscriptHandle::retired): the saver a late completion is
-/// published under and the accounting that publication carries, so the rows
-/// and their totals stay one session's.
+/// published under and the accounting that publication carries when the
+/// hook could not vouch for the shared counters, so the rows and their
+/// totals stay one session's. A rotation files the ended session's final
+/// usage as the shared counters stood; a retarget files its last publish's.
 #[derive(Clone)]
 struct Retired {
     /// The outgoing session's saver, the destination of a late completion.
@@ -1087,7 +1147,7 @@ struct Retired {
     /// whatever the cell holds by then.
     saver: Arc<crate::session::SessionSaver>,
 
-    /// The totals that session's last publish carried.
+    /// The totals a publication under this saver carries when the hook had none to vouch for.
     ///
     /// Filed beside the saver by [`retire`](TranscriptHandle::retire) and
     /// carried by every publish under it, so the rows and their accounting
@@ -2231,6 +2291,8 @@ mod tests {
                 overlay: dch_config::SessionOverlay::new(),
                 history: Vec::new(),
                 adopted_at: chrono::Utc::now(),
+                tokens: crate::session::SessionTokens::default(),
+                filtered: false,
             },
         );
         let pending = handle
@@ -2336,7 +2398,7 @@ mod tests {
             vec![user("the first question")],
             crate::session::SessionTokens::default()
         ));
-        let rotated = handle.rotate("worker-model");
+        let rotated = handle.rotate("worker-model", crate::session::SessionTokens::default());
         assert!(!handle.is_opened(), "a rotation closes the fresh identity");
         assert!(
             !handle.send(Vec::new(), crate::session::SessionTokens::default()),
@@ -2387,6 +2449,8 @@ mod tests {
                 overlay: dch_config::SessionOverlay::new(),
                 history: Vec::new(),
                 adopted_at: chrono::Utc::now(),
+                tokens: crate::session::SessionTokens::default(),
+                filtered: false,
             },
         );
         assert!(handle.is_opened(), "a retarget opens the resumed session");
@@ -2440,6 +2504,8 @@ mod tests {
                 overlay: dch_config::SessionOverlay::new(),
                 history: Vec::new(),
                 adopted_at: chrono::Utc::now(),
+                tokens: crate::session::SessionTokens::default(),
+                filtered: false,
             },
         );
         handle.send_machine(machine(vec![loopctl::message::Message::user(
@@ -2749,7 +2815,7 @@ mod tests {
             }],
             crate::session::SessionTokens::default(),
         );
-        let rotated = handle.rotate("m");
+        let rotated = handle.rotate("m", crate::session::SessionTokens::default());
         let pending = handle
             .pending
             .lock()
@@ -2811,7 +2877,7 @@ mod tests {
             compactions: 0,
             saver: None,
         });
-        let rotated = handle.rotate("m");
+        let rotated = handle.rotate("m", crate::session::SessionTokens::default());
         handle.send(
             vec![dch_tui::TuiMessage::User {
                 text: "the fresh session's opening".to_string(),
@@ -2899,7 +2965,7 @@ mod tests {
             compactions: 3,
             saver: None,
         });
-        let rotated = handle.rotate("m");
+        let rotated = handle.rotate("m", crate::session::SessionTokens::default());
         let rotated_id = uuid::Uuid::parse_str(&rotated).expect("the rotation mints an id");
         handle.send_machine(MachineSnapshot {
             messages: Arc::new(vec![loopctl::message::Message::user(
@@ -3171,7 +3237,7 @@ mod tests {
             "the mark comes down with the save"
         );
 
-        handle.rotate("the second model");
+        handle.rotate("the second model", crate::session::SessionTokens::default());
         let fresh = handle.current_session_id();
         let mut moved = switched.clone();
         moved.set("display.theme", toml::Value::String("nord".to_string()));
@@ -3455,7 +3521,7 @@ mod tests {
         assert!(handle.persist_metadata(), "A's save is queued");
         wait_until("the writer owes A's save", || owed(&handle).len() == 1);
 
-        let rotated = handle.rotate("B's first model");
+        let rotated = handle.rotate("B's first model", crate::session::SessionTokens::default());
         let second = uuid::Uuid::parse_str(&rotated).expect("the rotation mints an id");
         handle.send(
             vec![user("B's opening turn")],
@@ -3781,6 +3847,52 @@ mod tests {
     }
 
     #[test]
+    fn a_retired_publish_takes_the_vouched_totals_over_the_retired_entry_s() {
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let first = uuid::Uuid::new_v4();
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            first,
+            "m".to_string(),
+            dir.path().to_path_buf(),
+        ));
+        let (handle, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
+        handle.send(
+            vec![user("A's first question")],
+            crate::session::SessionTokens::default(),
+        );
+        let previous = crate::session::SessionTokens {
+            cumulative_input: 7,
+            cumulative_output: 3,
+            last_input_tokens: 4,
+            context_tokens: 20,
+        };
+        handle.rotate("m", previous);
+        let final_usage = crate::session::SessionTokens {
+            cumulative_input: 12,
+            cumulative_output: 8,
+            last_input_tokens: 6,
+            context_tokens: 30,
+        };
+        assert_eq!(
+            handle.send_pair_as(
+                Some(first),
+                vec![reply("A's reply, the turn's end behind the rotation")],
+                Some(final_usage),
+                None,
+            ),
+            Some(true),
+            "the retired saver takes the publish"
+        );
+        worker.join();
+        let a = crate::session::load_with_meta_in(first, dir.path()).expect("A's file stands");
+        assert_eq!(
+            (a.tokens.cumulative_input, a.tokens.cumulative_output),
+            (12, 8),
+            "the rows include the completed turn, and their accounting is its final figures"
+        );
+    }
+
+    #[test]
     fn a_retarget_leaves_a_publish_that_arrived_after_the_resume_read_alone() {
         let dir = tempfile::tempdir().expect("sessions tempdir");
         let id = uuid::Uuid::new_v4();
@@ -3842,6 +3954,8 @@ mod tests {
                 overlay: dch_config::SessionOverlay::new(),
                 history: vec!["the resumed recall".to_string()],
                 adopted_at: read_at,
+                tokens: crate::session::SessionTokens::default(),
+                filtered: false,
             },
         );
         let pending = handle
@@ -4116,6 +4230,8 @@ mod tests {
                 overlay: dch_config::SessionOverlay::new(),
                 history: Vec::new(),
                 adopted_at: queued_at + chrono::Duration::seconds(1),
+                tokens: crate::session::SessionTokens::default(),
+                filtered: false,
             },
         );
         assert_eq!(
@@ -4200,6 +4316,8 @@ mod tests {
                 overlay: adopted_layer.clone(),
                 history: vec!["B's prompt".to_string()],
                 adopted_at: queued_at,
+                tokens: crate::session::SessionTokens::default(),
+                filtered: false,
             },
         );
         let pending = handle
@@ -4296,6 +4414,8 @@ mod tests {
                 overlay: adopted_layer.clone(),
                 history: Vec::new(),
                 adopted_at: queued_at,
+                tokens: crate::session::SessionTokens::default(),
+                filtered: false,
             },
         );
         let pending = handle
@@ -4524,7 +4644,7 @@ mod tests {
             first_path.exists(),
             "the pre-rotation save reaches the ended session's file"
         );
-        let rotated = handle.rotate("m");
+        let rotated = handle.rotate("m", crate::session::SessionTokens::default());
         handle.send(
             vec![dch_tui::TuiMessage::User {
                 text: "the fresh session's first turn".to_string(),
@@ -4611,7 +4731,7 @@ mod tests {
             !handle.arm_naming(first),
             "a second prompt in the same session buys no second call"
         );
-        handle.rotate("m");
+        handle.rotate("m", crate::session::SessionTokens::default());
         let fresh = handle.current_session_id();
         assert_ne!(first, fresh, "the rotation moved the save target");
         assert!(
@@ -4877,6 +4997,8 @@ mod tests {
                 overlay: dch_config::SessionOverlay::new(),
                 history: vec!["the resumed session's prompt".to_string()],
                 adopted_at: chrono::Utc::now(),
+                tokens: crate::session::SessionTokens::default(),
+                filtered: false,
             },
         );
         let user = |text: &str| TuiMessage::User {
@@ -4949,7 +5071,7 @@ mod tests {
             .with_history(vec!["the ended session's prompt".to_string()]),
         );
         let handle = TranscriptHandle::handle_without_writer(Arc::clone(&saver));
-        let fresh = handle.rotate("m");
+        let fresh = handle.rotate("m", crate::session::SessionTokens::default());
         assert_eq!(
             handle
                 .saver

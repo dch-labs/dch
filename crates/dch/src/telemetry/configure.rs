@@ -4229,6 +4229,38 @@ mod tests {
 
     #[cfg(feature = "telemetry-langfuse")]
     #[test]
+    fn a_langfuse_table_s_cleartext_remote_host_skips_the_sink_and_names_the_transport() {
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = config_with(
+            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"langfuse\"\nhost = \"http://langfuse.example.com\"\n",
+        );
+        let _capture = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lookup = keys(Some("pk-lf-transport"), Some("sk-lf-transport"));
+        let (handle, install, text) = configured_with_warnings(&config, &instance, &lookup);
+        assert!(
+            !handle.is_on(),
+            "no recorder over a sink the transport rule refused"
+        );
+        assert_eq!(install.layer_count(), 0, "and no layer");
+        let warnings: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("kind=\"telemetry.sink\""))
+            .collect();
+        assert_eq!(warnings.len(), 1, "said once: {text}");
+        assert!(
+            warnings[0].contains("sink=\"langfuse\"")
+                && warnings[0].contains("is skipped")
+                && warnings[0].contains("must be an https:// URL naming a host")
+                && !warnings[0].contains("langfuse.example"),
+            "the transport refusal, the host never echoed: {text}"
+        );
+    }
+
+    #[cfg(feature = "telemetry-langfuse")]
+    #[test]
     fn an_omitted_langfuse_host_takes_the_environment_s_then_the_exporter_s_default() {
         // The order Langfuse's own SDK reads them in: the table's host when
         // it names one, else LANGFUSE_HOST, else the exporter's default.

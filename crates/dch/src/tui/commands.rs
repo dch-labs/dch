@@ -19,8 +19,8 @@ use super::rebuilds::{
     AdoptedDefaults, ModeMove, OverlaySnapshot, apply_manual_compaction, apply_reconfigure,
     move_mode, switch_model, switch_provider,
 };
-use super::session::{assemble_runner_builder, resume_into_session};
-use super::transcript::TranscriptHandle;
+use super::session::{assemble_runner_builder, resume_into_session, seed_token_counters};
+use super::transcript::{TranscriptHandle, snapshot_tokens};
 
 /// Rebuild the runner under the fresh session's own id.
 ///
@@ -350,6 +350,10 @@ fn rewind_earned_fresh_session<E>(rewind: &Result<usize, E>) -> bool {
 /// resume adopts the resumed file's own standing instead of
 /// re-reading the cleared default as an override — a refused rewind
 /// keeps the statement, the still-open session still runs under it.
+/// The token counters move with the target: the ended session's final
+/// usage is filed beside its retired saver for a completion that drains
+/// late, and the shared counters start the fresh session at zero under
+/// its own name, so neither session's file carries the other's totals.
 ///
 /// # Returns
 ///
@@ -371,7 +375,8 @@ async fn land_session_clear<E: std::fmt::Display>(
             .adoption_guard
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let id = transcript.rotate(&context.config.api.model);
+        let final_usage = snapshot_tokens(&context.state.tokens);
+        let id = transcript.rotate(&context.config.api.model, final_usage);
         *context
             .state
             .machine_history
@@ -383,6 +388,11 @@ async fn land_session_clear<E: std::fmt::Display>(
                 .telemetry
                 .set_session_override(Some(telemetry_id));
             context.state.note_adoption(telemetry_id);
+            seed_token_counters(
+                &context.state,
+                Some(telemetry_id),
+                crate::session::SessionTokens::default(),
+            );
         }
         let live_preset = context.overlay.get("permissions.preset").cloned();
         context.overlay = dch_config::SessionOverlay::new();
@@ -2689,6 +2699,194 @@ mod tests {
              cannot part at the clear"
         );
         worker.join();
+    }
+
+    #[tokio::test]
+    async fn a_clear_moves_the_counters_to_the_fresh_session_and_files_the_ended_one_s_final_usage()
+    {
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let first = uuid::Uuid::new_v4();
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            first,
+            "m".to_string(),
+            dir.path().to_path_buf(),
+        ));
+        let (handle, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        let state = TuiObserverState::new().into_observer().1;
+        let mut context = DriverContext {
+            settled_mode: unreachable_config().runner.permission_mode,
+            config: unreachable_config(),
+            defaults: Arc::new(unreachable_config()),
+            defaults_hash: None,
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
+            workdir: std::path::PathBuf::from("."),
+            sessions_root: dir.path().to_path_buf(),
+            state: state.clone(),
+            shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            lanes: InteractiveLanes::detached(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
+        };
+        let final_usage = crate::session::SessionTokens {
+            cumulative_input: 12,
+            cumulative_output: 8,
+            last_input_tokens: 6,
+            context_tokens: 30,
+        };
+        seed_token_counters(&context.state, Some(first), final_usage);
+        handle.send(
+            vec![dch_tui::TuiMessage::User {
+                text: "A's prompt".to_string(),
+                timestamp: chrono::Utc::now(),
+                steered: false,
+                unsent: false,
+            }],
+            crate::session::SessionTokens {
+                cumulative_input: 7,
+                cumulative_output: 3,
+                last_input_tokens: 4,
+                context_tokens: 20,
+            },
+        );
+
+        land_session_clear::<loopctl::error::LoopError>(
+            Ok(2_usize),
+            &handle,
+            &session_tx,
+            &mut context,
+        )
+        .await;
+
+        let fresh = handle.current_session_id();
+        assert_ne!(fresh, first, "the fixture: the clear rotated the target");
+        assert_eq!(
+            *state
+                .token_session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            Some(fresh),
+            "the counters belong to the fresh session from the rotation on"
+        );
+        assert_eq!(
+            snapshot_tokens(&context.state.tokens),
+            crate::session::SessionTokens::default(),
+            "and start the fresh session at zero"
+        );
+        handle.send_pair_as(
+            Some(first),
+            vec![dch_tui::TuiMessage::Assistant {
+                blocks: vec![dch_tui::message::ContentBlock::Text {
+                    text: "A's reply, drained after the rotation".to_string(),
+                }],
+                timestamp: chrono::Utc::now(),
+                duration_ms: None,
+            }],
+            None,
+            None,
+        );
+        handle.send_pair_as(
+            Some(fresh),
+            vec![dch_tui::TuiMessage::User {
+                text: "B's prompt".to_string(),
+                timestamp: chrono::Utc::now(),
+                steered: false,
+                unsent: false,
+            }],
+            None,
+            None,
+        );
+        worker.join();
+        let a = crate::session::load_with_meta_in(first, dir.path()).expect("A's file stands");
+        assert_eq!(
+            (a.tokens.cumulative_input, a.tokens.cumulative_output),
+            (12, 8),
+            "A's late rows carry A's final usage as the counters stood at the rotation, not the \
+             last publish's"
+        );
+        let b = crate::session::load_with_meta_in(fresh, dir.path()).expect("B's file stands");
+        assert_eq!(
+            (b.tokens.cumulative_input, b.tokens.cumulative_output),
+            (0, 0),
+            "and B's own rows start from zero, never from A's totals"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_live_resume_that_refused_a_saved_setting_writes_the_adopted_envelope_back() {
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let root = dir.path().to_path_buf();
+        let b = uuid::Uuid::new_v4();
+        let mut overlay = dch_config::SessionOverlay::new();
+        overlay.set("display.theme", toml::Value::String("nord".to_string()));
+        overlay.set("runner.unsafe_paths", toml::Value::Boolean(true));
+        crate::session::SessionSaver::with_base_dir(b, "test-model".to_string(), root.clone())
+            .with_overlay(overlay)
+            .save_at(
+                &[dch_tui::TuiMessage::User {
+                    text: "the resumed turn".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    steered: false,
+                    unsent: false,
+                }],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the resumed session lands");
+        let mut runner = unreachable_runner().await;
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        let parked_saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            uuid::Uuid::new_v4(),
+            "m".to_string(),
+            root.clone(),
+        ));
+        let (transcript, worker) = TranscriptWorker::spawn(parked_saver);
+        let mut context = DriverContext {
+            settled_mode: unreachable_config().runner.permission_mode,
+            config: unreachable_config(),
+            defaults: Arc::new(unreachable_config()),
+            defaults_hash: None,
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
+            workdir: std::path::PathBuf::from("."),
+            sessions_root: root.clone(),
+            state,
+            shutting_down: shutdown_flag(false),
+            lanes: InteractiveLanes::detached(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
+        };
+        assert!(
+            apply_session_command(
+                &mut runner,
+                &transcript,
+                &session_tx,
+                SessionCommand::Resume { id: b.to_string() },
+                &mut context,
+            )
+            .await,
+            "the saved session adopts without its refused entry"
+        );
+        worker.join();
+        let written =
+            crate::session::load_with_meta_in(b, &root).expect("the file the writer left");
+        assert!(
+            !written.overlay.contains("runner.unsafe_paths"),
+            "with no prompt behind it, the file already states the adoption the user was told: {:?}",
+            written.overlay.entries()
+        );
+        assert_eq!(
+            written
+                .overlay
+                .get("display.theme")
+                .and_then(toml::Value::as_str),
+            Some("nord"),
+            "and keeps the session's own key"
+        );
     }
 
     #[tokio::test]

@@ -790,7 +790,7 @@ impl TelemetryConfig {
                 }
                 SinkConfig::Langfuse { host, .. } => {
                     if let Some(host) = host {
-                        require_secure_url(host, "the langfuse sink's host")?;
+                        require_url_scheme(host, "the langfuse sink's host")?;
                     }
                 }
             }
@@ -1061,31 +1061,97 @@ fn is_loopback_host(host: &str) -> bool {
 
 /// Whether the environment's bypass list names `host`.
 ///
-/// `NO_PROXY`, either case, as `reqwest` reads it: comma-separated entries,
-/// `*` for every host, an entry naming the host itself — case-insensitively,
-/// the loopback names among them, brackets aside — and a leading-dot entry
-/// naming the domain and its subdomains. An entry spelling anything else —
-/// a port, a CIDR — matches nothing here: the rule's cleartext hosts are
-/// loopback names, which a list spells plainly or not at all.
+/// `NO_PROXY`, either case, as the exporter's client reads it: comma-separated
+/// entries, each filed as an address — an IP, or a network in CIDR spelling —
+/// or, whatever else it spells, as a domain. A host that is an IP literal is
+/// matched against the addresses alone, where `*` never arrives: the client
+/// sends `127.0.0.1` and `::1` through the proxy under `NO_PROXY=*`, and the
+/// rule must call no connection direct that the client would not. A hostname
+/// is matched as the client's domain matcher does — `*`, the entry itself, a
+/// leading-dot entry naming the domain and its subdomains, and a plain
+/// entry's subdomains — so the rule and the client part on no host.
 fn no_proxy_bypasses(host: &str, lookup: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
     let Some(list) = lookup("NO_PROXY").or_else(|| lookup("no_proxy")) else {
         return false;
     };
-    let host = host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_ascii_lowercase();
-    list.to_string_lossy()
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let list = list.to_string_lossy();
+    let entries: Vec<&str> = list
         .split(',')
         .map(str::trim)
         .filter(|entry| !entry.is_empty())
-        .any(|entry| {
-            entry == "*"
-                || entry.eq_ignore_ascii_case(&host)
-                || entry
-                    .strip_prefix('.')
-                    .is_some_and(|domain| host == domain || host.ends_with(&format!(".{domain}")))
-        })
+        .collect();
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => entries.iter().any(|entry| address_entry_covers(entry, ip)),
+        Err(_) => entries.iter().any(|entry| domain_entry_names(entry, host)),
+    }
+}
+
+/// Whether `entry` is an address entry covering `ip`.
+///
+/// The address itself by name, or a network in CIDR spelling whose prefix
+/// covers it; an entry spelling anything else names no address, whatever the
+/// client would make of it as a domain.
+fn address_entry_covers(entry: &str, ip: std::net::IpAddr) -> bool {
+    if entry
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|address| address == ip)
+    {
+        return true;
+    }
+    let Some((network, prefix)) = entry.split_once('/') else {
+        return false;
+    };
+    let Ok(prefix) = prefix.parse::<u32>() else {
+        return false;
+    };
+    match (network.parse::<std::net::IpAddr>(), ip) {
+        (Ok(std::net::IpAddr::V4(network)), std::net::IpAddr::V4(ip)) => {
+            network_covers(u32::from(network).into(), u32::from(ip).into(), prefix, 32)
+        }
+        (Ok(std::net::IpAddr::V6(network)), std::net::IpAddr::V6(ip)) => {
+            network_covers(network.into(), ip.into(), prefix, 128)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the `bits`-wide network `network`/`prefix` covers `ip`.
+///
+/// Both addresses are the network's own width — 32 for `IPv4`, 128 for `IPv6` —
+/// and the prefix's mask is applied to each before they are compared; a
+/// prefix past the width names no network, and a zero prefix is every
+/// address of the family.
+fn network_covers(network: u128, ip: u128, prefix: u32, bits: u32) -> bool {
+    if prefix > bits {
+        return false;
+    }
+    let full = u128::MAX >> 128u32.saturating_sub(bits);
+    let mask = match prefix {
+        0 => 0,
+        prefix if prefix == bits => full,
+        prefix => full ^ (full >> prefix),
+    };
+    network & mask == ip & mask
+}
+
+/// Whether `entry` is a domain entry naming `host`, as the client's matcher spells it.
+///
+/// The client's own rules, read in its matcher: `*` names every hostname,
+/// an entry names the host itself, a leading-dot entry names the domain and
+/// its subdomains, and a plain entry names its subdomains as well — the
+/// suffix must end a label, so `internal` names `collector.internal` and
+/// never `internal.example`. Case never matters on either side.
+fn domain_entry_names(entry: &str, host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    let entry = entry.to_ascii_lowercase();
+    if entry == "*" || entry == host || entry.strip_prefix('.').is_some_and(|domain| domain == host)
+    {
+        return true;
+    }
+    let at = host.len().saturating_sub(entry.len());
+    host.get(at..).is_some_and(|tail| tail == entry)
+        && (entry.starts_with('.') || host.as_bytes().get(at.saturating_sub(1)) == Some(&b'.'))
 }
 
 /// Whether a header's name is one a credential rides.
@@ -1533,7 +1599,7 @@ host = "https://us.cloud.langfuse.com"
         let message =
             refusal("[[telemetry.sinks]]\ntype = \"langfuse\"\nhost = \"cloud.langfuse.com\"\n");
         assert!(
-            message.starts_with("the langfuse sink's host must be an https:// URL naming a host"),
+            message.starts_with("the langfuse sink's host must start with http:// or https://"),
             "{message}"
         );
     }
@@ -1637,6 +1703,79 @@ host = "https://us.cloud.langfuse.com"
     }
 
     #[test]
+    fn a_star_in_the_bypass_list_reaches_hostnames_alone_as_the_client_files_it() {
+        let env = |no_proxy: &'static str| {
+            move |name: &str| match name {
+                "HTTP_PROXY" => Some(std::ffi::OsString::from("http://proxy.example:3128")),
+                "NO_PROXY" => Some(std::ffi::OsString::from(no_proxy)),
+                _ => None,
+            }
+        };
+        for endpoint in [
+            "http://127.0.0.1:3100/api/public/otel",
+            "http://[::1]:3100/api/public/otel",
+        ] {
+            let refusal = require_secure_url_from(endpoint, "the otlp sink's endpoint", env("*"))
+                .expect_err("the client sends an IP literal through the proxy under NO_PROXY=*");
+            assert!(
+                refusal.to_string().contains(
+                    "cleartext to a loopback host is refused while a proxy is configured"
+                ),
+                "{endpoint}: {refusal}"
+            );
+        }
+        assert!(
+            require_secure_url_from(
+                "http://localhost:3100/api/public/otel",
+                "the otlp sink's endpoint",
+                env("*")
+            )
+            .is_ok(),
+            "a hostname is filed under `*` and goes direct"
+        );
+        for (endpoint, list) in [
+            ("http://127.0.0.1:3100/api/public/otel", "127.0.0.1"),
+            ("http://127.12.34.56:3100/api/public/otel", "127.0.0.0/8"),
+            ("http://[::1]:3100/api/public/otel", "::1"),
+        ] {
+            assert!(
+                require_secure_url_from(endpoint, "the otlp sink's endpoint", env(list)).is_ok(),
+                "NO_PROXY={list}: the address is named for {endpoint}"
+            );
+        }
+        let refusal = require_secure_url_from(
+            "http://[::1]:3100/api/public/otel",
+            "the otlp sink's endpoint",
+            env("127.0.0.0/8"),
+        )
+        .expect_err("a network of the other family names no address");
+        assert!(refusal.to_string().contains("cleartext to a loopback host"));
+        for (entry, host) in [
+            ("internal", "collector.internal"),
+            (".internal", "collector.internal"),
+            (".internal", "internal"),
+            ("LOCALHOST", "localhost"),
+        ] {
+            assert!(
+                domain_entry_names(entry, host),
+                "NO_PROXY={entry} names {host}, as the client's matcher does"
+            );
+        }
+        assert!(
+            !domain_entry_names("internal", "internal.example")
+                && !domain_entry_names("*.internal", "collector.internal")
+                && !domain_entry_names("127.0.0.0/8", "127.0.0.1"),
+            "a superdomain, a wildcard spelling and an address entry name no hostname"
+        );
+        assert!(
+            address_entry_covers("10.0.0.0/8", "10.1.2.3".parse().expect("an address"))
+                && !address_entry_covers("10.0.0.0/8", "127.0.0.1".parse().expect("an address"))
+                && !address_entry_covers("::1", "127.0.0.1".parse().expect("an address")),
+            "a network covers its addresses alone, by family"
+        );
+    }
+
+    #[test]
     fn the_credential_headers_are_judged_by_their_name_in_any_spelling() {
         for header in [
             "Authorization",
@@ -1657,27 +1796,28 @@ host = "https://us.cloud.langfuse.com"
     }
 
     #[test]
-    fn a_langfuse_table_host_is_judged_by_the_loader_too() {
-        for host in ["http://langfuse.example.com", "https://"] {
-            let message = refusal(&format!(
-                "[[telemetry.sinks]]\ntype = \"langfuse\"\nhost = \"{host}\"\n"
-            ));
-            assert!(
-                message
-                    .starts_with("the langfuse sink's host must be an https:// URL naming a host"),
-                "{host}: {message}"
-            );
-        }
-        for host in ["https://127.0.0.1:3000", "http://localhost:3000"] {
+    fn a_langfuse_table_host_loads_on_its_scheme_alone_whatever_its_transport() {
+        for host in [
+            "http://langfuse.example.com",
+            "http://localhost:3000",
+            "https://cloud.langfuse.com",
+            "https://",
+        ] {
             let loaded = load(&format!(
                 "[[telemetry.sinks]]\ntype = \"langfuse\"\nhost = \"{host}\"\n"
-            ));
-            assert_eq!(
-                loaded.is_ok(),
-                require_secure_url(host, "the langfuse sink's host").is_ok(),
-                "{host}: the loader and the rule answer alike"
-            );
+            ))
+            .expect("a dormant table never stops the launch on its transport");
+            let SinkConfig::Langfuse { host: stated, .. } = &loaded.telemetry.sinks[0] else {
+                panic!("the first sink is the langfuse sink");
+            };
+            assert_eq!(stated.as_deref(), Some(host));
         }
+        let message =
+            refusal("[[telemetry.sinks]]\ntype = \"langfuse\"\nhost = \"cloud.langfuse.com\"\n");
+        assert!(
+            message.starts_with("the langfuse sink's host must start with http:// or https://"),
+            "{message}"
+        );
     }
 
     #[test]
