@@ -33,8 +33,8 @@ use dch_telemetry::config::{
     OtlpSinkOptions, Protocol,
 };
 use dch_telemetry::{
-    Capture, Detail, FileSink, Hooks, Recorder, Redaction, RelayLayer, Sink, SinkOptions,
-    SinkReporter, TelemetryHandle, TelemetryOptions,
+    Capture, ContentPolicy, Detail, FileSink, Hooks, Recorder, Redaction, RelayLayer, Sink,
+    SinkOptions, SinkReporter, TelemetryHandle, TelemetryOptions,
 };
 
 use super::export;
@@ -470,12 +470,18 @@ pub(crate) fn configure_with(
     lookup: EnvLookup<'_>,
 ) -> TelemetryHandle {
     let options = options_from_with(config, args, instance, lookup);
-    set_prompt_switch(&options.policy);
-    set_content_switches(&options.policy, options.redaction, options.max_field_bytes);
     let mut said: Vec<(&'static str, String)> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
-    let (sinks, exporter, langfuse) = if options.policy.detail == Detail::Off {
-        (Vec::new(), None, None)
+    let (sinks, exporter, langfuse, relay_served) = if options.policy.detail == Detail::Off {
+        (
+            Vec::new(),
+            None,
+            None,
+            ContentPolicy {
+                detail: Detail::Off,
+                capture: std::collections::BTreeSet::new(),
+            },
+        )
     } else {
         build_sinks_with(
             &options,
@@ -485,6 +491,11 @@ pub(crate) fn configure_with(
             &mut notes,
         )
     };
+    let redaction = options.redaction;
+    let max_field_bytes = options.max_field_bytes;
+    let exporter_policy = exporter
+        .clone()
+        .map(|otlp| SinkOptions::Otlp(otlp).policy(&options.policy));
     #[cfg(feature = "telemetry-langfuse")]
     let langfuse_config = langfuse.map(|LangfuseOptions::Built(config)| *config);
     let mut registry: Option<Arc<MetricsRegistry>> = None;
@@ -493,8 +504,8 @@ pub(crate) fn configure_with(
     let anything_to_build = exporter.is_some() || langfuse_config.is_some();
     #[cfg(not(feature = "telemetry-langfuse"))]
     let (anything_to_build, _) = (exporter.is_some(), langfuse);
-    let (handle, _join) = if sinks.is_empty() && !anything_to_build {
-        (TelemetryHandle::disabled(), None)
+    let (handle, _join, exporter_stood) = if sinks.is_empty() && !anything_to_build {
+        (TelemetryHandle::disabled(), None, false)
     } else {
         let (agent, store) = metrics_hooks();
         #[cfg(not(feature = "telemetry-otel"))]
@@ -533,7 +544,7 @@ pub(crate) fn configure_with(
         #[cfg(not(feature = "telemetry-langfuse"))]
         let langfuse_built: Option<()> = None;
         if sinks.is_empty() && exporter_layer.is_none() && langfuse_built.is_none() {
-            (TelemetryHandle::disabled(), None)
+            (TelemetryHandle::disabled(), None, false)
         } else {
             let hooks = Hooks {
                 agent: Some(Arc::clone(&agent)),
@@ -541,6 +552,7 @@ pub(crate) fn configure_with(
             };
             registry = Some(Arc::clone(&store));
             let (handle, join) = Recorder::spawn_with_hooks(options, sinks, Some(reporter), hooks);
+            let exporter_stood = exporter_layer.is_some();
             arm_exporters(
                 install,
                 &handle,
@@ -550,9 +562,21 @@ pub(crate) fn configure_with(
                 langfuse_built,
                 &mut extra_layers,
             );
-            (handle, join)
+            (handle, join, exporter_stood)
         }
     };
+    let on_spans = exporter_policy
+        .filter(|_| exporter_stood)
+        .map_or_else(std::collections::BTreeSet::new, |policy| policy.capture);
+    set_prompt_switch(
+        relay_served.captures(Capture::Prompts) || on_spans.contains(&Capture::Prompts),
+    );
+    set_content_switches(
+        on_spans.contains(&Capture::Prompts) && on_spans.contains(&Capture::Responses),
+        on_spans.contains(&Capture::ToolIo),
+        redaction,
+        max_field_bytes,
+    );
     install.rebuild_log_layer(config.telemetry.json_logs, &config.telemetry.level);
     if handle.is_on() {
         let mut layers = layers_over(&handle, registry);
@@ -968,55 +992,51 @@ fn langfuse_trace_route(traces: LangfuseTraces) -> TraceRoute {
     }
 }
 
-/// Set the process-wide prompt switch from the session's own policy.
+/// Set the process-wide prompt switch from what the destinations built serve.
 ///
-/// The switch is read by every emitter that shares a `tracing` event with
-/// the plain log — the request shape, the engine's turn span — and the
-/// session's policy is the strictest any sink serves; an exporter narrows
-/// it further when it is built. A run that captures no prompts leaves the
-/// switch off, and a `DEBUG` log of those targets carries none.
-fn set_prompt_switch(policy: &dch_telemetry::ContentPolicy) {
+/// Set once the layers stand, before they are installed, so no span the run
+/// records is read under the policy alone. The switch gates the request
+/// shape's system prompt and the turn span's `query`, which reach a file or
+/// http sink's records through the relay and an exporter's spans alike, so
+/// it is on when a sink or an exporter built serves prompts under the
+/// session's policy, and off otherwise. A refused or missing exporter with
+/// no sink serving prompts leaves it off, since a `tracing` span is every
+/// subscriber's to read — a `DEBUG` or JSON log among them — and a switch
+/// left on for a destination that never stood would publish the prompt to
+/// whatever subscriber is enabled.
+fn set_prompt_switch(prompt: bool) {
     #[cfg(test)]
     let _switch = crate::telemetry::test_support::lock_prompt_switch();
-    loopctl::tracing_spans::set_prompt_capture(
-        policy.detail != Detail::Off && policy.captures(dch_telemetry::Capture::Prompts),
-    );
+    loopctl::tracing_spans::set_prompt_capture(prompt);
 }
 
-/// Set the process-wide content switches from the session's own policy, with
-/// the recorder's cap and its redaction pass.
+/// Set the process-wide content switches, with the recorder's cap and its redaction pass.
 ///
 /// The same discipline as [`set_prompt_switch`], and for the same reason: a
-/// `tracing` span is every subscriber's to read — the file sink's relay and
-/// a `DEBUG` log among them, not the exporter's alone — so a record made
-/// here cannot be taken back per sink, and each switch follows the policy as
-/// the recorder is configured, an exporter narrowing it when it is built.
-/// Upstream puts a turn's input and reply under one switch and a tool call's
-/// arguments and result under another. The tool's is tool I/O's alone. The
-/// turn's serves two classes from one switch, so it is on only when the
-/// policy captures the prompt and the reply both: with one alone the other
-/// would ride the shared span to every sink, the file's among them. The
-/// scrub is the recorder's own pass, so a span field leaves scrubbed as the
-/// file's is, and the cut is the switch's own, once, at the recorder's
-/// `max_field_bytes` — a character-boundary cut with a marker naming the
-/// full size; the pass itself caps nothing, or a field past the cap would
-/// carry two markers, one inside the other. A session with redaction off
-/// installs no pass, and the engine's text is recorded as it stood.
-fn set_content_switches(
-    policy: &dch_telemetry::ContentPolicy,
-    redaction: Redaction,
-    max_field_bytes: usize,
-) {
+/// `tracing` span is every subscriber's to read — a `DEBUG` or JSON log
+/// among them, not the exporter's alone — so a record made here cannot be
+/// taken back per sink. The two switches gate `input.value` and
+/// `output.value` on the spans, which the exporters forward and no record
+/// reads — a file's turn content arrives through the recorder's own hooks —
+/// so they follow the exporters built, each under its own policy, and
+/// nothing else; a missing or refused exporter leaves both off. Upstream
+/// puts a turn's input and reply under one switch and a tool call's
+/// arguments and result under another.
+/// The tool's is tool I/O's alone. The turn's serves two classes from one
+/// switch, so it is on only when the exporters serve the prompt and the
+/// reply both: with one alone the other would ride the shared span to every
+/// subscriber. The scrub is the recorder's own pass, so a span field leaves
+/// scrubbed as the file's is, and the cut is the switch's own, once, at the
+/// recorder's `max_field_bytes` — a character-boundary cut with a marker
+/// naming the full size; the pass itself caps nothing, or a field past the
+/// cap would carry two markers, one inside the other. A session with
+/// redaction off installs no pass, and the engine's text is recorded as it
+/// stood.
+fn set_content_switches(turn: bool, tool: bool, redaction: Redaction, max_field_bytes: usize) {
     #[cfg(test)]
     let _switch = crate::telemetry::test_support::lock_prompt_switch();
-    let live = policy.detail != Detail::Off;
-    loopctl::tracing_spans::set_turn_content_capture(
-        live && (policy.captures(dch_telemetry::Capture::Prompts)
-            && policy.captures(dch_telemetry::Capture::Responses)),
-    );
-    loopctl::tracing_spans::set_tool_content_capture(
-        live && policy.captures(dch_telemetry::Capture::ToolIo),
-    );
+    loopctl::tracing_spans::set_turn_content_capture(turn);
+    loopctl::tracing_spans::set_tool_content_capture(tool);
     loopctl::tracing_spans::set_content_max_bytes(max_field_bytes);
     loopctl::tracing_spans::set_content_redactor(content_redactor(redaction));
 }
@@ -1307,16 +1327,45 @@ fn layers_over(handle: &TelemetryHandle, registry: Option<Arc<MetricsRegistry>>)
 /// and the table's host, and skipped as unsupported without the feature;
 /// each left out leaves its name and its reason with the caller, to be said
 /// once the layers stand.
+/// Build the Langfuse sink's table from `langfuse`, its keys read through `lookup`.
+///
+/// The config from the host and the environment, with its trace route set
+/// by the sink's `traces`, under the `telemetry-langfuse` feature; a build
+/// without it says the sink is not built and never comes here.
+///
+/// # Errors
+///
+/// A key or host the configuration did not hold, in the install's words,
+/// for the run to say.
+#[cfg(feature = "telemetry-langfuse")]
+fn langfuse_sink_built(
+    langfuse: &LangfuseSinkOptions,
+    lookup: EnvLookup<'_>,
+) -> Result<LangfuseOptions, String> {
+    let mut config = langfuse_config_of(langfuse.host.as_deref(), lookup)
+        .map_err(|text| format!("the langfuse sink is skipped: {text}"))?;
+    config.trace_route = langfuse_trace_route(langfuse.traces);
+    Ok(LangfuseOptions::Built(Box::new(config)))
+}
+
+/// The sinks that stand, the exporter and the Langfuse table to build, and the content the sinks serve.
+///
+/// The shape `build_sinks_with` answers and `configure_with` takes apart:
+/// the relay's content is the last, for the prompt switch to be set from
+/// once the layers stand.
+type SinksBuilt = (
+    Vec<Box<dyn Sink>>,
+    Option<OtlpSinkOptions>,
+    Option<LangfuseOptions>,
+    ContentPolicy,
+);
+
 #[cfg(test)]
 fn build_sinks(
     options: &TelemetryOptions,
     config_dir: &Path,
     said: &mut Vec<(&'static str, String)>,
-) -> (
-    Vec<Box<dyn Sink>>,
-    Option<OtlpSinkOptions>,
-    Option<LangfuseOptions>,
-) {
+) -> SinksBuilt {
     build_sinks_with(options, config_dir, said, &process_env, &mut Vec::new())
 }
 
@@ -1327,21 +1376,25 @@ fn build_sinks(
 /// keys come from `lookup` instead of the process environment — the shape
 /// `configure_with` hands a pin. A file sink that opened with its rotation
 /// off leaves the reason in `notes`, for the caller to say once the layers
-/// stand; it stays in the run, so the reason is not a skip.
+/// stand; it stays in the run, so the reason is not a skip. The last of the
+/// answer is the content the sinks built serve — the file sink's the global
+/// policy's, the http sink's its own list's — for the prompt switch to be set
+/// from once the layers stand, since the request shape reaches their records
+/// through the relay only while that switch is on.
 fn build_sinks_with(
     options: &TelemetryOptions,
     config_dir: &Path,
     said: &mut Vec<(&'static str, String)>,
     lookup: EnvLookup<'_>,
     notes: &mut Vec<String>,
-) -> (
-    Vec<Box<dyn Sink>>,
-    Option<OtlpSinkOptions>,
-    Option<LangfuseOptions>,
-) {
+) -> SinksBuilt {
     #[cfg(not(feature = "telemetry-langfuse"))]
     let _ = lookup;
     let mut sinks: Vec<Box<dyn Sink>> = Vec::new();
+    let mut relay_served = ContentPolicy {
+        detail: options.policy.detail,
+        capture: std::collections::BTreeSet::new(),
+    };
     #[cfg(feature = "telemetry-langfuse")]
     let mut langfuse_table: Option<LangfuseOptions> = None;
     #[cfg(not(feature = "telemetry-langfuse"))]
@@ -1357,6 +1410,9 @@ fn build_sinks_with(
                     if let Some(reason) = sink.rotation_off_reason() {
                         notes.push(reason.to_owned());
                     }
+                    relay_served
+                        .capture
+                        .extend(options.policy.capture.iter().copied());
                     sinks.push(Box::new(sink));
                 }
                 Err(err) => said.push((
@@ -1379,8 +1435,11 @@ fn build_sinks_with(
                     #[cfg(feature = "telemetry-http")]
                     {
                         let policy = SinkOptions::Http(http.clone()).policy(&options.policy);
-                        match HttpSink::spawn(http, policy) {
-                            Ok(sink) => sinks.push(Box::new(sink)),
+                        match HttpSink::spawn(http, policy.clone()) {
+                            Ok(sink) => {
+                                relay_served.capture.extend(policy.capture.iter().copied());
+                                sinks.push(Box::new(sink));
+                            }
                             Err(err) => said.push((
                                 "http",
                                 format!("the http sink could not be started and is skipped: {err}"),
@@ -1455,7 +1514,6 @@ fn build_sinks_with(
                 }
                 #[cfg(not(feature = "telemetry-langfuse"))]
                 {
-                    let _ = &langfuse_table;
                     let _ = langfuse;
                     said.push((
                         "langfuse",
@@ -1463,24 +1521,14 @@ fn build_sinks_with(
                     ));
                 }
                 #[cfg(feature = "telemetry-langfuse")]
-                {
-                    match langfuse_config_of(langfuse.host.as_deref(), lookup) {
-                        Ok(mut config) => {
-                            config.trace_route = langfuse_trace_route(langfuse.traces);
-                            langfuse_table = Some(LangfuseOptions::Built(Box::new(config)));
-                        }
-                        Err(text) => {
-                            said.push((
-                                "langfuse",
-                                format!("the langfuse sink is skipped: {text}"),
-                            ));
-                        }
-                    }
+                match langfuse_sink_built(langfuse, lookup) {
+                    Ok(built) => langfuse_table = Some(built),
+                    Err(text) => said.push(("langfuse", text)),
                 }
             }
         }
     }
-    (sinks, exporter, langfuse_table)
+    (sinks, exporter, langfuse_table, relay_served)
 }
 
 /// The Langfuse table as `build_sinks_with` hands it back: the exporter's
@@ -1918,14 +1966,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_runtime_redaction_refresh_leaves_the_capture_switches_as_the_sinks_left_them() {
-        // The refresh moves the redactor and the cap alone. An exporter
-        // narrows the capture switches when it is built — a sink whose
-        // capture list excludes a class turns that class off — and a
-        // refresh that reset them from the recorder's global policy would
-        // export the class the sink excluded. Here the narrowing stands in
-        // for the exporter's: with content capture on, the switches go off
-        // as a metadata-only sink would have them, and the refresh for a
-        // redaction change leaves them off while the redactor moves.
         let _switch = crate::telemetry::test_support::lock_prompt_switch();
         let dir = tempfile::tempdir().expect("a config dir");
         let instance = instance_under(dir.path());
@@ -1936,17 +1976,18 @@ mod tests {
         let (handle, _install, _) =
             configured_with_warnings(&config, &instance, &|_| Err(std::env::VarError::NotPresent));
         assert!(
-            loopctl::tracing_spans::turn_content_capture()
-                && loopctl::tracing_spans::tool_content_capture(),
-            "the fixture: a content-capturing session turns both switches on"
-        );
-        loopctl::tracing_spans::set_turn_content_capture(false);
-        loopctl::tracing_spans::set_tool_content_capture(false);
-        refresh_redaction(&handle, true);
-        assert!(
             !loopctl::tracing_spans::turn_content_capture()
                 && !loopctl::tracing_spans::tool_content_capture(),
-            "the refresh leaves the capture switches as the sinks left them"
+            "the fixture: a file sink alone turns neither on"
+        );
+        loopctl::tracing_spans::set_turn_content_capture(true);
+        loopctl::tracing_spans::set_tool_content_capture(true);
+        refresh_redaction(&handle, true);
+        assert!(
+            loopctl::tracing_spans::turn_content_capture()
+                && loopctl::tracing_spans::tool_content_capture(),
+            "the refresh leaves the capture switches as the exporters left them, and takes \
+             nothing from the policy"
         );
         let cap = loopctl::tracing_spans::content_max_bytes();
         refresh_redaction(&handle, false);
@@ -1956,9 +1997,12 @@ mod tests {
             "the cap follows the handle: {cap} before"
         );
         assert!(
-            !loopctl::tracing_spans::turn_content_capture(),
+            loopctl::tracing_spans::turn_content_capture()
+                && loopctl::tracing_spans::tool_content_capture(),
             "and the switches still stand"
         );
+        loopctl::tracing_spans::set_turn_content_capture(false);
+        loopctl::tracing_spans::set_tool_content_capture(false);
     }
 
     #[cfg(unix)]
@@ -1980,6 +2024,7 @@ mod tests {
         let (handle, _install, _) =
             configured_with_warnings(&config, &instance, &|_| Err(std::env::VarError::NotPresent));
         let recorded = Recorded::default();
+        loopctl::tracing_spans::set_turn_content_capture(true);
         let secret = "api_key=abcdefghijklmnop\nport = 8080\n";
         let seen = record_turn_input_through(&recorded, secret);
         assert!(
@@ -2002,115 +2047,194 @@ mod tests {
             seen.contains("abcdefghijklmnop"),
             "a refresh back to off records verbatim again: {seen:?}"
         );
+        loopctl::tracing_spans::set_turn_content_capture(false);
     }
 
     #[cfg(unix)]
     #[test]
-    fn the_prompt_switch_follows_the_session_policy_whatever_the_sinks() {
-        // The switch is process-wide and read by emitters that share their
-        // event with the plain log, so it follows the session's policy as
-        // the recorder is configured — a file sink alone, which no
-        // exporter would have set it for, included. The switch's lock: the
-        // switch is one for the process, every configuration writes it, and
-        // this test reads it between builds.
+    fn the_prompt_switch_follows_the_sinks_and_the_exporters_built() {
+        fn no_env(_: &str) -> Result<String, std::env::VarError> {
+            Err(std::env::VarError::NotPresent)
+        }
+        let _environment = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _switch = crate::telemetry::test_support::lock_prompt_switch();
         loopctl::tracing_spans::set_prompt_capture(true);
         let dir = tempfile::tempdir().expect("a config dir");
         let instance = instance_under(dir.path());
-        let without = config_with(
+        let file = config_with(
+            "[telemetry]\ndetail = \"full\"\ncapture = [\"prompts\"]\n[[telemetry.sinks]]\ntype = \"file\"\n",
+        );
+        let _ = configured_with_warnings(&file, &instance, &no_env);
+        assert!(
+            loopctl::tracing_spans::prompt_capture(),
+            "a file sink capturing prompts takes the request shape's system prompt through \
+             the relay: the switch is on for it, file sink alone"
+        );
+        let file_without = config_with(
             "[telemetry]\ndetail = \"full\"\ncapture = [\"tool_io\"]\n[[telemetry.sinks]]\ntype = \"file\"\n",
         );
-        let _ = configured_with_warnings(&without, &instance, &|_| {
-            Err(std::env::VarError::NotPresent)
-        });
+        let _ = configured_with_warnings(&file_without, &instance, &no_env);
         assert!(
             !loopctl::tracing_spans::prompt_capture(),
             "a session that captures no prompts turns the switch off, file sink alone"
         );
-        let with = config_with(
-            "[telemetry]\ndetail = \"full\"\ncapture = [\"prompts\"]\n[[telemetry.sinks]]\ntype = \"file\"\n",
-        );
-        let _ =
-            configured_with_warnings(&with, &instance, &|_| Err(std::env::VarError::NotPresent));
-        assert!(
-            loopctl::tracing_spans::prompt_capture(),
-            "one that captures them turns it on"
-        );
+        #[cfg(feature = "telemetry-otel")]
+        {
+            let metadata = config_with(concat!(
+                "[telemetry]\ndetail = \"full\"\n",
+                "[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://127.0.0.1:1\"\ncapture = []\n",
+            ));
+            let (handle, _, _) = configured_with_warnings(&metadata, &instance, &no_env);
+            assert!(
+                handle.is_on(),
+                "the exporter builds on the loopback endpoint"
+            );
+            assert!(
+                !loopctl::tracing_spans::prompt_capture(),
+                "and an exporter built for metadata alone serves no prompt"
+            );
+            let prompts = config_with(concat!(
+                "[telemetry]\ndetail = \"full\"\n",
+                "[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://127.0.0.1:1\"\ncapture = [\"prompts\"]\n",
+            ));
+            let _ = configured_with_warnings(&prompts, &instance, &no_env);
+            assert!(
+                loopctl::tracing_spans::prompt_capture(),
+                "one that captures them turns it on"
+            );
+        }
         let off = config_with("[telemetry]\ndetail = \"off\"\n");
-        let _ = configured_with_warnings(&off, &instance, &|_| Err(std::env::VarError::NotPresent));
+        let _ = configured_with_warnings(&off, &instance, &no_env);
         assert!(
             !loopctl::tracing_spans::prompt_capture(),
             "and a run with telemetry off leaves nothing on the log"
         );
-        loopctl::tracing_spans::set_prompt_capture(true);
+        loopctl::tracing_spans::set_prompt_capture(false);
+    }
+
+    #[cfg(all(unix, feature = "telemetry-http"))]
+    #[tokio::test]
+    async fn the_prompt_switch_follows_an_http_sink_standing() {
+        fn no_env(_: &str) -> Result<String, std::env::VarError> {
+            Err(std::env::VarError::NotPresent)
+        }
+        let _environment = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _switch = crate::telemetry::test_support::lock_prompt_switch();
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let http = config_with(concat!(
+            "[telemetry]\ndetail = \"full\"\n",
+            "[[telemetry.sinks]]\ntype = \"http\"\nurl = \"http://127.0.0.1:1/\"\ncapture = [\"prompts\"]\n",
+        ));
+        let _ = configured_with_warnings(&http, &instance, &no_env);
+        assert!(
+            loopctl::tracing_spans::prompt_capture(),
+            "an http sink capturing prompts takes the request shape's system prompt through \
+             the relay: the switch is on for it, http sink alone"
+        );
+        let narrowed = config_with(concat!(
+            "[telemetry]\ndetail = \"full\"\ncapture = [\"prompts\", \"responses\"]\n",
+            "[[telemetry.sinks]]\ntype = \"http\"\nurl = \"http://127.0.0.1:1/\"\ncapture = [\"tool_io\"]\n",
+        ));
+        let _ = configured_with_warnings(&narrowed, &instance, &no_env);
+        assert!(
+            !loopctl::tracing_spans::prompt_capture(),
+            "an http sink whose own list serves no prompt leaves the switch off, whatever the \
+             session captures"
+        );
+        let refused = config_with(
+            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"http\"\nurl = \"http://127.0.0.1:1/\"\ncapture = [\"prompts\"]\n[telemetry.sinks.headers_env]\nX-Test = \"DCH_TEST_HTTP_TOKEN\"\n",
+        );
+        let (_, _, said) = configured_with_warnings(&refused, &instance, &|variable: &str| {
+            (variable == "DCH_TEST_HTTP_TOKEN")
+                .then(|| "a\nb".to_string())
+                .ok_or(std::env::VarError::NotPresent)
+        });
+        assert!(
+            said.contains("a value HTTP cannot take"),
+            "the sink with a header HTTP cannot take is refused at its start: {said}"
+        );
+        assert!(
+            !loopctl::tracing_spans::prompt_capture(),
+            "and a refused http sink serves nothing: the switch stays off"
+        );
+        loopctl::tracing_spans::set_prompt_capture(false);
     }
 
     #[cfg(unix)]
     #[test]
-    fn the_content_switches_follow_the_session_policy_whatever_the_sinks() {
-        // The content switches are the prompt switch's siblings: process-
-        // wide, set as the recorder is configured, and following the
-        // session's policy with a file sink alone, which no exporter would
-        // have set them for. Upstream records the turn's input and reply
-        // under one switch, so the turn's is on for the prompt and the reply
-        // both and for neither alone — one alone would ride the shared span
-        // to this very file — tool I/O is the tool switch's alone, and a run
-        // with telemetry off leaves both off.
-        // The prompt switch's lock: the switches are the process's, every
-        // configuration writes them, and this test reads them between
-        // builds. Both are put back to off, the default, before it returns.
+    fn the_content_switches_follow_the_exporters_built_whatever_the_sinks() {
+        fn no_env(_: &str) -> Result<String, std::env::VarError> {
+            Err(std::env::VarError::NotPresent)
+        }
+        let _environment = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _switch = crate::telemetry::test_support::lock_prompt_switch();
-        loopctl::tracing_spans::set_turn_content_capture(true);
-        loopctl::tracing_spans::set_tool_content_capture(true);
         let dir = tempfile::tempdir().expect("a config dir");
         let instance = instance_under(dir.path());
-        let configured = |section: &str| {
-            let config = config_with(section);
-            let _ = configured_with_warnings(&config, &instance, &|_| {
-                Err(std::env::VarError::NotPresent)
-            });
-        };
-        configured(
-            "[telemetry]\ndetail = \"full\"\ncapture = []\n[[telemetry.sinks]]\ntype = \"file\"\n",
+        let file = config_with(
+            "[telemetry]\ndetail = \"full\"\ncapture = [\"prompts\", \"responses\", \"tool_io\"]\n\
+             [[telemetry.sinks]]\ntype = \"file\"\n",
         );
+        let _ = configured_with_warnings(&file, &instance, &no_env);
         assert!(
             !loopctl::tracing_spans::turn_content_capture()
                 && !loopctl::tracing_spans::tool_content_capture(),
-            "a session that captures no class leaves both off, file sink alone"
+            "a file sink alone turns neither on: its records carry the content through the \
+             recorder's hooks, and the span is left for the exporters"
         );
-        configured(
-            "[telemetry]\ndetail = \"full\"\ncapture = [\"tool_io\"]\n[[telemetry.sinks]]\ntype = \"file\"\n",
-        );
-        assert!(
-            !loopctl::tracing_spans::turn_content_capture()
-                && loopctl::tracing_spans::tool_content_capture(),
-            "tool I/O alone turns the tool's on and leaves the turn's off"
-        );
-        configured(
-            "[telemetry]\ndetail = \"full\"\ncapture = [\"responses\"]\n[[telemetry.sinks]]\ntype = \"file\"\n",
-        );
-        assert!(
-            !loopctl::tracing_spans::turn_content_capture()
-                && !loopctl::tracing_spans::tool_content_capture(),
-            "the reply alone leaves the turn's off: the prompt would ride the shared span to this file"
-        );
-        configured(
-            "[telemetry]\ndetail = \"full\"\ncapture = [\"prompts\"]\n[[telemetry.sinks]]\ntype = \"file\"\n",
-        );
-        assert!(
-            !loopctl::tracing_spans::turn_content_capture()
-                && !loopctl::tracing_spans::tool_content_capture(),
-            "and the prompt alone: the reply would"
-        );
-        configured(
-            "[telemetry]\ndetail = \"full\"\ncapture = [\"prompts\", \"responses\"]\n[[telemetry.sinks]]\ntype = \"file\"\n",
-        );
-        assert!(
-            loopctl::tracing_spans::turn_content_capture()
-                && !loopctl::tracing_spans::tool_content_capture(),
-            "the prompt and the reply together turn the turn's on, and only the turn's"
-        );
-        configured("[telemetry]\ndetail = \"off\"\n");
+        #[cfg(feature = "telemetry-otel")]
+        {
+            let exporter = |capture: &str| {
+                config_with(&format!(
+                    "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://127.0.0.1:1\"\ncapture = [{capture}]\n"
+                ))
+            };
+            let switches_after = |capture: &str| -> (bool, bool) {
+                let (handle, _, _) =
+                    configured_with_warnings(&exporter(capture), &instance, &no_env);
+                assert!(
+                    handle.is_on(),
+                    "the exporter builds on the loopback endpoint"
+                );
+                (
+                    loopctl::tracing_spans::turn_content_capture(),
+                    loopctl::tracing_spans::tool_content_capture(),
+                )
+            };
+            assert_eq!(
+                switches_after(""),
+                (false, false),
+                "an exporter capturing no class"
+            );
+            assert_eq!(
+                switches_after("\"tool_io\""),
+                (false, true),
+                "tool I/O alone: the tool's on, the turn's off"
+            );
+            assert_eq!(
+                switches_after("\"responses\""),
+                (false, false),
+                "the reply alone leaves the turn's off, the prompt's class with it"
+            );
+            assert_eq!(
+                switches_after("\"prompts\""),
+                (false, false),
+                "and the prompt alone"
+            );
+            assert_eq!(
+                switches_after("\"prompts\", \"responses\""),
+                (true, false),
+                "the prompt and the reply together turn the turn's on, and only the turn's"
+            );
+        }
+        let off = config_with("[telemetry]\ndetail = \"off\"\n");
+        let _ = configured_with_warnings(&off, &instance, &no_env);
         assert!(
             !loopctl::tracing_spans::turn_content_capture()
                 && !loopctl::tracing_spans::tool_content_capture(),
@@ -2622,7 +2746,7 @@ mod tests {
             )]
         );
         let mut said = Vec::new();
-        let (sinks, _, _) = build_sinks(&options, dir.path(), &mut said);
+        let (sinks, _, _, _) = build_sinks(&options, dir.path(), &mut said);
         assert!(sinks.is_empty(), "no http sink is built");
         assert_eq!(said.len(), 1, "one notice: {said:?}");
         assert_eq!(said[0].0, "http");
@@ -2667,7 +2791,7 @@ mod tests {
             "{http:?}"
         );
         let mut said = Vec::new();
-        let (sinks, _, _) = build_sinks(&options, dir.path(), &mut said);
+        let (sinks, _, _, _) = build_sinks(&options, dir.path(), &mut said);
         assert!(sinks.is_empty(), "no http sink is built");
         assert_eq!(said.len(), 1, "one notice: {said:?}");
         assert!(
@@ -2745,7 +2869,7 @@ mod tests {
         );
         let options = options_from(&config, &flags(&[]), &instance);
         let mut said = Vec::new();
-        let (sinks, _, _) = build_sinks(&options, dir.path(), &mut said);
+        let (sinks, _, _, _) = build_sinks(&options, dir.path(), &mut said);
         assert_eq!(sinks.len(), 1, "one sink built: {said:?}");
         assert_eq!(sinks[0].name(), "http");
         assert!(said.is_empty(), "nothing said: {said:?}");
@@ -2832,165 +2956,88 @@ mod tests {
 
     #[cfg(feature = "telemetry-otel")]
     #[test]
-    fn the_prompt_switch_is_off_before_the_layer_is_built() {
-        // The switch is read from the sink's own policy once the layer
-        // stands: off for a metadata-only sink, so the tree at `DEBUG`
-        // travels without the prompt; on only when the policy — the global
-        // one narrowed to the table's list — captures `prompts`. A table
-        // the exporter cannot be built from leaves the switch where it
-        // was. The exporter is shut down after, its worker with it. The
-        // switch is the process's, so its own lock keeps every other writer
-        // — each configuration's among them — out until this one is done.
+    fn a_refused_exporter_leaves_the_span_content_off_whatever_the_policy_captures() {
         let _environment = CAPTURE_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _switch = crate::telemetry::test_support::lock_prompt_switch();
-        let full = ContentPolicy::with_default_capture(Detail::Full);
-        let lifecycle = ContentPolicy::with_default_capture(Detail::Lifecycle);
-        let otlp = |capture: &[Capture]| OtlpSinkOptions {
-            endpoint: "http://127.0.0.1:1".to_owned(),
-            service_name: "dch".to_owned(),
-            capture: capture.iter().copied().collect(),
-            ..OtlpSinkOptions::default()
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let lookup = |name: &str| match name {
+            "DCH_TEST_OTLP_TOKEN" => Ok("Basic cHJpdmF0ZQ==".to_string()),
+            _ => Err(std::env::VarError::NotPresent),
         };
-        let narrowed = |otlp: &OtlpSinkOptions, global: &ContentPolicy| {
-            SinkOptions::Otlp(otlp.clone()).policy(global)
+        let switches = || {
+            (
+                loopctl::tracing_spans::prompt_capture(),
+                loopctl::tracing_spans::turn_content_capture(),
+                loopctl::tracing_spans::tool_content_capture(),
+            )
         };
-        let agent = || Arc::new(MetricsObserver::new());
-        let registry = || Arc::new(MetricsRegistry::default());
-        let exporter = export::build(
-            &otlp(&[]),
-            &narrowed(&otlp(&[]), &full),
-            agent(),
-            registry(),
-        )
-        .expect("built");
-        assert!(
-            !loopctl::tracing_spans::prompt_capture(),
-            "off for a metadata-only sink"
-        );
-        let _ = exporter.shut_down();
-        let prompts = otlp(&[Capture::Prompts]);
-        let exporter = export::build(&prompts, &narrowed(&prompts, &full), agent(), registry())
-            .expect("built");
-        assert!(
-            loopctl::tracing_spans::prompt_capture(),
-            "on when the policy captures prompts"
-        );
-        let _ = exporter.shut_down();
-        let exporter = export::build(
-            &prompts,
-            &narrowed(&prompts, &lifecycle),
-            agent(),
-            registry(),
-        )
-        .expect("built");
-        assert!(
-            !loopctl::tracing_spans::prompt_capture(),
-            "and off again when the global detail withholds the class, however the table lists it"
-        );
-        let _ = exporter.shut_down();
         loopctl::tracing_spans::set_prompt_capture(true);
-        let mut broken = otlp(&[]);
-        broken.endpoint = "not a url".to_owned();
-        assert!(
-            export::build(&broken, &narrowed(&broken, &full), agent(), registry()).is_err(),
-            "not built"
-        );
-        assert!(
-            loopctl::tracing_spans::prompt_capture(),
-            "and the switch stays where it was: on"
-        );
-        loopctl::tracing_spans::set_prompt_capture(true);
-    }
+        loopctl::tracing_spans::set_turn_content_capture(true);
+        loopctl::tracing_spans::set_tool_content_capture(true);
 
-    #[cfg(feature = "telemetry-otel")]
-    #[test]
-    fn the_content_switches_narrow_with_the_sink_and_stay_when_the_exporter_refuses() {
-        // The content switches are narrowed as the prompt switch is: read
-        // from the sink's own policy as the layer is built — off for a
-        // metadata-only table, the tool's alone on for `tool_io`, the turn's
-        // off for the reply alone and on for the prompt and the reply both —
-        // and off again when the global detail withholds the class, however
-        // the table lists it. A table the exporter cannot
-        // be built from leaves them where they were. Both are put back to
-        // off, the default, before the test returns.
-        let _environment = CAPTURE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _switch = crate::telemetry::test_support::lock_prompt_switch();
-        let full = ContentPolicy::with_default_capture(Detail::Full);
-        let lifecycle = ContentPolicy::with_default_capture(Detail::Lifecycle);
-        let otlp = |capture: &[Capture]| OtlpSinkOptions {
-            endpoint: "http://127.0.0.1:1".to_owned(),
-            service_name: "dch".to_owned(),
-            capture: capture.iter().copied().collect(),
-            ..OtlpSinkOptions::default()
-        };
-        let narrowed = |otlp: &OtlpSinkOptions, global: &ContentPolicy| {
-            SinkOptions::Otlp(otlp.clone()).policy(global)
-        };
-        let agent = || Arc::new(MetricsObserver::new());
-        let registry = || Arc::new(MetricsRegistry::default());
-        loopctl::tracing_spans::set_turn_content_capture(true);
-        let exporter = export::build(
-            &otlp(&[]),
-            &narrowed(&otlp(&[]), &full),
-            agent(),
-            registry(),
-        )
-        .expect("built");
+        let refused = config_with(concat!(
+            "[telemetry]\ndetail = \"full\"\njson_logs = true\n",
+            "[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://collector.example:4318\"\n",
+            "capture = [\"prompts\", \"responses\", \"tool_io\"]\n",
+            "headers_env = { Authorization = \"DCH_TEST_OTLP_TOKEN\" }\n",
+        ));
+        let (handle, _, text) = configured_with_warnings(&refused, &instance, &lookup);
+        assert!(!handle.is_on(), "no recorder over a sink that is not there");
         assert!(
-            !loopctl::tracing_spans::turn_content_capture()
-                && !loopctl::tracing_spans::tool_content_capture(),
-            "off for a metadata-only sink"
+            text.contains("could not be built and is skipped"),
+            "the exporter was refused: {text}"
         );
-        let _ = exporter.shut_down();
-        let tool = otlp(&[Capture::ToolIo]);
-        let exporter =
-            export::build(&tool, &narrowed(&tool, &full), agent(), registry()).expect("built");
+        assert_eq!(
+            switches(),
+            (false, false, false),
+            "the policy captures every class and nothing stands to take them: every switch \
+             off, and no JSON log or DEBUG tree reads the request shape's system prompt or \
+             the turn's input and reply or a tool call's arguments and result off the shared \
+             span"
+        );
+
+        let beside_file = config_with(concat!(
+            "[telemetry]\ndetail = \"full\"\njson_logs = true\n",
+            "[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://collector.example:4318\"\n",
+            "capture = [\"prompts\", \"responses\", \"tool_io\"]\n",
+            "headers_env = { Authorization = \"DCH_TEST_OTLP_TOKEN\" }\n",
+            "[[telemetry.sinks]]\ntype = \"file\"\n",
+        ));
+        let (handle, _, _) = configured_with_warnings(&beside_file, &instance, &lookup);
+        assert!(handle.is_on(), "the file sink stands");
+        assert_eq!(
+            switches(),
+            (true, false, false),
+            "the file's records take the request shape's system prompt through the relay, so \
+             the prompt switch is on for them; the turn's and the tool's content, which only \
+             exporters forward, stay off with the refused exporter"
+        );
+
+        let tool_only = config_with(concat!(
+            "[telemetry]\ndetail = \"full\"\n",
+            "[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://127.0.0.1:1\"\n",
+            "capture = [\"tool_io\"]\n",
+        ));
+        let (handle, _, _) = configured_with_warnings(&tool_only, &instance, &lookup);
         assert!(
-            !loopctl::tracing_spans::turn_content_capture()
-                && loopctl::tracing_spans::tool_content_capture(),
-            "tool I/O alone: the tool's on, the turn's off"
+            handle.is_on(),
+            "the exporter builds on the loopback endpoint"
         );
-        let _ = exporter.shut_down();
-        let reply = otlp(&[Capture::Responses]);
-        let exporter =
-            export::build(&reply, &narrowed(&reply, &full), agent(), registry()).expect("built");
-        assert!(
-            !loopctl::tracing_spans::turn_content_capture()
-                && !loopctl::tracing_spans::tool_content_capture(),
-            "the reply alone turns the turn's off, the prompt's class with it"
+        assert_eq!(
+            switches(),
+            (false, false, true),
+            "the built exporter's own policy decides: tool I/O alone, the tool's on"
         );
-        let _ = exporter.shut_down();
-        let both = otlp(&[Capture::Prompts, Capture::Responses]);
-        let exporter =
-            export::build(&both, &narrowed(&both, &full), agent(), registry()).expect("built");
-        assert!(
-            loopctl::tracing_spans::turn_content_capture()
-                && !loopctl::tracing_spans::tool_content_capture(),
-            "the prompt and the reply together turn the turn's on"
-        );
-        let _ = exporter.shut_down();
-        let exporter =
-            export::build(&both, &narrowed(&both, &lifecycle), agent(), registry()).expect("built");
-        assert!(
-            !loopctl::tracing_spans::turn_content_capture(),
-            "and off again when the global detail withholds the class, however the table lists it"
-        );
-        let _ = exporter.shut_down();
-        loopctl::tracing_spans::set_turn_content_capture(true);
-        let mut broken = otlp(&[]);
-        broken.endpoint = "not a url".to_owned();
-        assert!(
-            export::build(&broken, &narrowed(&broken, &full), agent(), registry()).is_err(),
-            "not built"
-        );
-        assert!(
-            loopctl::tracing_spans::turn_content_capture(),
-            "and the switch stays where it was: on"
-        );
+
+        let off =
+            config_with("[telemetry]\ndetail = \"off\"\n[[telemetry.sinks]]\ntype = \"file\"\n");
+        let (handle, _, _) = configured_with_warnings(&off, &instance, &lookup);
+        assert!(!handle.is_on() && switches() == (false, false, false));
+
+        loopctl::tracing_spans::set_prompt_capture(false);
         loopctl::tracing_spans::set_turn_content_capture(false);
         loopctl::tracing_spans::set_tool_content_capture(false);
     }
@@ -3399,7 +3446,7 @@ mod tests {
         );
         let options = options_from(&config, &flags(&[]), &instance);
         let mut said = Vec::new();
-        let (_sinks, otlp, _) = build_sinks(&options, dir.path(), &mut said);
+        let (_sinks, otlp, _, _) = build_sinks(&options, dir.path(), &mut said);
         let otlp = otlp.expect("the otlp table is the exporter's");
         let policy = SinkOptions::Otlp(otlp.clone()).policy(&options.policy);
         let (agent, store) = metrics_hooks();
@@ -3439,7 +3486,7 @@ mod tests {
         );
         let options = options_from(&config, &flags(&[]), &instance);
         let mut said = Vec::new();
-        let (sinks, exporter, _) = build_sinks(&options, dir.path(), &mut said);
+        let (sinks, exporter, _, _) = build_sinks(&options, dir.path(), &mut said);
         assert_eq!(sinks.len(), 1, "the file sink alone: {said:?}");
         let exporter = exporter.expect("the otlp table is the exporter's");
         assert_eq!(exporter.endpoint, "http://127.0.0.1:1");
@@ -3602,7 +3649,7 @@ mod tests {
         );
         let options = options_from(&config, &flags(&[]), &instance);
         let mut said = Vec::new();
-        let (sinks, exporter, _) = build_sinks(&options, dir.path(), &mut said);
+        let (sinks, exporter, _, _) = build_sinks(&options, dir.path(), &mut said);
         assert!(sinks.is_empty(), "no sink");
         assert!(exporter.is_none(), "no exporter");
         assert_eq!(said.len(), 1, "one line said: {said:?}");
@@ -3627,7 +3674,7 @@ mod tests {
         );
         let options = options_from(&config, &flags(&[]), &instance);
         let mut said = Vec::new();
-        let (sinks, exporter, _) = build_sinks(&options, dir.path(), &mut said);
+        let (sinks, exporter, _, _) = build_sinks(&options, dir.path(), &mut said);
         assert!(
             sinks.is_empty() && exporter.is_none(),
             "nothing built: {exporter:?}"
@@ -3655,7 +3702,7 @@ mod tests {
         );
         let options = options_from(&config, &flags(&[]), &instance);
         let mut said = Vec::new();
-        let (sinks, exporter, _) = build_sinks(&options, dir.path(), &mut said);
+        let (sinks, exporter, _, _) = build_sinks(&options, dir.path(), &mut said);
         assert!(sinks.is_empty(), "no sink");
         assert_eq!(
             exporter.map(|otlp| otlp.endpoint),
@@ -3682,7 +3729,7 @@ mod tests {
         let absent = |_: &str| Err(std::env::VarError::NotPresent);
         let options = options_from_with(&config, &flags(&[]), &instance, &absent);
         let mut said = Vec::new();
-        let (sinks, exporter, _) = build_sinks(&options, dir.path(), &mut said);
+        let (sinks, exporter, _, _) = build_sinks(&options, dir.path(), &mut said);
         assert!(sinks.is_empty() && exporter.is_none(), "nothing built");
         assert_eq!(said.len(), 1, "one line said: {said:?}");
         assert_eq!(said[0].0, "otlp");
@@ -3704,7 +3751,7 @@ mod tests {
         };
         let options = options_from_with(&config, &flags(&[]), &instance, &held);
         let mut said = Vec::new();
-        let (sinks, exporter, _) = build_sinks(&options, dir.path(), &mut said);
+        let (sinks, exporter, _, _) = build_sinks(&options, dir.path(), &mut said);
         assert!(sinks.is_empty(), "the exporter is not a sink");
         assert!(
             exporter.is_some(),
@@ -3728,7 +3775,7 @@ mod tests {
         );
         let options = options_from(&config, &flags(&[]), &instance);
         let mut said = Vec::new();
-        let (sinks, _, _) = build_sinks(&options, dir.path(), &mut said);
+        let (sinks, _, _, _) = build_sinks(&options, dir.path(), &mut said);
         assert!(sinks.is_empty(), "no sink");
         assert_eq!(said.len(), 1, "one line said: {said:?}");
         assert_eq!(said[0].0, "http");
@@ -3864,7 +3911,7 @@ mod tests {
         };
         let options = options_from_with(&config, &flags(&[]), &instance, &lookup);
         let mut said = Vec::new();
-        let (sinks, exporter, langfuse) =
+        let (sinks, exporter, langfuse, _) =
             build_sinks_with(&options, dir.path(), &mut said, &lookup, &mut Vec::new());
         assert!(
             sinks.is_empty() && exporter.is_none() && langfuse.is_none(),
@@ -3984,7 +4031,7 @@ mod tests {
         ] {
             let lookup = keys(public, secret);
             let mut said = Vec::new();
-            let (sinks, exporter, langfuse) =
+            let (sinks, exporter, langfuse, _) =
                 build_sinks_with(&options, dir.path(), &mut said, &lookup, &mut Vec::new());
             assert!(
                 sinks.is_empty() && exporter.is_none() && langfuse.is_none(),
@@ -4110,7 +4157,7 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let lookup = keys(Some("pk-lf-second"), Some("sk-lf-second"));
             let mut said = Vec::new();
-            let (sinks, exporter, langfuse) =
+            let (sinks, exporter, langfuse, _) =
                 build_sinks_with(&options, dir.path(), &mut said, &lookup, &mut Vec::new());
             assert!(
                 sinks.is_empty() && exporter.is_none() && langfuse.is_some(),
@@ -4354,7 +4401,7 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let lookup = keys(Some("pk-lf-built"), Some("sk-lf-built"));
             let mut said = Vec::new();
-            let (sinks, exporter, langfuse) =
+            let (sinks, exporter, langfuse, _) =
                 build_sinks_with(&options, dir.path(), &mut said, &lookup, &mut Vec::new());
             assert!(
                 sinks.is_empty() && exporter.is_none() && langfuse.is_some() && said.is_empty(),
@@ -4402,7 +4449,7 @@ mod tests {
         let config = a_langfuse_table();
         let options = options_from(&config, &flags(&[]), &instance);
         let mut said = Vec::new();
-        let (sinks, exporter, langfuse) = build_sinks(&options, dir.path(), &mut said);
+        let (sinks, exporter, langfuse, _) = build_sinks(&options, dir.path(), &mut said);
         assert!(
             sinks.is_empty() && exporter.is_none() && langfuse.is_none(),
             "nothing is built"

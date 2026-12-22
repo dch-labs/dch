@@ -2606,12 +2606,6 @@ mod tests {
     #[tokio::test]
     async fn a_rebuild_that_flips_redact_secrets_moves_the_span_content_path() {
         use crate::telemetry::test_support::{Recorded, record_turn_input_through};
-        // A `/set redact_secrets true` rebuilds the runner, and the
-        // commit's one throat sets the span content switches again from the
-        // handle's own policy: a turn input recorded after the rebuild is
-        // scrubbed, where one recorded before it, under the launch value,
-        // was verbatim. The switches are process-wide, so the reads run
-        // under the prompt switch's lock.
         let _switch = crate::telemetry::test_support::lock_prompt_switch();
         let dir = tempfile::tempdir().expect("sessions tempdir");
         let handle = crate::telemetry::configured_handle(
@@ -2650,6 +2644,7 @@ mod tests {
             },
         };
         let recorded = Recorded::default();
+        loopctl::tracing_spans::set_turn_content_capture(true);
         let secret = "api_key=abcdefghijklmnop\nport = 8080\n";
         let seen = record_turn_input_through(&recorded, secret);
         assert!(
@@ -2680,6 +2675,7 @@ mod tests {
             !seen.contains("abcdefghijklmnop"),
             "the commit moved the span content switches: a turn input recorded after it is scrubbed: {seen:?}"
         );
+        loopctl::tracing_spans::set_turn_content_capture(false);
     }
 
     #[tokio::test]
