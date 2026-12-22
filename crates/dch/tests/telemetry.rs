@@ -3161,6 +3161,107 @@ fn a_tui_session_records_its_run_into_the_file() {
     );
 }
 
+/// The request shape as a `debug` JSON log shows it and as the file holds it.
+///
+/// One run with the sandbox's telemetry, and the shape's log line and the
+/// shape's record beside each other: the line for what a log reader is
+/// shown, the record for what a sink that captures prompts is given, and
+/// the whole log for a pin that reads it against the record.
+fn request_shape_on_log_and_file(
+    sandbox: &common::Sandbox,
+) -> (serde_json::Value, serde_json::Value, String) {
+    let out = sandbox.dch(&["do the thing"]);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "the run completes: {stderr}");
+    let logged: Vec<serde_json::Value> = stderr
+        .lines()
+        .filter(|line| line.starts_with('{'))
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).expect("a JSON object per log line")
+        })
+        .filter(|object| object["fields"]["kind"] == json!("model.request_shape"))
+        .collect();
+    assert_eq!(logged.len(), 1, "one request shape on the log: {stderr}");
+    let records = events_under(&sandbox.telemetry_dir());
+    let held = of_kind(&records, "model.request_shape");
+    assert_eq!(held.len(), 1, "one request shape in the file: {records:#?}");
+    (logged[0].clone(), held[0].clone(), stderr)
+}
+
+#[test]
+fn a_prompt_capturing_file_sink_keeps_the_prompt_off_the_debug_log_and_on_its_record() {
+    // The prompt rides a span around the shape's event and never the
+    // event: a `debug` JSON log of `dch::model` prints the shape with the
+    // prompt's length and no prompt, while the file sink's record carries
+    // the prompt itself. The log is read against the record's prompt —
+    // whatever the prompt is, no line of the log may hold it. A sink that
+    // captures no prompts is given none, and the log still shows the
+    // length.
+    let capturing = Sandbox::with_server(CannedServer::sse(vec![sse_text_turn("prompt kept")]));
+    capturing.extend_config(concat!(
+        "[telemetry]\ndetail = \"full\"\nlevel = \"debug\"\njson_logs = true\ncapture = [\"prompts\"]\n",
+        "[[telemetry.sinks]]\ntype = \"file\"\n",
+    ));
+    let (logged, held, stderr) = request_shape_on_log_and_file(&capturing);
+    assert!(
+        logged["fields"]["system_prompt_chars"]
+            .as_u64()
+            .is_some_and(|chars| chars > 0),
+        "the log names the prompt's length: {logged}"
+    );
+    assert!(
+        logged["fields"].get("system_prompt").is_none(),
+        "and carries no prompt: {logged}"
+    );
+    let prompt = held["data"]["system_prompt"]
+        .as_str()
+        .filter(|prompt| !prompt.is_empty())
+        .expect("the file's record carries the prompt");
+    assert!(
+        !stderr.contains(prompt),
+        "and the log holds none of it: {stderr}"
+    );
+
+    let withheld = Sandbox::with_server(CannedServer::sse(vec![sse_text_turn("prompt withheld")]));
+    withheld.extend_config(concat!(
+        "[telemetry]\ndetail = \"full\"\nlevel = \"debug\"\njson_logs = true\ncapture = [\"responses\"]\n",
+        "[[telemetry.sinks]]\ntype = \"file\"\n",
+    ));
+    let (logged, held, _stderr) = request_shape_on_log_and_file(&withheld);
+    assert!(
+        logged["fields"].get("system_prompt").is_none()
+            && held["data"]["system_prompt"]
+                .as_str()
+                .is_none_or(str::is_empty),
+        "nothing carries a prompt no destination captures: {logged} {held}"
+    );
+}
+
+#[cfg(feature = "telemetry-otel")]
+#[test]
+fn a_metadata_only_exporter_beside_the_prompt_capturing_file_sink_leaves_the_prompt_off_the_log() {
+    // The exporter stands beside the file sink for metadata alone, and the
+    // file's capture turns the prompt switch on for the file's sake: the
+    // record carries the prompt and the `debug` log still carries none,
+    // the exporter's build having no say in what a log reader is shown.
+    let sandbox =
+        Sandbox::with_server(CannedServer::sse(vec![sse_text_turn("beside an exporter")]));
+    sandbox.extend_config(concat!(
+        "[telemetry]\ndetail = \"full\"\nlevel = \"debug\"\njson_logs = true\ncapture = [\"prompts\"]\n",
+        "[[telemetry.sinks]]\ntype = \"file\"\n\n[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://127.0.0.1:1\"\ncapture = []\n",
+    ));
+    let (logged, held, stderr) = request_shape_on_log_and_file(&sandbox);
+    let prompt = held["data"]["system_prompt"]
+        .as_str()
+        .filter(|prompt| !prompt.is_empty())
+        .expect("the file's record carries the prompt, the exporter notwithstanding");
+    assert!(
+        logged["fields"].get("system_prompt").is_none(),
+        "the log line carries none: {logged}"
+    );
+    assert!(!stderr.contains(prompt), "nor any other line: {stderr}");
+}
+
 #[test]
 fn a_level_in_the_configuration_installs_a_log_without_rust_log() {
     // `level` is the configuration's own ask for a log: with `RUST_LOG`

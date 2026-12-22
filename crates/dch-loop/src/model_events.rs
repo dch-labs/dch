@@ -52,15 +52,19 @@ pub(crate) enum AuxOutcome {
 /// the model, the provider family, the base URL's host — never its path or
 /// a key — the tools advertised as a comma-joined list, the turn ceiling,
 /// the resolved context window and the system prompt's length. The prompt
-/// itself rides beside only while the process-wide prompt switch
-/// ([`loopctl::tracing_spans::prompt_capture`], which the host sets from
-/// its strictest capturing policy) is on: the event is shared with every
-/// `tracing` layer, and a plain `DEBUG` log of this target must not carry
-/// a prompt no sink captures. The list and the host are built only when
-/// something listens for the target: with telemetry installed the relay
-/// answers `sometimes` for every callsite, so the fields are built and the
-/// relay's own admission decides whether the record is written; a run with
-/// nothing listening pays the check and nothing else.
+/// itself rides no event: an event is shared with every `tracing` layer,
+/// and a `DEBUG` log of this target prints its fields. It rides a span
+/// opened around the event, on the same target — a log layer formats
+/// events and never a span's fields — and the relay folds that span's
+/// fields into the record, behind its own gate, for the sinks that capture
+/// prompts. The span carries the prompt only while the process-wide prompt
+/// switch ([`loopctl::tracing_spans::prompt_capture`], which the host sets
+/// from what its destinations serve) is on, and an empty field otherwise.
+/// The list and the host are built only when something listens for the
+/// target: with telemetry installed the relay answers `sometimes` for every
+/// callsite, so the fields are built and the relay's own admission decides
+/// whether the record is written; a run with nothing listening pays the
+/// check and nothing else.
 pub(crate) fn request_shape(
     model: &str,
     base_url: &str,
@@ -78,6 +82,12 @@ pub(crate) fn request_shape(
     let provider = serde_json::to_value(config.api.api_type)
         .ok()
         .and_then(|value| value.as_str().map(str::to_string));
+    let carrier = tracing::debug_span!(
+        target: "dch::model",
+        "model.request_prompt",
+        system_prompt = prompt.unwrap_or(""),
+    );
+    let _entered = carrier.enter();
     tracing::debug!(
         target: "dch::model",
         kind = "model.request_shape",
@@ -87,7 +97,6 @@ pub(crate) fn request_shape(
         tools = %tools,
         max_turns = config.runner.max_turns,
         context_window,
-        system_prompt = prompt.unwrap_or(""),
         system_prompt_chars = system_prompt.map_or(0, |prompt| prompt.chars().count()),
     );
 }
@@ -236,7 +245,8 @@ mod tests {
         // One event per runner build: the model and the provider family, the
         // endpoint's host without its path, every advertised tool, the turn
         // ceiling, the window the builder resolved, and the system prompt's
-        // length — the prompt itself beside, for the relay to gate.
+        // length — the prompt itself on the span around the event, for the
+        // relay to gate and no log layer to print.
         let _held = SWITCH.lock().await;
         let (recorder, _guard) = capture();
         let dir = tempfile::tempdir().expect("tempdir");
@@ -265,13 +275,25 @@ mod tests {
         }
         assert_eq!(shape.field("max_turns"), Some("200"), "{shape:?}");
         assert_eq!(shape.field("context_window"), Some("90000"), "{shape:?}");
-        let prompt = shape
-            .field("system_prompt")
-            .expect("the prompt rides beside");
         assert!(
-            !prompt.is_empty(),
-            "the prompt is there for the relay to gate: {shape:?}"
+            shape.field("system_prompt").is_none(),
+            "the event carries no prompt: {shape:?}"
         );
+        let carriers = recorder
+            .spans()
+            .into_iter()
+            .filter(|span| span.target() == "dch::model")
+            .collect::<Vec<_>>();
+        assert_eq!(
+            carriers.len(),
+            1,
+            "one carrier per build: {:?}",
+            recorder.spans()
+        );
+        let prompt = carriers[0]
+            .field("system_prompt")
+            .filter(|prompt| !prompt.is_empty())
+            .expect("the prompt rides the span around the event");
         let chars: usize = shape
             .field("system_prompt_chars")
             .expect("its length")
@@ -280,7 +302,7 @@ mod tests {
         assert_eq!(
             chars,
             prompt.chars().count(),
-            "the length matches the prompt: {shape:?}"
+            "the length the event names is the span's prompt: {shape:?} {carriers:?}"
         );
     }
 
@@ -318,14 +340,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_request_shape_carries_the_prompt_only_while_the_prompt_switch_is_on() {
-        // The event is shared with every `tracing` layer: a plain `DEBUG`
-        // log of the target would carry the prompt. So the prompt rides only
-        // while the process-wide switch — the host sets it from its
-        // strictest capturing policy — is on; its length is metadata and
-        // rides either way. The switch is process-wide: the lock every shape
-        // test holds serializes this one, and the switch is put back as the
-        // test found it.
+    async fn the_request_shape_carries_the_prompt_on_its_span_only_while_the_prompt_switch_is_on() {
+        // The event is shared with every `tracing` layer: a `DEBUG` log of
+        // the target prints its fields, so the prompt rides the span around
+        // the event and never the event, and only while the process-wide
+        // switch — the host sets it from what its destinations serve — is
+        // on; its length is metadata and rides either way. The switch is
+        // process-wide: the lock every shape test holds serializes this
+        // one, and the switch is put back as the test found it.
         let _held = SWITCH.lock().await;
         let before = loopctl::tracing_spans::prompt_capture();
         let dir = tempfile::tempdir().expect("tempdir");
@@ -339,15 +361,29 @@ mod tests {
                 .expect("the runner constructs");
             let events = recorder.of_kind("model.request_shape");
             assert_eq!(events.len(), 1, "one request shape per build: {events:?}");
-            let prompt = events[0]
+            assert!(
+                events[0].field("system_prompt").is_none(),
+                "the event carries no prompt with the switch {on}: {events:?}"
+            );
+            let carriers = recorder
+                .spans()
+                .into_iter()
+                .filter(|span| span.target() == "dch::model")
+                .collect::<Vec<_>>();
+            assert_eq!(
+                carriers.len(),
+                1,
+                "one carrier per build: {:?}",
+                recorder.spans()
+            );
+            let prompt = carriers[0]
                 .field("system_prompt")
-                .expect("the field is there");
+                .expect("the span's field is there");
             assert_eq!(
                 !prompt.is_empty(),
                 carries,
-                "the prompt {} the event with the switch {}: {events:?}",
-                if carries { "rides" } else { "stays off" },
-                on
+                "the prompt {} the span with the switch {on}: {carriers:?}",
+                if carries { "rides" } else { "stays off" }
             );
             let chars: usize = events[0]
                 .field("system_prompt_chars")

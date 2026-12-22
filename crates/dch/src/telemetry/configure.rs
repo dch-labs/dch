@@ -565,15 +565,16 @@ pub(crate) fn configure_with(
             (handle, join, exporter_stood)
         }
     };
-    let on_spans = exporter_policy
-        .filter(|_| exporter_stood)
-        .map_or_else(std::collections::BTreeSet::new, |policy| policy.capture);
-    set_prompt_switch(
-        relay_served.captures(Capture::Prompts) || on_spans.contains(&Capture::Prompts),
-    );
+    let on_spans = |class: Capture| {
+        exporter_policy
+            .as_ref()
+            .filter(|_| exporter_stood)
+            .is_some_and(|policy| policy.captures(class))
+    };
+    set_prompt_switch(relay_served.captures(Capture::Prompts) || on_spans(Capture::Prompts));
     set_content_switches(
-        on_spans.contains(&Capture::Prompts) && on_spans.contains(&Capture::Responses),
-        on_spans.contains(&Capture::ToolIo),
+        on_spans(Capture::Prompts) && on_spans(Capture::Responses),
+        on_spans(Capture::ToolIo),
         redaction,
         max_field_bytes,
     );
@@ -1018,8 +1019,10 @@ fn set_prompt_switch(prompt: bool) {
 /// taken back per sink. The two switches gate `input.value` and
 /// `output.value` on the spans, which the exporters forward and no record
 /// reads — a file's turn content arrives through the recorder's own hooks —
-/// so they follow the exporters built, each under its own policy, and
-/// nothing else; a missing or refused exporter leaves both off. Upstream
+/// so they follow the exporters built, each under its own policy with its
+/// detail included — a table listing a class under `lifecycle` serves none,
+/// as [`ContentPolicy::captures`] reads it — and nothing else; a missing or
+/// refused exporter leaves both off. Upstream
 /// puts a turn's input and reply under one switch and a tool call's
 /// arguments and result under another.
 /// The tool's is tool I/O's alone. The turn's serves two classes from one
@@ -2104,12 +2107,26 @@ mod tests {
                 loopctl::tracing_spans::prompt_capture(),
                 "one that captures them turns it on"
             );
+            let lifecycle = config_with(concat!(
+                "[telemetry]\ndetail = \"lifecycle\"\n",
+                "[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://127.0.0.1:1\"\ncapture = [\"prompts\"]\n",
+            ));
+            let (handle, _, _) = configured_with_warnings(&lifecycle, &instance, &no_env);
+            assert!(
+                handle.is_on(),
+                "the exporter stands at lifecycle for its metadata"
+            );
+            assert!(
+                !loopctl::tracing_spans::prompt_capture(),
+                "and a lifecycle run serves no prompt it lists"
+            );
         }
         let off = config_with("[telemetry]\ndetail = \"off\"\n");
-        let _ = configured_with_warnings(&off, &instance, &no_env);
+        let (handle, _, _) = configured_with_warnings(&off, &instance, &no_env);
+        assert!(!handle.is_on(), "a run with telemetry off builds nothing");
         assert!(
             !loopctl::tracing_spans::prompt_capture(),
-            "and a run with telemetry off leaves nothing on the log"
+            "and leaves nothing on the log"
         );
         loopctl::tracing_spans::set_prompt_capture(false);
     }
@@ -2190,14 +2207,14 @@ mod tests {
         );
         #[cfg(feature = "telemetry-otel")]
         {
-            let exporter = |capture: &str| {
+            let exporter = |detail: &str, capture: &str| {
                 config_with(&format!(
-                    "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://127.0.0.1:1\"\ncapture = [{capture}]\n"
+                    "[telemetry]\ndetail = \"{detail}\"\n[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://127.0.0.1:1\"\ncapture = [{capture}]\n"
                 ))
             };
-            let switches_after = |capture: &str| -> (bool, bool) {
+            let switches_after = |detail: &str, capture: &str| -> (bool, bool) {
                 let (handle, _, _) =
-                    configured_with_warnings(&exporter(capture), &instance, &no_env);
+                    configured_with_warnings(&exporter(detail, capture), &instance, &no_env);
                 assert!(
                     handle.is_on(),
                     "the exporter builds on the loopback endpoint"
@@ -2208,37 +2225,51 @@ mod tests {
                 )
             };
             assert_eq!(
-                switches_after(""),
+                switches_after("full", ""),
                 (false, false),
                 "an exporter capturing no class"
             );
             assert_eq!(
-                switches_after("\"tool_io\""),
+                switches_after("full", "\"tool_io\""),
                 (false, true),
                 "tool I/O alone: the tool's on, the turn's off"
             );
             assert_eq!(
-                switches_after("\"responses\""),
+                switches_after("full", "\"responses\""),
                 (false, false),
                 "the reply alone leaves the turn's off, the prompt's class with it"
             );
             assert_eq!(
-                switches_after("\"prompts\""),
+                switches_after("full", "\"prompts\""),
                 (false, false),
                 "and the prompt alone"
             );
             assert_eq!(
-                switches_after("\"prompts\", \"responses\""),
+                switches_after("full", "\"prompts\", \"responses\""),
                 (true, false),
                 "the prompt and the reply together turn the turn's on, and only the turn's"
             );
+            assert_eq!(
+                switches_after("lifecycle", "\"prompts\", \"responses\", \"tool_io\""),
+                (false, false),
+                "a lifecycle run lists every class and serves none on the spans: the exporter \
+                 stands for its metadata alone"
+            );
+            assert_eq!(
+                switches_after("full", "\"prompts\", \"responses\", \"tool_io\""),
+                (true, true),
+                "the same table at full turns both on"
+            );
         }
-        let off = config_with("[telemetry]\ndetail = \"off\"\n");
-        let _ = configured_with_warnings(&off, &instance, &no_env);
+        let off = config_with(
+            "[telemetry]\ndetail = \"off\"\n[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://127.0.0.1:1\"\ncapture = [\"prompts\", \"responses\", \"tool_io\"]\n",
+        );
+        let (handle, _, _) = configured_with_warnings(&off, &instance, &no_env);
+        assert!(!handle.is_on(), "a run with telemetry off builds nothing");
         assert!(
             !loopctl::tracing_spans::turn_content_capture()
                 && !loopctl::tracing_spans::tool_content_capture(),
-            "and a run with telemetry off leaves both off"
+            "and leaves both off, the table's list notwithstanding"
         );
         loopctl::tracing_spans::set_turn_content_capture(false);
         loopctl::tracing_spans::set_tool_content_capture(false);

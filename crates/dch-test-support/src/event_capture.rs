@@ -81,6 +81,14 @@ pub struct Recorder {
     /// propagated, since one panicking test must not silence the pins that
     /// follow it.
     events: Mutex<Vec<Captured>>,
+
+    /// The spans in the order they opened, each with the fields it was
+    /// created with.
+    ///
+    /// Behind the same lock's discipline as the events: a span's opening
+    /// fields are what a pin reads to know what an emitter put on a span
+    /// rather than on an event.
+    spans: Mutex<Vec<Captured>>,
 }
 
 impl Recorder {
@@ -106,6 +114,19 @@ impl Recorder {
             .into_iter()
             .filter(|event| event.kind() == Some(kind))
             .collect()
+    }
+
+    /// Every span opened so far with the fields it was created with, oldest first.
+    ///
+    /// A snapshot, as [`Recorder::events`]: the span's target and the
+    /// fields its macro named, and nothing recorded into it after it
+    /// opened — the opening is where an emitter states a span's content.
+    #[must_use]
+    pub fn spans(&self) -> Vec<Captured> {
+        self.spans
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -183,7 +204,18 @@ impl tracing::Subscriber for Recorder {
         true
     }
 
-    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+    fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        let mut spans = self
+            .spans
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        spans.push(Captured {
+            target: span.metadata().target().to_string(),
+            fields: Vec::new(),
+        });
+        if let Some(kept) = spans.last_mut() {
+            span.record(&mut Fields(&mut kept.fields));
+        }
         tracing::span::Id::from_u64(1)
     }
 
@@ -280,6 +312,33 @@ mod tests {
             kept.len(),
             1,
             "the live capture's own emission at a callsite first hit elsewhere: {kept:?}"
+        );
+    }
+
+    #[test]
+    fn a_span_is_kept_with_the_fields_it_opened_with() {
+        // A span is no event, and the events stay the events': the pin that
+        // asks where an emitter put its content reads the span's opening
+        // fields here and finds nothing of it among the events.
+        let (recorder, _guard) = capture();
+        let span = tracing::debug_span!(
+            target: "dch::event_capture",
+            "pin.carrier",
+            prompt = "kept on the span"
+        );
+        drop(span);
+        let spans = recorder.spans();
+        assert_eq!(spans.len(), 1, "the span, kept: {spans:?}");
+        assert_eq!(spans[0].target(), "dch::event_capture", "{spans:?}");
+        assert_eq!(
+            spans[0].field("prompt"),
+            Some("kept on the span"),
+            "with the fields it opened with: {spans:?}"
+        );
+        assert!(
+            recorder.events().is_empty(),
+            "and nothing of it as an event: {:?}",
+            recorder.events()
         );
     }
 
