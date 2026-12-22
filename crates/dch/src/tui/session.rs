@@ -178,7 +178,8 @@ pub(crate) fn launch_saver(
             .with_permission_mode(permission_mode)
             .with_overlay(overlay)
             .with_history(history)
-            .with_defaults_hash(Some(defaults_hash)),
+            .with_defaults_hash(Some(defaults_hash))
+            .settled(),
     )
 }
 

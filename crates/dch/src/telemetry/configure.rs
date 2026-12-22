@@ -570,7 +570,8 @@ pub(crate) fn configure_with(
             .filter(|_| exporter_stood)
             .is_some_and(|policy| policy.captures(class))
     };
-    set_prompt_switch(relay_served.captures(Capture::Prompts) || on_spans(Capture::Prompts));
+    let on_relay = |class: Capture| handle.is_on() && relay_served.captures(class);
+    set_prompt_switch(on_relay(Capture::Prompts) || on_spans(Capture::Prompts));
     set_content_switches(
         on_spans(Capture::Prompts) && on_spans(Capture::Responses),
         on_spans(Capture::ToolIo),
@@ -1035,11 +1036,12 @@ fn langfuse_trace_route(traces: LangfuseTraces) -> TraceRoute {
 /// shape's system prompt and the turn span's `query`, which reach a file or
 /// http sink's records through the relay and an exporter's spans alike, so
 /// it is on when a sink or an exporter built serves prompts under the
-/// session's policy, and off otherwise. A refused or missing exporter with
-/// no sink serving prompts leaves it off, since a `tracing` span is every
-/// subscriber's to read — a `DEBUG` or JSON log among them — and a switch
-/// left on for a destination that never stood would publish the prompt to
-/// whatever subscriber is enabled.
+/// session's policy — the sink's relay only beside a recorder that runs to
+/// carry its records — and off otherwise. A refused or missing exporter, a
+/// recorder that could not start, or no sink serving prompts leaves it off,
+/// since a `tracing` span is every subscriber's to read — a `DEBUG` or JSON
+/// log among them — and a switch left on for a destination that never stood
+/// would publish the prompt to whatever subscriber is enabled.
 fn set_prompt_switch(prompt: bool) {
     #[cfg(test)]
     let _switch = crate::telemetry::test_support::lock_prompt_switch();
@@ -3536,6 +3538,51 @@ mod tests {
                 && !loopctl::tracing_spans::turn_content_capture()
                 && !loopctl::tracing_spans::tool_content_capture(),
             "and the switches off, whatever the exporter built"
+        );
+        loopctl::tracing_spans::set_prompt_capture(false);
+    }
+
+    #[test]
+    fn a_recorder_that_could_not_start_leaves_the_prompt_switch_off_whatever_a_file_sink_captures()
+    {
+        // The exporter's half of the gap was closed first; this is the
+        // relay's: a file sink capturing prompts is built as a sink before
+        // the recorder's start is known, and the switch followed it. With
+        // the recorder refused there is no relay to read the switch, so it
+        // stays off, as for a refused exporter; the same sink with the
+        // recorder running turns it on, as now.
+        fn no_env(_: &str) -> Result<String, std::env::VarError> {
+            Err(std::env::VarError::NotPresent)
+        }
+        let _environment = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _switch = crate::telemetry::test_support::lock_prompt_switch();
+        loopctl::tracing_spans::set_prompt_capture(true);
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = config_with(
+            "[telemetry]\ndetail = \"full\"\ncapture = [\"prompts\"]\n[[telemetry.sinks]]\ntype = \"file\"\n",
+        );
+        RECORDER_REFUSED.with(|refused| refused.set(true));
+        let configured = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (handle, _, _) = configured_with_warnings(&config, &instance, &no_env);
+            handle
+        }));
+        RECORDER_REFUSED.with(|refused| refused.set(false));
+        let handle = configured.unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+        assert!(
+            !handle.is_on(),
+            "the recorder's refusal leaves the handle disabled"
+        );
+        assert!(
+            !loopctl::tracing_spans::prompt_capture(),
+            "and the prompt switch off: no relay runs to read it"
+        );
+        let _ = configured_with_warnings(&config, &instance, &no_env);
+        assert!(
+            loopctl::tracing_spans::prompt_capture(),
+            "the same file sink with the recorder running turns it on"
         );
         loopctl::tracing_spans::set_prompt_capture(false);
     }

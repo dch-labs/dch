@@ -745,14 +745,17 @@ impl TranscriptHandle {
             .last_tokens
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = tokens;
-        *saver = Arc::new(
-            saver
-                .with_identity(id, model.to_string())
-                .with_title(title)
-                .with_permission_mode(permission_mode)
-                .with_overlay(overlay)
-                .with_history(history),
-        );
+        let resumed = saver
+            .with_identity(id, model.to_string())
+            .with_title(title)
+            .with_permission_mode(permission_mode)
+            .with_overlay(overlay)
+            .with_history(history);
+        *saver = Arc::new(if filtered {
+            resumed.restated()
+        } else {
+            resumed.settled()
+        });
         self.adopt_queued_of(id, &saver, adopted_at);
         if filtered {
             self.metadata_unsaved.store(true, Ordering::SeqCst);

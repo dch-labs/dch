@@ -361,6 +361,7 @@ fn headless_saver(
         .with_overlay(constructed.resumed_overlay.clone())
         .with_history(resumed_history)
         .with_defaults_hash(Some(defaults_hash))
+        .settled()
 }
 
 /// Run the headless pipeline and produce a structured outcome.
