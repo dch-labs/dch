@@ -551,9 +551,8 @@ pub(crate) fn configure_with(
                 registry: Some(Arc::clone(&store)),
             };
             registry = Some(Arc::clone(&store));
-            let (handle, join) = Recorder::spawn_with_hooks(options, sinks, Some(reporter), hooks);
-            let exporter_stood = exporter_layer.is_some();
-            arm_exporters(
+            let (handle, join) = spawn_recorder(options, sinks, Some(reporter), hooks);
+            let exporter_stood = arm_exporters(
                 install,
                 &handle,
                 &agent,
@@ -614,6 +613,33 @@ pub(crate) fn configure_with(
 /// exporter's layer must read the one pair.
 type MetricsHooks = (Arc<MetricsObserver>, Arc<MetricsRegistry>);
 
+/// Start the recorder the sinks and the exporters run on.
+///
+/// The one spawn, as the run's telemetry starts it; a pin makes the next
+/// recorder fail to start the way the OS refusing its thread would, with
+/// the disabled handle and no join.
+fn spawn_recorder(
+    options: TelemetryOptions,
+    sinks: Vec<Box<dyn Sink>>,
+    reporter: Option<SinkReporter>,
+    hooks: Hooks,
+) -> (TelemetryHandle, Option<std::thread::JoinHandle<()>>) {
+    #[cfg(test)]
+    if RECORDER_REFUSED.with(std::cell::Cell::get) {
+        return (TelemetryHandle::disabled(), None);
+    }
+    Recorder::spawn_with_hooks(options, sinks, reporter, hooks)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether the next recorder [`spawn_recorder`] starts is refused.
+    ///
+    /// Set by the one pin that drives the refusal and cleared by it before
+    /// it reads the switches; the thread's own, as the spawn is.
+    static RECORDER_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Fresh metrics hooks.
 ///
 /// Made together, since every snapshot and the exporter's layer must read
@@ -626,7 +652,7 @@ fn metrics_hooks() -> MetricsHooks {
 }
 
 /// Arm the exporters over a live handle, or shut them down unpublished
-/// over a disabled one.
+/// over a disabled one, answering whether the OTLP exporter stands.
 ///
 /// A disabled handle — the OS refused the recorder's thread — discards a
 /// flush callback handed to it, and a layer installed beside it would
@@ -634,7 +660,10 @@ fn metrics_hooks() -> MetricsHooks {
 /// to remove or flush it. So a disabled handle arms nothing: the exporter
 /// is shut down where it was built, over its one copy, and the Langfuse
 /// guard is dropped off the runtime, which is its shutdown; nothing reaches
-/// the slots or the handle. A live handle arms both.
+/// the slots or the handle. A live handle arms both. The answer is the one
+/// figure the span switches derive from: a build nothing armed serves
+/// nobody, and a recorder that could not start leaves them as a refused
+/// exporter does.
 fn arm_exporters(
     install: &TracingInstall,
     handle: &TelemetryHandle,
@@ -644,7 +673,7 @@ fn arm_exporters(
     #[cfg(feature = "telemetry-langfuse")] langfuse: Option<LangfuseBuilt>,
     #[cfg(not(feature = "telemetry-langfuse"))] langfuse: Option<()>,
     layers: &mut ExportLayers,
-) {
+) -> bool {
     #[cfg(not(feature = "telemetry-langfuse"))]
     let _ = langfuse;
     if !handle.is_on() {
@@ -664,20 +693,26 @@ fn arm_exporters(
         if let Some(LangfuseBuilt { guard, .. }) = langfuse {
             tokio::task::spawn_blocking(move || drop(guard));
         }
-        return;
+        return false;
     }
+    #[cfg(feature = "telemetry-otel")]
+    let stood = exporter.is_some();
     #[cfg(feature = "telemetry-otel")]
     if let Some(exporter) = exporter {
         arm_exporter(install, handle, agent, registry, exporter);
     }
     #[cfg(not(feature = "telemetry-otel"))]
-    let _ = (install, exporter, agent, registry);
+    let stood = {
+        let _ = (install, exporter, agent, registry);
+        false
+    };
     #[cfg(feature = "telemetry-langfuse")]
     if let Some(built) = langfuse {
         arm_langfuse(handle, built, layers);
     }
     #[cfg(not(feature = "telemetry-langfuse"))]
     let _ = layers;
+    stood
 }
 
 /// Put the built exporter in its slot and arm the exit's flush.
@@ -3460,6 +3495,51 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "telemetry-otel")]
+    #[tokio::test]
+    async fn a_recorder_that_could_not_start_leaves_the_span_switches_off_whatever_the_exporter_built()
+     {
+        // The exporter is built from its table, and the recorder's thread
+        // is refused: nothing is armed, and the span switches take nothing
+        // from a build that serves nobody — the turn's and the tool's
+        // content, and the prompt, stay off the spans a `DEBUG` log could
+        // read, as they do for a refused exporter.
+        fn no_env(_: &str) -> Result<String, std::env::VarError> {
+            Err(std::env::VarError::NotPresent)
+        }
+        let _environment = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _switch = crate::telemetry::test_support::lock_prompt_switch();
+        loopctl::tracing_spans::set_prompt_capture(true);
+        loopctl::tracing_spans::set_turn_content_capture(true);
+        loopctl::tracing_spans::set_tool_content_capture(true);
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = config_with(concat!(
+            "[telemetry]\ndetail = \"full\"\n",
+            "[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://127.0.0.1:1\"\ncapture = [\"prompts\", \"responses\", \"tool_io\"]\n",
+        ));
+        RECORDER_REFUSED.with(|refused| refused.set(true));
+        let configured = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (handle, _, _) = configured_with_warnings(&config, &instance, &no_env);
+            handle
+        }));
+        RECORDER_REFUSED.with(|refused| refused.set(false));
+        let handle = configured.unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+        assert!(
+            !handle.is_on(),
+            "the recorder's refusal leaves the handle disabled"
+        );
+        assert!(
+            !loopctl::tracing_spans::prompt_capture()
+                && !loopctl::tracing_spans::turn_content_capture()
+                && !loopctl::tracing_spans::tool_content_capture(),
+            "and the switches off, whatever the exporter built"
+        );
+        loopctl::tracing_spans::set_prompt_capture(false);
+    }
+
     #[tokio::test]
     #[cfg(feature = "telemetry-otel")]
     async fn a_disabled_handle_arms_nothing_and_shuts_the_exporter_down_unpublished() {
@@ -3485,7 +3565,7 @@ mod tests {
             .expect("the exporter builds");
         let install = TracingInstall::detached(false, None);
         let mut layers = ExportLayers::new();
-        arm_exporters(
+        let stood = arm_exporters(
             &install,
             &TelemetryHandle::disabled(),
             &agent,
@@ -3493,6 +3573,10 @@ mod tests {
             Some(exporter),
             None,
             &mut layers,
+        );
+        assert!(
+            !stood,
+            "and the answer says so: a build nothing armed stands nothing"
         );
         let holds = install
             .otel_handle()

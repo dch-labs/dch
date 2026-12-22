@@ -3,8 +3,7 @@
 //! Emitters speak `tracing`, and [`RelayLayer`] is the ear: a layer the binary
 //! installs beside the log layer, admitted by target and level, turning
 //! each admitted event into one record and each admitted span into an
-//! open-and-close pair with the fields recorded inside it — save a carrier
-//! span, whose fields ride the event it was opened around.
+//! open-and-close pair with the fields recorded inside it.
 
 use std::fmt::Debug;
 use std::time::Instant;
@@ -54,15 +53,39 @@ const TODO_NUDGE_TARGET: &str = "dch_loop::todo_nudge";
 /// because those events carry no `kind` field of their own.
 const FORENSICS_TARGET: &str = "loopctl::provider::forensics";
 
-/// The target whose spans carry an event's content.
+thread_local! {
+    /// The system prompt the shape's event on this thread is about to lift.
+    ///
+    /// Set by [`hold_request_prompt`] from the thread about to emit
+    /// `model.request_shape`, taken by [`RelayLayer`] at that event: the
+    /// two calls sit on one stack, so the slot is the thread's own and no
+    /// lock orders them.
+    static REQUEST_PROMPT: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Hold the system prompt a build composed, for its request shape's record.
 ///
-/// `dch::model` is the request shape's target, an event a `DEBUG` log
-/// prints with its every field; the prompt that record is gated on rides
-/// a span opened around the event instead, since a log layer formats
-/// events and never a span's fields. Such a span is no place and no record:
-/// the relay writes none for it and names it in no path, and folds its
-/// fields, behind the prompt gate, into the record of the event it carries.
-const CARRIER_TARGET: &str = "dch::model";
+/// The host's sink for the prompt calls this just before the build emits
+/// `model.request_shape`, on the same thread, with the prompt or with
+/// `None` — which clears what an earlier build left, so nothing stale can
+/// ride. The relay takes it at that event and gates it by its own policy:
+/// a recorder capturing no prompts drops it unread. The prompt thereby
+/// rides no `tracing` event and no span, which every layer is shown, and
+/// no log layer can print it; a host that holds nothing gives the record
+/// the shape and the prompt's length alone.
+pub fn hold_request_prompt(text: Option<&str>) {
+    REQUEST_PROMPT.with_borrow_mut(|slot| *slot = text.map(str::to_owned));
+}
+
+/// The held prompt, if this thread holds one, taken.
+///
+/// Taken rather than read, so the event it was held for is the one record
+/// that carries it: a later shape event on the thread finds the slot empty
+/// unless its own build held a prompt.
+fn take_request_prompt() -> Option<String> {
+    REQUEST_PROMPT.with_borrow_mut(Option::take)
+}
 
 /// The fields that hold the operator's words to the model.
 ///
@@ -179,9 +202,9 @@ impl RelayLayer {
     /// `trace.event` alone, whose shape names it. A kind's gated field meets
     /// its class here too — a tool call's `input` without `tool_io` leaves
     /// its bytes and hash in place — since the kind is known only once the
-    /// fields have been read. A carrier span around the event, on the
-    /// event's own target, adds its fields to the record as the event's
-    /// own — gated when the span recorded them.
+    /// fields have been read. The request shape's prompt is taken from the
+    /// thread's slot here ([`hold_request_prompt`]), under the prompt gate:
+    /// it rides no event, so no layer but this one ever sees it.
     fn lift<S: Subscriber + for<'lookup> LookupSpan<'lookup>>(
         &self,
         event: &Event<'_>,
@@ -193,17 +216,6 @@ impl RelayLayer {
             policy: &self.policy,
         });
         let metadata = event.metadata();
-        let carried = ctx
-            .event_scope(event)
-            .and_then(|mut scope| scope.next())
-            .filter(|span| carries(span.metadata().target()))
-            .and_then(|span| {
-                span.extensions()
-                    .get::<SpanState>()
-                    .map(|state| state.fields.clone())
-            })
-            .filter(|_| carries(metadata.target()));
-        fields.extend(carried.unwrap_or_default());
         let named = fields
             .get("kind")
             .and_then(|kind| kind.as_str())
@@ -215,6 +227,12 @@ impl RelayLayer {
                 && let Some(value) = fields.remove(field)
             {
                 stand_in(&mut fields, field, &value);
+            }
+            if kind == Kind::ModelRequestShape
+                && let Some(prompt) = take_request_prompt()
+                && self.policy.captures(Capture::Prompts)
+            {
+                fields.insert("system_prompt".to_string(), Value::String(prompt));
             }
         }
         let span = span_path(ctx, event);
@@ -290,8 +308,7 @@ impl<S: Subscriber + for<'lookup> LookupSpan<'lookup>> Layer<S> for RelayLayer {
     ///
     /// A span the relay does not admit is left alone, and has no state for
     /// a later record or close to find; the fields go through the same
-    /// prompt gate as an event's. A carrier is admitted for its state
-    /// alone, for the event inside it to read, and opens no record.
+    /// prompt gate as an event's.
     fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
         if !self.admits(attrs.metadata()) {
             return;
@@ -307,9 +324,7 @@ impl<S: Subscriber + for<'lookup> LookupSpan<'lookup>> Layer<S> for RelayLayer {
             fields: &mut state.fields,
             policy: &self.policy,
         });
-        if !carries(metadata.target()) {
-            self.span_record("open", &state, None, &parent_chain(attrs, &ctx));
-        }
+        self.span_record("open", &state, None, &parent_chain(attrs, &ctx));
         if let Some(span) = ctx.span(id) {
             span.extensions_mut().insert(state);
         }
@@ -347,17 +362,17 @@ impl<S: Subscriber + for<'lookup> LookupSpan<'lookup>> Layer<S> for RelayLayer {
     /// last recorded, and the chain of spans around it.
     ///
     /// The chain is read the way the opening read it, so a span's two
-    /// records name the same parents. A carrier closes to nothing: its
-    /// fields rode the event, and a lifetime of no span is no duration.
+    /// records name the same parents.
     fn on_close(&self, id: Id, ctx: Context<'_, S>) {
         if let Some(span) = ctx.span(&id)
             && let Some(state) = span.extensions_mut().get_mut::<SpanState>()
         {
-            if carries(state.target) {
-                return;
-            }
             let duration_ms = u64::try_from(state.started.elapsed().as_millis()).unwrap_or(0);
-            let mut chain: Vec<String> = places(span.scope().from_root()).collect();
+            let mut chain: Vec<String> = span
+                .scope()
+                .from_root()
+                .map(|outer| outer.name().to_string())
+                .collect();
             chain.pop();
             let parents = chain.join(" > ");
             self.span_record("close", state, Some(duration_ms), &parents);
@@ -378,39 +393,33 @@ fn parent_chain<S: Subscriber + for<'lookup> LookupSpan<'lookup>>(
     ctx: &Context<'_, S>,
 ) -> String {
     let chain: Vec<String> = match attrs.parent().and_then(|id| ctx.span(id)) {
-        Some(parent) => places(parent.scope().from_root()).collect(),
+        Some(parent) => parent
+            .scope()
+            .from_root()
+            .map(|span| span.name().to_string())
+            .collect(),
         None if attrs.is_contextual() => ctx.lookup_current().map_or_else(Vec::new, |current| {
-            places(current.scope().from_root()).collect()
+            current
+                .scope()
+                .from_root()
+                .map(|span| span.name().to_string())
+                .collect()
         }),
         None => Vec::new(),
     };
     chain.join(" > ")
 }
 
-/// The names of the spans along `scope`, root first, the carriers left out.
-///
-/// The one rule for every path the relay writes: a carrier span is where
-/// content rides, not where a record happened, so no reader's path names
-/// it, whether it is the span being written or one around it.
-fn places<'a, S: Subscriber + for<'lookup> LookupSpan<'lookup>>(
-    scope: tracing_subscriber::registry::ScopeFromRoot<'a, S>,
-) -> impl Iterator<Item = String> + 'a {
-    scope
-        .filter(|span| !carries(span.metadata().target()))
-        .map(|span| span.name().to_string())
-}
-
-/// The path of enclosing span names, root first, joined with ` > `.
-///
-/// Read from the registry at the event: the spans the emitter entered,
-/// whoever admitted them, so a record names the run and the turn it
-/// happened in; empty for an event with no enclosing span.
 fn span_path<S: Subscriber + for<'lookup> LookupSpan<'lookup>>(
     ctx: &Context<'_, S>,
     event: &Event<'_>,
 ) -> String {
     ctx.event_scope(event).map_or_else(String::new, |scope| {
-        places(scope.from_root()).collect::<Vec<_>>().join(" > ")
+        scope
+            .from_root()
+            .map(|span| span.name().to_string())
+            .collect::<Vec<_>>()
+            .join(" > ")
     })
 }
 
@@ -423,15 +432,6 @@ fn target_admitted(target: &str) -> bool {
     ADMITTED_TARGETS
         .iter()
         .any(|prefix| target.starts_with(prefix))
-}
-
-/// Whether a span on this target carries an event's content.
-///
-/// A prefix match, read the way [`target_admitted`] reads its own: every
-/// span on the model's target is a carrier, and a span under any other
-/// target is a place, whatever it holds.
-fn carries(target: &str) -> bool {
-    target.starts_with(CARRIER_TARGET)
 }
 
 /// The highest level a detail relays.
@@ -859,101 +859,77 @@ mod tests {
     }
 
     #[test]
-    fn a_carrier_span_s_fields_ride_the_event_it_carries_and_no_record_of_its_own() {
-        // The request shape's prompt rides a span on the event's target,
-        // opened around the event: a log layer formats events alone, so the
-        // text never reaches a `DEBUG` log. The relay folds the span's
-        // fields into the event's record behind the prompt gate, writes no
-        // `trace.span` pair for it, and names it in no path.
-        let shape = |handle: &TelemetryHandle, sink: &Arc<RecordingSink>| {
-            relayed(handle, sink, || {
-                let carrier = tracing::debug_span!(
-                    target: "dch::model",
-                    "model.request_prompt",
-                    system_prompt = "the system prompt"
-                );
-                let _entered = carrier.enter();
-                tracing::debug!(
-                    target: "dch::model",
-                    kind = "model.request_shape",
-                    model = "m",
-                    system_prompt_chars = 17usize,
-                );
-            })
+    fn the_request_shape_takes_the_held_prompt_under_the_prompt_gate() {
+        // The prompt rides no event and no span: the host's sink holds it
+        // on the emitting thread just before the shape's event, and the
+        // relay takes it there — behind its own gate, so a recorder
+        // capturing no prompts drops it unread — and the record carries it
+        // beside the event's own fields. Taken, not read: a second shape
+        // event on the thread carries nothing of the first's prompt.
+        let shape = || {
+            tracing::debug!(
+                target: "dch::model",
+                kind = "model.request_shape",
+                model = "m",
+                system_prompt_chars = 17usize,
+            );
         };
         let (handle, sink) = recorder_at(Detail::Full, &[Capture::Prompts]);
-        let captured = shape(&handle, &sink);
+        let captured = relayed(&handle, &sink, || {
+            hold_request_prompt(Some("the system prompt"));
+            shape();
+        });
         let lifted = of_kind(&captured, Kind::ModelRequestShape);
         assert_eq!(lifted.len(), 1, "one record: {captured:?}");
         assert_eq!(
             lifted[0].data["system_prompt"],
             json!("the system prompt"),
-            "the carrier's field rides the event's record: {lifted:?}"
+            "the held prompt rides the record: {lifted:?}"
         );
-        assert_eq!(
-            lifted[0].data["model"],
-            json!("m"),
-            "the event's own fields beside it: {lifted:?}"
-        );
+        assert_eq!(lifted[0].data["model"], json!("m"), "{lifted:?}");
         assert_eq!(
             lifted[0].data["system_prompt_chars"],
             json!(17),
             "{lifted:?}"
         );
         assert!(
-            lifted[0].span.is_none(),
-            "the carrier is no place: the record's path stays empty: {lifted:?}"
-        );
-        assert!(
             of_kind(&captured, Kind::TraceSpan).is_empty(),
-            "and the carrier has no record of its own: {captured:?}"
+            "and no span came of it: {captured:?}"
         );
 
         let (handle, sink) = recorder_at(Detail::Full, &[]);
-        let withheld = shape(&handle, &sink);
+        let withheld = relayed(&handle, &sink, || {
+            hold_request_prompt(Some("the system prompt"));
+            shape();
+        });
         let lifted = of_kind(&withheld, Kind::ModelRequestShape);
         assert_eq!(lifted.len(), 1, "the record still is: {withheld:?}");
         assert!(
             lifted[0].data.get("system_prompt").is_none(),
-            "behind the prompt gate, as an event's own field would be: {lifted:?}"
+            "behind the prompt gate, as an event's field would be: {lifted:?}"
         );
         assert_eq!(
             lifted[0].data["system_prompt_chars"],
             json!(17),
             "the length is metadata, and rides: {lifted:?}"
         );
-    }
 
-    #[test]
-    fn a_carrier_is_no_link_in_a_span_s_path() {
-        // An engine span opened inside a carrier, and an event inside that:
-        // the engine span's pair and the event's record name the engine's
-        // chain alone, the carrier around them being no place.
-        let (handle, sink) = recorder_at(Detail::Full, &[]);
-        let records = relayed(&handle, &sink, || {
-            let carrier = tracing::debug_span!(target: "dch::model", "model.request_prompt");
-            let _entered = carrier.enter();
-            let run = tracing::info_span!(target: "loopctl::engine", "agent.run");
-            let _in_run = run.enter();
-            tracing::debug!(
-                target: "dch::guard",
-                kind = "guard.redaction",
-                bytes = 3,
-                "a value was redacted"
-            );
+        let (handle, sink) = recorder_at(Detail::Full, &[Capture::Prompts]);
+        let twice = relayed(&handle, &sink, || {
+            hold_request_prompt(Some("the first's prompt"));
+            shape();
+            shape();
         });
-        let lifted = of_kind(&records, Kind::GuardRedaction);
-        assert_eq!(lifted.len(), 1, "{records:?}");
+        let lifted = of_kind(&twice, Kind::ModelRequestShape);
+        assert_eq!(lifted.len(), 2, "{twice:?}");
         assert_eq!(
-            lifted[0].span.as_deref(),
-            Some("agent.run"),
-            "the engine's span alone: {lifted:?}"
+            lifted[0].data["system_prompt"],
+            json!("the first's prompt"),
+            "{lifted:?}"
         );
-        let opened = of_kind(&records, Kind::TraceSpan);
-        assert_eq!(opened.len(), 2, "the engine span's pair alone: {records:?}");
         assert!(
-            opened[0].span.is_none(),
-            "and the carrier is no parent: {opened:?}"
+            lifted[1].data.get("system_prompt").is_none(),
+            "taken once: the second event holds nothing: {lifted:?}"
         );
     }
 

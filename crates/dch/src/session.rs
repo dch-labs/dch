@@ -295,6 +295,14 @@ pub enum SessionError {
     /// unparseable file is reported as corruption instead.
     #[error("session serialization error: {0}")]
     Serde(#[from] serde_json::Error),
+
+    /// A document another saver wrote first.
+    ///
+    /// The settings save read one stamp under the rename and found another,
+    /// twice: the saver put its envelope over the first newer document, and
+    /// that one moved under it too.
+    #[error("session {0} was written by another saver as its settings were saved")]
+    Moved(Uuid),
 }
 
 /// The on-disk JSON shape; private — callers go through
@@ -411,6 +419,38 @@ struct StoredSession {
 
 /// A session's cumulative token accounting.
 ///
+/// A document serialized and staged beside its target, ready to land.
+struct Staged {
+    /// The temporary file holding the document.
+    ///
+    /// Named beside the target, so the rename that lands it stays on one
+    /// filesystem; dropped unlanded, it takes the document with it, and a
+    /// write refused under the rename leaves the target as it stood.
+    temp: tempfile::NamedTempFile,
+
+    /// The file the document replaces, once [`Staged::land`] renames it.
+    ///
+    /// The session's own `session.json`, resolved by the saver that staged
+    /// the document and carried here so the landing needs nothing else.
+    path: PathBuf,
+}
+
+impl Staged {
+    /// Rename the staged document over its target.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the rename cannot land — typed through a [`SessionError`].
+    fn land(self) -> Result<(), SessionError> {
+        drop(
+            self.temp
+                .persist(&self.path)
+                .map_err(|err| SessionError::Io(err.error))?,
+        );
+        Ok(())
+    }
+}
+
 /// What the status bar's running total shows. The TUI persists and
 /// restores it, so a resumed session continues the count instead of
 /// restarting it at zero. A headless single-run has no live counter to
@@ -933,22 +973,38 @@ impl SessionSaver {
     /// working directory — reaches the file without a transcript publish,
     /// so the conversation and the totals on disk are read back as they
     /// are and rewritten unchanged beneath the envelope this saver holds
-    /// now. A session whose file does not stand — closed, never opened by
-    /// a prompt — has no record to carry an envelope, and nothing is
-    /// written for it.
+    /// now — over the document as it stands at the write, not only as it
+    /// stood at the read, since another instance of the same session may
+    /// land a turn in between ([`Self::write_metadata`]). A session whose
+    /// file does not stand — closed, never opened by a prompt — has no
+    /// record to carry an envelope, and nothing is written for it.
     ///
     /// # Errors
     ///
     /// An absent file is no error and answers `Ok(false)`. A file that
     /// cannot be read or parsed, and a write that cannot land, fail as
-    /// every save does — typed through a [`SessionError`].
+    /// every save does — typed through a [`SessionError`]; so does a
+    /// document another saver replaced twice under the one save.
     pub(crate) fn rewrite_metadata(&self) -> Result<bool, SessionError> {
         let path = self.session_path();
-        let mut stored = match load_envelope(&path, self.session_id, &self.base_dir) {
+        let read = match load_envelope(&path, self.session_id, &self.base_dir) {
             Ok(stored) => stored,
             Err(SessionError::NotFound(_)) => return Ok(false),
             Err(err) => return Err(err),
         };
+        self.write_metadata(read, &|| {
+            load_envelope(&path, self.session_id, &self.base_dir)
+        })?;
+        Ok(true)
+    }
+
+    /// This saver's envelope over `stored`'s conversation and totals.
+    ///
+    /// The seven fields a settings save carries — model, working directory,
+    /// title, mode, overlay, recall and defaults hash — put over the
+    /// document as it stands, its rows, totals and stamp left as they are:
+    /// a metadata save publishes nothing of the conversation.
+    fn metadata_over(&self, mut stored: StoredSession) -> StoredSession {
         stored.model.clone_from(&self.model);
         stored.workdir.clone_from(&self.workdir);
         stored.title.clone_from(&self.title);
@@ -956,8 +1012,58 @@ impl SessionSaver {
         stored.config.clone_from(&self.overlay);
         stored.history.clone_from(&self.history);
         stored.defaults_hash = self.defaults_hash;
-        self.write_stored(&stored)?;
-        Ok(true)
+        stored
+    }
+
+    /// Land this saver's envelope over `read`, the document as it was read.
+    ///
+    /// The write checks, under the rename, that the file still carries the
+    /// stamp `read` did; `current` reads the document as it stands. A
+    /// document another saver replaced in between — a second instance on
+    /// one session landing a turn — is read once more, the envelope put
+    /// over its newer rows and totals, and the write made again; one that
+    /// moved a second time is left standing, and the save fails as
+    /// [`SessionError::Moved`]. A transcript publish reads nothing and
+    /// keeps its last-writer-wins shape.
+    ///
+    /// # Errors
+    ///
+    /// A document that cannot be read through `current`, staged or landed,
+    /// and one that moved twice — typed through a [`SessionError`].
+    fn write_metadata(
+        &self,
+        read: StoredSession,
+        current: &dyn Fn() -> Result<StoredSession, SessionError>,
+    ) -> Result<(), SessionError> {
+        let envelope = self.metadata_over(read);
+        match self.write_stored_over(&envelope, envelope.saved_at, current) {
+            Err(SessionError::Moved(_)) => {
+                let newer = self.metadata_over(current()?);
+                self.write_stored_over(&newer, newer.saved_at, current)
+            }
+            written => written,
+        }
+    }
+
+    /// [`Self::write_stored`] over the document stamped `read_at`: the
+    /// stamp is read through `current` once the replacement is staged and
+    /// before it lands, and a document that moved is left standing.
+    ///
+    /// # Errors
+    ///
+    /// A document that cannot be read through `current`, staged or landed,
+    /// and one that moved — typed through a [`SessionError`].
+    fn write_stored_over(
+        &self,
+        stored: &StoredSession,
+        read_at: chrono::DateTime<chrono::Utc>,
+        current: &dyn Fn() -> Result<StoredSession, SessionError>,
+    ) -> Result<(), SessionError> {
+        let staged = self.stage(stored)?;
+        if current()?.saved_at != read_at {
+            return Err(SessionError::Moved(self.session_id));
+        }
+        staged.land()
     }
 
     /// Land one stored envelope on disk, whole and atomically.
@@ -972,6 +1078,17 @@ impl SessionSaver {
     /// Fails when the directory or file cannot be created, written, synced
     /// or renamed — typed through a [`SessionError`].
     fn write_stored(&self, stored: &StoredSession) -> Result<(), SessionError> {
+        self.stage(stored)?.land()
+    }
+
+    /// Serialize `stored` and stage it beside its target, synced and ready
+    /// to land.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the directory or file cannot be created, written or
+    /// synced — typed through a [`SessionError`].
+    fn stage(&self, stored: &StoredSession) -> Result<Staged, SessionError> {
         let path = self.session_path();
         let dir = path.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir)?;
@@ -979,11 +1096,7 @@ impl SessionSaver {
         let mut temp = tempfile::NamedTempFile::new_in(dir)?;
         std::io::Write::write_all(&mut temp, json.as_bytes())?;
         std::fs::File::sync_all(temp.as_file())?;
-        drop(
-            temp.persist(&path)
-                .map_err(|err| SessionError::Io(err.error))?,
-        );
-        Ok(())
+        Ok(Staged { temp, path })
     }
 
     /// Enumerate all saved sessions with summary metadata,
@@ -2004,6 +2117,96 @@ mod tests {
         chrono::DateTime::parse_from_rfc3339(&format!("2026-09-16T12:{seconds:02}:00Z"))
             .expect("a fixed stamp")
             .with_timezone(&chrono::Utc)
+    }
+
+    #[test]
+    fn a_settings_save_over_a_document_another_saver_replaced_keeps_its_rows_and_totals() {
+        // Two instances on one session file: the first reads for a
+        // settings save, the second lands a turn, the first replaces. Under
+        // the rename the first finds the stamp moved, reads the newer
+        // document, and puts its envelope over the second's rows and
+        // totals — the file holds the turn and the settings both, where a
+        // replacement of the document as read would have taken the turn
+        // away.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        let first_turn = rows[..1].to_vec();
+        let both_turns = rows;
+        write_envelope(dir.path(), id, stamp(10), &first_turn);
+        let path = dir.path().join(id.to_string()).join("session.json");
+        let first = saver(dir.path(), id).with_title(Some("the first's title".to_string()));
+        let second = saver(dir.path(), id);
+        let tokens = SessionTokens {
+            cumulative_input: 40,
+            cumulative_output: 9,
+            ..SessionTokens::default()
+        };
+        let read = load_envelope(&path, id, dir.path()).expect("the document as read");
+        let landed = std::cell::Cell::new(false);
+        let current = || {
+            if !landed.replace(true) {
+                second
+                    .save_at(&both_turns, tokens, stamp(20))
+                    .expect("the second lands a turn between the read and the write");
+            }
+            load_envelope(&path, id, dir.path())
+        };
+        first
+            .write_metadata(read, &current)
+            .expect("the settings save lands over the newer document");
+        let held = load_envelope(&path, id, dir.path()).expect("the file");
+        assert_eq!(held.messages, both_turns, "the second's rows stand");
+        assert_eq!(held.tokens, tokens, "and its totals");
+        assert_eq!(held.saved_at, stamp(20), "under the second's stamp");
+        assert_eq!(
+            held.title.as_deref(),
+            Some("the first's title"),
+            "with the first's envelope over them"
+        );
+    }
+
+    #[test]
+    fn a_settings_save_whose_document_moves_twice_refuses_and_leaves_the_newer_file_standing() {
+        // The same two savers, and the second writing under every read:
+        // the first re-applies once, as the pin above holds, and a second
+        // move is refused — the save fails with the error the writer
+        // reports, the staged replacement never lands, and the file holds
+        // the second's latest rows with none of the first's envelope.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        write_envelope(dir.path(), id, stamp(10), &rows[..1]);
+        let path = dir.path().join(id.to_string()).join("session.json");
+        let first = saver(dir.path(), id).with_title(Some("the first's title".to_string()));
+        let second = saver(dir.path(), id);
+        let read = load_envelope(&path, id, dir.path()).expect("the document as read");
+        let writes = std::cell::Cell::new(0);
+        let current = || {
+            let write = writes.get() + 1;
+            writes.set(write);
+            second
+                .save_at(&rows, SessionTokens::default(), stamp(20 + write))
+                .expect("the second writes under the read");
+            load_envelope(&path, id, dir.path())
+        };
+        let refused = first
+            .write_metadata(read, &current)
+            .expect_err("a document that moved twice is refused");
+        assert!(
+            matches!(refused, SessionError::Moved(moved) if moved == id),
+            "{refused}"
+        );
+        let held = load_envelope(&path, id, dir.path()).expect("the file");
+        assert_eq!(held.messages, rows, "the second's latest rows stand");
+        assert_eq!(held.title, None, "and the first's envelope never landed");
+        assert_eq!(
+            std::fs::read_dir(dir.path().join(id.to_string()))
+                .expect("the session dir")
+                .count(),
+            1,
+            "the staged replacement left nothing behind"
+        );
     }
 
     #[test]

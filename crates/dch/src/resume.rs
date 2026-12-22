@@ -221,6 +221,9 @@ impl From<SessionError> for ResumeError {
             SessionError::Corrupt(detail) => ResumeError::Corrupt(detail),
             SessionError::Io(err) => ResumeError::Io(err),
             SessionError::Serde(err) => ResumeError::Corrupt(err.to_string()),
+            SessionError::Moved(id) => ResumeError::Io(std::io::Error::other(format!(
+                "session {id} was written by another saver as its settings were saved"
+            ))),
         }
     }
 }

@@ -1033,6 +1033,7 @@ async fn construct_run(
     };
     let mut builder = dch_loop::Runner::builder(&config, &workdir)
         .with_observer(Arc::clone(&observer) as Arc<dyn loopctl::observer::LoopObserver>)
+        .with_request_prompt_sink(dch_telemetry::hold_request_prompt)
         .with_todo_nudge(|_reminder| {}, || true)
         .with_permission_config_rules(std::sync::Arc::new({
             let permissions = config.permissions.clone();
@@ -3651,12 +3652,12 @@ mod tests {
         let armed = server.signal_when_streaming(signal);
 
         let sessions = tempfile::tempdir().unwrap();
-        let code = run_headless_rooted(
+        let code = Box::pin(run_headless_rooted(
             &args,
             crate::signals::install_construction_handler(|| {}),
             sessions.path().to_path_buf(),
             fresh_control(),
-        )
+        ))
         .await;
         assert!(
             armed.await.unwrap(),

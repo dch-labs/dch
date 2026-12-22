@@ -966,6 +966,7 @@ pub(crate) fn assemble_runner_builder<'a>(
         .with_permission_config_rules(lanes.config_rules_view())
         .with_permission_memory(lanes.memory_snapshot())
         .with_retirement_sink(retirements)
+        .with_request_prompt_sink(dch_telemetry::hold_request_prompt)
         .with_todo_nudge(
             move |_reminder| {
                 // No row: the reminder must not surface as the user's

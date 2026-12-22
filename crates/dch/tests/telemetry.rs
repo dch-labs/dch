@@ -3161,48 +3161,125 @@ fn a_tui_session_records_its_run_into_the_file() {
     );
 }
 
+/// A run's `debug` JSON log, every line decoded.
+///
+/// Each line paired with the value it parses to, or `Null` where it parses
+/// to none, so a pin reads the log as the subscriber wrote it rather than
+/// as a substring search over its escaped text would.
+struct JsonLog(Vec<(String, serde_json::Value)>);
+
+impl JsonLog {
+    /// The log's lines, decoded where they are JSON objects and `Null`
+    /// where they are not.
+    ///
+    /// A run's stderr may carry a word beside the log — the answer, a
+    /// notice — and those lines stay in the record as they are, so a pin
+    /// that searches raw and decoded both searches everything written.
+    fn of(stderr: &str) -> Self {
+        Self(
+            stderr
+                .lines()
+                .map(|line| {
+                    let object = serde_json::from_str(line).unwrap_or(serde_json::Value::Null);
+                    (line.to_owned(), object)
+                })
+                .collect(),
+        )
+    }
+
+    /// Every string the decoded lines hold, wherever it sits: an event's
+    /// fields, a current span's, every span of a list.
+    ///
+    /// The leaves of the decoded lines, gathered for the search that
+    /// counts: a JSON log escapes a prompt's newlines, so only a decoded
+    /// string can be searched for the prompt itself.
+    fn texts(&self) -> Vec<&str> {
+        self.0
+            .iter()
+            .flat_map(|(_, object)| strings_of(object))
+            .collect()
+    }
+
+    /// Whether any line holds `text`, decoded or raw.
+    ///
+    /// The decoded search is the one that counts: a JSON log escapes a
+    /// prompt's newlines, so a raw search for the prompt finds nothing even
+    /// on a line that carries it whole.
+    fn holds(&self, text: &str) -> bool {
+        self.0.iter().any(|(raw, _)| raw.contains(text))
+            || self.texts().into_iter().any(|value| value.contains(text))
+    }
+
+    /// Whether any line carries span context at all.
+    ///
+    /// The formatter's promise, read from the log: the JSON shape is built
+    /// with its current span and its span list off, so no line names a span
+    /// whatever ran inside one.
+    fn names_a_span(&self) -> bool {
+        self.0
+            .iter()
+            .any(|(_, object)| object.get("span").is_some() || object.get("spans").is_some())
+    }
+}
+
+/// Every string under `value`, recursively.
+///
+/// An object by its values and an array by its items, since a log line
+/// nests its fields — an event's under `fields`, a span's under `span` or
+/// `spans` — and a pin searches the leaves.
+fn strings_of(value: &serde_json::Value) -> Vec<&str> {
+    match value {
+        serde_json::Value::String(text) => vec![text.as_str()],
+        serde_json::Value::Array(items) => items.iter().flat_map(strings_of).collect(),
+        serde_json::Value::Object(fields) => fields.values().flat_map(strings_of).collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// The request shape as a `debug` JSON log shows it and as the file holds it.
 ///
 /// One run with the sandbox's telemetry, and the shape's log line and the
 /// shape's record beside each other: the line for what a log reader is
 /// shown, the record for what a sink that captures prompts is given, and
-/// the whole log for a pin that reads it against the record.
+/// the whole log decoded for the pins that read it against the record.
 fn request_shape_on_log_and_file(
     sandbox: &common::Sandbox,
-) -> (serde_json::Value, serde_json::Value, String) {
+) -> (serde_json::Value, serde_json::Value, JsonLog) {
     let out = sandbox.dch(&["do the thing"]);
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(out.status.success(), "the run completes: {stderr}");
-    let logged: Vec<serde_json::Value> = stderr
-        .lines()
-        .filter(|line| line.starts_with('{'))
-        .map(|line| {
-            serde_json::from_str::<serde_json::Value>(line).expect("a JSON object per log line")
-        })
-        .filter(|object| object["fields"]["kind"] == json!("model.request_shape"))
+    let log = JsonLog::of(&stderr);
+    let logged: Vec<serde_json::Value> = log
+        .0
+        .iter()
+        .filter(|(_, object)| object["fields"]["kind"] == json!("model.request_shape"))
+        .map(|(_, object)| object.clone())
         .collect();
     assert_eq!(logged.len(), 1, "one request shape on the log: {stderr}");
     let records = events_under(&sandbox.telemetry_dir());
     let held = of_kind(&records, "model.request_shape");
     assert_eq!(held.len(), 1, "one request shape in the file: {records:#?}");
-    (logged[0].clone(), held[0].clone(), stderr)
+    (logged[0].clone(), held[0].clone(), log)
 }
 
 #[test]
 fn a_prompt_capturing_file_sink_keeps_the_prompt_off_the_debug_log_and_on_its_record() {
-    // The prompt rides a span around the shape's event and never the
-    // event: a `debug` JSON log of `dch::model` prints the shape with the
+    // The prompt reaches the relay through the host's sink and rides no
+    // `tracing` event or span, and the log layers print no span context:
+    // a `debug` JSON log of `dch::model` prints the shape with the
     // prompt's length and no prompt, while the file sink's record carries
-    // the prompt itself. The log is read against the record's prompt —
-    // whatever the prompt is, no line of the log may hold it. A sink that
-    // captures no prompts is given none, and the log still shows the
-    // length.
+    // the prompt itself. The log is read decoded, every line's every string,
+    // against the record's own prompt — whatever the prompt is, no line of
+    // the log may hold it — and the engine's spans, whose `query` is the
+    // operator's own words under the prompt switch, print nowhere on it. A
+    // sink that captures no prompts is given none, and the log still shows
+    // the length.
     let capturing = Sandbox::with_server(CannedServer::sse(vec![sse_text_turn("prompt kept")]));
     capturing.extend_config(concat!(
         "[telemetry]\ndetail = \"full\"\nlevel = \"debug\"\njson_logs = true\ncapture = [\"prompts\"]\n",
         "[[telemetry.sinks]]\ntype = \"file\"\n",
     ));
-    let (logged, held, stderr) = request_shape_on_log_and_file(&capturing);
+    let (logged, held, log) = request_shape_on_log_and_file(&capturing);
     assert!(
         logged["fields"]["system_prompt_chars"]
             .as_u64()
@@ -3218,8 +3295,26 @@ fn a_prompt_capturing_file_sink_keeps_the_prompt_off_the_debug_log_and_on_its_re
         .filter(|prompt| !prompt.is_empty())
         .expect("the file's record carries the prompt");
     assert!(
-        !stderr.contains(prompt),
-        "and the log holds none of it: {stderr}"
+        log.texts()
+            .iter()
+            .any(|text| text.contains("model.request_shape")),
+        "the log was read where it is written: {:?}",
+        log.0
+    );
+    assert!(
+        !log.holds(prompt),
+        "and no line of it, decoded, holds the prompt: {:?}",
+        log.0
+    );
+    assert!(
+        !log.names_a_span(),
+        "no line carries a span's context: {:?}",
+        log.0
+    );
+    assert!(
+        !log.holds("do the thing"),
+        "nor the operator's query, which the turn span carries: {:?}",
+        log.0
     );
 
     let withheld = Sandbox::with_server(CannedServer::sse(vec![sse_text_turn("prompt withheld")]));
@@ -3227,7 +3322,7 @@ fn a_prompt_capturing_file_sink_keeps_the_prompt_off_the_debug_log_and_on_its_re
         "[telemetry]\ndetail = \"full\"\nlevel = \"debug\"\njson_logs = true\ncapture = [\"responses\"]\n",
         "[[telemetry.sinks]]\ntype = \"file\"\n",
     ));
-    let (logged, held, _stderr) = request_shape_on_log_and_file(&withheld);
+    let (logged, held, _log) = request_shape_on_log_and_file(&withheld);
     assert!(
         logged["fields"].get("system_prompt").is_none()
             && held["data"]["system_prompt"]
@@ -3241,16 +3336,18 @@ fn a_prompt_capturing_file_sink_keeps_the_prompt_off_the_debug_log_and_on_its_re
 #[test]
 fn a_metadata_only_exporter_beside_the_prompt_capturing_file_sink_leaves_the_prompt_off_the_log() {
     // The exporter stands beside the file sink for metadata alone, and the
-    // file's capture turns the prompt switch on for the file's sake: the
-    // record carries the prompt and the `debug` log still carries none,
-    // the exporter's build having no say in what a log reader is shown.
+    // file's capture turns the prompt switch on for the file's sake — the
+    // engine's turn span carries the operator's `query` under it, and the
+    // exporter's build has no say in what a log reader is shown: the record
+    // carries the prompt, and the `debug` log, decoded whole, carries
+    // neither the prompt nor the query.
     let sandbox =
         Sandbox::with_server(CannedServer::sse(vec![sse_text_turn("beside an exporter")]));
     sandbox.extend_config(concat!(
         "[telemetry]\ndetail = \"full\"\nlevel = \"debug\"\njson_logs = true\ncapture = [\"prompts\"]\n",
         "[[telemetry.sinks]]\ntype = \"file\"\n\n[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://127.0.0.1:1\"\ncapture = []\n",
     ));
-    let (logged, held, stderr) = request_shape_on_log_and_file(&sandbox);
+    let (logged, held, log) = request_shape_on_log_and_file(&sandbox);
     let prompt = held["data"]["system_prompt"]
         .as_str()
         .filter(|prompt| !prompt.is_empty())
@@ -3259,7 +3356,11 @@ fn a_metadata_only_exporter_beside_the_prompt_capturing_file_sink_leaves_the_pro
         logged["fields"].get("system_prompt").is_none(),
         "the log line carries none: {logged}"
     );
-    assert!(!stderr.contains(prompt), "nor any other line: {stderr}");
+    assert!(
+        !log.holds(prompt) && !log.holds("do the thing") && !log.names_a_span(),
+        "nor any other line, decoded, the prompt or the query, and no span's context: {:?}",
+        log.0
+    );
 }
 
 #[test]
