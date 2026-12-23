@@ -747,6 +747,7 @@ impl TranscriptHandle {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = tokens;
         let resumed = saver
             .with_identity(id, model.to_string())
+            .settled()
             .with_title(title)
             .with_permission_mode(permission_mode)
             .with_overlay(overlay)
@@ -1320,11 +1321,15 @@ impl WaitingDisplay {
     /// A commit's restamp of an entry already queued, and a resume's
     /// adoption of one: the entry keeps what it holds and where it stands,
     /// and only the saver it will land under changes — so a write that
-    /// fails later comes back owed under the saver that is current.
+    /// fails later comes back owed under the saver that is current. A
+    /// settings entry's change rides to the new saver
+    /// ([`crate::session::SessionSaver::with_pending_of`]): a key the user set before the
+    /// resume, not yet on disk, lands under the resumed saver as it would
+    /// have under the one it was queued with.
     fn restamp(&mut self, saver: Arc<crate::session::SessionSaver>) {
         match self {
             Self::Published(snapshot) => snapshot.saver = saver,
-            Self::Metadata { saver: held, .. } => *held = saver,
+            Self::Metadata { saver: held, .. } => *held = Arc::new(saver.with_pending_of(held)),
         }
     }
 }
@@ -1668,9 +1673,13 @@ impl PendingSaves {
                         snapshot.saver = Arc::clone(saver);
                         self.display.push(WaitingDisplay::Published(snapshot));
                     }
-                    WaitingDisplay::Metadata { revision, .. } => {
+                    WaitingDisplay::Metadata {
+                        saver: owed,
+                        revision,
+                        ..
+                    } => {
                         self.display.push(WaitingDisplay::Metadata {
-                            saver: Arc::clone(saver),
+                            saver: Arc::new(saver.with_pending_of(&owed)),
                             queued_at: adopted_at,
                             revision,
                         });
@@ -2262,6 +2271,90 @@ mod tests {
         );
         assert_eq!(loaded.tokens.cumulative_input, 11, "and the totals with it");
         assert_eq!(loaded.overlay, overlay, "beneath the accepted envelope");
+    }
+
+    #[test]
+    fn an_adoption_rebinding_a_queued_settings_entry_keeps_its_pending_change() {
+        // `/set theme nord` queues a settings save for the session, and
+        // before the writer lands it a resume adopts that very record. The
+        // resumed saver is built from the file as it stood — no theme — and
+        // the entry is rebound to it: the change the entry was carrying
+        // rides to the new saver, so the save that lands under it writes
+        // the theme, where a settled saver with nothing recorded would have
+        // answered success and left the file as it was.
+        let (saver, dir, id) = worker_saver();
+        saver
+            .save_at(
+                &[user("the first turn")],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the file stands");
+        let handle = TranscriptHandle::handle_without_writer(saver);
+        let mut overlay = dch_config::SessionOverlay::new();
+        overlay.set("display.theme", toml::Value::String("nord".to_string()));
+        handle.set_overlay(overlay);
+        assert!(
+            handle.persist_metadata(),
+            "the theme queues a settings save"
+        );
+        let adopted_at = {
+            let pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(WaitingDisplay::Metadata { queued_at, .. }) = pending
+                .display
+                .iter()
+                .find(|waiting| waiting.session_id() == id)
+            else {
+                panic!(
+                    "the theme's save waits: {} entries, none the settings save",
+                    pending.display.len()
+                )
+            };
+            *queued_at
+        };
+        handle.retarget(
+            id,
+            "worker-model",
+            None,
+            None,
+            AdoptedState {
+                overlay: dch_config::SessionOverlay::new(),
+                history: Vec::new(),
+                adopted_at,
+                tokens: crate::session::SessionTokens::default(),
+                filtered: false,
+            },
+        );
+        let rebound = {
+            let pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(WaitingDisplay::Metadata { saver, .. }) = pending
+                .display
+                .iter()
+                .find(|waiting| waiting.session_id() == id)
+            else {
+                panic!(
+                    "the entry waits under the resumed saver: {} entries, none the settings save",
+                    pending.display.len()
+                )
+            };
+            std::sync::Arc::clone(saver)
+        };
+        assert!(
+            rebound.rewrite_metadata().expect("the rebound save lands"),
+            "the file stood"
+        );
+        let held = crate::session::load_with_meta_in(id, dir.path()).expect("the file");
+        assert_eq!(
+            held.overlay.get("display.theme"),
+            Some(&toml::Value::String("nord".to_string())),
+            "the change the queued save carried lands under the resumed saver"
+        );
     }
 
     #[test]

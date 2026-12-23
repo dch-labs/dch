@@ -329,10 +329,15 @@ fn say_defaults_moved(control: &crate::resume::ResumeControl, defaults_hash: u64
 /// The resumed session's own layer and recall ride the saver, so the
 /// headless run round-trips them instead of overwriting them with an
 /// empty overlay and list; a fresh run saves none. The layer is the
-/// adopted one — the entries today's defaults accept — so a refused
-/// entry the run just reported is not written straight back behind
-/// the report. The defaults hash rides beside them, so a later resume
-/// can say the defaults moved.
+/// adopted one — the entries today's defaults accept — and where the
+/// adoption refused or dropped entries, the saver's whole block is marked
+/// pending, so the first publish puts the adopted layer over the file's
+/// and an entry the run just reported is not left standing behind the
+/// report. A
+/// run that resumed nothing, or adopted everything, writes only what
+/// moves from here on, the document's settings standing as the file's own.
+/// The defaults hash rides beside them, so a later resume can say the
+/// defaults moved.
 fn headless_saver(
     constructed: &ConstructedRun,
     session_id: uuid::Uuid,
@@ -342,26 +347,38 @@ fn headless_saver(
     control: &crate::resume::ResumeControl,
     defaults_hash: u64,
 ) -> crate::session::SessionSaver {
-    let resumed_history = match control {
-        crate::resume::ResumeControl::Resumed(outcome) => outcome.history.clone(),
-        crate::resume::ResumeControl::Fresh { .. } => Vec::new(),
+    let (resumed_history, document_model) = match control {
+        crate::resume::ResumeControl::Resumed(outcome) => {
+            (outcome.history.clone(), Some(outcome.model.clone()))
+        }
+        crate::resume::ResumeControl::Fresh { .. } => (Vec::new(), None),
     };
     let saver = match saver_root {
         Some(root) => crate::session::SessionSaver::with_base_dir(
             session_id,
-            constructed.model.clone(),
+            document_model.unwrap_or_else(|| constructed.model.clone()),
             root.to_path_buf(),
         ),
-        None => crate::session::SessionSaver::with_model(session_id, constructed.model.clone()),
+        None => crate::session::SessionSaver::with_model(
+            session_id,
+            document_model.unwrap_or_else(|| constructed.model.clone()),
+        ),
     };
-    saver
+    let saver = saver
         .with_workdir(&constructed.workdir)
         .with_title(title)
         .with_permission_mode(permission_mode)
         .with_overlay(constructed.resumed_overlay.clone())
         .with_history(resumed_history)
-        .with_defaults_hash(Some(defaults_hash))
-        .settled()
+        .with_defaults_hash(Some(defaults_hash));
+    let adopted_whole =
+        constructed.refused_overlay.is_empty() && constructed.dropped_overlay.is_empty();
+    let saver = if adopted_whole {
+        saver.settled()
+    } else {
+        saver.restated()
+    };
+    saver.with_identity(session_id, constructed.model.clone())
 }
 
 /// Run the headless pipeline and produce a structured outcome.

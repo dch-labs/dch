@@ -157,7 +157,12 @@ fn cancel_the_live_runner(state: &TuiObserverState) {
 /// The launch's saver, built in one call so the setup reads as the
 /// wiring it is; the title is the resumed session's own — `None` on a
 /// fresh start, where the first claimed prompt's naming call coins
-/// one.
+/// one. The resumed document's facts are the file's own, settled when the
+/// adoption took them whole and marked whole when today's defaults
+/// refused or dropped an entry, so the first publish writes the adopted
+/// layer over the file's; and the loop's model is re-identified over
+/// them: where a launch model flag differs from the document's, the file
+/// records the flag's.
 pub(crate) fn launch_saver(
     session_id: uuid::Uuid,
     model: String,
@@ -170,17 +175,25 @@ pub(crate) fn launch_saver(
         overlay,
         history,
         defaults_hash,
+        model: document_model,
+        adopted_whole,
     } = resumed;
-    Arc::new(
-        crate::session::SessionSaver::with_model(session_id, model)
-            .with_workdir(workdir)
-            .with_title(title)
-            .with_permission_mode(permission_mode)
-            .with_overlay(overlay)
-            .with_history(history)
-            .with_defaults_hash(Some(defaults_hash))
-            .settled(),
+    let built = crate::session::SessionSaver::with_model(
+        session_id,
+        document_model.unwrap_or_else(|| model.clone()),
     )
+    .with_workdir(workdir)
+    .with_title(title)
+    .with_permission_mode(permission_mode)
+    .with_overlay(overlay)
+    .with_history(history)
+    .with_defaults_hash(Some(defaults_hash));
+    let built = if adopted_whole {
+        built.settled()
+    } else {
+        built.restated()
+    };
+    Arc::new(built.with_identity(session_id, model))
 }
 
 /// The resumed session's carried facts a launch saver records.
@@ -204,6 +217,21 @@ pub(crate) struct ResumedFacts {
     /// The same figure the launch notice compares the stored one
     /// against; recorded so the next resume can compare again.
     pub(crate) defaults_hash: u64,
+
+    /// The model the document names, when a resume was adopted.
+    ///
+    /// The baseline the launch saver is built under, so that a loop
+    /// starting on another model — a `--model` flag — is recorded as the
+    /// model moving, and the file comes to name the loop that runs.
+    pub(crate) model: Option<String>,
+
+    /// Whether the adoption took the document's layer whole.
+    ///
+    /// `false` when today's defaults refused or dropped an entry the
+    /// document held: the saver's whole block is then marked pending, so
+    /// the first publish puts the adopted layer over the file's and the
+    /// entry the launch notice named is not left standing behind it.
+    pub(crate) adopted_whole: bool,
 }
 
 /// The launch identity and the save target it writes through.
@@ -246,12 +274,14 @@ pub(crate) fn launch_identity(
     let mut resumed_title: Option<String> = None;
     let mut resumed_permission_mode: Option<dch_config::PermissionMode> = None;
     let mut resumed_history: Vec<String> = Vec::new();
+    let mut resumed_model: Option<String> = None;
     let session_id = match control {
         ResumeControl::Resumed(outcome) => {
             resumed_machine = outcome.machine;
             resumed_title = outcome.title;
             resumed_permission_mode = outcome.permission_mode;
             resumed_history = outcome.history;
+            resumed_model = Some(outcome.model);
             app.seed_messages(outcome.messages);
             outcome.session_id
         }
@@ -279,6 +309,9 @@ pub(crate) fn launch_identity(
                 overlay: launch.overlay.clone(),
                 history: resumed_history,
                 defaults_hash: launch.defaults_hash,
+                model: resumed_model,
+                adopted_whole: launch.refused_overlay.is_empty()
+                    && launch.dropped_overlay.is_empty(),
             },
         ),
         session_id,
@@ -2496,7 +2529,7 @@ mod tests {
         );
         let mut adopted = dch_config::SessionOverlay::new();
         adopted.set("display.theme", toml::Value::String("nord".to_string()));
-        let outcome = crate::resume::ResumeOutcome {
+        let outcome = || crate::resume::ResumeOutcome {
             session_id,
             model: "m".to_string(),
             messages: Vec::new(),
@@ -2505,7 +2538,7 @@ mod tests {
             machine_compactions: 0,
             title: None,
             permission_mode: None,
-            overlay: stored,
+            overlay: stored.clone(),
             history: Vec::new(),
             defaults_hash: Some(7),
             saved_at: chrono::Utc::now(),
@@ -2524,7 +2557,7 @@ mod tests {
         };
         let (saver, id, _machine) = launch_identity(
             (&mut app, &state),
-            ResumeControl::Resumed(outcome),
+            ResumeControl::Resumed(outcome()),
             (&runner, &telemetry),
             &launch,
             dch_config::PermissionMode::Interactive,
@@ -2543,6 +2576,62 @@ mod tests {
             "the refused entry is not written back behind the notice"
         );
         let _report = telemetry.shutdown(std::time::Duration::from_secs(5));
+
+        let home = tempfile::tempdir().expect("a home");
+        let home_env = loopctl::testing::EnvGuard::acquire(&["HOME"]);
+        home_env.set("HOME", home.path().to_str().expect("a utf-8 home"));
+        let sessions = home.path().join(".dch").join("sessions");
+        crate::session::SessionSaver::with_base_dir(session_id, "m".to_string(), sessions.clone())
+            .with_overlay(stored.clone())
+            .save_at(
+                &[dch_tui::TuiMessage::User {
+                    text: "the stored turn".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    steered: false,
+                    unsent: false,
+                }],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the resumed file stands as stored, the dropped entry in it");
+        let runner = crate::tui::test_support::unreachable_runner().await;
+        let (telemetry, _join) = recorder_over(&kept);
+        let (saver, _, _) = launch_identity(
+            (&mut app, &state),
+            ResumeControl::Resumed(outcome()),
+            (&runner, &telemetry),
+            &launch,
+            dch_config::PermissionMode::Interactive,
+            "m".to_string(),
+            std::path::Path::new("."),
+        );
+        saver
+            .save_at(
+                &[dch_tui::TuiMessage::User {
+                    text: "the resumed turn".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    steered: false,
+                    unsent: false,
+                }],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the launch's first publish lands");
+        let held = crate::session::load_with_meta_in(session_id, &sessions).expect("the file");
+        assert!(
+            held.overlay.get("runner.max_turns").is_none(),
+            "the first publish puts the adopted layer over the file's: the dropped entry is gone: {:?}",
+            held.overlay.entries()
+        );
+        assert_eq!(
+            held.overlay
+                .get("display.theme")
+                .and_then(toml::Value::as_str),
+            Some("nord"),
+            "and the adopted entry stands"
+        );
+        let _report = telemetry.shutdown(std::time::Duration::from_secs(5));
+        drop(home_env);
         if let Some(join) = join {
             join.join().expect("the recorder exits");
         }
