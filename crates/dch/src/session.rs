@@ -514,6 +514,21 @@ impl Settings {
         }
     }
 
+    /// Cut the recall to the editor's cap, the oldest entries first to go.
+    ///
+    /// The cap a written list keeps, not one the reconciliation reads: the
+    /// composer evicts from its own list as it grows past
+    /// [`dch_tui::InputHistory::max_entries`], and a save that merged the
+    /// file's list with the additions since would otherwise write back every
+    /// evicted prompt and keep rewriting them. Taken from the editor's own
+    /// figure, so the two cannot drift.
+    pub(crate) fn cap_the_recall(&mut self) {
+        let cap = dch_tui::InputHistory::max_entries();
+        if let Some(evicted) = self.recall.len().checked_sub(cap) {
+            self.recall.drain(..evicted);
+        }
+    }
+
     /// The block as the resume reads it: the model, the mode, the title, the
     /// overlay, the recall and the defaults hash, each on its own.
     ///
@@ -1267,8 +1282,8 @@ impl SessionSaver {
         if let Some((recall, _)) = &pending.recall_all {
             copy.history.clone_from(recall);
         } else {
-            for (entry, _, _) in &pending.recall {
-                copy.history.push(entry.clone());
+            for (entry, occurrence, _) in &pending.recall {
+                Changes::add_occurrence(&mut copy.history, entry, *occurrence);
             }
         }
         *copy
@@ -1641,10 +1656,11 @@ impl SessionSaver {
         let record = self.record();
         #[cfg(test)]
         publish_snapshotted();
-        let settings = record.over(match file {
+        let mut settings = record.over(match file {
             Some(file) => Settings::of(&file),
             None => self.settings(),
         });
+        settings.cap_the_recall();
         let stored = StoredSession {
             format: FORMAT.to_string(),
             session_id: self.session_id,
@@ -1781,7 +1797,9 @@ impl SessionSaver {
     fn envelope_over(&self, read: &StoredSession) -> (StoredSession, u64) {
         let record = self.record();
         let mut envelope = read.clone();
-        record.over(Settings::of(read)).apply(&mut envelope);
+        let mut settings = record.over(Settings::of(read));
+        settings.cap_the_recall();
+        settings.apply(&mut envelope);
         (envelope, record.revision)
     }
 
@@ -3141,6 +3159,112 @@ mod tests {
             held.history,
             vec!["A".to_string(), "B".to_string(), "A".to_string()],
             "and its replayed first occurrence adds nothing over a file that holds it"
+        );
+    }
+
+    #[test]
+    fn a_rebound_copy_takes_the_queued_additions_by_occurrence_not_wholesale() {
+        // A queued save carries history `[A, B]` with `A, B` as the
+        // additions it gained; the resume already adopted `[A, B]`. The
+        // copy carries the additions by occurrence — the resumed list
+        // holds the first `A` and the first `B`, so neither is appended
+        // again — and a genuine re-submission, the second `A`, is: a copy
+        // of `[A, B]` under `[A, B, A]`'s marks reads `[A, B, A]`.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let queued = saver(dir.path(), id)
+            .settled()
+            .with_history(vec!["A".to_string(), "B".to_string()]);
+        let resumed = saver(dir.path(), id)
+            .with_history(vec!["A".to_string(), "B".to_string()])
+            .settled();
+        let copy = resumed.with_pending_of(&queued);
+        assert_eq!(
+            copy.history(),
+            ["A", "B"],
+            "the adopted list, not the additions appended again"
+        );
+        let queued = queued.with_history(vec!["A".to_string(), "B".to_string(), "A".to_string()]);
+        let copy = resumed.with_pending_of(&queued);
+        assert_eq!(
+            copy.history(),
+            ["A", "B", "A"],
+            "the re-sent prompt kept, by its occurrence"
+        );
+    }
+
+    #[test]
+    fn the_written_recall_is_capped_at_the_editor_s_figure_oldest_first() {
+        // The file holds the editor's full list; the composer evicts the
+        // oldest and the operator prompts once more. The save merges the
+        // file's list with the new prompt and writes it back cut to the
+        // editor's cap, the evicted prompt gone — a publish and a settings
+        // save alike — where an uncapped merge would rewrite the evicted
+        // prompt with every later one after it.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        let cap = dch_tui::InputHistory::max_entries();
+        let full: Vec<String> = (0..cap).map(|n| format!("prompt {n}")).collect();
+        write_document(
+            dir.path(),
+            id,
+            stamp(10),
+            &rows[..1],
+            dch_config::SessionOverlay::new(),
+            None,
+            full.clone(),
+        );
+        let path = dir.path().join(id.to_string()).join("session.json");
+        let mut grown = full.clone();
+        grown.remove(0);
+        grown.push("prompt the latest".to_string());
+        let latest = grown.last().cloned().expect("a latest prompt");
+        let live = saver(dir.path(), id)
+            .with_history(full.clone())
+            .settled()
+            .with_history(grown);
+        live.save_at(&rows, SessionTokens::default(), stamp(20))
+            .expect("the publish lands");
+        let held = load_envelope(&path, id, dir.path()).expect("the file");
+        assert_eq!(held.history.len(), cap, "cut to the editor's cap");
+        assert_eq!(held.history.first(), full[1..].first(), "the oldest gone");
+        assert_eq!(held.history.last(), Some(&latest), "and the latest in");
+        let mut again = held.history;
+        again.remove(0);
+        again.push("prompt after that".to_string());
+        assert!(
+            live.with_history(again.clone())
+                .rewrite_metadata()
+                .expect("the settings save lands"),
+            "the file stood"
+        );
+        let held = load_envelope(&path, id, dir.path()).expect("the file");
+        assert_eq!(held.history, again, "a settings save caps it the same");
+        let other = Uuid::new_v4();
+        write_document(
+            dir.path(),
+            other,
+            stamp(10),
+            &rows[..1],
+            dch_config::SessionOverlay::new(),
+            None,
+            vec!["x".to_string(), "y".to_string()],
+        );
+        let other_path = dir.path().join(other.to_string()).join("session.json");
+        assert!(
+            saver(dir.path(), other)
+                .settled()
+                .with_history(vec!["x".to_string(), "y".to_string(), "one".to_string(),])
+                .rewrite_metadata()
+                .expect("the save lands"),
+            "the file stood"
+        );
+        let held = load_envelope(&other_path, other, dir.path()).expect("the file");
+        assert_eq!(
+            held.history,
+            vec!["x".to_string(), "y".to_string(), "one".to_string()],
+            "a file under the cap is changed only by the addition, never by the cut"
         );
     }
 

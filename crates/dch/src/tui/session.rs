@@ -191,9 +191,10 @@ pub(crate) fn launch_saver(
     .with_history(history)
     .with_defaults_hash(Some(defaults_hash));
     let built = if adopted_whole {
+        let settled = built.settled().with_defaults_hash(Some(defaults_hash));
         match flag_mode {
-            Some(mode) => built.settled().with_standing_override(mode, &overlay),
-            None => built.settled(),
+            Some(mode) => settled.with_standing_override(mode, &overlay),
+            None => settled,
         }
     } else {
         built.restated()
@@ -2636,6 +2637,11 @@ mod tests {
             Some(&toml::Value::String("dark".to_string())),
             "nor its theme"
         );
+        assert_eq!(
+            held.defaults_hash,
+            Some(7),
+            "and the launch's defaults hash is written: marked after the settle, with the flag"
+        );
         let _report = telemetry.shutdown(std::time::Duration::from_secs(5));
         drop(home_env);
     }
@@ -2764,6 +2770,11 @@ mod tests {
                 .and_then(toml::Value::as_str),
             Some("nord"),
             "and the adopted entry stands"
+        );
+        assert_eq!(
+            held.defaults_hash,
+            Some(7),
+            "and the launch's defaults hash with it, the restated block marking it"
         );
         let _report = telemetry.shutdown(std::time::Duration::from_secs(5));
         drop(home_env);

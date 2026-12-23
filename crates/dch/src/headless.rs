@@ -380,7 +380,7 @@ fn headless_saver(
     let adopted_whole =
         constructed.refused_overlay.is_empty() && constructed.dropped_overlay.is_empty();
     let saver = if adopted_whole {
-        let settled = saver.settled();
+        let settled = saver.settled().with_defaults_hash(Some(defaults_hash));
         match flag {
             Some(mode) => settled.with_standing_override(mode, &constructed.resumed_overlay),
             None => settled,
@@ -4578,6 +4578,7 @@ mod tests {
             before.permission_mode, None,
             "the first run saved no mode: the configuration governs"
         );
+        std::fs::write(&config_path, server.config_toml_with_model("m-second")).unwrap();
         let second = parse(&[
             "second task",
             "--config",
@@ -4600,6 +4601,10 @@ mod tests {
             "the flagged resume completes against the canned turn"
         );
         let flagged = crate::session::load_with_meta_in(*id, sessions.path()).unwrap();
+        assert_ne!(
+            flagged.defaults_hash, before.defaults_hash,
+            "and the launch's defaults hash is written: marked after the settle, so a later resume stops reporting the defaults moved"
+        );
         assert_eq!(
             flagged.permission_mode,
             Some(dch_config::PermissionMode::ReadOnly),

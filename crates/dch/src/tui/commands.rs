@@ -2295,12 +2295,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_resume_adopts_the_newest_queued_models_mode_and_turns() {
-        // The adoption trusts the newest published state whole: the
-        // queued snapshot pins its own saver, so the model it was
-        // published under and the permission mode it recorded ride
-        // beside its turns — a resume that took only the messages
-        // would seat the runner on the newest conversation with the
-        // older file's model and posture.
+        // The adoption takes the newest published state's conversation and
+        // the policy its save will land: the file's settings under the
+        // queued snapshot's record, read the way the writer reconciles
+        // them, so the resumed runner and the eventual write agree. The
+        // snapshot pins a saver that shares the live record, so the marks
+        // the live saver makes after the pin — a relabel, a mode change —
+        // ride the queued publish's save as much as the pinned ones do,
+        // and the resume reads them too: a resume that took only the
+        // messages would seat the runner on the newest conversation with
+        // the older file's model and posture.
         let dir = tempfile::tempdir().expect("sessions tempdir");
         let root = dir.path().to_path_buf();
         let b = uuid::Uuid::new_v4();
@@ -2326,7 +2330,8 @@ mod tests {
             )
             .expect("the disk machine lands");
         let queued_saver = Arc::new(
-            crate::session::SessionSaver::with_base_dir(b, "m2".to_string(), root.clone())
+            crate::session::SessionSaver::with_base_dir(b, "m1".to_string(), root.clone())
+                .with_identity(b, "m2".to_string())
                 .with_permission_mode(Some(dch_config::PermissionMode::ReadOnly)),
         );
         let transcript = TranscriptHandle::handle_without_writer(Arc::clone(&queued_saver));
@@ -2347,9 +2352,10 @@ mod tests {
             compactions: 0,
             saver: None,
         });
-        // The live saver moves on after the publishes land — a relabel
-        // and a mode change the queued snapshots must not inherit: the
-        // resume reads what was pinned, not what the cell holds now.
+        // The live saver moves on after the publishes are pinned — a
+        // relabel and a mode change the queued snapshots carry as marks on
+        // the record they share, so the queued publish's save lands them
+        // and the resume reads them with the rest.
         transcript.relabel_model("m9");
         transcript.set_permission_mode(Some(dch_config::PermissionMode::Auto));
         let mut runner = unreachable_runner().await;
@@ -2381,8 +2387,8 @@ mod tests {
         .await;
         assert!(adopted, "the saved session adopts");
         assert_eq!(
-            context.config.api.model, "m2",
-            "the resumed loop runs the model the queued state was published under"
+            context.config.api.model, "m9",
+            "the resumed loop runs the model the queued save will land: the latest mark on the shared record"
         );
         assert_eq!(
             *context
@@ -2390,8 +2396,8 @@ mod tests {
                 .mode_cell
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
-            dch_config::PermissionMode::ReadOnly,
-            "the recorded mode the queued state carried is what the gate runs"
+            dch_config::PermissionMode::Auto,
+            "and the gate runs the mode that save will land, as the writer would write it"
         );
         let history = state
             .machine_history
