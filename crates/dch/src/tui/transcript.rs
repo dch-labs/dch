@@ -225,6 +225,14 @@ pub(crate) struct AdoptedState {
     /// envelope's own save, so the file states the adoption without waiting
     /// for a publish or a commit that may never come.
     pub(crate) filtered: bool,
+
+    /// The mode a launch flag names, when one stands.
+    ///
+    /// The process's standing override over the resumed document: once the
+    /// adoption settles, the retarget marks the mode and its overlay entry
+    /// as this resume's own change, so the first save writes them and the
+    /// next resume without a flag finds them on disk.
+    pub(crate) standing: Option<dch_config::PermissionMode>,
 }
 
 impl TranscriptHandle {
@@ -544,11 +552,11 @@ impl TranscriptHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let envelope = newest_for(&pending, id)?;
-        let saver = match envelope {
-            WaitingDisplay::Published(snapshot) => snapshot.saver.as_ref(),
-            WaitingDisplay::Metadata { saver, .. } => saver.as_ref(),
-        };
         let saved_at = envelope.stamped_at();
+        let (model, permission_mode, title, overlay, history, defaults_hash) = match envelope {
+            WaitingDisplay::Published(snapshot) => snapshot.saver.settings().into_parts(),
+            WaitingDisplay::Metadata { saver, .. } => saver.settings_over_the_file().into_parts(),
+        };
         let transcript = newest_published(&pending, id).map(|display| QueuedTranscript {
             messages: display.messages.clone(),
             tokens: display.tokens,
@@ -576,12 +584,12 @@ impl TranscriptHandle {
         Some(QueuedForResume {
             transcript,
             saved_at,
-            model: saver.model().to_string(),
-            permission_mode: saver.permission_mode(),
-            title: saver.title().map(str::to_string),
-            overlay: saver.overlay.clone(),
-            history: saver.history.clone(),
-            defaults_hash: saver.defaults_hash,
+            model,
+            overlay,
+            history,
+            defaults_hash,
+            permission_mode,
+            title,
         })
     }
 
@@ -729,6 +737,7 @@ impl TranscriptHandle {
             adopted_at,
             tokens,
             filtered,
+            standing,
         } = adopted;
         let mut saver = self
             .saver
@@ -750,12 +759,15 @@ impl TranscriptHandle {
             .settled()
             .with_title(title)
             .with_permission_mode(permission_mode)
-            .with_overlay(overlay)
+            .with_overlay(overlay.clone())
             .with_history(history);
         *saver = Arc::new(if filtered {
             resumed.restated()
         } else {
-            resumed.settled()
+            match standing {
+                Some(mode) => resumed.settled().with_standing_override(mode, &overlay),
+                None => resumed.settled(),
+            }
         });
         self.adopt_queued_of(id, &saver, adopted_at);
         if filtered {
@@ -1321,14 +1333,17 @@ impl WaitingDisplay {
     /// A commit's restamp of an entry already queued, and a resume's
     /// adoption of one: the entry keeps what it holds and where it stands,
     /// and only the saver it will land under changes — so a write that
-    /// fails later comes back owed under the saver that is current. A
-    /// settings entry's change rides to the new saver
-    /// ([`crate::session::SessionSaver::with_pending_of`]): a key the user set before the
-    /// resume, not yet on disk, lands under the resumed saver as it would
-    /// have under the one it was queued with.
-    fn restamp(&mut self, saver: Arc<crate::session::SessionSaver>) {
+    /// fails later comes back owed under the saver that is current. The
+    /// entry's pending changes ride to the new saver, a settings entry's
+    /// and a publish's alike
+    /// ([`crate::session::SessionSaver::with_pending_of`]): a key the user
+    /// set before the resume, not yet on disk, lands under the resumed
+    /// saver as it would have under the one it was queued with.
+    fn restamp(&mut self, saver: &crate::session::SessionSaver) {
         match self {
-            Self::Published(snapshot) => snapshot.saver = saver,
+            Self::Published(snapshot) => {
+                snapshot.saver = Arc::new(saver.with_pending_of(&snapshot.saver));
+            }
             Self::Metadata { saver: held, .. } => *held = Arc::new(saver.with_pending_of(held)),
         }
     }
@@ -1662,7 +1677,7 @@ impl PendingSaves {
             .iter_mut()
             .chain(self.in_flight_display.iter_mut())
             .find(|waiting| is_adopted(waiting))
-            .map(|waiting| waiting.restamp(Arc::clone(saver)));
+            .map(|waiting| waiting.restamp(saver));
         if restamped.is_none()
             && let Some(at) = self.retry.iter().position(is_adopted)
         {
@@ -1670,7 +1685,7 @@ impl PendingSaves {
             if !newer_waits {
                 match adopted {
                     WaitingDisplay::Published(mut snapshot) => {
-                        snapshot.saver = Arc::clone(saver);
+                        snapshot.saver = Arc::new(saver.with_pending_of(&snapshot.saver));
                         self.display.push(WaitingDisplay::Published(snapshot));
                     }
                     WaitingDisplay::Metadata {
@@ -2273,6 +2288,338 @@ mod tests {
         assert_eq!(loaded.overlay, overlay, "beneath the accepted envelope");
     }
 
+    /// A publish landed the way the writer lands one: through the saver the
+    /// entry carries, with the rows and the stamp the entry holds.
+    ///
+    /// The first publish waiting for the session, whatever else waits beside
+    /// it: the pin reads the file as the writer would have left it, so the
+    /// saver the entry was rebound to is the one proven to carry its marks.
+    fn land(pending: &std::sync::MutexGuard<'_, PendingSaves>, id: uuid::Uuid) {
+        let Some(WaitingDisplay::Published(snapshot)) = pending.display.iter().find(|waiting| {
+            matches!(waiting, WaitingDisplay::Published(_)) && waiting.session_id() == id
+        }) else {
+            panic!(
+                "the session's publish waits: {} entries",
+                pending.display.len()
+            )
+        };
+        snapshot
+            .saver
+            .save_at(&snapshot.messages, snapshot.tokens, snapshot.saved_at)
+            .expect("the publish lands");
+    }
+
+    #[test]
+    fn an_adoption_rebinding_a_waiting_publish_keeps_the_change_it_carried() {
+        // `theme=nord` is stamped on the saver while the turn's publish
+        // waits for the writer — the waiting publish carries the accepted
+        // overlay beside its turn — and the session is left and resumed
+        // before the writer takes it. The adoption settles the resumed
+        // saver, and the publish is rebound to it: the marks the queued
+        // publish carried ride along, so the landed file carries `nord`
+        // beside the queued rows, where a settled saver with nothing
+        // recorded would have kept the file's old theme.
+        let (saver, dir, id) = worker_saver();
+        let mut old = dch_config::SessionOverlay::new();
+        old.set("display.theme", toml::Value::String("dark".to_string()));
+        crate::session::SessionSaver::with_base_dir(
+            id,
+            "worker-model".to_string(),
+            dir.path().to_path_buf(),
+        )
+        .with_overlay(old)
+        .settled()
+        .save_at(
+            &[user("the stored turn")],
+            crate::session::SessionTokens::default(),
+            chrono::Utc::now(),
+        )
+        .expect("the file stands on the old theme");
+        let handle = TranscriptHandle::handle_without_writer(saver);
+        assert!(
+            handle.send(
+                vec![user("A's turn")],
+                crate::session::SessionTokens::default(),
+            ),
+            "the prompt opens the session"
+        );
+        let mut nord = dch_config::SessionOverlay::new();
+        nord.set("display.theme", toml::Value::String("nord".to_string()));
+        handle.set_overlay(nord.clone());
+        assert!(
+            handle.persist_metadata(),
+            "the theme rides the waiting publish"
+        );
+        let adopted_at = {
+            let pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(WaitingDisplay::Published(snapshot)) = pending
+                .display
+                .iter()
+                .find(|waiting| waiting.session_id() == id)
+            else {
+                panic!("the turn's publish waits")
+            };
+            snapshot.saved_at
+        };
+        handle.retarget(
+            id,
+            "worker-model",
+            None,
+            None,
+            AdoptedState {
+                overlay: nord,
+                history: Vec::new(),
+                adopted_at,
+                tokens: crate::session::SessionTokens::default(),
+                filtered: false,
+                standing: None,
+            },
+        );
+        {
+            let pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                pending
+                    .display
+                    .iter()
+                    .any(|waiting| waiting.session_id() == id),
+                "the publish waits under the resumed saver"
+            );
+            land(&pending, id);
+        }
+        let held = crate::session::load_with_meta_in(id, dir.path()).expect("the file");
+        assert_eq!(
+            held.overlay.get("display.theme"),
+            Some(&toml::Value::String("nord".to_string())),
+            "the change the queued publish carried lands beside its rows"
+        );
+        assert!(
+            held.messages.iter().any(|message| matches!(message, dch_tui::TuiMessage::User { text, .. } if text == "A's turn")),
+            "and the queued rows with it"
+        );
+    }
+
+    #[test]
+    fn an_adoption_rebinding_an_owed_publish_keeps_the_change_it_carried() {
+        // The same through the retry path. A runs; B's publish is owed — the
+        // writer failed to land it — with `theme=nord` stamped on its saver
+        // and not yet on disk; the user resumes B. The retarget's pin
+        // touches A's lane, so B's owed publish reaches the adoption still
+        // owed, and the adoption re-queues it under the resumed saver with
+        // the marks riding along: the landed file carries `nord` beside the
+        // owed rows.
+        let (saver, dir, _a) = worker_saver();
+        let target = uuid::Uuid::new_v4();
+        let mut old = dch_config::SessionOverlay::new();
+        old.set("display.theme", toml::Value::String("dark".to_string()));
+        crate::session::SessionSaver::with_base_dir(
+            target,
+            "worker-model".to_string(),
+            dir.path().to_path_buf(),
+        )
+        .with_overlay(old)
+        .settled()
+        .save_at(
+            &[user("the stored turn")],
+            crate::session::SessionTokens::default(),
+            chrono::Utc::now(),
+        )
+        .expect("B's file stands on the old theme");
+        let mut nord = dch_config::SessionOverlay::new();
+        nord.set("display.theme", toml::Value::String("nord".to_string()));
+        let owed = Arc::new(
+            crate::session::SessionSaver::with_base_dir(
+                target,
+                "worker-model".to_string(),
+                dir.path().to_path_buf(),
+            )
+            .with_overlay(nord.clone()),
+        );
+        let adopted_at = chrono::Utc::now();
+        let handle = TranscriptHandle::handle_without_writer(saver);
+        {
+            let mut pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending
+                .retry
+                .push(WaitingDisplay::Published(TranscriptSnapshot {
+                    messages: vec![user("the owed turn")],
+                    tokens: crate::session::SessionTokens::default(),
+                    saver: Arc::clone(&owed),
+                    saved_at: adopted_at,
+                    revision: 1,
+                }));
+        }
+        handle.retarget(
+            target,
+            "worker-model",
+            None,
+            None,
+            AdoptedState {
+                overlay: nord,
+                history: Vec::new(),
+                adopted_at,
+                tokens: crate::session::SessionTokens::default(),
+                filtered: false,
+                standing: None,
+            },
+        );
+        {
+            let pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                pending.retry.is_empty(),
+                "nothing stays owed: it waits under the resumed saver"
+            );
+            land(&pending, target);
+        }
+        let held = crate::session::load_with_meta_in(target, dir.path()).expect("the file");
+        assert_eq!(
+            held.overlay.get("display.theme"),
+            Some(&toml::Value::String("nord".to_string())),
+            "the owed publish's change lands under the resumed saver"
+        );
+    }
+
+    #[test]
+    fn a_live_resume_under_a_standing_flag_writes_the_mode_and_its_entry_over_the_file() {
+        // A launch flag stands and the session is resumed live: the adoption
+        // settles the resumed saver, and the standing override is marked
+        // over the settle — the mode and the overlay entry it resolves to,
+        // nothing else — so the first save writes them over the file's, and
+        // the file's other settings stand as they were.
+        let (saver, dir, id) = worker_saver();
+        crate::session::SessionSaver::with_base_dir(
+            id,
+            "worker-model".to_string(),
+            dir.path().to_path_buf(),
+        )
+        .with_title(Some("the saved title".to_string()))
+        .settled()
+        .save_at(
+            &[user("the stored turn")],
+            crate::session::SessionTokens::default(),
+            chrono::Utc::now(),
+        )
+        .expect("the file stands with the saved title");
+        let handle = TranscriptHandle::handle_without_writer(Arc::new(
+            saver.with_identity(id, "worker-model".to_string()),
+        ));
+        let mut adopted = dch_config::SessionOverlay::new();
+        adopted.set(
+            "runner.permission_mode",
+            toml::Value::String(dch_config::PermissionMode::ReadOnly.as_str().to_string()),
+        );
+        handle.retarget(
+            id,
+            "worker-model",
+            None,
+            Some(dch_config::PermissionMode::ReadOnly),
+            AdoptedState {
+                overlay: adopted,
+                history: Vec::new(),
+                adopted_at: chrono::Utc::now(),
+                tokens: crate::session::SessionTokens::default(),
+                filtered: false,
+                standing: Some(dch_config::PermissionMode::ReadOnly),
+            },
+        );
+        let live = handle
+            .saver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert!(
+            live.rewrite_metadata().expect("the save lands"),
+            "the file stood"
+        );
+        let held = crate::session::load_with_meta_in(id, dir.path()).expect("the file");
+        assert_eq!(
+            held.permission_mode,
+            Some(dch_config::PermissionMode::ReadOnly),
+            "the flag's mode is written over the file's"
+        );
+        assert_eq!(
+            held.overlay.get("runner.permission_mode"),
+            Some(&toml::Value::String("read_only".to_string())),
+            "and the entry it resolves to"
+        );
+        assert_eq!(
+            held.title.as_deref(),
+            Some("the saved title"),
+            "and no unrelated field: the file's title stands"
+        );
+    }
+
+    #[test]
+    fn a_queued_settings_entry_hands_the_resume_the_file_s_settings_under_its_marks() {
+        // Two instances: B saves a tighter mode to disk; A, its saver still
+        // holding the looser one, queues an unrelated setting and the
+        // session is resumed. The resume reads the entry as a save of it
+        // would land — the file's settings with the entry's marks over them —
+        // so the runner rebuilds under B's mode with A's key over it, not
+        // under the stale mode A's saver holds in memory.
+        let (_saver, dir, id) = worker_saver();
+        let mut stored = dch_config::SessionOverlay::new();
+        stored.set("display.theme", toml::Value::String("dark".to_string()));
+        crate::session::SessionSaver::with_base_dir(
+            id,
+            "worker-model".to_string(),
+            dir.path().to_path_buf(),
+        )
+        .with_overlay(stored)
+        .with_permission_mode(Some(dch_config::PermissionMode::Interactive))
+        .settled()
+        .save_at(
+            &[user("the stored turn")],
+            crate::session::SessionTokens::default(),
+            chrono::Utc::now(),
+        )
+        .expect("the file stands under the tighter mode");
+        let stale = Arc::new(
+            crate::session::SessionSaver::with_base_dir(
+                id,
+                "worker-model".to_string(),
+                dir.path().to_path_buf(),
+            )
+            .with_permission_mode(Some(dch_config::PermissionMode::Auto))
+            .settled(),
+        );
+        let handle = TranscriptHandle::handle_without_writer(stale);
+        let mut key = dch_config::SessionOverlay::new();
+        key.set("runner.max_turns", toml::Value::Integer(9));
+        handle.set_overlay(key);
+        assert!(
+            handle.persist_metadata(),
+            "the unrelated setting queues a settings save"
+        );
+        let queued = handle.latest_queued_for(id).expect("the entry waits");
+        assert_eq!(
+            queued.permission_mode,
+            Some(dch_config::PermissionMode::Interactive),
+            "the file's mode, not the saver's stale one"
+        );
+        assert_eq!(
+            queued.overlay.get("runner.max_turns"),
+            Some(&toml::Value::Integer(9)),
+            "with the queued change over it"
+        );
+        assert_eq!(
+            queued.overlay.get("display.theme"),
+            Some(&toml::Value::String("dark".to_string())),
+            "and the file's other keys as they stand"
+        );
+    }
+
     #[test]
     fn an_adoption_rebinding_a_queued_settings_entry_keeps_its_pending_change() {
         // `/set theme nord` queues a settings save for the session, and
@@ -2326,6 +2673,7 @@ mod tests {
                 adopted_at,
                 tokens: crate::session::SessionTokens::default(),
                 filtered: false,
+                standing: None,
             },
         );
         let rebound = {
@@ -2389,6 +2737,7 @@ mod tests {
                 adopted_at: chrono::Utc::now(),
                 tokens: crate::session::SessionTokens::default(),
                 filtered: false,
+                standing: None,
             },
         );
         let pending = handle
@@ -2547,6 +2896,7 @@ mod tests {
                 adopted_at: chrono::Utc::now(),
                 tokens: crate::session::SessionTokens::default(),
                 filtered: false,
+                standing: None,
             },
         );
         assert!(handle.is_opened(), "a retarget opens the resumed session");
@@ -2602,6 +2952,7 @@ mod tests {
                 adopted_at: chrono::Utc::now(),
                 tokens: crate::session::SessionTokens::default(),
                 filtered: false,
+                standing: None,
             },
         );
         handle.send_machine(machine(vec![loopctl::message::Message::user(
@@ -4052,6 +4403,7 @@ mod tests {
                 adopted_at: read_at,
                 tokens: crate::session::SessionTokens::default(),
                 filtered: false,
+                standing: None,
             },
         );
         let pending = handle
@@ -4328,6 +4680,7 @@ mod tests {
                 adopted_at: queued_at + chrono::Duration::seconds(1),
                 tokens: crate::session::SessionTokens::default(),
                 filtered: false,
+                standing: None,
             },
         );
         assert_eq!(
@@ -4354,8 +4707,10 @@ mod tests {
         // both. The resume adopts the owed transcript and its envelope, and
         // the retarget settles the debt into the adoption's own save: the
         // transcript waits again under the adopted saver — the adopted model
-        // and the filtered layer, never the ones the failed write carried —
-        // the older envelope is superseded, and nothing of B stays owed.
+        // and the filtered layer, never the ones the failed write carried,
+        // for B's saver held its layer as its document's own, settled, with
+        // no change of B's pending to carry — the older envelope is
+        // superseded, and nothing of B stays owed.
         let dir = tempfile::tempdir().expect("sessions tempdir");
         let target = uuid::Uuid::new_v4();
         let handle = TranscriptHandle::handle_without_writer(Arc::new(
@@ -4377,7 +4732,8 @@ mod tests {
                 "the owed model".to_string(),
                 dir.path().to_path_buf(),
             )
-            .with_overlay(saved_layer),
+            .with_overlay(saved_layer)
+            .settled(),
         );
         let queued_at = chrono::Utc::now();
         let recovered = user("B's recovered turn");
@@ -4414,6 +4770,7 @@ mod tests {
                 adopted_at: queued_at,
                 tokens: crate::session::SessionTokens::default(),
                 filtered: false,
+                standing: None,
             },
         );
         let pending = handle
@@ -4512,6 +4869,7 @@ mod tests {
                 adopted_at: queued_at,
                 tokens: crate::session::SessionTokens::default(),
                 filtered: false,
+                standing: None,
             },
         );
         let pending = handle
@@ -5095,6 +5453,7 @@ mod tests {
                 adopted_at: chrono::Utc::now(),
                 tokens: crate::session::SessionTokens::default(),
                 filtered: false,
+                standing: None,
             },
         );
         let user = |text: &str| TuiMessage::User {

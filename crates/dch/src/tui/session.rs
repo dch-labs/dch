@@ -160,9 +160,10 @@ fn cancel_the_live_runner(state: &TuiObserverState) {
 /// one. The resumed document's facts are the file's own, settled when the
 /// adoption took them whole and marked whole when today's defaults
 /// refused or dropped an entry, so the first publish writes the adopted
-/// layer over the file's; and the loop's model is re-identified over
-/// them: where a launch model flag differs from the document's, the file
-/// records the flag's.
+/// layer over the file's; a standing `--permission-mode` flag is marked
+/// over the settle as the launch's own change; and the loop's model is
+/// re-identified over them: where a launch model flag differs from the
+/// document's, the file records the flag's.
 pub(crate) fn launch_saver(
     session_id: uuid::Uuid,
     model: String,
@@ -177,6 +178,7 @@ pub(crate) fn launch_saver(
         defaults_hash,
         model: document_model,
         adopted_whole,
+        flag_mode,
     } = resumed;
     let built = crate::session::SessionSaver::with_model(
         session_id,
@@ -185,11 +187,14 @@ pub(crate) fn launch_saver(
     .with_workdir(workdir)
     .with_title(title)
     .with_permission_mode(permission_mode)
-    .with_overlay(overlay)
+    .with_overlay(overlay.clone())
     .with_history(history)
     .with_defaults_hash(Some(defaults_hash));
     let built = if adopted_whole {
-        built.settled()
+        match flag_mode {
+            Some(mode) => built.settled().with_standing_override(mode, &overlay),
+            None => built.settled(),
+        }
     } else {
         built.restated()
     };
@@ -232,6 +237,14 @@ pub(crate) struct ResumedFacts {
     /// the first publish puts the adopted layer over the file's and the
     /// entry the launch notice named is not left standing behind it.
     pub(crate) adopted_whole: bool,
+
+    /// The mode a launch flag names, when one stands.
+    ///
+    /// The process's standing override: once the adoption settles, the
+    /// launch saver marks the mode and its overlay entry as its own
+    /// change, so the first publish writes them and the next resume
+    /// without a flag finds them on disk.
+    pub(crate) flag_mode: Option<dch_config::PermissionMode>,
 }
 
 /// The launch identity and the save target it writes through.
@@ -312,6 +325,7 @@ pub(crate) fn launch_identity(
                 model: resumed_model,
                 adopted_whole: launch.refused_overlay.is_empty()
                     && launch.dropped_overlay.is_empty(),
+                flag_mode: launch.permission_named.then_some(flag_mode),
             },
         ),
         session_id,
@@ -1939,6 +1953,7 @@ pub(crate) async fn resume_into_session(
             history: resumed_history.clone(),
             adopted_at: outcome.saved_at,
             tokens: outcome.tokens,
+            standing: context.overrides.permission_named.then_some(standing_mode),
             filtered: layer_notice.is_some(),
         },
     );
@@ -2503,6 +2518,126 @@ mod tests {
                 .any(|message| matches!(message, dch_tui::TuiMessage::User { text, .. } if text == "the finished turn")),
             "with the finished prompt's row beside its recall"
         );
+    }
+
+    #[tokio::test]
+    async fn a_launch_flag_mode_is_marked_over_the_settled_adoption_and_nothing_else() {
+        // A session saved under `auto` is launched with `--permission-mode
+        // read-only`: the flag is the process's standing override, marked
+        // over the settle as the launch's own change — the mode and the
+        // overlay entry it resolves to, nothing else — so the first publish
+        // writes them over the document's, and the document's title and
+        // theme stand as they were.
+        let runner = crate::tui::test_support::unreachable_runner().await;
+        let (_, state) = TuiObserverState::new().into_observer();
+        let mut app = TuiApp::from_observer_state(
+            crate::tui::test_support::unreachable_config(),
+            state.clone(),
+        );
+        let home = tempfile::tempdir().expect("a home");
+        let home_env = loopctl::testing::EnvGuard::acquire(&["HOME"]);
+        home_env.set("HOME", home.path().to_str().expect("a utf-8 home"));
+        let sessions = home.path().join(".dch").join("sessions");
+        let session_id = uuid::Uuid::new_v4();
+        let mut stored = dch_config::SessionOverlay::new();
+        stored.set("display.theme", toml::Value::String("dark".to_string()));
+        stored.set(
+            "runner.permission_mode",
+            toml::Value::String(dch_config::PermissionMode::Auto.as_str().to_string()),
+        );
+        crate::session::SessionSaver::with_base_dir(session_id, "m".to_string(), sessions.clone())
+            .with_title(Some("the saved title".to_string()))
+            .with_overlay(stored.clone())
+            .with_permission_mode(Some(dch_config::PermissionMode::Auto))
+            .settled()
+            .save_at(
+                &[dch_tui::TuiMessage::User {
+                    text: "the saved turn".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    steered: false,
+                    unsent: false,
+                }],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the resumed file stands as saved");
+        let mut resolved = stored.clone();
+        resolved.set(
+            "runner.permission_mode",
+            toml::Value::String(dch_config::PermissionMode::ReadOnly.as_str().to_string()),
+        );
+        let outcome = crate::resume::ResumeOutcome {
+            session_id,
+            model: "m".to_string(),
+            messages: Vec::new(),
+            machine: None,
+            tokens: crate::session::SessionTokens::default(),
+            machine_compactions: 0,
+            title: Some("the saved title".to_string()),
+            permission_mode: Some(dch_config::PermissionMode::Auto),
+            overlay: stored,
+            history: Vec::new(),
+            defaults_hash: Some(7),
+            saved_at: chrono::Utc::now(),
+        };
+        let launch = LaunchConfig {
+            defaults: crate::tui::test_support::unreachable_config(),
+            defaults_source: None,
+            defaults_dir: std::path::PathBuf::from("."),
+            defaults_hash: 7,
+            flags: dch_config::SessionOverlay::new(),
+            overlay: resolved,
+            refused_overlay: Vec::new(),
+            dropped_overlay: Vec::new(),
+            effective: crate::tui::test_support::unreachable_config(),
+            permission_named: true,
+        };
+        let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (telemetry, _join) = recorder_over(&kept);
+        let (saver, _, _) = launch_identity(
+            (&mut app, &state),
+            ResumeControl::Resumed(outcome),
+            (&runner, &telemetry),
+            &launch,
+            dch_config::PermissionMode::ReadOnly,
+            "m".to_string(),
+            std::path::Path::new("."),
+        );
+        saver
+            .save_at(
+                &[dch_tui::TuiMessage::User {
+                    text: "the resumed turn".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    steered: false,
+                    unsent: false,
+                }],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the launch's first publish lands");
+        let held = crate::session::load_with_meta_in(session_id, &sessions).expect("the file");
+        assert_eq!(
+            held.permission_mode,
+            Some(dch_config::PermissionMode::ReadOnly),
+            "the flag's mode is written over the document's"
+        );
+        assert_eq!(
+            held.overlay.get("runner.permission_mode"),
+            Some(&toml::Value::String("read_only".to_string())),
+            "and the entry it resolves to"
+        );
+        assert_eq!(
+            held.title.as_deref(),
+            Some("the saved title"),
+            "and no unrelated field: the document's title stands"
+        );
+        assert_eq!(
+            held.overlay.get("display.theme"),
+            Some(&toml::Value::String("dark".to_string())),
+            "nor its theme"
+        );
+        let _report = telemetry.shutdown(std::time::Duration::from_secs(5));
+        drop(home_env);
     }
 
     #[tokio::test]
@@ -3083,6 +3218,7 @@ mod tests {
                 adopted_at: chrono::Utc::now(),
                 tokens: crate::session::SessionTokens::default(),
                 filtered: false,
+                standing: None,
             },
         );
         app.push_message(dch_tui::TuiMessage::Assistant {
@@ -3576,6 +3712,7 @@ mod tests {
                 adopted_at: chrono::Utc::now(),
                 tokens: crate::session::SessionTokens::default(),
                 filtered: false,
+                standing: None,
             },
         );
         seed_token_counters(
@@ -3784,6 +3921,7 @@ mod tests {
                 adopted_at: chrono::Utc::now(),
                 tokens: crate::session::SessionTokens::default(),
                 filtered: false,
+                standing: None,
             },
         );
         assert_eq!(

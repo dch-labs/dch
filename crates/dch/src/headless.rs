@@ -335,24 +335,30 @@ fn say_defaults_moved(control: &crate::resume::ResumeControl, defaults_hash: u64
 /// and an entry the run just reported is not left standing behind the
 /// report. A
 /// run that resumed nothing, or adopted everything, writes only what
-/// moves from here on, the document's settings standing as the file's own.
-/// The defaults hash rides beside them, so a later resume can say the
-/// defaults moved.
+/// moves from here on, the document's settings standing as the file's own —
+/// save that a `--permission-mode` flag, the process's standing override,
+/// is marked as this launch's own change, the mode and its overlay entry,
+/// so the first publish writes them over the document's and the next
+/// resume without a flag finds them. The defaults hash rides beside them,
+/// so a later resume can say the defaults moved.
 fn headless_saver(
     constructed: &ConstructedRun,
     session_id: uuid::Uuid,
     saver_root: Option<&std::path::Path>,
     title: Option<String>,
-    permission_mode: Option<dch_config::PermissionMode>,
+    flag: Option<dch_config::PermissionMode>,
     control: &crate::resume::ResumeControl,
     defaults_hash: u64,
 ) -> crate::session::SessionSaver {
-    let (resumed_history, document_model) = match control {
-        crate::resume::ResumeControl::Resumed(outcome) => {
-            (outcome.history.clone(), Some(outcome.model.clone()))
-        }
-        crate::resume::ResumeControl::Fresh { .. } => (Vec::new(), None),
+    let (resumed_history, document_model, resumed_mode) = match control {
+        crate::resume::ResumeControl::Resumed(outcome) => (
+            outcome.history.clone(),
+            Some(outcome.model.clone()),
+            outcome.permission_mode,
+        ),
+        crate::resume::ResumeControl::Fresh { .. } => (Vec::new(), None, None),
     };
+    let permission_mode = flag.or(resumed_mode);
     let saver = match saver_root {
         Some(root) => crate::session::SessionSaver::with_base_dir(
             session_id,
@@ -374,7 +380,11 @@ fn headless_saver(
     let adopted_whole =
         constructed.refused_overlay.is_empty() && constructed.dropped_overlay.is_empty();
     let saver = if adopted_whole {
-        saver.settled()
+        let settled = saver.settled();
+        match flag {
+            Some(mode) => settled.with_standing_override(mode, &constructed.resumed_overlay),
+            None => settled,
+        }
     } else {
         saver.restated()
     };
@@ -463,20 +473,13 @@ async fn run_headless_inner(
         crate::resume::ResumeControl::Resumed(outcome) => outcome.title.clone(),
         crate::resume::ResumeControl::Fresh { .. } => None,
     };
-    let permission_override = if let Some(mode) = args.permission_mode {
-        Some(mode.into())
-    } else {
-        match &control {
-            crate::resume::ResumeControl::Resumed(outcome) => outcome.permission_mode,
-            crate::resume::ResumeControl::Fresh { .. } => None,
-        }
-    };
+    let flag = args.permission_mode.map(dch_config::PermissionMode::from);
     let saver = headless_saver(
         &built,
         session_id,
         saver_root.as_deref(),
         resumed_title,
-        permission_override,
+        flag,
         &control,
         built.defaults_hash,
     );
@@ -4543,6 +4546,108 @@ mod tests {
     /// envelope records the override. The signal lock is held
     /// throughout — each run installs an interrupt bridge, which a
     /// concurrently delivered test signal would hijack.
+    #[tokio::test]
+    async fn a_launch_flag_mode_is_recorded_over_the_resumed_document_s_and_stands_after_it() {
+        let _signal_lock = SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server = TurnServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let sessions = tempfile::tempdir().unwrap();
+        let config_flag = config_path.to_str().unwrap();
+        std::fs::write(&config_path, server.config_toml_with_model("m-first")).unwrap();
+        let first = parse(&["first task", "--config", config_flag]);
+        assert_eq!(
+            run_headless_rooted(
+                &first,
+                crate::signals::install_construction_handler(|| {}),
+                sessions.path().to_path_buf(),
+                fresh_control(),
+            )
+            .await,
+            0,
+            "the first run completes against the canned turn"
+        );
+        let saved = session_ids(sessions.path());
+        let Some(id) = saved.first() else {
+            panic!("the saved session id is readable: {saved:?}")
+        };
+        let before = crate::session::load_with_meta_in(*id, sessions.path()).unwrap();
+        assert_eq!(
+            before.permission_mode, None,
+            "the first run saved no mode: the configuration governs"
+        );
+        let second = parse(&[
+            "second task",
+            "--config",
+            config_flag,
+            "--resume",
+            &id.to_string(),
+            "--permission-mode",
+            "read-only",
+        ]);
+        let control = crate::resume::resolve_resume_in(&second, sessions.path());
+        assert_eq!(
+            run_headless_rooted(
+                &second,
+                crate::signals::install_construction_handler(|| {}),
+                sessions.path().to_path_buf(),
+                control,
+            )
+            .await,
+            0,
+            "the flagged resume completes against the canned turn"
+        );
+        let flagged = crate::session::load_with_meta_in(*id, sessions.path()).unwrap();
+        assert_eq!(
+            flagged.permission_mode,
+            Some(dch_config::PermissionMode::ReadOnly),
+            "the flag's mode is recorded over the document's by the first publish"
+        );
+        assert_eq!(
+            flagged
+                .overlay
+                .get("runner.permission_mode")
+                .and_then(toml::Value::as_str),
+            Some(dch_config::PermissionMode::ReadOnly.as_str()),
+            "and the overlay entry it resolves to"
+        );
+        let strip = |overlay: &dch_config::SessionOverlay| {
+            overlay
+                .entries()
+                .into_iter()
+                .filter(|(path, _)| path != "runner.permission_mode")
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            strip(&flagged.overlay),
+            strip(&before.overlay),
+            "and no unrelated entry moves"
+        );
+        assert_eq!(
+            flagged.model, before.model,
+            "nor the model, nor the title, the rows aside"
+        );
+        assert_eq!(flagged.title, before.title, "nor the title");
+        let third = parse(&[
+            "third task",
+            "--config",
+            config_flag,
+            "--resume",
+            &id.to_string(),
+        ]);
+        let control = crate::resume::resolve_resume_in(&third, sessions.path());
+        let crate::resume::ResumeControl::Resumed(outcome) = control else {
+            panic!("the next unflagged resume resolves to the saved session")
+        };
+        assert_eq!(
+            outcome.permission_mode,
+            Some(dch_config::PermissionMode::ReadOnly),
+            "the next resume without a flag finds the flag's mode on disk"
+        );
+    }
+
     #[tokio::test]
     async fn a_resumed_run_continues_the_sessions_last_model_until_the_cli_overrides_it() {
         let _signal_lock = SIGNAL_TEST_LOCK

@@ -448,7 +448,7 @@ struct StoredSession {
 /// added since the file's list was its own follows the file's entries, and
 /// the composer caps its own copy of it on a resume.
 #[derive(Clone, PartialEq)]
-struct Settings {
+pub(crate) struct Settings {
     /// The model the session's requests name.
     ///
     /// The one the loop runs, as a launch or a resume settled it: a
@@ -514,6 +514,40 @@ impl Settings {
         }
     }
 
+    /// The block as the resume reads it: the model, the mode, the title, the
+    /// overlay, the recall and the defaults hash, each on its own.
+    ///
+    /// The shape a queued record hands the resume in, so the runner resolves
+    /// its policy from what a save of that record would land.
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        String,
+        Option<dch_config::PermissionMode>,
+        Option<String>,
+        dch_config::SessionOverlay,
+        Vec<String>,
+        Option<u64>,
+    ) {
+        let Settings {
+            model,
+            workdir: _,
+            title,
+            permission_mode,
+            overlay,
+            defaults_hash,
+            recall,
+        } = self;
+        (
+            model,
+            permission_mode,
+            title,
+            overlay,
+            recall,
+            defaults_hash,
+        )
+    }
+
     /// This block over `stored`'s: its rows, totals and stamp left as they are.
     ///
     /// The seven settings replace the document's; the conversation, its
@@ -558,6 +592,20 @@ struct Changes {
     /// Never reused within a record, so an acknowledgement at one revision
     /// names exactly the marks made up to it.
     revision: u64,
+
+    /// The last revision a landed write on this record's line acknowledged.
+    ///
+    /// Shared with the detached copies [`SessionSaver::with_pending_of`]
+    /// makes of a record, which carry the marks as they stood when copied:
+    /// when the write they rode lands and acknowledges in the original, the
+    /// copy reads it here and drops the marks it wrote
+    /// ([`Self::settle_acknowledged`]); when that write fails, nothing
+    /// lands here and the copy keeps them for its own save. The revision
+    /// numbering is the original's, so a mark made on a copy after it was
+    /// taken shares the line with the original's later marks: the TUI never
+    /// marks on a copy, and a saver built from a document starts a record
+    /// of its own.
+    acknowledged: std::sync::Arc<std::sync::atomic::AtomicU64>,
 
     /// The model moved to, and the revision marked at.
     ///
@@ -616,12 +664,14 @@ struct Changes {
     overlay: std::collections::BTreeMap<String, (Option<toml::Value>, u64)>,
 
     /// The recall entries added since the saver's list last stood as the
-    /// file's, in order, each with the revision marked at.
+    /// file's: the text, which occurrence of it in the saver's list this
+    /// is — the first `A` of `A, B, A` is the first, the last the second —
+    /// and the revision marked at.
     ///
     /// Append-only by construction: an entry the composer's cap dropped
     /// from the saver's list is no removal here, and the file's list only
-    /// ever grows by these.
-    recall: Vec<(String, u64)>,
+    /// ever grows by these, each to its occurrence and never past it.
+    recall: Vec<(String, usize, u64)>,
 }
 
 impl Changes {
@@ -662,26 +712,31 @@ impl Changes {
         }
     }
 
-    /// Record the recall entries `to` holds beyond `from`, in order.
+    /// Record the recall entries `to` holds beyond `from`, in order and by
+    /// occurrence.
     ///
     /// Counted as the editor lists them: an entry of `to` beyond what
-    /// `from` holds of the same text is an addition, and one `from` held
+    /// `from` holds of the same text is an addition, numbered by how many
+    /// of that text `to` holds up to and including it, and one `from` held
     /// that `to` dropped — the composer's cap at work — is no removal,
     /// since the file's list is only ever added to. Whether the file's list
     /// already holds an addition is read where it lands
-    /// ([`Self::over`]), not here.
+    /// ([`Self::over`]), by the same count.
     fn recall_added(&mut self, from: &[String], to: &[String]) {
         let mut counted = std::collections::HashMap::<&str, usize>::new();
         for entry in from {
             let count = counted.entry(entry.as_str()).or_default();
             *count = count.saturating_add(1);
         }
+        let mut seen = std::collections::HashMap::<&str, usize>::new();
         for entry in to {
+            let occurrence = seen.entry(entry.as_str()).or_default();
+            *occurrence = occurrence.saturating_add(1);
             match counted.get_mut(entry.as_str()) {
                 Some(left) if *left > 0 => *left = left.saturating_sub(1),
                 _ => {
                     let at = self.mark();
-                    self.recall.push((entry.clone(), at));
+                    self.recall.push((entry.clone(), *occurrence, at));
                 }
             }
         }
@@ -716,8 +771,12 @@ impl Changes {
     /// landed write read its record at; a change marked after it stands.
     ///
     /// A whole-block mark, a key and a recall entry are judged by the same
-    /// line: the revision stamped into each when it was marked.
+    /// line: the revision stamped into each when it was marked. The
+    /// revision is published to the line's copies first, so a detached one
+    /// reading it after this sees exactly what this write landed.
     fn acknowledge(&mut self, written: u64) {
+        self.acknowledged
+            .fetch_max(written, std::sync::atomic::Ordering::AcqRel);
         Self::forget(&mut self.model, written);
         Self::forget(&mut self.workdir, written);
         Self::forget(&mut self.title, written);
@@ -726,7 +785,20 @@ impl Changes {
         Self::forget(&mut self.overlay_all, written);
         Self::forget(&mut self.recall_all, written);
         self.overlay.retain(|_, (_, at)| *at > written);
-        self.recall.retain(|(_, at)| *at > written);
+        self.recall.retain(|(_, _, at)| *at > written);
+    }
+
+    /// Forget every change a landed write on this line has acknowledged
+    /// since the record was copied, as a detached copy reads it.
+    ///
+    /// The original's `acknowledge` forgets in place and publishes the
+    /// revision; a copy made before it reads that revision here, at every
+    /// snapshot, and holds only what no write has landed.
+    fn settle_acknowledged(&mut self) {
+        let written = self.acknowledged.load(std::sync::atomic::Ordering::Acquire);
+        if written > 0 {
+            self.acknowledge(written);
+        }
     }
 
     /// Empty a slot marked at or before `written`.
@@ -739,14 +811,14 @@ impl Changes {
         }
     }
 
-    /// `file`'s settings under the changes recorded here: each marked
-    /// change takes the value it was marked with, and every other setting
+    /// A setting marked moved takes the value it was marked with, and every other setting
     /// stands as the file has it, whoever wrote it. The overlay whole when
-    /// marked so, then key by key; the recall the file's list under the
-    /// entries added since, or the marked list whole when marked so. An
-    /// added entry the file's list already holds is not added again: an
-    /// older envelope landing after a newer list wrote its prompt leaves
-    /// the file's recall as the newer list left it.
+    /// marked so, then key by key. The recall is the marked list whole
+    /// when one stands, the additions recorded after that baseline
+    /// following it, and otherwise the file's list under the entries added
+    /// since; each addition lands to its occurrence and never past it, so
+    /// a prompt re-sent after another is kept and an older envelope's
+    /// replayed addition adds nothing.
     fn over(&self, mut file: Settings) -> Settings {
         if let Some((model, _)) = &self.model {
             file.model.clone_from(model);
@@ -776,16 +848,32 @@ impl Changes {
                 }
             }
         }
-        if let Some((recall, _)) = &self.recall_all {
-            file.recall.clone_from(recall);
-        } else {
-            for (entry, _) in &self.recall {
-                if !file.recall.contains(entry) {
-                    file.recall.push(entry.clone());
+        match &self.recall_all {
+            Some((recall, baseline)) => {
+                file.recall.clone_from(recall);
+                for (entry, occurrence, _) in self.recall.iter().filter(|(_, _, at)| at > baseline)
+                {
+                    Self::add_occurrence(&mut file.recall, entry, *occurrence);
+                }
+            }
+            None => {
+                for (entry, occurrence, _) in &self.recall {
+                    Self::add_occurrence(&mut file.recall, entry, *occurrence);
                 }
             }
         }
         file
+    }
+
+    /// Append `entry` to the recall unless it already holds `occurrence`
+    /// of it: the nth re-sending of a prompt is the nth entry of it in the
+    /// file, while an older envelope's addition, replayed over a file that
+    /// already holds its occurrence, adds nothing.
+    fn add_occurrence(recall: &mut Vec<String>, entry: &str, occurrence: usize) {
+        let held = recall.iter().filter(|held| held.as_str() == entry).count();
+        if held < occurrence {
+            recall.push(entry.to_string());
+        }
     }
 }
 
@@ -1071,6 +1159,57 @@ impl SessionSaver {
         self
     }
 
+    /// Mark a launch flag's permission mode as this launch's own change.
+    ///
+    /// A `--permission-mode` flag is the process's standing override: the
+    /// loop runs that mode over whatever the resumed document carried, and
+    /// the file must come to say so. The mode and the overlay entry it
+    /// resolves to are marked, and nothing else — the document's other
+    /// settings stand as the file has them — so the first save writes the
+    /// two and the next resume without a flag finds them on disk.
+    #[must_use]
+    pub(crate) fn with_standing_override(
+        mut self,
+        mode: dch_config::PermissionMode,
+        overlay: &dch_config::SessionOverlay,
+    ) -> Self {
+        let entry = overlay
+            .get("runner.permission_mode")
+            .cloned()
+            .unwrap_or_else(|| toml::Value::String(mode.as_str().to_string()));
+        self.permission_mode = Some(mode);
+        self.changed(|changes| {
+            let at = changes.mark();
+            changes.mode = Some((Some(mode), at));
+            changes
+                .overlay
+                .insert("runner.permission_mode".to_string(), (Some(entry), at));
+        });
+        self
+    }
+
+    /// The settings a save from this saver would land now: the file's under
+    /// the recorded changes, or the saver's own block where no file stands.
+    ///
+    /// The resume's read of a queued settings entry: its saver's local block
+    /// may be older than the file — another instance may have saved a
+    /// tighter mode since — so the resume takes what the entry's save would
+    /// write, the file's settings with the entry's marks over them, and
+    /// resolves the runner's policy from that. A file that cannot be read or
+    /// locked answers the saver's own block, as a resume without a queue
+    /// would have read the file's.
+    #[must_use]
+    pub(crate) fn settings_over_the_file(&self) -> Settings {
+        let Ok(_lock) = self.writer_lock() else {
+            return self.settings();
+        };
+        let path = self.session_path();
+        match load_envelope(&path, self.session_id, &self.base_dir) {
+            Ok(file) => self.record().over(Settings::of(&file)),
+            Err(_) => self.settings(),
+        }
+    }
+
     /// A copy of this saver carrying `queued`'s pending changes as its own.
     ///
     /// An adoption's rebinding of a queued settings save: the entry's saver
@@ -1080,7 +1219,11 @@ impl SessionSaver {
     /// record is carried whole, and the saver's own fields take its values,
     /// so the rebound save lands them whether it reconciles or writes its
     /// whole block; `queued`'s record is left as it stands, for its own
-    /// save to acknowledge, and this saver's live record is not touched.
+    /// save to acknowledge, and this saver's live record is not touched. The
+    /// copy keeps the line's acknowledgement
+    /// ([`Changes::acknowledged`]): should the queued write it rode land
+    /// first, the copy's save drops the marks that write already wrote, and
+    /// should it fail, the copy keeps them.
     #[must_use]
     pub(crate) fn with_pending_of(&self, queued: &Self) -> Self {
         let pending = queued.record();
@@ -1124,7 +1267,7 @@ impl SessionSaver {
         if let Some((recall, _)) = &pending.recall_all {
             copy.history.clone_from(recall);
         } else {
-            for (entry, _) in &pending.recall {
+            for (entry, _, _) in &pending.recall {
                 copy.history.push(entry.clone());
             }
         }
@@ -1212,15 +1355,6 @@ impl SessionSaver {
     #[must_use]
     pub fn model(&self) -> &str {
         &self.model
-    }
-
-    /// The session's recorded permission-mode override, if any.
-    ///
-    /// `None` means the configuration governs; the recorded mode is
-    /// what a resume adopts when the file names its own posture.
-    #[must_use]
-    pub fn permission_mode(&self) -> Option<dch_config::PermissionMode> {
-        self.permission_mode
     }
 
     /// The session identity this saver writes under.
@@ -1480,10 +1614,12 @@ impl SessionSaver {
     /// settings, so another instance's preset selection and its newer
     /// recall survive this publish; where no file stands, or the file is
     /// corrupt and holds nothing to preserve, the saver's whole block is
-    /// written, as a first publish always did. The write acknowledges the
-    /// revision of the record it read, so a change marked after that
-    /// snapshot — a commit accepted while the publish was in flight —
-    /// stands pending for the next save.
+    /// written, as a first publish always did — the captured record applied
+    /// over the fallback, so a change marked on a shared record before the
+    /// snapshot is written by the publish that read it. The write
+    /// acknowledges the revision of the record it read, so a change marked
+    /// after that snapshot — a commit accepted while the publish was in
+    /// flight — stands pending for the next save.
     ///
     /// # Errors
     ///
@@ -1505,10 +1641,10 @@ impl SessionSaver {
         let record = self.record();
         #[cfg(test)]
         publish_snapshotted();
-        let settings = match file {
-            Some(file) => record.over(Settings::of(&file)),
+        let settings = record.over(match file {
+            Some(file) => Settings::of(&file),
             None => self.settings(),
-        };
+        });
         let stored = StoredSession {
             format: FORMAT.to_string(),
             session_id: self.session_id,
@@ -1594,12 +1730,17 @@ impl SessionSaver {
     ///
     /// Cloned under the record's lock and read after it: a mark made on any
     /// copy meanwhile carries a later revision and stands past the
-    /// acknowledgement.
+    /// acknowledgement. A detached copy's record ([`Self::with_pending_of`])
+    /// first forgets what the write it rode has acknowledged since it was
+    /// taken, so it never writes a landed mark again.
     fn record(&self) -> Changes {
-        self.changes
+        let mut record = self
+            .changes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .clone();
+        record.settle_acknowledged();
+        record
     }
 
     /// Acknowledge the changes a landed write read at `written`, every mark
@@ -1619,7 +1760,7 @@ impl SessionSaver {
     /// Its seven fields read together as the block a save takes each marked
     /// setting from: only the settings the record names go over the file's,
     /// and the rest of the block is never written over another instance's.
-    fn settings(&self) -> Settings {
+    pub(crate) fn settings(&self) -> Settings {
         Settings {
             model: self.model.clone(),
             workdir: self.workdir.clone(),
@@ -2813,6 +2954,22 @@ mod tests {
         );
     }
 
+    /// A second saver publishing `rows` under `saved_at`, moving the document.
+    ///
+    /// The other instance's write, as a stalled save's check reads it: each
+    /// call lands a newer stamp than the last, so a save checking twice
+    /// finds the document moved both times.
+    fn second_saver_writes(
+        dir: &std::path::Path,
+        id: Uuid,
+        rows: &[TuiMessage],
+        saved_at: chrono::DateTime<chrono::Utc>,
+    ) {
+        saver(dir, id)
+            .save_at(rows, SessionTokens::default(), saved_at)
+            .expect("the second saver's publish lands");
+    }
+
     /// [`write_envelope_with`] under a recall too: the whole document as a
     /// launch reads it, settings and prompts both.
     ///
@@ -2851,6 +3008,317 @@ mod tests {
         chrono::DateTime::parse_from_rfc3339(&format!("2026-09-16T12:{seconds:02}:00Z"))
             .expect("a fixed stamp")
             .with_timezone(&chrono::Utc)
+    }
+
+    #[test]
+    fn a_first_publish_applies_the_record_it_captured_over_its_fallback() {
+        // The worker pins the opening publish, and the TUI accepts
+        // `theme=nord` on the shared record before the publish takes its
+        // snapshot. No file stands, so the publish writes its fallback —
+        // the saver's own block — under the captured record, and the first
+        // file carries the theme; a mark set after the snapshot survives
+        // the publish and lands with the next save.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        let pinned = saver(dir.path(), id).settled();
+        let mut nord = dch_config::SessionOverlay::new();
+        nord.set("display.theme", toml::Value::String("nord".to_string()));
+        let _live = pinned
+            .with_identity(id, "test-model".to_string())
+            .with_overlay(nord.clone());
+        let for_hook = pinned.with_identity(id, "test-model".to_string());
+        let after = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let slot = std::sync::Arc::clone(&after);
+        PUBLISH_SNAPSHOTTED.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let marked = for_hook.with_title(Some("the in-flight title".to_string()));
+                *slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(marked);
+            }));
+        });
+        pinned
+            .save_at(&rows, SessionTokens::default(), stamp(20))
+            .expect("the opening publish lands");
+        let path = dir.path().join(id.to_string()).join("session.json");
+        let held = load_envelope(&path, id, dir.path()).expect("the first file");
+        assert_eq!(
+            held.config.get("display.theme"),
+            Some(&toml::Value::String("nord".to_string())),
+            "the captured record over the fallback: the first file carries the theme"
+        );
+        assert!(held.title.is_none(), "and not the mark after the snapshot");
+        let after = after
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .expect("marked after the snapshot");
+        assert!(
+            after.rewrite_metadata().expect("the in-flight save lands"),
+            "the file stood"
+        );
+        let held = load_envelope(&path, id, dir.path()).expect("the file");
+        assert_eq!(
+            held.title.as_deref(),
+            Some("the in-flight title"),
+            "the later mark stood pending and lands with its own save"
+        );
+    }
+
+    #[test]
+    fn a_restated_recall_takes_the_additions_recorded_after_its_baseline() {
+        // `restated()` records history `[A]` as the baseline; `with_history([A, B])`
+        // then records `B` as an addition. The save writes the baseline followed
+        // by the additions recorded after it — `[A, B]` — and acknowledges both.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        write_envelope(dir.path(), id, stamp(10), &rows[..1]);
+        let path = dir.path().join(id.to_string()).join("session.json");
+        let resumed = saver(dir.path(), id)
+            .with_history(vec!["A".to_string()])
+            .restated()
+            .with_history(vec!["A".to_string(), "B".to_string()]);
+        assert!(
+            resumed.rewrite_metadata().expect("the save lands"),
+            "the file stood"
+        );
+        let held = load_envelope(&path, id, dir.path()).expect("the file");
+        assert_eq!(
+            held.history,
+            vec!["A".to_string(), "B".to_string()],
+            "the baseline, then the additions after it"
+        );
+    }
+
+    #[test]
+    fn a_prompt_re_sent_after_another_is_kept_by_its_occurrence() {
+        // The composer keeps `A, B, A` — consecutive duplicates collapse, a
+        // re-sending after another prompt does not — and a publish over a
+        // file that holds `A` keeps it too: each addition lands to its
+        // occurrence, the second `A` as the file's second. A saver re-loaded
+        // from the file adds nothing of an unchanged list, and an older
+        // envelope's replayed `A` adds nothing over a file that holds it.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        let path = dir.path().join(id.to_string()).join("session.json");
+        let first = saver(dir.path(), id)
+            .settled()
+            .with_history(vec!["A".to_string()]);
+        first
+            .save_at(&rows, SessionTokens::default(), stamp(20))
+            .expect("the first publish lands");
+        first
+            .with_history(vec!["A".to_string(), "B".to_string(), "A".to_string()])
+            .save_at(&rows, SessionTokens::default(), stamp(30))
+            .expect("the publish over the file lands");
+        let held = load_envelope(&path, id, dir.path()).expect("the file");
+        assert_eq!(
+            held.history,
+            vec!["A".to_string(), "B".to_string(), "A".to_string()],
+            "the re-sent prompt stands as the latest, by its occurrence"
+        );
+        let reloaded = saver(dir.path(), id).with_history(held.history).settled();
+        reloaded
+            .save_at(&rows, SessionTokens::default(), stamp(40))
+            .expect("the publish lands");
+        let held = load_envelope(&path, id, dir.path()).expect("the file");
+        assert_eq!(
+            held.history,
+            vec!["A".to_string(), "B".to_string(), "A".to_string()],
+            "an unchanged list adds nothing"
+        );
+        let older = saver(dir.path(), id)
+            .settled()
+            .with_history(vec!["A".to_string()]);
+        older
+            .save_at(&rows, SessionTokens::default(), stamp(50))
+            .expect("the older envelope lands");
+        let held = load_envelope(&path, id, dir.path()).expect("the file");
+        assert_eq!(
+            held.history,
+            vec!["A".to_string(), "B".to_string(), "A".to_string()],
+            "and its replayed first occurrence adds nothing over a file that holds it"
+        );
+    }
+
+    #[test]
+    fn a_detached_copy_writes_only_what_the_write_it_rode_did_not_land() {
+        // A resume restamps an active settings save: the copy carries the
+        // save's marks, and the active write lands and acknowledges in the
+        // original. The copy's own save reads the line's acknowledgement
+        // and drops the marks already written — another instance's `gruvbox`,
+        // set in between, stands — where a copy without provenance would
+        // put `nord` back over it. When the active write fails, nothing is
+        // acknowledged, and the copy's save writes `nord`.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        write_envelope(dir.path(), id, stamp(10), &rows[..1]);
+        let path = dir.path().join(id.to_string()).join("session.json");
+        let mut nord = dch_config::SessionOverlay::new();
+        nord.set("display.theme", toml::Value::String("nord".to_string()));
+        let active = saver(dir.path(), id).settled().with_overlay(nord.clone());
+        let copy = saver(dir.path(), id).settled().with_pending_of(&active);
+        assert!(
+            active.rewrite_metadata().expect("the active write lands"),
+            "the file stood"
+        );
+        let mut gruvbox = dch_config::SessionOverlay::new();
+        gruvbox.set("display.theme", toml::Value::String("gruvbox".to_string()));
+        assert!(
+            saver(dir.path(), id)
+                .settled()
+                .with_overlay(gruvbox)
+                .rewrite_metadata()
+                .expect("the other instance lands"),
+            "the file stood"
+        );
+        assert!(
+            copy.rewrite_metadata().expect("the copy's save lands"),
+            "the file stood"
+        );
+        let held = load_envelope(&path, id, dir.path()).expect("the file");
+        assert_eq!(
+            held.config.get("display.theme"),
+            Some(&toml::Value::String("gruvbox".to_string())),
+            "the copy drops the mark the active write landed: the other's value stands"
+        );
+
+        let active = saver(dir.path(), id).settled().with_overlay(nord.clone());
+        let copy = saver(dir.path(), id).settled().with_pending_of(&active);
+        let moves = std::cell::Cell::new(0u32);
+        let current = || {
+            let call = moves.get().saturating_add(1);
+            moves.set(call);
+            second_saver_writes(dir.path(), id, &rows, stamp(20 + call));
+            load_envelope(&path, id, dir.path())
+        };
+        let read = load_envelope(&path, id, dir.path()).expect("the document as read");
+        assert!(
+            matches!(
+                active.write_metadata(&read, &current),
+                Err(SessionError::Moved(_))
+            ),
+            "the active write fails on a document that moved twice"
+        );
+        assert!(
+            copy.rewrite_metadata().expect("the copy's save lands"),
+            "the file stood"
+        );
+        let held = load_envelope(&path, id, dir.path()).expect("the file");
+        assert_eq!(
+            held.config.get("display.theme"),
+            Some(&toml::Value::String("nord".to_string())),
+            "nothing was acknowledged: the copy writes the mark the failed write carried"
+        );
+    }
+
+    #[test]
+    fn a_standing_override_marks_the_mode_and_its_entry_and_nothing_else() {
+        // A `--permission-mode` flag over a resumed document: marked as the
+        // launch's own change — the mode and the overlay entry it resolves to —
+        // so the first publish writes them over the document's, and the
+        // document's other settings, its title and theme, stand as they were.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        let mut saved = dch_config::SessionOverlay::new();
+        saved.set("display.theme", toml::Value::String("dark".to_string()));
+        saved.set(
+            "runner.permission_mode",
+            toml::Value::String(dch_config::PermissionMode::Auto.as_str().to_string()),
+        );
+        write_envelope_with(dir.path(), id, stamp(10), &rows[..1], saved.clone(), None);
+        let path = dir.path().join(id.to_string()).join("session.json");
+        let mut flagged = saved.clone();
+        flagged.set(
+            "runner.permission_mode",
+            toml::Value::String(dch_config::PermissionMode::ReadOnly.as_str().to_string()),
+        );
+        let launched = saver(dir.path(), id)
+            .with_title(Some("the document's title".to_string()))
+            .with_overlay(flagged.clone())
+            .settled()
+            .with_standing_override(dch_config::PermissionMode::ReadOnly, &flagged);
+        assert!(
+            launched.rewrite_metadata().expect("the save lands"),
+            "the file stood"
+        );
+        let held = load_envelope(&path, id, dir.path()).expect("the file");
+        assert_eq!(
+            held.permission_mode,
+            Some(dch_config::PermissionMode::ReadOnly),
+            "the flag's mode is written over the document's"
+        );
+        assert_eq!(
+            held.config.get("runner.permission_mode"),
+            Some(&toml::Value::String("read_only".to_string())),
+            "and the overlay entry it resolves to"
+        );
+        assert_eq!(
+            held.title.as_deref(),
+            None,
+            "and no unrelated field: the document's title stands, not the saver's"
+        );
+        assert_eq!(
+            held.config.get("display.theme"),
+            Some(&toml::Value::String("dark".to_string())),
+            "nor its theme"
+        );
+    }
+
+    #[test]
+    fn the_settings_over_the_file_are_the_file_s_under_the_saver_s_marks() {
+        // What a save from this saver would land: the file's settings under
+        // the recorded changes, for a resume to resolve the runner's policy
+        // from; where no file stands, the saver's own block.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        let mut saved = dch_config::SessionOverlay::new();
+        saved.set("display.theme", toml::Value::String("dark".to_string()));
+        write_envelope_with(
+            dir.path(),
+            id,
+            stamp(10),
+            &rows[..1],
+            saved,
+            Some(dch_config::PermissionMode::Interactive),
+        );
+        let mut key = dch_config::SessionOverlay::new();
+        key.set("runner.max_turns", toml::Value::Integer(9));
+        let queued = saver(dir.path(), id)
+            .with_permission_mode(Some(dch_config::PermissionMode::Auto))
+            .settled()
+            .with_overlay(key.clone());
+        let settings = queued.settings_over_the_file();
+        assert_eq!(
+            settings.permission_mode,
+            Some(dch_config::PermissionMode::Interactive),
+            "the file's mode, not the saver's stale one"
+        );
+        assert_eq!(
+            settings.overlay.get("runner.max_turns"),
+            Some(&toml::Value::Integer(9)),
+            "with the saver's mark over it"
+        );
+        assert_eq!(
+            settings.overlay.get("display.theme"),
+            Some(&toml::Value::String("dark".to_string())),
+            "and the file's other keys as they stand"
+        );
+        let fresh = saver(dir.path(), Uuid::new_v4()).with_overlay(key);
+        assert_eq!(
+            fresh
+                .settings_over_the_file()
+                .overlay
+                .get("runner.max_turns"),
+            Some(&toml::Value::Integer(9)),
+            "no file: the saver's own block"
+        );
     }
 
     #[test]
