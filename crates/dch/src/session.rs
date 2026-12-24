@@ -626,11 +626,14 @@ struct Changes {
     /// another record, when it is a detached copy.
     ///
     /// `u64::MAX` on a record that is its own line. A copy
-    /// ([`SessionSaver::with_pending_of`]) sets it to the revision it copied
-    /// through: the line may settle the copied marks, and never the marks
-    /// the copy makes after — those carry the copy's own counter, which
-    /// runs on from where the original's stood, so a later revision on the
-    /// original's line can equal one of theirs without meaning it.
+    /// ([`SessionSaver::with_pending_of`]) narrows it to the revision it
+    /// copied through: the line may settle the copied marks, and never the
+    /// marks the copy makes after — those carry the copy's own counter,
+    /// which runs on from where the original's stood, so a later revision
+    /// on the original's line can equal one of theirs without meaning it.
+    /// A copy of a copy keeps the narrower of the two: its source's own
+    /// later marks sit above the inherited cap, and a copy of it may not
+    /// widen the boundary that protects them.
     copied_through: u64,
 
     /// The model moved to, and the revision marked at.
@@ -1339,8 +1342,7 @@ impl SessionSaver {
                 Changes::add_occurrence(&mut copy.history, entry, *occurrence);
             }
         }
-        let copied_through = pending.revision;
-        pending.copied_through = copied_through;
+        pending.copied_through = pending.copied_through.min(pending.revision);
         *copy
             .changes
             .lock()
@@ -1839,6 +1841,29 @@ impl SessionSaver {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Whether this saver's record is a detached copy of `of`'s: taken from
+    /// it through a revision, on its line.
+    ///
+    /// The writer's test before it transfers an acknowledgement
+    /// ([`Self::acknowledged_through`]): the copy shares the line's arc and
+    /// is bounded by the revision it was taken through. A root record of the
+    /// same line needs no transfer — its own writes settle it — and a record
+    /// of another line, a `restated` or `settled` adoption, must keep every
+    /// mark: the number belongs to a different sequence, and clearing by it
+    /// would retire a change the landed write never read.
+    pub(crate) fn detached_from(&self, of: &Self) -> bool {
+        let (mine, theirs) = (
+            self.changes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            of.changes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        mine.copied_through != u64::MAX
+            && std::sync::Arc::ptr_eq(&mine.acknowledged, &theirs.acknowledged)
+    }
+
     /// Settle this saver's record through `written`, a revision another
     /// record on its line acknowledged.
     ///
@@ -1846,8 +1871,10 @@ impl SessionSaver {
     /// holding the marks the active write carried, and the active write has
     /// landed; the copy forgets the marks up to the revision that write
     /// read, and keeps the ones marked after it was taken — its own, which
-    /// the line may not settle ([`Changes::copied_through`]). A failed write
-    /// calls nothing here, and the copy keeps every mark.
+    /// the line may not settle ([`Changes::copied_through`]). Called only on
+    /// a copy of the write's own saver ([`Self::detached_from`]): a record
+    /// of another line keeps its marks, and a failed write calls nothing
+    /// here.
     pub(crate) fn acknowledged_through(&self, written: u64) {
         self.acknowledge(written);
     }
@@ -3371,6 +3398,58 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_of_a_copy_keeps_the_cap_that_protects_its_source_s_own_marks() {
+        // A copy is taken through revision 1 and marks a standing override
+        // of its own at revision 2; a second resume copies it. The nested
+        // copy keeps the inherited cap of 1, not its source's current
+        // revision: when the ancestor's line acknowledges 2 with an
+        // unrelated change, the standing marks — the source's own, above
+        // the cap — stand on the nested copy, and its save writes them.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        write_envelope(dir.path(), id, stamp(10), &rows[..1]);
+        let path = dir.path().join(id.to_string()).join("session.json");
+        let mut nord = dch_config::SessionOverlay::new();
+        nord.set("display.theme", toml::Value::String("nord".to_string()));
+        let ancestor = saver(dir.path(), id).settled().with_overlay(nord);
+        let first = saver(dir.path(), id).settled().with_pending_of(&ancestor);
+        let mut flagged = dch_config::SessionOverlay::new();
+        flagged.set(
+            "runner.permission_mode",
+            toml::Value::String(dch_config::PermissionMode::ReadOnly.as_str().to_string()),
+        );
+        let first = first.with_standing_override(dch_config::PermissionMode::ReadOnly, &flagged);
+        let nested = saver(dir.path(), id).settled().with_pending_of(&first);
+        let mut other = dch_config::SessionOverlay::new();
+        other.set("runner.max_turns", toml::Value::Integer(9));
+        assert!(
+            ancestor
+                .with_overlay(other)
+                .rewrite_metadata()
+                .expect("the ancestor's later write lands an unrelated change"),
+            "the file stood"
+        );
+        assert!(
+            nested
+                .rewrite_metadata()
+                .expect("the nested copy's save lands"),
+            "the file stood"
+        );
+        let held = load_envelope(&path, id, dir.path()).expect("the file");
+        assert_eq!(
+            held.permission_mode,
+            Some(dch_config::PermissionMode::ReadOnly),
+            "the standing marks stand on the nested copy through the ancestor's acknowledgement of an equal revision"
+        );
+        assert_eq!(
+            held.config.get("runner.permission_mode"),
+            Some(&toml::Value::String("read_only".to_string())),
+            "and the overlay entry with them"
+        );
+    }
+
+    #[test]
     fn a_rebound_copy_takes_the_queued_additions_by_occurrence_not_wholesale() {
         // A queued save carries history `[A, B]` with `A, B` as the
         // additions it gained; the resume already adopted `[A, B]`. The
@@ -3599,6 +3678,45 @@ mod tests {
             held.config.get("display.theme"),
             Some(&toml::Value::String("dark".to_string())),
             "nor its theme"
+        );
+    }
+
+    #[test]
+    fn a_record_is_detached_only_from_the_line_it_was_copied_on() {
+        // The worker's qualification before it transfers an acknowledgement:
+        // a copy is detached from its source and from whatever shares the
+        // source's line, and from nothing else — a root record, the same
+        // session's or another's, is never detached from anyone, and a
+        // record of another line is never detached from a copy of it,
+        // however its revision numbers read.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let root = saver(dir.path(), id).settled();
+        let other_line = saver(dir.path(), id).settled();
+        let copy = other_line.with_pending_of(&root);
+        assert!(copy.detached_from(&root), "a copy of the root, on its line");
+        assert!(
+            copy.detached_from(&root.with_identity(id, "test-model".to_string())),
+            "and of any copy of the root sharing its record"
+        );
+        assert!(!root.detached_from(&copy), "a root is detached from no one");
+        assert!(
+            !other_line.detached_from(&root),
+            "nor a root of another line from the root"
+        );
+        assert!(
+            !other_line.detached_from(&copy),
+            "nor a record of another line from a copy on it, whatever numbers it carries"
+        );
+        let fresh = copy.with_identity(id, "test-model".to_string());
+        assert!(
+            fresh.detached_from(&root),
+            "a same-id copy of a detached copy is detached from the root: the record is shared"
+        );
+        let second = root.with_pending_of(&other_line);
+        assert!(
+            !second.detached_from(&copy) && !copy.detached_from(&second),
+            "two detached copies of two lines are not detached from each other, whatever their revisions"
         );
     }
 
