@@ -600,7 +600,7 @@ impl Settings {
 /// the entries added to its list. A saver built from a document starts with
 /// nothing recorded ([`SessionSaver::settled`]): its block is the file's,
 /// not a change to it; [`SessionSaver::restated`] marks everything.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 struct Changes {
     /// The revision the next mark takes, advanced by every mark.
     ///
@@ -621,6 +621,17 @@ struct Changes {
     /// marks on a copy, and a saver built from a document starts a record
     /// of its own.
     acknowledged: std::sync::Arc<std::sync::atomic::AtomicU64>,
+
+    /// The revision through which this record's marks were copied from
+    /// another record, when it is a detached copy.
+    ///
+    /// `u64::MAX` on a record that is its own line. A copy
+    /// ([`SessionSaver::with_pending_of`]) sets it to the revision it copied
+    /// through: the line may settle the copied marks, and never the marks
+    /// the copy makes after — those carry the copy's own counter, which
+    /// runs on from where the original's stood, so a later revision on the
+    /// original's line can equal one of theirs without meaning it.
+    copied_through: u64,
 
     /// The model moved to, and the revision marked at.
     ///
@@ -689,7 +700,48 @@ struct Changes {
     recall: Vec<(String, usize, u64)>,
 }
 
+impl Default for Changes {
+    /// A record that is its own line: nothing marked, nothing copied.
+    ///
+    /// Every saver's record starts here, and `settled` and `restated` start
+    /// one afresh; only a copy ([`SessionSaver::with_pending_of`]) narrows
+    /// `copied_through` from the whole range to the revision it took.
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            acknowledged: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            copied_through: u64::MAX,
+            model: None,
+            workdir: None,
+            title: None,
+            mode: None,
+            hash: None,
+            overlay_all: None,
+            recall_all: None,
+            overlay: std::collections::BTreeMap::new(),
+            recall: Vec::new(),
+        }
+    }
+}
+
 impl Changes {
+    /// Whether nothing stands marked.
+    ///
+    /// Read after the line's acknowledgements are settled, so a copied mark
+    /// a landed write wrote counts as nothing; the writer's test before it
+    /// queues a restamped entry again.
+    fn is_empty(&self) -> bool {
+        self.model.is_none()
+            && self.workdir.is_none()
+            && self.title.is_none()
+            && self.mode.is_none()
+            && self.hash.is_none()
+            && self.overlay_all.is_none()
+            && self.recall_all.is_none()
+            && self.overlay.is_empty()
+            && self.recall.is_empty()
+    }
+
     /// Stamp the next mark's revision.
     ///
     /// Advanced by every mark, so a save that read the record at one
@@ -810,7 +862,8 @@ impl Changes {
     /// revision; a copy made before it reads that revision here, at every
     /// snapshot, and holds only what no write has landed.
     fn settle_acknowledged(&mut self) {
-        let written = self.acknowledged.load(std::sync::atomic::Ordering::Acquire);
+        let landed = self.acknowledged.load(std::sync::atomic::Ordering::Acquire);
+        let written = landed.min(self.copied_through);
         if written > 0 {
             self.acknowledge(written);
         }
@@ -1241,7 +1294,7 @@ impl SessionSaver {
     /// should it fail, the copy keeps them.
     #[must_use]
     pub(crate) fn with_pending_of(&self, queued: &Self) -> Self {
-        let pending = queued.record();
+        let mut pending = queued.record();
         let mut copy = Self {
             changes: Arc::new(Mutex::new(self.record())),
             session_id: self.session_id,
@@ -1286,6 +1339,8 @@ impl SessionSaver {
                 Changes::add_occurrence(&mut copy.history, entry, *occurrence);
             }
         }
+        let copied_through = pending.revision;
+        pending.copied_through = copied_through;
         *copy
             .changes
             .lock()
@@ -1769,6 +1824,42 @@ impl SessionSaver {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .acknowledge(written);
+    }
+
+    /// The revision a landed write on this saver's line last acknowledged.
+    ///
+    /// What the writer's settle hands a restamped copy
+    /// ([`Self::acknowledged_through`]): the revision the landed write read
+    /// its record at, published on the line as it landed.
+    pub(crate) fn acknowledged_revision(&self) -> u64 {
+        self.changes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .acknowledged
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Settle this saver's record through `written`, a revision another
+    /// record on its line acknowledged.
+    ///
+    /// The writer's settle of a restamped entry: the entry's saver is a copy
+    /// holding the marks the active write carried, and the active write has
+    /// landed; the copy forgets the marks up to the revision that write
+    /// read, and keeps the ones marked after it was taken — its own, which
+    /// the line may not settle ([`Changes::copied_through`]). A failed write
+    /// calls nothing here, and the copy keeps every mark.
+    pub(crate) fn acknowledged_through(&self, written: u64) {
+        self.acknowledge(written);
+    }
+
+    /// Whether anything stands marked on this saver's record, a detached
+    /// copy's included once the line's acknowledgements are settled.
+    ///
+    /// The writer's test before it re-queues a restamped entry: a copy whose
+    /// every mark the active write landed has nothing to save, and the
+    /// replay is dropped rather than landed as a no-op.
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.record().is_empty()
     }
 
     /// The settings this saver carries now.
@@ -3159,6 +3250,123 @@ mod tests {
             held.history,
             vec!["A".to_string(), "B".to_string(), "A".to_string()],
             "and its replayed first occurrence adds nothing over a file that holds it"
+        );
+    }
+
+    #[test]
+    fn a_copy_s_own_later_mark_survives_the_original_s_later_acknowledgement() {
+        // The active write's saver and its restamped copy number their marks
+        // on counters that run on from the same figure: the copy's standing
+        // mark and the original's next theme mark can carry the same
+        // revision. Only the marks the copy was taken through may be settled
+        // by the original's line — the copied ones — and the copy's own
+        // later mark stands through the original's acknowledgement of an
+        // equal revision, so the copy's save writes its title and never
+        // re-applies the landed theme.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        write_envelope(dir.path(), id, stamp(10), &rows[..1]);
+        let path = dir.path().join(id.to_string()).join("session.json");
+        let mut nord = dch_config::SessionOverlay::new();
+        nord.set("display.theme", toml::Value::String("nord".to_string()));
+        let active = saver(dir.path(), id).settled().with_overlay(nord.clone());
+        let copy = saver(dir.path(), id)
+            .settled()
+            .with_pending_of(&active)
+            .with_title(Some("the copy's own".to_string()));
+        let mut gruvbox = nord.clone();
+        gruvbox.set("display.theme", toml::Value::String("gruvbox".to_string()));
+        assert!(
+            active
+                .with_overlay(gruvbox)
+                .rewrite_metadata()
+                .expect("the original's later write lands"),
+            "the file stood"
+        );
+        assert!(
+            copy.rewrite_metadata().expect("the copy's save lands"),
+            "the file stood"
+        );
+        let held = load_envelope(&path, id, dir.path()).expect("the file");
+        assert_eq!(
+            held.config.get("display.theme"),
+            Some(&toml::Value::String("gruvbox".to_string())),
+            "the landed theme is not re-applied under an equal revision"
+        );
+        assert_eq!(
+            held.title.as_deref(),
+            Some("the copy's own"),
+            "and the copy's own later mark survives the original's acknowledgement"
+        );
+    }
+
+    #[test]
+    fn a_lingering_copy_does_not_resurrect_a_prompt_the_cap_evicted() {
+        // A queued save carries `P` as its addition; the active write lands
+        // it into a full file, and another instance's restated adoption then
+        // replaces the file's recall with a list that never held `P`. The
+        // copy taken before the active write still holds `(P, 1)`, and by
+        // text count alone the file would look never to have held `P`: the
+        // copy's save reads the line's acknowledgement instead, finds its
+        // mark landed, and writes nothing — the prompt is not restored as
+        // the newest.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        let cap = dch_tui::InputHistory::max_entries();
+        let full: Vec<String> = (0..cap).map(|n| format!("prompt {n}")).collect();
+        write_document(
+            dir.path(),
+            id,
+            stamp(10),
+            &rows[..1],
+            dch_config::SessionOverlay::new(),
+            None,
+            full.clone(),
+        );
+        let path = dir.path().join(id.to_string()).join("session.json");
+        let mut with_p = full.clone();
+        with_p.push("P".to_string());
+        let active = saver(dir.path(), id)
+            .with_history(full)
+            .settled()
+            .with_history(with_p);
+        let copy = saver(dir.path(), id).settled().with_pending_of(&active);
+        assert!(
+            active.rewrite_metadata().expect("the active write lands"),
+            "the file stood"
+        );
+        let held = load_envelope(&path, id, dir.path()).expect("the file");
+        assert_eq!(held.history.len(), cap, "the file is capped after P lands");
+        assert_eq!(
+            held.history.last().map(String::as_str),
+            Some("P"),
+            "with P the newest"
+        );
+        let later: Vec<String> = (0..cap).map(|n| format!("later prompt {n}")).collect();
+        assert!(
+            saver(dir.path(), id)
+                .with_history(later.clone())
+                .restated()
+                .rewrite_metadata()
+                .expect("another instance's restated adoption lands its list"),
+            "the file stood"
+        );
+        let held = load_envelope(&path, id, dir.path()).expect("the file");
+        assert!(
+            !held.history.iter().any(|entry| entry == "P"),
+            "another instance's list replaced the file's, and never held P: {:?}",
+            held.history.last()
+        );
+        assert!(
+            copy.rewrite_metadata().expect("the copy's save lands"),
+            "the file stood"
+        );
+        let held = load_envelope(&path, id, dir.path()).expect("the file");
+        assert_eq!(
+            held.history, later,
+            "the copy's mark was landed by the active write: nothing is re-added, P not restored as the newest"
         );
     }
 

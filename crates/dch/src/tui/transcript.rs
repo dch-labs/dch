@@ -773,7 +773,7 @@ impl TranscriptHandle {
         });
         let standing = standing.map(|mode| (mode, overlay.clone()));
         self.adopt_queued_of(id, &saver, adopted_at, standing.as_ref());
-        if filtered {
+        if filtered || standing.is_some() {
             self.metadata_unsaved.store(true, Ordering::SeqCst);
             self.pin_metadata(&saver);
         }
@@ -1593,7 +1593,13 @@ impl PendingSaves {
     /// as the envelope alone, behind whatever waits — unless a save of the
     /// session newer than this one already stands in the queue, pinned from
     /// a saver at least as stamped, which carries that envelope and would
-    /// only be set back by it; one that did not move is simply done. A
+    /// only be set back by it; one that did not move is simply done. The
+    /// restamped saver is settled first through the revision the landed
+    /// write acknowledged
+    /// ([`crate::session::SessionSaver::acknowledged_through`]): a copy
+    /// holding the marks the write carried finds them landed and keeps only
+    /// its own later ones, and a copy with nothing left marked is not
+    /// queued again at all. A
     /// transcript that landed retires the older transcripts the writer still
     /// owes its session ([`retire_superseded_debt`](Self::retire_superseded_debt)).
     /// Nothing else is dropped on either path.
@@ -1608,7 +1614,13 @@ impl PendingSaves {
             return;
         }
         self.retire_superseded_debt(&current);
-        if restamped && !self.newer_save_stands_for(&current) {
+        if !restamped {
+            return;
+        }
+        current
+            .saver()
+            .acknowledged_through(attempted.saver().acknowledged_revision());
+        if !self.newer_save_stands_for(&current) && current.saver().has_pending() {
             let saver = Arc::clone(current.saver());
             self.push_metadata(saver);
         }
@@ -3062,6 +3074,209 @@ mod tests {
             held.overlay.get("display.theme"),
             Some(&toml::Value::String("gruvbox".to_string())),
             "the restamped save writes nothing of the landed mark: the other's value stands"
+        );
+    }
+
+    #[test]
+    fn a_flag_named_resume_queues_the_save_that_writes_the_mode() {
+        // A session resumed live under `--permission-mode` and left without
+        // a turn or a commit: the standing mode is marked on the resumed
+        // saver, and the resume queues the settings save that writes it, as
+        // the filtered adoption queues its own — so the file carries the
+        // flag's mode at the idle exit, and the next resume without a flag
+        // finds it. Without a flag nothing is queued: the document's
+        // settings stand as the file's own.
+        let (saver, dir, id) = worker_saver();
+        crate::session::SessionSaver::with_base_dir(
+            id,
+            "worker-model".to_string(),
+            dir.path().to_path_buf(),
+        )
+        .with_permission_mode(Some(dch_config::PermissionMode::Auto))
+        .settled()
+        .save_at(
+            &[user("the stored turn")],
+            crate::session::SessionTokens::default(),
+            chrono::Utc::now(),
+        )
+        .expect("the file stands under the looser mode");
+        let handle = TranscriptHandle::handle_without_writer(saver);
+        let mut adopted = dch_config::SessionOverlay::new();
+        adopted.set(
+            "runner.permission_mode",
+            toml::Value::String(dch_config::PermissionMode::ReadOnly.as_str().to_string()),
+        );
+        handle.retarget(
+            id,
+            "worker-model",
+            None,
+            Some(dch_config::PermissionMode::ReadOnly),
+            AdoptedState {
+                overlay: adopted,
+                history: Vec::new(),
+                adopted_at: chrono::Utc::now(),
+                tokens: crate::session::SessionTokens::default(),
+                filtered: false,
+                standing: Some(dch_config::PermissionMode::ReadOnly),
+            },
+        );
+        let queued = {
+            let pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(WaitingDisplay::Metadata { saver, .. }) = pending
+                .display
+                .iter()
+                .find(|waiting| waiting.session_id() == id)
+            else {
+                panic!(
+                    "the resume queues a settings save, with no turn behind it: {} entries",
+                    pending.display.len()
+                )
+            };
+            std::sync::Arc::clone(saver)
+        };
+        assert!(
+            queued.rewrite_metadata().expect("the queued save lands"),
+            "the file stood"
+        );
+        let held = crate::session::load_with_meta_in(id, dir.path()).expect("the file");
+        assert_eq!(
+            held.permission_mode,
+            Some(dch_config::PermissionMode::ReadOnly),
+            "the file carries the flag's mode with no turn or commit behind it"
+        );
+
+        let (saver, dir, plain) = worker_saver();
+        crate::session::SessionSaver::with_base_dir(
+            plain,
+            "worker-model".to_string(),
+            dir.path().to_path_buf(),
+        )
+        .settled()
+        .save_at(
+            &[user("the stored turn")],
+            crate::session::SessionTokens::default(),
+            chrono::Utc::now(),
+        )
+        .expect("the file stands");
+        let handle = TranscriptHandle::handle_without_writer(saver);
+        handle.retarget(
+            plain,
+            "worker-model",
+            None,
+            None,
+            AdoptedState {
+                overlay: dch_config::SessionOverlay::new(),
+                history: Vec::new(),
+                adopted_at: chrono::Utc::now(),
+                tokens: crate::session::SessionTokens::default(),
+                filtered: false,
+                standing: None,
+            },
+        );
+        let pending = handle
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            !pending
+                .display
+                .iter()
+                .any(|waiting| waiting.session_id() == plain),
+            "no flag, no filter: nothing is queued, the document stands as the file's own"
+        );
+    }
+
+    #[test]
+    fn a_restamped_entry_whose_marks_the_active_write_landed_is_not_queued_again() {
+        // The writer's settle of a restamped entry: the active write lands
+        // and acknowledged the marks the copy carries, so the copy is settled
+        // through that revision and, with nothing left marked, is not queued
+        // again — the replay that would have put a landed mark over a newer
+        // value is dropped at the source. A failed active write leaves every
+        // mark on the copy, which goes back owed.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let id = uuid::Uuid::new_v4();
+        let mut nord = dch_config::SessionOverlay::new();
+        nord.set("display.theme", toml::Value::String("nord".to_string()));
+        crate::session::SessionSaver::with_base_dir(
+            id,
+            "worker-model".to_string(),
+            dir.path().to_path_buf(),
+        )
+        .settled()
+        .save_at(
+            &[user("the stored turn")],
+            crate::session::SessionTokens::default(),
+            chrono::Utc::now(),
+        )
+        .expect("the file stands");
+        let active = Arc::new(
+            crate::session::SessionSaver::with_base_dir(
+                id,
+                "worker-model".to_string(),
+                dir.path().to_path_buf(),
+            )
+            .settled()
+            .with_overlay(nord.clone()),
+        );
+        let copy = Arc::new(
+            crate::session::SessionSaver::with_base_dir(
+                id,
+                "worker-model".to_string(),
+                dir.path().to_path_buf(),
+            )
+            .settled()
+            .with_pending_of(&active),
+        );
+        let entry =
+            |saver: &Arc<crate::session::SessionSaver>, revision: u64| WaitingDisplay::Metadata {
+                saver: Arc::clone(saver),
+                queued_at: chrono::Utc::now(),
+                revision,
+            };
+        assert!(
+            active.rewrite_metadata().expect("the active write lands"),
+            "the file stood"
+        );
+        let mut pending = PendingSaves::default();
+        pending.in_flight_display.push(entry(&copy, 1));
+        pending.settle_display_write(&entry(&active, 1), true);
+        assert!(
+            pending
+                .display
+                .iter()
+                .all(|waiting| waiting.session_id() != id),
+            "nothing left marked on the copy: no replay is queued"
+        );
+
+        let active = Arc::new(
+            crate::session::SessionSaver::with_base_dir(
+                id,
+                "worker-model".to_string(),
+                dir.path().to_path_buf(),
+            )
+            .settled()
+            .with_title(Some("the failed write's title".to_string())),
+        );
+        let copy = Arc::new(
+            crate::session::SessionSaver::with_base_dir(
+                id,
+                "worker-model".to_string(),
+                dir.path().to_path_buf(),
+            )
+            .settled()
+            .with_pending_of(&active),
+        );
+        let mut pending = PendingSaves::default();
+        pending.in_flight_display.push(entry(&copy, 2));
+        pending.settle_display_write(&entry(&active, 2), false);
+        assert_eq!(pending.retry.len(), 1, "the restamped copy goes back owed");
+        assert!(
+            pending.retry[0].saver().has_pending(),
+            "with every mark the failed write carried"
         );
     }
 
