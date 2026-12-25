@@ -620,8 +620,18 @@ struct Changes {
     /// numbering is the original's, so a mark made on a copy after it was
     /// taken shares the line with the original's later marks: the TUI never
     /// marks on a copy, and a saver built from a document starts a record
-    /// of its own.
+    /// of its own. A copy's own write advances [`own`](Self::own), never
+    /// this line — the marks it made are not the line's to settle.
     acknowledged: std::sync::Arc<std::sync::atomic::AtomicU64>,
+
+    /// The last revision a landed write through this record acknowledged.
+    ///
+    /// A root record's own counter is its line — the same arc, so its
+    /// writes settle its copies. A copy's is fresh: its own writes advance
+    /// it, and a mark the copy made itself, carried into another record,
+    /// names it — only a write that read that mark lands it, where an
+    /// ancestor's write at the same number lands nothing of the copy's.
+    own: std::sync::Arc<std::sync::atomic::AtomicU64>,
 
     /// The revision through which this record's marks were copied from
     /// another record, when it is a detached copy.
@@ -708,9 +718,11 @@ impl Default for Changes {
     /// only a copy ([`SessionSaver::with_pending_of`]) narrows
     /// `copied_through` from the whole range to the revision it took.
     fn default() -> Self {
+        let line = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         Self {
             revision: 0,
-            acknowledged: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            acknowledged: std::sync::Arc::clone(&line),
+            own: line,
             copied_through: u64::MAX,
             model: None,
             workdir: None,
@@ -821,7 +833,7 @@ impl Changes {
     /// revision is published to the line's copies first, so a detached one
     /// reading it after this sees exactly what this write landed.
     fn acknowledge(&mut self, written: u64) {
-        self.acknowledged
+        self.own
             .fetch_max(written, std::sync::atomic::Ordering::AcqRel);
         Self::forget(&mut self.model, written);
         Self::forget(&mut self.workdir, written);
@@ -972,25 +984,36 @@ impl Changes {
 
     /// Where a mark carried out of this record is owed: the line, the
     /// revision and the boundary its own carried note names when it holds
-    /// one, else this record's line with the revision it marked and the
-    /// boundary it was taken through.
+    /// one for the mark as it stands, else this record's line with the
+    /// revision it marked and the boundary it was taken through.
     ///
     /// A mark this record imported keeps its first provenance through every
     /// later carry — the write that owes it is the one on the line it was
     /// first marked on, and a copy of a copy may not re-address it to a line
-    /// no write of it will ever land on. A mark this record made itself is
-    /// owed to this line, bounded as this record is.
+    /// no write of it will ever land on. The note is read only while the
+    /// mark still sits at the revision the carry gave it: a setting marked
+    /// again since is this record's own word, and the first write's landing
+    /// takes nothing of it. A mark this record made itself is owed to the
+    /// counter its own writes advance, unbounded — a copy's standing
+    /// override is landed by the copy's write, not hidden behind the
+    /// ancestor's line as an ancestor's number would hide it — and a mark it
+    /// copied through is owed to the line, bounded as this record is.
     fn provenance_of(
         &self,
         key: &CarriedKey,
         at: u64,
     ) -> (std::sync::Arc<std::sync::atomic::AtomicU64>, u64, u64) {
-        match self.carried.iter().find(|carried| carried.key == *key) {
+        match self
+            .carried
+            .iter()
+            .find(|carried| carried.key == *key && carried.here == at)
+        {
             Some(carried) => (
                 std::sync::Arc::clone(&carried.line),
                 carried.at,
                 carried.bound,
             ),
+            None if at > self.copied_through => (std::sync::Arc::clone(&self.own), at, u64::MAX),
             None => (
                 std::sync::Arc::clone(&self.acknowledged),
                 at,
@@ -1186,10 +1209,12 @@ struct Carried {
     /// entry by its text and occurrence.
     key: CarriedKey,
 
-    /// The acknowledgement counter of the line the mark came from.
+    /// The acknowledgement counter of the line the mark is owed to.
     ///
-    /// The same arc every copy of the source record shares, so a write
-    /// landing through any of them is read here at the next snapshot.
+    /// The arc every copy of the source's line shares for a mark the source
+    /// copied through, so the ancestor's landing is read here at the next
+    /// snapshot; the source's own counter for a mark it made itself, so
+    /// only its writes are.
     line: std::sync::Arc<std::sync::atomic::AtomicU64>,
 
     /// The revision the source line marked it at.
@@ -1676,6 +1701,7 @@ impl SessionSaver {
             Changes::add_occurrence(&mut copy.history, entry, *occurrence);
         }
         pending.copied_through = pending.copied_through.min(pending.revision);
+        pending.own = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         *copy
             .changes
             .lock()
@@ -2240,16 +2266,17 @@ impl SessionSaver {
             .acknowledge(written);
     }
 
-    /// The revision a landed write on this saver's line last acknowledged.
+    /// The revision a landed write through this saver last acknowledged.
     ///
     /// What the writer's settle hands a restamped copy
     /// ([`Self::acknowledged_through`]): the revision the landed write read
-    /// its record at, published on the line as it landed.
+    /// its record at, on the counter that write advanced — a root's line, a
+    /// copy's own.
     pub(crate) fn acknowledged_revision(&self) -> u64 {
         self.changes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .acknowledged
+            .own
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
@@ -4497,6 +4524,150 @@ mod tests {
             held.config.get("display.theme"),
             Some(&toml::Value::String("gruvbox".to_string())),
             "the third record's save leaves the newer theme alone"
+        );
+    }
+
+    #[test]
+    fn a_remarked_setting_is_not_carried_on_the_note_of_the_mark_it_replaced() {
+        // A write's record marks `nord`; a carry brings it into a live
+        // record with the write's line noted. A local change then re-marks
+        // the theme as `light` on the live record, and a carry from it into
+        // a third record: the note beside `light` is the old mark's, and is
+        // not reused — `light` is the live record's own word, owed to its
+        // own line. The first write lands `nord`; the third record still
+        // holds `light`, and its save writes it.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        let mut dark = dch_config::SessionOverlay::new();
+        dark.set("display.theme", toml::Value::String("dark".to_string()));
+        write_envelope_with(dir.path(), id, stamp(10), &rows[..1], dark, None);
+        let path = dir.path().join(id.to_string()).join("session.json");
+        let mut nord = dch_config::SessionOverlay::new();
+        nord.set("display.theme", toml::Value::String("nord".to_string()));
+        let first = saver(dir.path(), id).with_overlay(nord.clone());
+        let live = saver(dir.path(), id).settled();
+        live.carry_pending_of(&first);
+        let mut light = dch_config::SessionOverlay::new();
+        light.set("display.theme", toml::Value::String("light".to_string()));
+        let before = dch_config::SessionOverlay::new();
+        live.changed(|changes| changes.overlay_moved(&before, &light));
+        let third = saver(dir.path(), id).settled();
+        third.carry_pending_of(&live);
+        assert!(
+            first
+                .rewrite_metadata()
+                .expect("the first record's write lands"),
+            "the file stood"
+        );
+        let record = third.record();
+        assert!(
+            record.overlay.iter().any(|(keys, (mark, _))| {
+                keys.as_slice() == ["display", "theme"]
+                    && matches!(mark, OverlayMark::Set(value) if value.as_str() == Some("light"))
+            }),
+            "the newer local word stands on the third record: the first write never read it"
+        );
+        assert!(
+            third
+                .rewrite_metadata()
+                .expect("the third record's save lands"),
+            "the file stood"
+        );
+        let held = load_envelope(&path, id, dir.path()).expect("the file");
+        assert_eq!(
+            held.config.get("display.theme"),
+            Some(&toml::Value::String("light".to_string())),
+            "written by the save that carried it, the first write's landing notwithstanding"
+        );
+    }
+
+    #[test]
+    fn a_copy_s_own_write_lands_its_carried_standing_mark_where_an_ancestor_s_does_not() {
+        // A copy taken through revision 1 marks its standing override at 2
+        // on its own counter, and a commit carries that mark into the live
+        // record. The ancestor's write reaches 2 with an unrelated change
+        // first: it advances the line alone, and the live record still holds
+        // the standing marks. The copy's write then lands them — on the
+        // copy's counter, the one a write that read them advances — and the
+        // live record reads them as written: another writer's mode stands
+        // under the live record's save.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        let mut nord = dch_config::SessionOverlay::new();
+        nord.set("display.theme", toml::Value::String("nord".to_string()));
+        saver(dir.path(), id)
+            .settled()
+            .save_at(&rows, SessionTokens::default(), stamp(10))
+            .expect("the file stands with nothing pending");
+        let root = saver(dir.path(), id).with_overlay(nord.clone());
+        let copy = saver(dir.path(), id)
+            .settled()
+            .with_pending_of(&root)
+            .with_standing_override(dch_config::PermissionMode::ReadOnly, &nord);
+        let live = saver(dir.path(), id).settled();
+        live.carry_pending_of(&copy);
+        let ancestor = root.with_title(Some("the unrelated change".to_string()));
+        assert!(
+            ancestor
+                .rewrite_metadata()
+                .expect("the ancestor's write lands"),
+            "the file stood"
+        );
+        let standing = |record: &Changes| {
+            record.mode.is_some()
+                && record
+                    .overlay
+                    .keys()
+                    .any(|keys| keys.as_slice() == ["runner", "permission_mode"])
+        };
+        assert!(
+            standing(&live.record()),
+            "the ancestor's number lands nothing of the copy's: the standing marks stand"
+        );
+        assert!(
+            copy.rewrite_metadata().expect("the copy's write lands"),
+            "the file stood"
+        );
+        let held = load_envelope(
+            &dir.path().join(id.to_string()).join("session.json"),
+            id,
+            dir.path(),
+        )
+        .expect("the file");
+        assert_eq!(
+            held.permission_mode,
+            Some(dch_config::PermissionMode::ReadOnly),
+            "the copy's write carried the standing mode"
+        );
+        assert!(
+            !standing(&live.record()),
+            "and the live record reads the mark as written: the write that read it landed it"
+        );
+        let other = saver(dir.path(), id)
+            .with_permission_mode(Some(dch_config::PermissionMode::Interactive));
+        assert!(
+            other
+                .rewrite_metadata()
+                .expect("another writer's save lands"),
+            "the file stood"
+        );
+        assert!(
+            live.rewrite_metadata()
+                .expect("the live record's save lands"),
+            "the file stood"
+        );
+        let held = load_envelope(
+            &dir.path().join(id.to_string()).join("session.json"),
+            id,
+            dir.path(),
+        )
+        .expect("the file");
+        assert_eq!(
+            held.permission_mode,
+            Some(dch_config::PermissionMode::Interactive),
+            "the live record's save leaves the other writer's mode alone"
         );
     }
 

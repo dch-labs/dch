@@ -1237,6 +1237,14 @@ fn holds(body: &[u8], marker: &str) -> bool {
         .any(|window| window == marker.as_bytes())
 }
 
+/// A `query` attribute key as the protobuf wire carries it: a five-byte
+/// string, its length the byte before it. The exporter encodes attribute
+/// keys as protobuf strings, never JSON-quoted, so a check for the quoted
+/// spelling cannot fail; this one matches the key alone, not a longer name
+/// that contains the word, and not a value.
+#[cfg(feature = "telemetry-otel")]
+const QUERY_KEY: &str = "\u{5}query";
+
 /// The OTLP collector's requests to `/v1/traces`: content type and body,
 /// as the scripted server took them; the path only selects them.
 #[cfg(feature = "telemetry-otel")]
@@ -1410,7 +1418,7 @@ fn the_prompt_is_absent_from_exported_turn_spans_unless_captured() {
         captured.len()
     );
     assert!(
-        captured.iter().all(|(_, body)| !holds(body, "\"query\"")),
+        captured.iter().all(|(_, body)| !holds(body, QUERY_KEY)),
         "and the raw query never stands on the wire"
     );
 
@@ -1470,7 +1478,7 @@ fn a_captured_turn_leaves_with_its_input_and_reply_under_the_collector_s_keys() 
         both.len()
     );
     assert!(
-        both.iter().all(|(_, body)| !holds(body, "\"query\"")),
+        both.iter().all(|(_, body)| !holds(body, QUERY_KEY)),
         "and the raw query is on no body, its scrubbed twin in its place"
     );
 
@@ -4990,7 +4998,11 @@ mod langfuse {
             .collect();
         let ids: Vec<&str> = scores
             .iter()
-            .filter_map(|score| score["traceId"].as_str())
+            .map(|score| {
+                score["traceId"]
+                    .as_str()
+                    .expect("every score is bound to a trace")
+            })
             .collect();
         let first = ids.first().copied().expect("a score names its trace");
         assert!(
