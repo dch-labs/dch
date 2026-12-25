@@ -177,7 +177,7 @@ pub(crate) fn launch_saver(
         history,
         defaults_hash,
         model: document_model,
-        adopted_whole,
+        refused,
         flag_mode,
     } = resumed;
     let built = crate::session::SessionSaver::with_model(
@@ -190,14 +190,13 @@ pub(crate) fn launch_saver(
     .with_overlay(overlay.clone())
     .with_history(history)
     .with_defaults_hash(Some(defaults_hash));
-    let built = if adopted_whole {
-        let settled = built.settled().with_defaults_hash(Some(defaults_hash));
-        match flag_mode {
-            Some(mode) => settled.with_standing_override(mode, &overlay),
-            None => settled,
-        }
-    } else {
-        built.restated()
+    let built = built
+        .settled()
+        .with_defaults_hash(Some(defaults_hash))
+        .with_overlay_entries_removed(&refused);
+    let built = match flag_mode {
+        Some(mode) => built.with_standing_override(mode, &overlay),
+        None => built,
     };
     Arc::new(built.with_identity(session_id, model))
 }
@@ -231,13 +230,14 @@ pub(crate) struct ResumedFacts {
     /// model moving, and the file comes to name the loop that runs.
     pub(crate) model: Option<String>,
 
-    /// Whether the adoption took the document's layer whole.
+    /// The paths of the saved layer's entries today's defaults refused or
+    /// dropped, when any stand.
     ///
-    /// `false` when today's defaults refused or dropped an entry the
-    /// document held: the saver's whole block is then marked pending, so
-    /// the first publish puts the adopted layer over the file's and the
-    /// entry the launch notice named is not left standing behind it.
-    pub(crate) adopted_whole: bool,
+    /// Each is marked removed on the saver — the file still carries them as
+    /// saved — and nothing else of the layer is marked, so the first
+    /// publish takes out the entry the launch notice named and leaves the
+    /// file's other entries as the file has them.
+    pub(crate) refused: Vec<String>,
 
     /// The mode a launch flag names, when one stands.
     ///
@@ -324,8 +324,12 @@ pub(crate) fn launch_identity(
                 history: resumed_history,
                 defaults_hash: launch.defaults_hash,
                 model: resumed_model,
-                adopted_whole: launch.refused_overlay.is_empty()
-                    && launch.dropped_overlay.is_empty(),
+                refused: launch
+                    .refused_overlay
+                    .iter()
+                    .chain(launch.dropped_overlay.iter())
+                    .cloned()
+                    .collect(),
                 flag_mode: launch.permission_named.then_some(flag_mode),
             },
         ),
@@ -1625,7 +1629,8 @@ pub(crate) enum ResumedConfigError {
 /// must not withdraw. What the cut refused and the defaults dropped comes
 /// back as one text rather than being posted here: the notice row holds
 /// one text, and the resume's own verdict may have more to say — a
-/// defaults move, damaged permissions — so the caller joins them.
+/// defaults move, damaged permissions — so the caller joins them. The
+/// paths come back beside the text, for the saver's removal marks.
 ///
 /// # Errors
 ///
@@ -1640,6 +1645,7 @@ fn resumed_run_config(
         dch_config::DchConfig,
         dch_config::SessionOverlay,
         Option<String>,
+        Vec<String>,
     ),
     ResumedConfigError,
 > {
@@ -1677,7 +1683,11 @@ fn resumed_run_config(
     let layer_notice = join_notices(refused_notice, dropped_notice);
     let config = crate::headless::resolve(&context.defaults, &overlay, &context.flags)
         .map_err(|err| ResumedConfigError::Unresolvable(err.to_string()))?;
-    Ok((config, overlay, layer_notice))
+    Ok((config, overlay, layer_notice, {
+        let mut refused = refused;
+        refused.extend(dropped);
+        refused
+    }))
 }
 
 /// Adopt the rebuilt runner for the resumed session, or refuse.
@@ -1876,20 +1886,21 @@ pub(crate) async fn resume_into_session(
     };
     let resumed_history = outcome.history.clone();
     let recorded_hash = outcome.defaults_hash;
-    let (config, adopted_overlay, layer_notice) = match resumed_run_config(context, &outcome) {
-        Ok(pieces) => pieces,
-        Err(err) => {
-            refuse_resume(session_tx);
-            post_session_notice(
-                session_tx,
-                format!(
-                    "session {id} could not be adopted — its settings no longer resolve \
+    let (config, adopted_overlay, layer_notice, refused) =
+        match resumed_run_config(context, &outcome) {
+            Ok(pieces) => pieces,
+            Err(err) => {
+                refuse_resume(session_tx);
+                post_session_notice(
+                    session_tx,
+                    format!(
+                        "session {id} could not be adopted — its settings no longer resolve \
                      against the current defaults ({err}); the loop kept its conversation"
-                ),
-            );
-            return false;
-        }
-    };
+                    ),
+                );
+                return false;
+            }
+        };
     // The target's own redaction policy scrubs its history: the config just
     // resolved names it, and the ended session's setting must not stand in
     // for a target that redacts where that one did not — an older unredacted
@@ -1955,7 +1966,7 @@ pub(crate) async fn resume_into_session(
             adopted_at: outcome.saved_at,
             tokens: outcome.tokens,
             standing: context.overrides.permission_named.then_some(standing_mode),
-            filtered: layer_notice.is_some(),
+            refused,
         },
     );
     context.state.note_adoption(target);
@@ -2735,6 +2746,15 @@ mod tests {
                 chrono::Utc::now(),
             )
             .expect("the resumed file stands as stored, the dropped entry in it");
+        let mut newer = dch_config::SessionOverlay::new();
+        newer.set(
+            "display.statusline",
+            toml::Value::String("short".to_string()),
+        );
+        crate::session::SessionSaver::with_base_dir(session_id, "m".to_string(), sessions.clone())
+            .with_overlay(newer)
+            .rewrite_metadata()
+            .expect("another instance's save lands before the launch's first publish");
         let runner = crate::tui::test_support::unreachable_runner().await;
         let (telemetry, _join) = recorder_over(&kept);
         let (saver, _, _) = launch_identity(
@@ -2774,7 +2794,12 @@ mod tests {
         assert_eq!(
             held.defaults_hash,
             Some(7),
-            "and the launch's defaults hash with it, the restated block marking it"
+            "and the launch's defaults hash with it, marked on the settled saver"
+        );
+        assert_eq!(
+            held.overlay.get("display.statusline"),
+            Some(&toml::Value::String("short".to_string())),
+            "and a newer entry another instance saved stands: the publish marks the dropped key alone"
         );
         let _report = telemetry.shutdown(std::time::Duration::from_secs(5));
         drop(home_env);
@@ -3228,7 +3253,7 @@ mod tests {
                 history: Vec::new(),
                 adopted_at: chrono::Utc::now(),
                 tokens: crate::session::SessionTokens::default(),
-                filtered: false,
+                refused: Vec::new(),
                 standing: None,
             },
         );
@@ -3722,7 +3747,7 @@ mod tests {
                 history: Vec::new(),
                 adopted_at: chrono::Utc::now(),
                 tokens: crate::session::SessionTokens::default(),
-                filtered: false,
+                refused: Vec::new(),
                 standing: None,
             },
         );
@@ -3931,7 +3956,7 @@ mod tests {
                 history: Vec::new(),
                 adopted_at: chrono::Utc::now(),
                 tokens: crate::session::SessionTokens::default(),
-                filtered: false,
+                refused: Vec::new(),
                 standing: None,
             },
         );

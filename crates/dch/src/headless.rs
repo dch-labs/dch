@@ -329,11 +329,11 @@ fn say_defaults_moved(control: &crate::resume::ResumeControl, defaults_hash: u64
 /// The resumed session's own layer and recall ride the saver, so the
 /// headless run round-trips them instead of overwriting them with an
 /// empty overlay and list; a fresh run saves none. The layer is the
-/// adopted one — the entries today's defaults accept — and where the
-/// adoption refused or dropped entries, the saver's whole block is marked
-/// pending, so the first publish puts the adopted layer over the file's
-/// and an entry the run just reported is not left standing behind the
-/// report. A
+/// adopted one — the entries today's defaults accept — and the paths the
+/// adoption refused or dropped are marked removed on the saver, so the
+/// first publish takes them out of the file, leaves the file's other
+/// entries as the file has them, and an entry the run just reported is not
+/// left standing behind the report. A
 /// run that resumed nothing, or adopted everything, writes only what
 /// moves from here on, the document's settings standing as the file's own —
 /// save that a `--permission-mode` flag, the process's standing override,
@@ -342,7 +342,7 @@ fn say_defaults_moved(control: &crate::resume::ResumeControl, defaults_hash: u64
 /// resume without a flag finds them. The defaults hash rides beside them,
 /// so a later resume can say the defaults moved.
 fn headless_saver(
-    constructed: &ConstructedRun,
+    facts: &RunFacts<'_>,
     session_id: uuid::Uuid,
     saver_root: Option<&std::path::Path>,
     title: Option<String>,
@@ -362,33 +362,73 @@ fn headless_saver(
     let saver = match saver_root {
         Some(root) => crate::session::SessionSaver::with_base_dir(
             session_id,
-            document_model.unwrap_or_else(|| constructed.model.clone()),
+            document_model.unwrap_or_else(|| facts.model.to_string()),
             root.to_path_buf(),
         ),
         None => crate::session::SessionSaver::with_model(
             session_id,
-            document_model.unwrap_or_else(|| constructed.model.clone()),
+            document_model.unwrap_or_else(|| facts.model.to_string()),
         ),
     };
     let saver = saver
-        .with_workdir(&constructed.workdir)
+        .with_workdir(facts.workdir)
         .with_title(title)
         .with_permission_mode(permission_mode)
-        .with_overlay(constructed.resumed_overlay.clone())
+        .with_overlay(facts.overlay.clone())
         .with_history(resumed_history)
         .with_defaults_hash(Some(defaults_hash));
-    let adopted_whole =
-        constructed.refused_overlay.is_empty() && constructed.dropped_overlay.is_empty();
-    let saver = if adopted_whole {
-        let settled = saver.settled().with_defaults_hash(Some(defaults_hash));
-        match flag {
-            Some(mode) => settled.with_standing_override(mode, &constructed.resumed_overlay),
-            None => settled,
-        }
-    } else {
-        saver.restated()
+    let refused: Vec<String> = facts.refused.iter().chain(facts.dropped).cloned().collect();
+    let saver = saver
+        .settled()
+        .with_defaults_hash(Some(defaults_hash))
+        .with_overlay_entries_removed(&refused);
+    let saver = match flag {
+        Some(mode) => saver.with_standing_override(mode, facts.overlay),
+        None => saver,
     };
-    saver.with_identity(session_id, constructed.model.clone())
+    saver.with_identity(session_id, facts.model.to_string())
+}
+
+/// What [`headless_saver`] takes of a constructed run.
+///
+/// The run's model and working directory, and the resumed document's layer
+/// as the adoption cut it, with the paths today's defaults refused or
+/// dropped: the saver is built from these alone, so it is built the same
+/// whether the run's engine stands or not.
+#[derive(Clone, Copy)]
+struct RunFacts<'a> {
+    /// The model the run's loop uses, when the document names none.
+    ///
+    /// The baseline the saver is built under, so a loop starting on another
+    /// model than the document's is recorded as the model moving.
+    model: &'a str,
+
+    /// The directory the run works in.
+    ///
+    /// Recorded in the envelope as the session's working directory, so the
+    /// session and every listing row downstream can tell where the
+    /// conversation happened.
+    workdir: &'a std::path::Path,
+
+    /// The resumed document's layer, cut to what a session may carry.
+    ///
+    /// The saver carries it from the launch on, so the file the run
+    /// publishes into states the session's choices and never the
+    /// operator's territory.
+    overlay: &'a dch_config::SessionOverlay,
+
+    /// The stated paths a saved session may not carry.
+    ///
+    /// The trust boundary's refusals, each marked removed on the saver
+    /// alongside [`dropped`](Self::dropped): the file still carries them
+    /// as they were saved.
+    refused: &'a [String],
+
+    /// The stated paths the current defaults refuse.
+    ///
+    /// Marked removed on the saver with [`refused`](Self::refused), so the
+    /// first publish takes them out of the file.
+    dropped: &'a [String],
 }
 
 /// Run the headless pipeline and produce a structured outcome.
@@ -475,7 +515,13 @@ async fn run_headless_inner(
     };
     let flag = args.permission_mode.map(dch_config::PermissionMode::from);
     let saver = headless_saver(
-        &built,
+        &RunFacts {
+            model: &built.model,
+            workdir: &built.workdir,
+            overlay: &built.resumed_overlay,
+            refused: &built.refused_overlay,
+            dropped: &built.dropped_overlay,
+        },
         session_id,
         saver_root.as_deref(),
         resumed_title,
@@ -1847,6 +1893,109 @@ mod tests {
             session_id: None,
             warn: None,
         }
+    }
+
+    #[test]
+    fn a_headless_saver_marks_the_refused_and_dropped_paths_alone() {
+        // A run resumed a document whose layer today's defaults refused one
+        // entry of and dropped another. The saver built for it marks the two
+        // paths removed and the defaults hash, nothing else of the layer:
+        // its first publish takes them out of the file and leaves the file's
+        // other entries as the file has them, an entry another instance
+        // saved after the resume's read included.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = uuid::Uuid::new_v4();
+        let mut stored = dch_config::SessionOverlay::new();
+        stored.set(
+            "runner.max_turns",
+            toml::Value::String("not-a-number".to_string()),
+        );
+        stored.set("runner.unsafe_paths", toml::Value::Boolean(true));
+        stored.set("display.theme", toml::Value::String("dark".to_string()));
+        crate::session::SessionSaver::with_base_dir(
+            id,
+            "test-model".to_string(),
+            dir.path().to_path_buf(),
+        )
+        .with_overlay(stored.clone())
+        .save_at(
+            &[dch_tui::TuiMessage::User {
+                text: "the stored turn".to_string(),
+                timestamp: chrono::Utc::now(),
+                steered: false,
+                unsent: false,
+            }],
+            crate::session::SessionTokens::default(),
+            chrono::Utc::now(),
+        )
+        .expect("the file stands as stored");
+        let mut newer = dch_config::SessionOverlay::new();
+        newer.set(
+            "display.statusline",
+            toml::Value::String("short".to_string()),
+        );
+        crate::session::SessionSaver::with_base_dir(
+            id,
+            "test-model".to_string(),
+            dir.path().to_path_buf(),
+        )
+        .with_overlay(newer)
+        .rewrite_metadata()
+        .expect("another instance's save lands after the resume's read");
+        let mut adopted = stored;
+        adopted.remove("runner.max_turns");
+        adopted.remove("runner.unsafe_paths");
+        let (refused, dropped) = (
+            "runner.unsafe_paths".to_string(),
+            "runner.max_turns".to_string(),
+        );
+        let facts = RunFacts {
+            model: "test-model",
+            workdir: dir.path(),
+            overlay: &adopted,
+            refused: std::slice::from_ref(&refused),
+            dropped: std::slice::from_ref(&dropped),
+        };
+        let control = crate::resume::ResumeControl::Resumed(crate::resume::ResumeOutcome {
+            session_id: id,
+            model: "test-model".to_string(),
+            permission_mode: None,
+            overlay: adopted.clone(),
+            history: Vec::new(),
+            defaults_hash: None,
+            saved_at: chrono::Utc::now(),
+            messages: Vec::new(),
+            tokens: crate::session::SessionTokens::default(),
+            machine: None,
+            machine_compactions: 0,
+            title: None,
+        });
+        let saver = headless_saver(&facts, id, Some(dir.path()), None, None, &control, 7);
+        saver
+            .save_at(
+                &[dch_tui::TuiMessage::User {
+                    text: "the resumed turn".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    steered: false,
+                    unsent: false,
+                }],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the run's first publish lands");
+        let held = crate::session::load_with_meta_in(id, dir.path()).expect("the file");
+        assert!(
+            held.overlay.get("runner.max_turns").is_none()
+                && held.overlay.get("runner.unsafe_paths").is_none(),
+            "the refused and the dropped entry leave the file: {:?}",
+            held.overlay.entries()
+        );
+        assert_eq!(
+            held.overlay.get("display.statusline"),
+            Some(&toml::Value::String("short".to_string())),
+            "and the file's other entries stand as the file has them"
+        );
+        assert_eq!(held.defaults_hash, Some(7), "with the launch's hash");
     }
 
     #[test]
