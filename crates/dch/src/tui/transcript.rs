@@ -219,16 +219,18 @@ pub(crate) struct AdoptedState {
     /// with, never the one the session before it left behind.
     pub(crate) tokens: crate::session::SessionTokens,
 
-    /// The saved layer's entries the adoption refused or dropped, each path
-    /// with the value the document stated at it, when any stand.
+    /// The saved layer's entries the adoption refused or dropped — the keys
+    /// each was judged by, with the value the document stated at it — when
+    /// any stand.
     ///
     /// The file still carries the layer as it was saved, with every entry
-    /// the user was told was refused. Each is marked removed on its value on
-    /// the resumed saver — and nothing else of the layer is marked, so the
-    /// file's other entries stand as the file has them — and the retarget
+    /// the user was told was refused. Each is marked removed on its value,
+    /// by those keys, on the resumed saver — and nothing else of the layer
+    /// is marked, so the file's other entries stand as the file has them —
+    /// and the retarget
     /// queues that saver's own save, so the file states the adoption without
     /// waiting for a publish or a commit that may never come.
-    pub(crate) refused: Vec<(String, toml::Value)>,
+    pub(crate) refused: Vec<(Vec<String>, toml::Value)>,
 
     /// The mode a launch flag names, when one stands.
     ///
@@ -1582,19 +1584,25 @@ impl PendingSaves {
     /// — a rebound copy's adopted setting, on a record of its own — is
     /// carried into the snapshot's saver first
     /// ([`carry_pending_of`](crate::session::SessionSaver::carry_pending_of)),
-    /// the publish's own rows and marks standing over it.
+    /// the publish's own rows and marks standing over it, and so is whatever
+    /// an entry the writer holds in flight for the session carries: read,
+    /// never touched, so its later failure costs nothing. The carried marks
+    /// keep their provenance — a write of the copy that lands takes them out
+    /// of the snapshot's saver as landed, and one that fails leaves them for
+    /// the publish to write.
     fn push_display(&mut self, mut snapshot: TranscriptSnapshot) {
         self.resettle_retry();
         snapshot.revision = self.next_revision();
         let id = snapshot.saver.session_id();
-        let replaced: Vec<_> = self
+        let carried: Vec<_> = self
             .display
             .iter()
+            .chain(self.in_flight_display.iter())
             .filter(|waiting| waiting.session_id() == id)
             .map(|waiting| Arc::clone(waiting.saver()))
             .collect();
-        for replaced in &replaced {
-            snapshot.saver.carry_pending_of(replaced);
+        for carried in &carried {
+            snapshot.saver.carry_pending_of(carried);
         }
         self.display.retain(|waiting| waiting.session_id() != id);
         self.display.push(WaitingDisplay::Published(snapshot));
@@ -1617,9 +1625,12 @@ impl PendingSaves {
     /// own marks — is carried into the saver first
     /// ([`carry_pending_of`](crate::session::SessionSaver::carry_pending_of)):
     /// a transcript waiting for the session takes the new envelope in place
-    /// under the same carry. The owed entries of every session return to the
-    /// queue first, so a failed transcript of this one is restamped rather
-    /// than written later under the envelope it failed with.
+    /// under the same carry, and an entry the writer holds in flight for the
+    /// session is read for its marks too, never touched, with the provenance
+    /// that lets a landed write of it take them back out. The owed entries of
+    /// every session return to the queue first, so a failed transcript of
+    /// this one is restamped rather than written later under the envelope it
+    /// failed with.
     fn push_metadata(
         &mut self,
         saver: Arc<crate::session::SessionSaver>,
@@ -1627,6 +1638,15 @@ impl PendingSaves {
     ) {
         self.resettle_retry();
         let id = saver.session_id();
+        let in_flight: Vec<_> = self
+            .in_flight_display
+            .iter()
+            .filter(|waiting| waiting.session_id() == id)
+            .map(|waiting| Arc::clone(waiting.saver()))
+            .collect();
+        for in_flight in &in_flight {
+            saver.carry_pending_of(in_flight);
+        }
         let overwritten = self.display.iter().position(|waiting| {
             waiting.session_id() == id && matches!(waiting, WaitingDisplay::Published(_))
         });
@@ -3477,7 +3497,7 @@ mod tests {
                 adopted_at,
                 tokens: crate::session::SessionTokens::default(),
                 refused: vec![(
-                    "runner.max_turns".to_string(),
+                    vec!["runner".to_string(), "max_turns".to_string()],
                     toml::Value::String("not-a-number".to_string()),
                 )],
                 standing: None,
@@ -3987,7 +4007,7 @@ mod tests {
                     adopted_at,
                     tokens: crate::session::SessionTokens::default(),
                     refused: vec![(
-                        "runner.max_turns".to_string(),
+                        vec!["runner".to_string(), "max_turns".to_string()],
                         toml::Value::String("not-a-number".to_string()),
                     )],
                     standing: Some(dch_config::PermissionMode::ReadOnly),
@@ -4600,7 +4620,7 @@ mod tests {
                 adopted_at,
                 tokens: crate::session::SessionTokens::default(),
                 refused: vec![(
-                    "runner.max_turns".to_string(),
+                    vec!["runner".to_string(), "max_turns".to_string()],
                     toml::Value::String("not-a-number".to_string()),
                 )],
                 standing: Some(dch_config::PermissionMode::ReadOnly),
@@ -4836,6 +4856,484 @@ mod tests {
             written["workdir"],
             serde_json::json!("/repo/b"),
             "the run's working directory, not the file's old one"
+        );
+    }
+
+    #[test]
+    fn a_publish_carries_an_in_flight_copy_s_preset_and_its_failure_costs_nothing() {
+        // A settings save carrying the session's preset selection is in
+        // flight when a live resume adopts it: the entry is restamped into a
+        // copy holding the preset on a line of its own, the live record
+        // settled. A turn is published before the writer's write lands, so
+        // the publish reads the in-flight copy and carries the preset; the
+        // copy's write then fails and lies owed under a newer publish. The
+        // file ends with the adopted preset beside the new rows: the copy's
+        // failure costs nothing.
+        let (saver, dir, id) = worker_saver();
+        let mut stored = dch_config::SessionOverlay::new();
+        stored.set("permissions.preset", toml::Value::String("old".to_string()));
+        crate::session::SessionSaver::with_base_dir(
+            id,
+            "worker-model".to_string(),
+            dir.path().to_path_buf(),
+        )
+        .with_overlay(stored)
+        .settled()
+        .save_at(
+            &[user("the stored turn")],
+            crate::session::SessionTokens::default(),
+            chrono::Utc::now(),
+        )
+        .expect("the file stands on the old preset");
+        let handle = TranscriptHandle::handle_without_writer(saver);
+        let mut work = dch_config::SessionOverlay::new();
+        work.set(
+            "permissions.preset",
+            toml::Value::String("work".to_string()),
+        );
+        handle.set_overlay(work.clone());
+        assert!(handle.persist_metadata(), "the preset queues a save");
+        let attempted = take_as_the_writer(&handle);
+        let adopted_at = attempted.stamped_at();
+        handle.retarget(
+            id,
+            "worker-model",
+            None,
+            None,
+            AdoptedState {
+                overlay: work,
+                history: Vec::new(),
+                adopted_at,
+                tokens: crate::session::SessionTokens::default(),
+                refused: Vec::new(),
+                standing: None,
+            },
+        );
+        assert!(handle.send(
+            vec![user("the new turn")],
+            crate::session::SessionTokens::default(),
+        ));
+        {
+            let mut pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.settle_display_write(&attempted, false);
+            assert_eq!(pending.retry.len(), 1, "the copy's write lies owed");
+        }
+        let attempted = take_as_the_writer(&handle);
+        assert!(
+            settled_as_the_writer(&handle, &attempted).is_none(),
+            "the publish lands and settles"
+        );
+        let held = crate::session::load_with_meta_in(id, dir.path()).expect("the file");
+        assert_eq!(
+            held.overlay.get("permissions.preset"),
+            Some(&toml::Value::String("work".to_string())),
+            "the adopted preset rides the publish that read the in-flight copy"
+        );
+        assert!(
+            held.messages.iter().any(|message| matches!(message, dch_tui::TuiMessage::User { text, .. } if text == "the new turn")),
+            "beside the new rows"
+        );
+    }
+
+    #[test]
+    fn a_carried_mark_goes_as_landed_when_its_own_line_lands_it() {
+        // A settings save carrying `nord` is in flight on the live record,
+        // and a later commit queues another on the same record. A live
+        // resume restamps the waiting one into a copy sharing the in-flight
+        // save's line; the live record, settled, marks nothing of the theme.
+        // A publish reads the copy and carries `nord` into the live record
+        // with its provenance. The in-flight write lands `nord` and
+        // acknowledges the line; another instance then saves `gruvbox`. The
+        // publish, its carried mark gone as landed, writes its rows alone
+        // and `gruvbox` stands.
+        let (saver, dir, id) = worker_saver();
+        let mut stored = dch_config::SessionOverlay::new();
+        stored.set("display.theme", toml::Value::String("dark".to_string()));
+        crate::session::SessionSaver::with_base_dir(
+            id,
+            "worker-model".to_string(),
+            dir.path().to_path_buf(),
+        )
+        .with_overlay(stored)
+        .settled()
+        .save_at(
+            &[user("the stored turn")],
+            crate::session::SessionTokens::default(),
+            chrono::Utc::now(),
+        )
+        .expect("the file stands on the old theme");
+        let handle = TranscriptHandle::handle_without_writer(saver);
+        let mut nord = dch_config::SessionOverlay::new();
+        nord.set("display.theme", toml::Value::String("nord".to_string()));
+        handle.set_overlay(nord.clone());
+        assert!(handle.persist_metadata(), "the first settings save queues");
+        let first = take_as_the_writer(&handle);
+        let mut again = nord.clone();
+        again.set(
+            "display.statusline",
+            toml::Value::String("short".to_string()),
+        );
+        handle.set_overlay(again);
+        assert!(handle.persist_metadata(), "the later commit queues another");
+        let adopted_at = {
+            let pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(WaitingDisplay::Metadata { queued_at, .. }) = pending
+                .display
+                .iter()
+                .find(|waiting| waiting.session_id() == id)
+            else {
+                panic!("the later save waits")
+            };
+            *queued_at
+        };
+        handle.retarget(
+            id,
+            "worker-model",
+            None,
+            None,
+            AdoptedState {
+                overlay: nord,
+                history: Vec::new(),
+                adopted_at,
+                tokens: crate::session::SessionTokens::default(),
+                refused: Vec::new(),
+                standing: None,
+            },
+        );
+        assert!(handle.send(
+            vec![user("the new turn")],
+            crate::session::SessionTokens::default(),
+        ));
+        assert!(
+            first
+                .saver()
+                .rewrite_metadata()
+                .expect("the in-flight write lands"),
+            "the file stood"
+        );
+        {
+            let mut pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                std::sync::Arc::ptr_eq(pending.in_flight_display[0].saver(), first.saver()),
+                "the fixture: the in-flight entry was not the one restamped"
+            );
+            pending.settle_display_write(&first, true);
+        }
+        let mut gruvbox = dch_config::SessionOverlay::new();
+        gruvbox.set("display.theme", toml::Value::String("gruvbox".to_string()));
+        crate::session::SessionSaver::with_base_dir(
+            id,
+            "worker-model".to_string(),
+            dir.path().to_path_buf(),
+        )
+        .with_overlay(gruvbox)
+        .rewrite_metadata()
+        .expect("another instance's save lands");
+        let attempted = take_as_the_writer(&handle);
+        assert!(
+            settled_as_the_writer(&handle, &attempted).is_none(),
+            "the publish lands and settles"
+        );
+        let held = crate::session::load_with_meta_in(id, dir.path()).expect("the file");
+        assert_eq!(
+            held.overlay.get("display.theme"),
+            Some(&toml::Value::String("gruvbox".to_string())),
+            "the carried nord went as its own line landed it: the publish writes no theme over another instance's"
+        );
+        assert!(
+            held.messages.iter().any(|message| matches!(message, dch_tui::TuiMessage::User { text, .. } if text == "the new turn")),
+            "and the publish's rows"
+        );
+    }
+
+    #[test]
+    fn a_carried_mark_stands_for_the_publish_when_its_own_line_fails_to_land_it() {
+        // The same, with the in-flight write failing instead: the carried
+        // mark's line never lands it, so the publish writes `nord` — the
+        // setting reaches disk once, by the write that carries it.
+        let (saver, dir, id) = worker_saver();
+        let mut stored = dch_config::SessionOverlay::new();
+        stored.set("display.theme", toml::Value::String("dark".to_string()));
+        crate::session::SessionSaver::with_base_dir(
+            id,
+            "worker-model".to_string(),
+            dir.path().to_path_buf(),
+        )
+        .with_overlay(stored)
+        .settled()
+        .save_at(
+            &[user("the stored turn")],
+            crate::session::SessionTokens::default(),
+            chrono::Utc::now(),
+        )
+        .expect("the file stands on the old theme");
+        let handle = TranscriptHandle::handle_without_writer(saver);
+        let mut nord = dch_config::SessionOverlay::new();
+        nord.set("display.theme", toml::Value::String("nord".to_string()));
+        handle.set_overlay(nord.clone());
+        assert!(handle.persist_metadata(), "the first settings save queues");
+        let first = take_as_the_writer(&handle);
+        let mut again = nord.clone();
+        again.set(
+            "display.statusline",
+            toml::Value::String("short".to_string()),
+        );
+        handle.set_overlay(again);
+        assert!(handle.persist_metadata(), "the later commit queues another");
+        let adopted_at = {
+            let pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(WaitingDisplay::Metadata { queued_at, .. }) = pending
+                .display
+                .iter()
+                .find(|waiting| waiting.session_id() == id)
+            else {
+                panic!("the later save waits")
+            };
+            *queued_at
+        };
+        handle.retarget(
+            id,
+            "worker-model",
+            None,
+            None,
+            AdoptedState {
+                overlay: nord,
+                history: Vec::new(),
+                adopted_at,
+                tokens: crate::session::SessionTokens::default(),
+                refused: Vec::new(),
+                standing: None,
+            },
+        );
+        assert!(handle.send(
+            vec![user("the new turn")],
+            crate::session::SessionTokens::default(),
+        ));
+        {
+            let mut pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.settle_display_write(&first, false);
+            assert_eq!(pending.retry.len(), 1, "the in-flight write lies owed");
+        }
+        let attempted = take_as_the_writer(&handle);
+        assert!(
+            settled_as_the_writer(&handle, &attempted).is_none(),
+            "the publish lands and settles"
+        );
+        let held = crate::session::load_with_meta_in(id, dir.path()).expect("the file");
+        assert_eq!(
+            held.overlay.get("display.theme"),
+            Some(&toml::Value::String("nord".to_string())),
+            "the carried mark stands for the publish: its own line never landed it"
+        );
+    }
+
+    #[test]
+    fn a_commit_s_envelope_carries_an_in_flight_copy_s_preset() {
+        // The same with a commit in place of the publish: its envelope reads
+        // the in-flight copy and carries the preset, the copy's write fails,
+        // and the envelope's save lands the preset beside the commit's key.
+        let (saver, dir, id) = worker_saver();
+        let mut stored = dch_config::SessionOverlay::new();
+        stored.set("permissions.preset", toml::Value::String("old".to_string()));
+        crate::session::SessionSaver::with_base_dir(
+            id,
+            "worker-model".to_string(),
+            dir.path().to_path_buf(),
+        )
+        .with_overlay(stored)
+        .settled()
+        .save_at(
+            &[user("the stored turn")],
+            crate::session::SessionTokens::default(),
+            chrono::Utc::now(),
+        )
+        .expect("the file stands on the old preset");
+        let handle = TranscriptHandle::handle_without_writer(saver);
+        let mut work = dch_config::SessionOverlay::new();
+        work.set(
+            "permissions.preset",
+            toml::Value::String("work".to_string()),
+        );
+        handle.set_overlay(work.clone());
+        assert!(handle.persist_metadata(), "the preset queues a save");
+        let attempted = take_as_the_writer(&handle);
+        let adopted_at = attempted.stamped_at();
+        handle.retarget(
+            id,
+            "worker-model",
+            None,
+            None,
+            AdoptedState {
+                overlay: work.clone(),
+                history: Vec::new(),
+                adopted_at,
+                tokens: crate::session::SessionTokens::default(),
+                refused: Vec::new(),
+                standing: None,
+            },
+        );
+        let mut committed = work;
+        committed.set(
+            "display.statusline",
+            toml::Value::String("short".to_string()),
+        );
+        handle.set_overlay(committed);
+        assert!(handle.persist_metadata(), "the commit queues its envelope");
+        {
+            let mut pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.settle_display_write(&attempted, false);
+            assert_eq!(pending.retry.len(), 1, "the copy's write lies owed");
+        }
+        let attempted = take_as_the_writer(&handle);
+        assert!(
+            settled_as_the_writer(&handle, &attempted).is_none(),
+            "the envelope lands and settles"
+        );
+        let held = crate::session::load_with_meta_in(id, dir.path()).expect("the file");
+        assert_eq!(
+            held.overlay.get("permissions.preset"),
+            Some(&toml::Value::String("work".to_string())),
+            "the adopted preset rides the envelope that read the in-flight copy"
+        );
+        assert_eq!(
+            held.overlay.get("display.statusline"),
+            Some(&toml::Value::String("short".to_string())),
+            "beside the commit's own key"
+        );
+    }
+
+    #[test]
+    fn a_later_local_word_on_a_carried_key_stands_when_the_source_lands() {
+        // A publish carries `nord` from an in-flight copy with its
+        // provenance, and a local commit then sets the theme again, to
+        // `light`, before the copy's write lands. The copy's write lands
+        // `nord` on its own line; the carried mark has been superseded by
+        // the local word, which stands: another instance's `gruvbox` is
+        // written over by `light`, never kept as if nothing were owed.
+        let (saver, dir, id) = worker_saver();
+        let mut stored = dch_config::SessionOverlay::new();
+        stored.set("display.theme", toml::Value::String("dark".to_string()));
+        crate::session::SessionSaver::with_base_dir(
+            id,
+            "worker-model".to_string(),
+            dir.path().to_path_buf(),
+        )
+        .with_overlay(stored)
+        .settled()
+        .save_at(
+            &[user("the stored turn")],
+            crate::session::SessionTokens::default(),
+            chrono::Utc::now(),
+        )
+        .expect("the file stands on the old theme");
+        let handle = TranscriptHandle::handle_without_writer(saver);
+        let mut nord = dch_config::SessionOverlay::new();
+        nord.set("display.theme", toml::Value::String("nord".to_string()));
+        handle.set_overlay(nord.clone());
+        assert!(handle.persist_metadata(), "the first settings save queues");
+        let first = take_as_the_writer(&handle);
+        let mut again = nord.clone();
+        again.set(
+            "display.statusline",
+            toml::Value::String("short".to_string()),
+        );
+        handle.set_overlay(again);
+        assert!(handle.persist_metadata(), "the later commit queues another");
+        let adopted_at = {
+            let pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(WaitingDisplay::Metadata { queued_at, .. }) = pending
+                .display
+                .iter()
+                .find(|waiting| waiting.session_id() == id)
+            else {
+                panic!("the later save waits")
+            };
+            *queued_at
+        };
+        handle.retarget(
+            id,
+            "worker-model",
+            None,
+            None,
+            AdoptedState {
+                overlay: nord.clone(),
+                history: Vec::new(),
+                adopted_at,
+                tokens: crate::session::SessionTokens::default(),
+                refused: Vec::new(),
+                standing: None,
+            },
+        );
+        assert!(handle.send(
+            vec![user("the new turn")],
+            crate::session::SessionTokens::default(),
+        ));
+        let mut light = nord;
+        light.set("display.theme", toml::Value::String("light".to_string()));
+        handle.set_overlay(light);
+        assert!(
+            handle.persist_metadata(),
+            "the local word queues its envelope"
+        );
+        assert!(
+            first
+                .saver()
+                .rewrite_metadata()
+                .expect("the in-flight write lands"),
+            "the file stood"
+        );
+        {
+            let mut pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                std::sync::Arc::ptr_eq(pending.in_flight_display[0].saver(), first.saver()),
+                "the fixture: the in-flight entry was not the one restamped"
+            );
+            pending.settle_display_write(&first, true);
+        }
+        let mut gruvbox = dch_config::SessionOverlay::new();
+        gruvbox.set("display.theme", toml::Value::String("gruvbox".to_string()));
+        crate::session::SessionSaver::with_base_dir(
+            id,
+            "worker-model".to_string(),
+            dir.path().to_path_buf(),
+        )
+        .with_overlay(gruvbox)
+        .rewrite_metadata()
+        .expect("another instance's save lands");
+        let attempted = take_as_the_writer(&handle);
+        assert!(
+            settled_as_the_writer(&handle, &attempted).is_none(),
+            "the publish under the local word lands and settles"
+        );
+        let held = crate::session::load_with_meta_in(id, dir.path()).expect("the file");
+        assert_eq!(
+            held.overlay.get("display.theme"),
+            Some(&toml::Value::String("light".to_string())),
+            "the later local word stands: the source landing the carried mark takes back only the mark it carried"
         );
     }
 

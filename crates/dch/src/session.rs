@@ -669,13 +669,14 @@ struct Changes {
     /// a save in between names the defaults the loop still runs.
     hash: Option<(Option<u64>, u64)>,
 
-    /// The overlay keys that moved: the mark each took
+    /// The overlay leaves that moved: the mark each took
     /// ([`OverlayMark`]) and the revision marked at.
     ///
-    /// Keyed by dotted path as the overlay's leaves spell it, so a save
-    /// puts a moved key over the file's and leaves every other key of the
-    /// file's overlay as it found it.
-    overlay: std::collections::BTreeMap<String, (OverlayMark, u64)>,
+    /// Keyed by the leaf's own keys, one segment each, so a save puts a
+    /// moved leaf over the file's and leaves every other of the file's
+    /// overlay as it found them — and a key holding a dot is the one key it
+    /// is, never the nested path it spells.
+    overlay: std::collections::BTreeMap<Vec<String>, (OverlayMark, u64)>,
 
     /// The recall entries added since the saver's list last stood as the
     /// file's: the text, which occurrence of it in the saver's list this
@@ -686,6 +687,18 @@ struct Changes {
     /// from the saver's list is no removal here, and the file's list only
     /// ever grows by these, each to its occurrence and never past it.
     recall: Vec<(String, usize, u64)>,
+
+    /// The marks carried in from another record
+    /// ([`carry_unmarked`](Self::carry_unmarked)), each with the line and
+    /// revision it came from.
+    ///
+    /// A carried mark is owed to the record that marked it first: when a
+    /// write on that line lands it, the mark goes from here too, read at
+    /// every snapshot ([`settle_acknowledged`](Self::settle_acknowledged))
+    /// as a copied record's marks are. Only while it still sits at the
+    /// revision this record gave it — a later word on the same setting is
+    /// this record's own and stands.
+    carried: Vec<Carried>,
 }
 
 impl Default for Changes {
@@ -706,6 +719,7 @@ impl Default for Changes {
             hash: None,
             overlay: std::collections::BTreeMap::new(),
             recall: Vec::new(),
+            carried: Vec::new(),
         }
     }
 }
@@ -749,17 +763,17 @@ impl Changes {
     ) {
         let leaves = |overlay: &dch_config::SessionOverlay| {
             overlay
-                .entries()
+                .leaves()
                 .into_iter()
                 .collect::<std::collections::BTreeMap<_, _>>()
         };
         let (from, to) = (leaves(from), leaves(to));
-        for path in from.keys().chain(to.keys()) {
-            let (was, is) = (from.get(path), to.get(path));
+        for keys in from.keys().chain(to.keys()) {
+            let (was, is) = (from.get(keys), to.get(keys));
             if was != is {
                 let at = self.mark();
                 self.overlay.insert(
-                    path.clone(),
+                    keys.clone(),
                     (
                         is.cloned().map_or(OverlayMark::Remove, OverlayMark::Set),
                         at,
@@ -816,29 +830,49 @@ impl Changes {
         Self::forget(&mut self.hash, written);
         self.overlay.retain(|_, (_, at)| *at > written);
         self.recall.retain(|(_, _, at)| *at > written);
+        self.carried.retain(|carried| carried.here > written);
     }
 
     /// Forget every change a landed write on this line has acknowledged
-    /// since the record was copied, as a detached copy reads it.
+    /// since the record was copied, as a detached copy reads it, and every
+    /// carried mark its own line has landed since.
     ///
     /// The original's `acknowledge` forgets in place and publishes the
     /// revision; a copy made before it reads that revision here, at every
-    /// snapshot, and holds only what no write has landed.
+    /// snapshot, and holds only what no write has landed. A carried mark is
+    /// read against the line it came from the same way, and goes only while
+    /// it still sits at the revision this record gave it.
     fn settle_acknowledged(&mut self) {
         let landed = self.acknowledged.load(std::sync::atomic::Ordering::Acquire);
         let written = landed.min(self.copied_through);
         if written > 0 {
             self.acknowledge(written);
         }
+        let mut kept = Vec::with_capacity(self.carried.len());
+        for carried in std::mem::take(&mut self.carried) {
+            if carried.line.load(std::sync::atomic::Ordering::Acquire) < carried.at {
+                kept.push(carried);
+                continue;
+            }
+            if self.mark_revision(&carried.key) == Some(carried.here) {
+                self.forget_mark(&carried.key);
+            }
+        }
+        self.carried = kept;
     }
 
-    /// Add every mark `from` holds for a slot, an overlay key or a recall
-    /// entry this record leaves unmarked, at this record's own revisions.
+    /// Add every mark `from` holds for a slot, an overlay leaf or a recall
+    /// entry this record leaves unmarked, at this record's own revisions,
+    /// each noted with the line and revision it came from.
     ///
     /// The carry of a replaced entry's pending changes: where both records
     /// mark the same one, this record's mark stands — the newer word — and
-    /// nothing of `from`'s numbering reaches this line.
+    /// nothing of `from`'s numbering reaches this line but as provenance
+    /// ([`Carried`]): a write landing `from`'s mark on its own line lands it
+    /// here too, and the carried copy never writes it a second time over a
+    /// value another instance put there meanwhile.
     fn carry_unmarked(&mut self, from: &Changes) {
+        let line = std::sync::Arc::clone(&from.acknowledged);
         let Self {
             revision,
             model,
@@ -848,34 +882,84 @@ impl Changes {
             hash,
             overlay,
             recall,
+            carried,
             ..
         } = self;
         let mut next = || {
             *revision = revision.saturating_add(1);
             *revision
         };
-        Self::carry_slot(model, from.model.as_ref(), &mut next);
-        Self::carry_slot(workdir, from.workdir.as_ref(), &mut next);
-        Self::carry_slot(title, from.title.as_ref(), &mut next);
-        Self::carry_slot(mode, from.mode.as_ref(), &mut next);
-        Self::carry_slot(hash, from.hash.as_ref(), &mut next);
-        for (path, (mark, _)) in &from.overlay {
-            if !overlay.contains_key(path) {
-                overlay.insert(path.clone(), (mark.clone(), next()));
+        Self::carry_slot(
+            model,
+            from.model.as_ref(),
+            &mut next,
+            &line,
+            CarriedKey::Model,
+            carried,
+        );
+        Self::carry_slot(
+            workdir,
+            from.workdir.as_ref(),
+            &mut next,
+            &line,
+            CarriedKey::Workdir,
+            carried,
+        );
+        Self::carry_slot(
+            title,
+            from.title.as_ref(),
+            &mut next,
+            &line,
+            CarriedKey::Title,
+            carried,
+        );
+        Self::carry_slot(
+            mode,
+            from.mode.as_ref(),
+            &mut next,
+            &line,
+            CarriedKey::Mode,
+            carried,
+        );
+        Self::carry_slot(
+            hash,
+            from.hash.as_ref(),
+            &mut next,
+            &line,
+            CarriedKey::Hash,
+            carried,
+        );
+        for (keys, (mark, at)) in &from.overlay {
+            if !overlay.contains_key(keys) {
+                let here = next();
+                overlay.insert(keys.clone(), (mark.clone(), here));
+                carried.push(Carried {
+                    key: CarriedKey::Overlay(keys.clone()),
+                    line: std::sync::Arc::clone(&line),
+                    at: *at,
+                    here,
+                });
             }
         }
-        for (entry, occurrence, _) in &from.recall {
+        for (entry, occurrence, at) in &from.recall {
             if !recall
                 .iter()
                 .any(|(held, at, _)| held == entry && at == occurrence)
             {
-                recall.push((entry.clone(), *occurrence, next()));
+                let here = next();
+                recall.push((entry.clone(), *occurrence, here));
+                carried.push(Carried {
+                    key: CarriedKey::Recall(entry.clone(), *occurrence),
+                    line: std::sync::Arc::clone(&line),
+                    at: *at,
+                    here,
+                });
             }
         }
     }
 
     /// Take `from`'s mark into `slot` when `slot` stands empty, at the next
-    /// revision.
+    /// revision, noted as carried from `line`.
     ///
     /// The slot rule of [`carry_unmarked`](Self::carry_unmarked) for the five
     /// single-value settings; where `slot` already marks one, the record's
@@ -884,11 +968,65 @@ impl Changes {
         slot: &mut Option<(T, u64)>,
         from: Option<&(T, u64)>,
         next: &mut impl FnMut() -> u64,
+        line: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+        key: CarriedKey,
+        carried: &mut Vec<Carried>,
     ) {
         if slot.is_none()
-            && let Some((value, _)) = from
+            && let Some((value, at)) = from
         {
-            *slot = Some((value.clone(), next()));
+            let here = next();
+            *slot = Some((value.clone(), here));
+            carried.push(Carried {
+                key,
+                line: std::sync::Arc::clone(line),
+                at: *at,
+                here,
+            });
+        }
+    }
+
+    /// The revision the mark on `key` sits at, when the record holds one.
+    ///
+    /// Read as a carried mark's source lands it
+    /// ([`settle_acknowledged`](Self::settle_acknowledged)): equal to the
+    /// revision the carry gave it, the mark is still the carried one and
+    /// goes; anything else is a later word on the setting and stands.
+    fn mark_revision(&self, key: &CarriedKey) -> Option<u64> {
+        match key {
+            CarriedKey::Model => self.model.as_ref().map(|(_, at)| *at),
+            CarriedKey::Workdir => self.workdir.as_ref().map(|(_, at)| *at),
+            CarriedKey::Title => self.title.as_ref().map(|(_, at)| *at),
+            CarriedKey::Mode => self.mode.as_ref().map(|(_, at)| *at),
+            CarriedKey::Hash => self.hash.as_ref().map(|(_, at)| *at),
+            CarriedKey::Overlay(keys) => self.overlay.get(keys).map(|(_, at)| *at),
+            CarriedKey::Recall(entry, occurrence) => self
+                .recall
+                .iter()
+                .find(|(held, at, _)| held == entry && at == occurrence)
+                .map(|(_, _, at)| *at),
+        }
+    }
+
+    /// Forget the mark on `key`, landed by the line that marked it first.
+    ///
+    /// The carried mark's own forgetting, by the setting it sits on: a slot
+    /// emptied in place, a leaf taken out of the map, a recall addition
+    /// dropped from the list — the same end each meets when this record's
+    /// own write lands it.
+    fn forget_mark(&mut self, key: &CarriedKey) {
+        match key {
+            CarriedKey::Model => self.model = None,
+            CarriedKey::Workdir => self.workdir = None,
+            CarriedKey::Title => self.title = None,
+            CarriedKey::Mode => self.mode = None,
+            CarriedKey::Hash => self.hash = None,
+            CarriedKey::Overlay(keys) => {
+                self.overlay.remove(keys);
+            }
+            CarriedKey::Recall(entry, occurrence) => self
+                .recall
+                .retain(|(held, at, _)| !(held == entry && at == occurrence)),
         }
     }
 
@@ -926,17 +1064,17 @@ impl Changes {
         if let Some((hash, _)) = &self.hash {
             file.defaults_hash = *hash;
         }
-        for (path, (mark, _)) in &self.overlay {
+        for (keys, (mark, _)) in &self.overlay {
             match mark {
                 OverlayMark::Set(value) => {
-                    file.overlay.set(path, value.clone());
+                    file.overlay.set_segments(keys, value.clone());
                 }
                 OverlayMark::Remove => {
-                    file.overlay.remove(path);
+                    file.overlay.remove_segments(keys);
                 }
                 OverlayMark::RemoveIf(refused) => {
-                    if file.overlay.get(path) == Some(refused) {
-                        file.overlay.remove(path);
+                    if file.overlay.get_segments(keys) == Some(refused) {
+                        file.overlay.remove_segments(keys);
                     }
                 }
             }
@@ -959,29 +1097,105 @@ impl Changes {
     }
 }
 
-/// What a marked overlay key takes at the write.
+/// What a marked overlay leaf takes at the write.
 ///
-/// The three ways [`over`](Changes::over) answers a marked key against the
+/// The three ways [`over`](Changes::over) answers a marked leaf against the
 /// file's value, so the record never spells a removal as one kind of thing:
 /// a `/unset` removes whatever stands, and a resume's cleanup removes only
 /// what it refused.
 #[derive(Debug, Clone)]
 enum OverlayMark {
-    /// The key is set to this value.
+    /// The leaf is set to this value.
     ///
     /// A `/set`'s or a flag's word, over whatever the file holds.
     Set(toml::Value),
 
-    /// The key leaves, whatever the file holds.
+    /// The leaf leaves, whatever the file holds.
     ///
-    /// A `/unset`'s removal: the key was the session's to drop, and no
+    /// A `/unset`'s removal: the leaf was the session's to drop, and no
     /// value another instance put there since is a reason to keep it.
     Remove,
 
-    /// The key leaves only while the file holds this value: a refused
+    /// The leaf leaves only while the file holds this value: a refused
     /// entry's cleanup, which must not take a valid value another instance
-    /// put at the key since the resume read the refused one.
+    /// put at the leaf since the resume read the refused one.
     RemoveIf(toml::Value),
+}
+
+/// A mark carried in from another record: the setting it sits on, the line
+/// it came from with the revision that line marked it at, and the revision
+/// this record gave it.
+///
+/// The provenance a carry keeps ([`Changes::carry_unmarked`]): when the
+/// source line's write lands the mark, it goes from here too
+/// ([`Changes::settle_acknowledged`]), so a setting is written once by
+/// whichever write lands it and never replayed over a value another instance
+/// saved meanwhile.
+#[derive(Debug, Clone)]
+struct Carried {
+    /// The setting the mark sits on.
+    ///
+    /// What [`forget_mark`](Changes::forget_mark) reaches when the source
+    /// line lands the mark: the slot, the leaf by its keys, or the recall
+    /// entry by its text and occurrence.
+    key: CarriedKey,
+
+    /// The acknowledgement counter of the line the mark came from.
+    ///
+    /// The same arc every copy of the source record shares, so a write
+    /// landing through any of them is read here at the next snapshot.
+    line: std::sync::Arc<std::sync::atomic::AtomicU64>,
+
+    /// The revision the source line marked it at.
+    ///
+    /// The figure the source line's counter is read against: landed at or
+    /// past it, the mark has been written and goes from this record.
+    at: u64,
+
+    /// The revision this record gave it.
+    ///
+    /// What the mark must still sit at when the source lands it — a later
+    /// word on the same setting has its own revision and is this record's.
+    here: u64,
+}
+
+/// The setting a carried mark sits on: one of the five single-value slots,
+/// an overlay leaf by its keys, or a recall entry by its text and occurrence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CarriedKey {
+    /// The model the session runs.
+    ///
+    /// The record's `model` slot, read and forgotten by
+    /// [`mark_revision`](Changes::mark_revision) and
+    /// [`forget_mark`](Changes::forget_mark) like every slot.
+    Model,
+    /// The directory the session runs in.
+    ///
+    /// The record's `workdir` slot.
+    Workdir,
+    /// The session's name.
+    ///
+    /// The record's `title` slot.
+    Title,
+    /// The permission mode the session runs under.
+    ///
+    /// The record's `mode` slot; a standing override's marks are settled by
+    /// [`settle_standing`](SessionSaver::settle_standing), never as carried.
+    Mode,
+    /// The defaults hash the session adopted.
+    ///
+    /// The record's `hash` slot.
+    Hash,
+    /// The overlay leaf at these keys.
+    ///
+    /// Keyed as the record's overlay map is, by the leaf's own keys, so a
+    /// quoted key is reached as itself.
+    Overlay(Vec<String>),
+    /// The recall entry: its text, and which occurrence of it.
+    ///
+    /// Found among the record's recall additions by the pair, as the
+    /// additions are written to their occurrences.
+    Recall(String, usize),
 }
 
 #[cfg(test)]
@@ -1315,7 +1529,7 @@ impl SessionSaver {
             let at = changes.mark();
             changes.mode = Some((Some(mode), at));
             changes.overlay.insert(
-                "runner.permission_mode".to_string(),
+                vec!["runner".to_string(), "permission_mode".to_string()],
                 (OverlayMark::Set(entry), at),
             );
         });
@@ -1388,17 +1602,17 @@ impl SessionSaver {
         if let Some((hash, _)) = &pending.hash {
             copy.defaults_hash = *hash;
         }
-        for (path, (mark, _)) in &pending.overlay {
+        for (keys, (mark, _)) in &pending.overlay {
             match mark {
                 OverlayMark::Set(set) => {
-                    copy.overlay.set(path, set.clone());
+                    copy.overlay.set_segments(keys, set.clone());
                 }
                 OverlayMark::Remove => {
-                    copy.overlay.remove(path);
+                    copy.overlay.remove_segments(keys);
                 }
                 OverlayMark::RemoveIf(refused) => {
-                    if copy.overlay.get(path) == Some(refused) {
-                        copy.overlay.remove(path);
+                    if copy.overlay.get_segments(keys) == Some(refused) {
+                        copy.overlay.remove_segments(keys);
                     }
                 }
             }
@@ -1457,28 +1671,32 @@ impl SessionSaver {
         self.with_overlay(named)
     }
 
-    /// Mark the saved layer's refused `entries` out — each path with the
-    /// value the document stated at it — while the file still holds that
-    /// value: an adoption's cleanup, key by key.
+    /// Mark the saved layer's refused `entries` out — each as the keys it
+    /// was judged by with the value the document stated at it — while the
+    /// file still holds that value: an adoption's cleanup, leaf by leaf.
     ///
     /// A resume that refused or dropped entries of the document's layer
     /// adopts the rest, and the file still carries every entry as it was
     /// saved. Each is marked removed on its value, and
-    /// [`over`](Changes::over) takes the key out only while the file holds
-    /// what was refused, leaving every other entry of the file's overlay,
-    /// and its recall, as the file has them: a preset another instance
-    /// selected, a prompt it saved, or a valid value it put at a refused
-    /// key, between the resume's read and this saver's write survives the
-    /// cleanup. The saver's own overlay already lacks the entries; nothing
-    /// else is marked.
+    /// [`over`](Changes::over) takes the leaf out by those keys only while
+    /// the file holds what was refused, leaving every other entry of the
+    /// file's overlay, and its recall, as the file has them: a preset
+    /// another instance selected, a prompt it saved, a valid value it put at
+    /// a refused leaf, or a nested leaf a refused quoted key spells the
+    /// name of, between the resume's read and this saver's write survives
+    /// the cleanup. The saver's own overlay already lacks the entries;
+    /// nothing else is marked.
     #[must_use]
-    pub(crate) fn with_overlay_entries_removed(self, entries: &[(String, toml::Value)]) -> Self {
+    pub(crate) fn with_overlay_entries_removed(
+        self,
+        entries: &[(Vec<String>, toml::Value)],
+    ) -> Self {
         self.changed(|changes| {
-            for (path, value) in entries {
+            for (keys, value) in entries {
                 let at = changes.mark();
                 changes
                     .overlay
-                    .insert(path.clone(), (OverlayMark::RemoveIf(value.clone()), at));
+                    .insert(keys.clone(), (OverlayMark::RemoveIf(value.clone()), at));
             }
         });
         self
@@ -2039,9 +2257,9 @@ impl SessionSaver {
         if record.mode.as_ref().is_some_and(|(_, at)| *at <= through) {
             record.mode = None;
         }
-        record
-            .overlay
-            .retain(|path, (_, at)| !(path == "runner.permission_mode" && *at <= through));
+        record.overlay.retain(|keys, (_, at)| {
+            !(keys.as_slice() == ["runner", "permission_mode"] && *at <= through)
+        });
     }
 
     /// Settle this saver's record through `written`, a revision another
@@ -3962,7 +4180,7 @@ mod tests {
         let saver = saver(dir.path(), id)
             .settled()
             .with_overlay_entries_removed(&[(
-                "runner.max_turns".to_string(),
+                vec!["runner".to_string(), "max_turns".to_string()],
                 toml::Value::String("not-a-number".to_string()),
             )])
             .with_standing_override(dch_config::PermissionMode::ReadOnly, &overlay)
@@ -3977,11 +4195,19 @@ mod tests {
         saver.settle_standing(through);
         let record = saver.record();
         assert!(
-            record.mode.is_none() && !record.overlay.contains_key("runner.permission_mode"),
+            record.mode.is_none()
+                && !record
+                    .overlay
+                    .keys()
+                    .any(|keys| keys.as_slice() == ["runner", "permission_mode"]),
             "the two standing marks go as written"
         );
         assert!(
-            record.overlay.contains_key("runner.max_turns") && record.title.is_some(),
+            record
+                .overlay
+                .keys()
+                .any(|keys| keys.as_slice() == ["runner", "max_turns"])
+                && record.title.is_some(),
             "the removal below and the commit above stand"
         );
         assert_eq!(
@@ -4019,7 +4245,7 @@ mod tests {
             .with_overlay(adopted)
             .settled()
             .with_overlay_entries_removed(&[(
-                "permissions.preset".to_string(),
+                vec!["permissions".to_string(), "preset".to_string()],
                 toml::Value::String("gone".to_string()),
             )]);
         let mut valid = dch_config::SessionOverlay::new();
@@ -4043,6 +4269,52 @@ mod tests {
             held.config.get("permissions.preset"),
             Some(&toml::Value::String("work".to_string())),
             "the removal takes the refused value alone: a valid selection at the key stands"
+        );
+    }
+
+    #[test]
+    fn a_refused_quoted_key_leaves_by_its_own_keys_and_not_the_path_it_spells() {
+        // A saved layer states the literal key `"permissions.preset"` — the
+        // operator's territory, refused by the trust boundary as the one key
+        // it is — beside the nested `permissions.preset` selector, the
+        // session's to carry, both holding the same value. The cleanup is
+        // marked on the refused key's own keys, so the write takes the
+        // literal out and the selector stands. The two share a dotted
+        // spelling; a cleanup by it takes the selector and leaves the
+        // refused key.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        let work = toml::Value::String("work".to_string());
+        let mut saved = dch_config::SessionOverlay::new();
+        saved.set_segments(&["permissions.preset".to_string()], work.clone());
+        saved.set("permissions.preset", work.clone());
+        saver(dir.path(), id)
+            .with_overlay(saved.clone())
+            .save_at(&rows[..1], SessionTokens::default(), stamp(10))
+            .expect("the file stands with the literal and the selector");
+        let path = dir.path().join(id.to_string()).join("session.json");
+        let mut adopted = saved;
+        adopted.remove_segments(&["permissions.preset".to_string()]);
+        let resumed = saver(dir.path(), id)
+            .with_overlay(adopted)
+            .settled()
+            .with_overlay_entries_removed(&[(vec!["permissions.preset".to_string()], work)]);
+        assert!(
+            resumed.rewrite_metadata().expect("the cleanup write lands"),
+            "the file stood"
+        );
+        let held = load_envelope(&path, id, dir.path()).expect("the file");
+        assert!(
+            held.config
+                .get_segments(&["permissions.preset".to_string()])
+                .is_none(),
+            "the refused literal leaves by its own keys"
+        );
+        assert_eq!(
+            held.config.get("permissions.preset"),
+            Some(&toml::Value::String("work".to_string())),
+            "and the selector it spells the name of stands"
         );
     }
 
@@ -4575,7 +4847,7 @@ mod tests {
             .settled()
             .with_defaults_hash(Some(7))
             .with_overlay_entries_removed(&[(
-                "runner.max_turns".to_string(),
+                vec!["runner".to_string(), "max_turns".to_string()],
                 toml::Value::String("not-a-number".to_string()),
             )]);
         let mut preset = dch_config::SessionOverlay::new();

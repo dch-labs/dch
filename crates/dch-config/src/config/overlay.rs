@@ -83,7 +83,7 @@ impl SessionOverlay {
     /// dot stays one key rather than being split into a path — the cut that
     /// keeps a saved layer writes back through this, so what it keeps keeps
     /// its own shape.
-    fn set_segments(&mut self, segments: &[String], value: toml::Value) {
+    pub fn set_segments(&mut self, segments: &[String], value: toml::Value) {
         let Some((head, tail)) = segments.split_first() else {
             return;
         };
@@ -135,6 +135,43 @@ impl SessionOverlay {
         self.get(path).is_some()
     }
 
+    /// The value at the leaf `segments` name, or `None` when nothing stands
+    /// there.
+    ///
+    /// The keys a leaf was judged by, one segment each: a one-segment leaf is
+    /// a literal key, dots and all, so a quoted key that spells a path is
+    /// read as the key it is and never as the path it spells — the lookup a
+    /// resume's cleanup makes, which must take out the entry that was
+    /// refused and not a namesake nested under it.
+    #[must_use]
+    pub fn get_segments(&self, segments: &[String]) -> Option<&toml::Value> {
+        let (head, tail) = segments.split_first()?;
+        let mut value = self.root.get(head)?;
+        for segment in tail {
+            value = value.as_table()?.get(segment)?;
+        }
+        Some(value)
+    }
+
+    /// Remove the leaf `segments` name, returning it when it stood.
+    ///
+    /// By the keys a leaf was judged by, as
+    /// [`get_segments`](Self::get_segments) reads them; sections left
+    /// holding nothing are pruned as the dotted [`remove`](Self::remove)
+    /// prunes them.
+    pub fn remove_segments(&mut self, segments: &[String]) -> Option<toml::Value> {
+        let (head, tail) = segments.split_first()?;
+        if tail.is_empty() {
+            return self.root.remove(head);
+        }
+        let table = self.root.get_mut(head)?.as_table_mut()?;
+        let removed = remove_from_table(table, tail);
+        if table.is_empty() {
+            self.root.remove(head);
+        }
+        removed
+    }
+
     /// Remove the value at the dotted `path`, returning it when it stood.
     ///
     /// Sections left holding nothing are pruned, so removing a session's
@@ -158,9 +195,10 @@ impl SessionOverlay {
     /// The trust boundary's cut, in path order: each stated leaf is read
     /// against [`session_may_carry`](crate::config::fields::session_may_carry)
     /// — the session keeps its own keys and loses the operator's — and the
-    /// refused entries come back named with the value stated at each, so a
-    /// resume can say what the saved document tried to carry and take it
-    /// out by that value. An array the document states whole is one
+    /// refused entries come back as the keys they were judged by, with the
+    /// value stated at each, so a resume can take out the very entry that
+    /// was refused — a quoted key that spells a path by that key, never the
+    /// nested path it spells. An array the document states whole is one
     /// entry, refused or kept as a unit; a table is cut leaf by leaf, so a
     /// section holding both a session's key and the operator's keeps the one
     /// and refuses the other. Nothing of a refused entry is kept in part. Each
@@ -170,14 +208,14 @@ impl SessionOverlay {
     /// spells a path is refused rather than read as that path — and what is
     /// kept keeps the shape it was stated in.
     #[must_use]
-    pub fn session_owned(&self) -> (SessionOverlay, Vec<(String, toml::Value)>) {
+    pub fn session_owned(&self) -> (SessionOverlay, Vec<(Vec<String>, toml::Value)>) {
         let mut kept = SessionOverlay::new();
         let mut refused = Vec::new();
         for (segments, value) in self.leaves() {
             if crate::config::fields::session_may_carry_segments(&segments) {
                 kept.set_segments(&segments, value);
             } else {
-                refused.push((segments.join("."), value));
+                refused.push((segments, value));
             }
         }
         (kept, refused)
@@ -203,7 +241,8 @@ impl SessionOverlay {
     /// The walk the trust boundary takes: a table descends into its entries
     /// and a scalar or an array is itself the leaf, so a key holding a dot
     /// stays one segment and cannot be mistaken for the path it spells.
-    fn leaves(&self) -> Vec<(Vec<String>, toml::Value)> {
+    #[must_use]
+    pub fn leaves(&self) -> Vec<(Vec<String>, toml::Value)> {
         let mut leaves = Vec::new();
         for (key, value) in &self.root {
             collect_leaves(std::slice::from_ref(key), value, &mut leaves);
@@ -343,10 +382,10 @@ mod tests {
         assert_eq!(
             refused,
             vec![(
-                "display.theme".to_string(),
+                vec!["display.theme".to_string()],
                 toml::Value::String("nord".to_string()),
             )],
-            "the quoted key is refused by the only spelling a notice has, with the value stated at it"
+            "the quoted key is refused as the one key it is, with the value stated at it"
         );
     }
 

@@ -115,26 +115,26 @@ pub struct AdoptedOverlay {
     /// the telemetry are built from, and what the saver writes back.
     pub overlay: SessionOverlay,
 
-    /// The stated paths a saved session may not carry, refused before
-    /// anything was built, each with the value the document stated at it.
+    /// The entries a saved session may not carry, refused before anything
+    /// was built: the keys each was judged by, and the value stated at it.
     ///
     /// The operator's territory in the saved document — an MCP server command,
     /// the containment opt-out, rule or preset definitions, a telemetry
-    /// collector, a credential — named in path order so an operator learns
-    /// the file tried to carry them. Never adopted, never written back; the
-    /// value rides beside the name so a resume's cleanup takes the entry out
-    /// only while the file still holds what was refused, and a valid value
-    /// another instance put at the key since stands.
-    pub refused: Vec<(String, toml::Value)>,
+    /// collector, a credential — named so an operator learns the file tried
+    /// to carry them. Never adopted, never written back; the keys and the
+    /// value ride beside the name so a resume's cleanup takes the very entry
+    /// that was refused out, and only while the file still holds what was
+    /// refused.
+    pub refused: Vec<(Vec<String>, toml::Value)>,
 
-    /// The stated paths the current defaults refuse, each with the value the
-    /// document stated at it.
+    /// The entries the current defaults refuse: the keys each was judged
+    /// by, and the value stated at it.
     ///
     /// Session keys the defaults no longer accept — re-bounded, re-typed,
     /// re-validated — named so the operator can state them in the defaults
-    /// file to carry them again; the value rides beside the name as a
-    /// refusal's does, for the same conditional cleanup.
-    pub dropped: Vec<(String, toml::Value)>,
+    /// file to carry them again; the keys and the value ride beside the name
+    /// as a refusal's do, for the same conditional cleanup.
+    pub dropped: Vec<(Vec<String>, toml::Value)>,
 }
 
 /// Adopt a resumed overlay against today's defaults, refusing what a session may not carry.
@@ -183,47 +183,55 @@ pub fn adopt_resumed_overlay(
     }
     let mut adopted = SessionOverlay::new();
     let mut dropped = Vec::new();
-    let entries = resumed.entries();
-    let related = ["runner.max_tool_output_chars", "runner.read_max_bytes"];
-    let pair: Vec<(String, toml::Value)> = entries
+    let entries = resumed.leaves();
+    let related: [&[&str]; 2] = [
+        &["runner", "max_tool_output_chars"],
+        &["runner", "read_max_bytes"],
+    ];
+    let is_related = |segments: &[String]| {
+        related
+            .iter()
+            .any(|keys| keys.iter().copied().eq(segments.iter().map(String::as_str)))
+    };
+    let pair: Vec<(Vec<String>, toml::Value)> = entries
         .iter()
-        .filter(|(path, _)| related.contains(&path.as_str()))
+        .filter(|(segments, _)| is_related(segments))
         .cloned()
         .collect();
     let mut pair_adopted = false;
     if pair.len() == 2 {
         let mut candidate = adopted.clone();
-        for (path, value) in &pair {
-            candidate.set(path, value.clone());
+        for (segments, value) in &pair {
+            candidate.set_segments(segments, value.clone());
         }
         if resolve(defaults, &candidate, flags).is_ok() {
-            for (path, value) in pair {
-                adopted.set(&path, value);
+            for (segments, value) in pair {
+                adopted.set_segments(&segments, value);
             }
             pair_adopted = true;
         }
     }
-    for (path, value) in entries {
-        if pair_adopted && related.contains(&path.as_str()) {
+    for (segments, value) in entries {
+        if pair_adopted && is_related(&segments) {
             continue;
         }
         let mut candidate = adopted.clone();
-        candidate.set(path.as_str(), value.clone());
+        candidate.set_segments(&segments, value.clone());
         if resolve(defaults, &candidate, flags).is_ok() {
-            adopted.set(path.as_str(), value);
+            adopted.set_segments(&segments, value);
         } else {
-            dropped.push((path, value));
+            dropped.push((segments, value));
         }
     }
     loop {
         match resolve(defaults, &adopted, flags) {
             Ok(_) => break,
             Err(err) => {
-                let Some((path, value)) = adopted.entries().pop() else {
+                let Some((segments, value)) = adopted.leaves().pop() else {
                     return Err(err);
                 };
-                adopted.remove(path.as_str());
-                dropped.push((path, value));
+                adopted.remove_segments(&segments);
+                dropped.push((segments, value));
             }
         }
     }
@@ -308,10 +316,10 @@ fn deep_merge(document: &mut serde_json::Value, from: serde_json::Value) {
 #[cfg(test)]
 mod tests {
 
-    /// The names alone of a refused or dropped list, for the pins that read
-    /// them in path order.
-    fn paths(entries: &[(String, toml::Value)]) -> Vec<String> {
-        entries.iter().map(|(path, _)| path.clone()).collect()
+    /// The dotted names alone of a refused or dropped list, for the pins that
+    /// read them in path order.
+    fn paths(entries: &[(Vec<String>, toml::Value)]) -> Vec<String> {
+        entries.iter().map(|(keys, _)| keys.join(".")).collect()
     }
     use super::*;
     use crate::ModelProfile;

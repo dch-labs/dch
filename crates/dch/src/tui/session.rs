@@ -242,7 +242,7 @@ pub(crate) struct ResumedFacts {
     /// saved — and nothing else of the layer is marked, so the first
     /// publish takes out the entry the launch notice named and leaves the
     /// file's other entries as the file has them.
-    pub(crate) refused: Vec<(String, toml::Value)>,
+    pub(crate) refused: Vec<(Vec<String>, toml::Value)>,
 
     /// The mode a launch flag names, when one stands.
     ///
@@ -704,8 +704,8 @@ async fn close_the_session_run(
 /// The notice's spelling: an operator reads which settings a resume
 /// refused or dropped by name, and the value beside each name in the list
 /// is the saver's to act on, not the terminal's to print.
-fn paths_of(entries: &[(String, toml::Value)]) -> Vec<String> {
-    entries.iter().map(|(path, _)| path.clone()).collect()
+fn paths_of(entries: &[(Vec<String>, toml::Value)]) -> Vec<String> {
+    entries.iter().map(|(keys, _)| keys.join(".")).collect()
 }
 
 /// Host one interactive session end to end.
@@ -1644,12 +1644,13 @@ pub(crate) enum ResumedConfigError {
 
 /// What the live resume's read of the saved layer hands back: the resolved
 /// configuration, the adopted layer, the notice naming what was refused or
-/// dropped, and those entries by path and value for the saver's removal.
+/// dropped, and those entries by their keys and values for the saver's
+/// removal.
 type AdoptedLayer = (
     dch_config::DchConfig,
     dch_config::SessionOverlay,
     Option<String>,
-    Vec<(String, toml::Value)>,
+    Vec<(Vec<String>, toml::Value)>,
 );
 
 /// Resolve the resumed session's own layer over the defaults, with this
@@ -2938,7 +2939,7 @@ mod tests {
             overlay: adopted,
             refused_overlay: Vec::new(),
             dropped_overlay: vec![(
-                "runner.max_turns".to_string(),
+                vec!["runner".to_string(), "max_turns".to_string()],
                 toml::Value::String("not-a-number".to_string()),
             )],
             effective: crate::tui::test_support::unreachable_config(),
