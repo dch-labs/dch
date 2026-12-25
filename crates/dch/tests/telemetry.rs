@@ -1568,6 +1568,88 @@ fn a_captured_tool_call_leaves_with_its_arguments_and_result() {
 
 #[cfg(feature = "telemetry-otel")]
 #[test]
+fn a_debug_json_log_under_a_full_capture_exporter_holds_no_turn_or_tool_content() {
+    // An otlp sink captures prompts, responses and tool I/O, so the host's
+    // turn and tool content switches stand on and the engine's spans carry
+    // the prompt, the reply and the tool call's arguments and result for the
+    // exporter. The run's log is asked for `debug` in JSON — a second
+    // subscriber to the same spans, and the todo discipline's debug lines
+    // prove it is live at that level. It records no span's fields in either
+    // shape, so the content never reaches it: the collector holds the prompt,
+    // the reply and the arguments, and the log holds none of them, nor the
+    // keys they ride under.
+    let turns = || {
+        vec![
+            sse_tool_call_turn(
+                "TodoWrite",
+                &json!({"todos": [{"id": "only", "subject": "the work",
+                                   "status": "pending"}]}),
+            ),
+            sse_tool_call_turn(
+                "Bash",
+                &json!({"command": "echo TOOL-ARG-MARK-8e4d | tr a-z A-Z"}),
+            ),
+            sse_text_turn("ANSWER-MARK-7f3a"),
+            sse_text_turn("done"),
+        ]
+    };
+    let collector = ScriptedServer::start(Vec::new());
+    let sandbox = exporting_turns(
+        turns(),
+        &collector,
+        "[telemetry]\ndetail = \"full\"\nlevel = \"debug\"\njson_logs = true\n",
+        "\"prompts\", \"responses\", \"tool_io\"",
+    );
+    let out = sandbox.dch(&["--telemetry", "PROMPT-MARK-91c0"]);
+    assert!(
+        out.status.success(),
+        "the run completes: {:?} stdout={} stderr-tail={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .filter(|l| !l.starts_with('{'))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    );
+    let traces = traces_at(&collector);
+    for (key, mark) in [
+        ("input.value", "PROMPT-MARK-91c0"),
+        ("output.value", "ANSWER-MARK-7f3a"),
+        ("input.value", "TOOL-ARG-MARK-8e4d"),
+        ("output.value", "TOOL-ARG-MARK-8E4D"),
+    ] {
+        assert!(
+            traces
+                .iter()
+                .any(|(_, body)| holds(body, key) && holds(body, mark)),
+            "the exporter holds {mark} under {key}: {} bodies",
+            traces.len()
+        );
+    }
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        log.lines()
+            .any(|line| line.starts_with('{') && line.contains("\"level\":\"DEBUG\"")),
+        "the JSON log is live at debug: {log}"
+    );
+    for content in [
+        "PROMPT-MARK-91c0",
+        "ANSWER-MARK-7f3a",
+        "TOOL-ARG-MARK-8e4d",
+        "TOOL-ARG-MARK-8E4D",
+        "input.value",
+        "output.value",
+    ] {
+        assert!(
+            !log.contains(content),
+            "the log holds no {content}: a span's fields never reach a log line"
+        );
+    }
+}
+
+#[cfg(feature = "telemetry-otel")]
+#[test]
 fn a_captured_secret_is_scrubbed_before_it_leaves() {
     // The exporter's scrub is the recorder's own: with the prompt and the
     // reply captured and `redact_secrets` on — its default — a prompt naming

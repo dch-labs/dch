@@ -850,7 +850,11 @@ impl Changes {
         }
         let mut kept = Vec::with_capacity(self.carried.len());
         for carried in std::mem::take(&mut self.carried) {
-            if carried.line.load(std::sync::atomic::Ordering::Acquire) < carried.at {
+            let landed = carried
+                .line
+                .load(std::sync::atomic::Ordering::Acquire)
+                .min(carried.bound);
+            if landed < carried.at {
                 kept.push(carried);
                 continue;
             }
@@ -863,16 +867,18 @@ impl Changes {
 
     /// Add every mark `from` holds for a slot, an overlay leaf or a recall
     /// entry this record leaves unmarked, at this record's own revisions,
-    /// each noted with the line and revision it came from.
+    /// each noted with the line and revision it is owed to.
     ///
     /// The carry of a replaced entry's pending changes: where both records
     /// mark the same one, this record's mark stands — the newer word — and
     /// nothing of `from`'s numbering reaches this line but as provenance
-    /// ([`Carried`]): a write landing `from`'s mark on its own line lands it
-    /// here too, and the carried copy never writes it a second time over a
-    /// value another instance put there meanwhile.
+    /// ([`Carried`]): a write landing the mark on the line that owes it lands
+    /// it here too, and the carried copy never writes it a second time over a
+    /// value another instance put there meanwhile. A mark `from` itself
+    /// imported keeps the line it was first marked on
+    /// ([`provenance_of`](Self::provenance_of)), so the write that owes it is
+    /// still the one on that line, however many records it has ridden through.
     fn carry_unmarked(&mut self, from: &Changes) {
-        let line = std::sync::Arc::clone(&from.acknowledged);
         let Self {
             revision,
             model,
@@ -893,7 +899,7 @@ impl Changes {
             model,
             from.model.as_ref(),
             &mut next,
-            &line,
+            from,
             CarriedKey::Model,
             carried,
         );
@@ -901,7 +907,7 @@ impl Changes {
             workdir,
             from.workdir.as_ref(),
             &mut next,
-            &line,
+            from,
             CarriedKey::Workdir,
             carried,
         );
@@ -909,7 +915,7 @@ impl Changes {
             title,
             from.title.as_ref(),
             &mut next,
-            &line,
+            from,
             CarriedKey::Title,
             carried,
         );
@@ -917,7 +923,7 @@ impl Changes {
             mode,
             from.mode.as_ref(),
             &mut next,
-            &line,
+            from,
             CarriedKey::Mode,
             carried,
         );
@@ -925,19 +931,22 @@ impl Changes {
             hash,
             from.hash.as_ref(),
             &mut next,
-            &line,
+            from,
             CarriedKey::Hash,
             carried,
         );
         for (keys, (mark, at)) in &from.overlay {
             if !overlay.contains_key(keys) {
+                let key = CarriedKey::Overlay(keys.clone());
+                let (line, at, bound) = from.provenance_of(&key, *at);
                 let here = next();
                 overlay.insert(keys.clone(), (mark.clone(), here));
                 carried.push(Carried {
-                    key: CarriedKey::Overlay(keys.clone()),
-                    line: std::sync::Arc::clone(&line),
-                    at: *at,
+                    key,
+                    line,
+                    at,
                     here,
+                    bound,
                 });
             }
         }
@@ -946,20 +955,52 @@ impl Changes {
                 .iter()
                 .any(|(held, at, _)| held == entry && at == occurrence)
             {
+                let key = CarriedKey::Recall(entry.clone(), *occurrence);
+                let (line, at, bound) = from.provenance_of(&key, *at);
                 let here = next();
                 recall.push((entry.clone(), *occurrence, here));
                 carried.push(Carried {
-                    key: CarriedKey::Recall(entry.clone(), *occurrence),
-                    line: std::sync::Arc::clone(&line),
-                    at: *at,
+                    key,
+                    line,
+                    at,
                     here,
+                    bound,
                 });
             }
         }
     }
 
+    /// Where a mark carried out of this record is owed: the line, the
+    /// revision and the boundary its own carried note names when it holds
+    /// one, else this record's line with the revision it marked and the
+    /// boundary it was taken through.
+    ///
+    /// A mark this record imported keeps its first provenance through every
+    /// later carry — the write that owes it is the one on the line it was
+    /// first marked on, and a copy of a copy may not re-address it to a line
+    /// no write of it will ever land on. A mark this record made itself is
+    /// owed to this line, bounded as this record is.
+    fn provenance_of(
+        &self,
+        key: &CarriedKey,
+        at: u64,
+    ) -> (std::sync::Arc<std::sync::atomic::AtomicU64>, u64, u64) {
+        match self.carried.iter().find(|carried| carried.key == *key) {
+            Some(carried) => (
+                std::sync::Arc::clone(&carried.line),
+                carried.at,
+                carried.bound,
+            ),
+            None => (
+                std::sync::Arc::clone(&self.acknowledged),
+                at,
+                self.copied_through,
+            ),
+        }
+    }
+
     /// Take `from`'s mark into `slot` when `slot` stands empty, at the next
-    /// revision, noted as carried from `line`.
+    /// revision, noted as owed where `source` owes it.
     ///
     /// The slot rule of [`carry_unmarked`](Self::carry_unmarked) for the five
     /// single-value settings; where `slot` already marks one, the record's
@@ -968,20 +1009,22 @@ impl Changes {
         slot: &mut Option<(T, u64)>,
         from: Option<&(T, u64)>,
         next: &mut impl FnMut() -> u64,
-        line: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+        source: &Changes,
         key: CarriedKey,
         carried: &mut Vec<Carried>,
     ) {
         if slot.is_none()
             && let Some((value, at)) = from
         {
+            let (line, at, bound) = source.provenance_of(&key, *at);
             let here = next();
             *slot = Some((value.clone(), here));
             carried.push(Carried {
                 key,
-                line: std::sync::Arc::clone(line),
-                at: *at,
+                line,
+                at,
                 here,
+                bound,
             });
         }
     }
@@ -1123,14 +1166,17 @@ enum OverlayMark {
 }
 
 /// A mark carried in from another record: the setting it sits on, the line
-/// it came from with the revision that line marked it at, and the revision
-/// this record gave it.
+/// it came from with the revision that line marked it at and the boundary
+/// the source was taken through, and the revision this record gave it.
 ///
 /// The provenance a carry keeps ([`Changes::carry_unmarked`]): when the
 /// source line's write lands the mark, it goes from here too
 /// ([`Changes::settle_acknowledged`]), so a setting is written once by
 /// whichever write lands it and never replayed over a value another instance
-/// saved meanwhile.
+/// saved meanwhile. The boundary is the source's own
+/// ([`copied_through`](Changes::copied_through)): a mark the source made
+/// above it on its own counter — a copy's standing override — is landed only
+/// by a write that read it, never by an ancestor's at the same number.
 #[derive(Debug, Clone)]
 struct Carried {
     /// The setting the mark sits on.
@@ -1157,6 +1203,15 @@ struct Carried {
     /// What the mark must still sit at when the source lands it — a later
     /// word on the same setting has its own revision and is this record's.
     here: u64,
+
+    /// The boundary the source record was taken through as the mark rode on
+    /// it: `u64::MAX` on a record that is its own line.
+    ///
+    /// The line's counter is read against this before `at`, as the source's
+    /// own settle reads it: a copy's later marks share the ancestor's
+    /// numbering, and an ancestor's write at one of those numbers has landed
+    /// nothing of theirs.
+    bound: u64,
 }
 
 /// The setting a carried mark sits on: one of the five single-value slots,
@@ -4315,6 +4370,133 @@ mod tests {
             held.config.get("permissions.preset"),
             Some(&toml::Value::String("work".to_string())),
             "and the selector it spells the name of stands"
+        );
+    }
+
+    #[test]
+    fn a_carried_mark_above_its_source_s_boundary_is_not_landed_by_an_ancestor_s_write() {
+        // A copy of a record marks its standing override above the boundary
+        // it was taken through, and a commit carries the copied mark and the
+        // standing ones into the live record. The ancestor's write lands at
+        // the standing marks' revision with an unrelated change — a number
+        // the copy's own record reads as nothing landed, bounded as it is —
+        // and the carried marks read the same bound: the copied mark goes as
+        // landed, the standing marks stand, and the live record's save
+        // writes them.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        let mut nord = dch_config::SessionOverlay::new();
+        nord.set("display.theme", toml::Value::String("nord".to_string()));
+        saver(dir.path(), id)
+            .settled()
+            .save_at(&rows, SessionTokens::default(), stamp(10))
+            .expect("the file stands with nothing pending");
+        let root = saver(dir.path(), id).with_overlay(nord.clone());
+        let copy = saver(dir.path(), id)
+            .settled()
+            .with_pending_of(&root)
+            .with_standing_override(dch_config::PermissionMode::ReadOnly, &nord);
+        assert_eq!(
+            copy.mode_marked_at(),
+            Some(2),
+            "the fixture: the standing marks sit above the copy's boundary of 1"
+        );
+        let live = saver(dir.path(), id).settled();
+        live.carry_pending_of(&copy);
+        let ancestor = root.with_title(Some("the unrelated change".to_string()));
+        assert!(
+            ancestor
+                .rewrite_metadata()
+                .expect("the ancestor's write lands"),
+            "the file stood"
+        );
+        let record = live.record();
+        assert!(
+            !record
+                .overlay
+                .keys()
+                .any(|keys| keys.as_slice() == ["display", "theme"]),
+            "the copied mark went as landed: the ancestor's write read it"
+        );
+        assert!(
+            record.mode.is_some()
+                && record
+                    .overlay
+                    .keys()
+                    .any(|keys| keys.as_slice() == ["runner", "permission_mode"]),
+            "the standing marks stand: no write has read them, the ancestor's number notwithstanding"
+        );
+        assert!(
+            live.rewrite_metadata()
+                .expect("the live record's save lands"),
+            "the file stood"
+        );
+        let path = dir.path().join(id.to_string()).join("session.json");
+        let held = load_envelope(&path, id, dir.path()).expect("the file");
+        assert_eq!(
+            held.permission_mode,
+            Some(dch_config::PermissionMode::ReadOnly),
+            "the standing mode reaches disk by the write that carried it"
+        );
+    }
+
+    #[test]
+    fn a_recarried_mark_keeps_the_line_it_was_first_marked_on() {
+        // A record marks `nord`; a carry brings it into a second record, and
+        // a carry from that record into a third. The third's note names the
+        // line the mark was first marked on — not the second record's, which
+        // no write of it will ever land on — so the first record's write
+        // takes the mark out of the third, whose save then leaves another
+        // instance's newer theme alone.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        let mut dark = dch_config::SessionOverlay::new();
+        dark.set("display.theme", toml::Value::String("dark".to_string()));
+        write_envelope_with(dir.path(), id, stamp(10), &rows[..1], dark, None);
+        let path = dir.path().join(id.to_string()).join("session.json");
+        let mut nord = dch_config::SessionOverlay::new();
+        nord.set("display.theme", toml::Value::String("nord".to_string()));
+        let first = saver(dir.path(), id).with_overlay(nord);
+        let second = saver(dir.path(), id).settled();
+        second.carry_pending_of(&first);
+        let third = saver(dir.path(), id).settled();
+        third.carry_pending_of(&second);
+        assert!(
+            first
+                .rewrite_metadata()
+                .expect("the first record's write lands"),
+            "the file stood"
+        );
+        let record = third.record();
+        assert!(
+            !record
+                .overlay
+                .keys()
+                .any(|keys| keys.as_slice() == ["display", "theme"]),
+            "the mark went from the third record as the first line landed it"
+        );
+        let mut gruvbox = dch_config::SessionOverlay::new();
+        gruvbox.set("display.theme", toml::Value::String("gruvbox".to_string()));
+        let other = saver(dir.path(), id).with_overlay(gruvbox);
+        assert!(
+            other
+                .rewrite_metadata()
+                .expect("another instance's save lands"),
+            "the file stood"
+        );
+        assert!(
+            third
+                .rewrite_metadata()
+                .expect("the third record's save lands"),
+            "the file stood"
+        );
+        let held = load_envelope(&path, id, dir.path()).expect("the file");
+        assert_eq!(
+            held.config.get("display.theme"),
+            Some(&toml::Value::String("gruvbox".to_string())),
+            "the third record's save leaves the newer theme alone"
         );
     }
 

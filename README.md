@@ -727,7 +727,11 @@ opened logs nothing rather than into the drawing, and says so on start.
 The reader reads it back without a run: `--telemetry-list`,
 `--telemetry-show <session>` and `--telemetry-tail <session>` — one line
 per record, numbers and identifiers only, content under `--telemetry-full`
-and only as the file holds it.
+and only as the file holds it. The run's own log is no content destination
+at any level: it records events alone and never a span's fields, so the
+prompt, the reply and a tool call's arguments and result — which ride the
+engine's spans for the exporters that capture them — reach no log line, in
+text or in JSON, under `debug` as under `info`.
 
 ## License
 
