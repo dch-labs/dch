@@ -179,12 +179,12 @@ pub(crate) fn launch_saver(
         model: document_model,
         refused,
         flag_mode,
+        flag_model,
     } = resumed;
     let built = crate::session::SessionSaver::with_model(
         session_id,
         document_model.unwrap_or_else(|| model.clone()),
     )
-    .with_workdir(workdir)
     .with_title(title)
     .with_permission_mode(permission_mode)
     .with_overlay(overlay.clone())
@@ -193,7 +193,12 @@ pub(crate) fn launch_saver(
     let built = built
         .settled()
         .with_defaults_hash(Some(defaults_hash))
-        .with_overlay_entries_removed(&refused);
+        .with_overlay_entries_removed(&refused)
+        .with_workdir(workdir);
+    let built = match flag_model {
+        Some(model) => built.with_named_model(&model),
+        None => built,
+    };
     let built = match flag_mode {
         Some(mode) => built.with_standing_override(mode, &overlay),
         None => built,
@@ -237,7 +242,7 @@ pub(crate) struct ResumedFacts {
     /// saved — and nothing else of the layer is marked, so the first
     /// publish takes out the entry the launch notice named and leaves the
     /// file's other entries as the file has them.
-    pub(crate) refused: Vec<String>,
+    pub(crate) refused: Vec<(String, toml::Value)>,
 
     /// The mode a launch flag names, when one stands.
     ///
@@ -246,6 +251,14 @@ pub(crate) struct ResumedFacts {
     /// change, so the first publish writes them and the next resume
     /// without a flag finds them on disk.
     pub(crate) flag_mode: Option<dch_config::PermissionMode>,
+
+    /// The model a launch flag names, when one stands.
+    ///
+    /// Read off the launch flags layer, where `--model` states it: the
+    /// launch saver marks the adopted layer's `api.model` entry to the
+    /// flag's name, so the layer, the envelope and the next resume agree on
+    /// the model the session last ran.
+    pub(crate) flag_model: Option<String>,
 }
 
 /// The launch identity and the save target it writes through.
@@ -331,6 +344,12 @@ pub(crate) fn launch_identity(
                     .cloned()
                     .collect(),
                 flag_mode: launch.permission_named.then_some(flag_mode),
+                flag_model: launch
+                    .flags
+                    .get("api.model")
+                    .and_then(toml::Value::as_str)
+                    .filter(|model| !model.trim().is_empty())
+                    .map(str::to_string),
             },
         ),
         session_id,
@@ -680,6 +699,15 @@ async fn close_the_session_run(
     session
 }
 
+/// The names alone of a refused or dropped list, in its order.
+///
+/// The notice's spelling: an operator reads which settings a resume
+/// refused or dropped by name, and the value beside each name in the list
+/// is the saver's to act on, not the terminal's to print.
+fn paths_of(entries: &[(String, toml::Value)]) -> Vec<String> {
+    entries.iter().map(|(path, _)| path.clone()).collect()
+}
+
 /// Host one interactive session end to end.
 ///
 /// Every construction step — config, working directory, agent,
@@ -718,13 +746,13 @@ pub(crate) async fn run_tui_session(
     if !launch.refused_overlay.is_empty() {
         crate::signals::report(&format!(
             "dch: refused session setting(s) a saved session may not carry: {}",
-            launch.refused_overlay.join(", ")
+            paths_of(&launch.refused_overlay).join(", ")
         ));
     }
     if !launch.dropped_overlay.is_empty() {
         crate::signals::report(&format!(
             "dch: dropped session setting(s) the current defaults refuse: {}",
-            launch.dropped_overlay.join(", ")
+            paths_of(&launch.dropped_overlay).join(", ")
         ));
     }
     let config = launch.effective.clone();
@@ -1614,6 +1642,16 @@ pub(crate) enum ResumedConfigError {
     Unresolvable(String),
 }
 
+/// What the live resume's read of the saved layer hands back: the resolved
+/// configuration, the adopted layer, the notice naming what was refused or
+/// dropped, and those entries by path and value for the saver's removal.
+type AdoptedLayer = (
+    dch_config::DchConfig,
+    dch_config::SessionOverlay,
+    Option<String>,
+    Vec<(String, toml::Value)>,
+);
+
 /// Resolve the resumed session's own layer over the defaults, with this
 /// run's flags above it.
 ///
@@ -1640,15 +1678,7 @@ pub(crate) enum ResumedConfigError {
 fn resumed_run_config(
     context: &DriverContext,
     outcome: &crate::resume::ResumeOutcome,
-) -> Result<
-    (
-        dch_config::DchConfig,
-        dch_config::SessionOverlay,
-        Option<String>,
-        Vec<String>,
-    ),
-    ResumedConfigError,
-> {
+) -> Result<AdoptedLayer, ResumedConfigError> {
     let mut overlay = outcome.overlay.clone();
     if overlay.get("api.model").is_none() && !outcome.model.trim().is_empty() {
         overlay.set("api.model", toml::Value::String(outcome.model.clone()));
@@ -1671,13 +1701,13 @@ fn resumed_run_config(
         format!(
             "refused session setting(s) a saved session may not carry: {} — the rest is \
              your defaults file's",
-            refused.join(", ")
+            paths_of(&refused).join(", ")
         )
     });
     let dropped_notice = (!dropped.is_empty()).then(|| {
         format!(
             "dropped session setting(s) the current defaults refuse: {}",
-            dropped.join(", ")
+            paths_of(&dropped).join(", ")
         )
     });
     let layer_notice = join_notices(refused_notice, dropped_notice);
@@ -2533,6 +2563,210 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_launch_saver_marks_the_run_s_workdir_over_the_file_s() {
+        // A session saved under `/repo/a` is launched from `/repo/b` with
+        // every entry of its layer adopted. The launch saver marks the run's
+        // working directory after the settle, where an earlier mark would
+        // have been cleared, so the first publish moves the file's working
+        // directory to the one the runner uses.
+        let runner = crate::tui::test_support::unreachable_runner().await;
+        let (_, state) = TuiObserverState::new().into_observer();
+        let mut app = TuiApp::from_observer_state(
+            crate::tui::test_support::unreachable_config(),
+            state.clone(),
+        );
+        let home = tempfile::tempdir().expect("a home");
+        let home_env = loopctl::testing::EnvGuard::acquire(&["HOME"]);
+        home_env.set("HOME", home.path().to_str().expect("a utf-8 home"));
+        let sessions = home.path().join(".dch").join("sessions");
+        let session_id = uuid::Uuid::new_v4();
+        let overlay = dch_config::SessionOverlay::new();
+        crate::session::SessionSaver::with_base_dir(session_id, "m".to_string(), sessions.clone())
+            .with_workdir(std::path::Path::new("/repo/a"))
+            .with_overlay(overlay.clone())
+            .settled()
+            .save_at(
+                &[dch_tui::TuiMessage::User {
+                    text: "the saved turn".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    steered: false,
+                    unsent: false,
+                }],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the resumed file stands under the old directory");
+        let outcome = crate::resume::ResumeOutcome {
+            session_id,
+            model: "m".to_string(),
+            messages: Vec::new(),
+            machine: None,
+            tokens: crate::session::SessionTokens::default(),
+            machine_compactions: 0,
+            title: None,
+            permission_mode: None,
+            overlay,
+            history: Vec::new(),
+            defaults_hash: Some(7),
+            saved_at: chrono::Utc::now(),
+        };
+        let launch = LaunchConfig {
+            defaults: crate::tui::test_support::unreachable_config(),
+            defaults_source: None,
+            defaults_dir: std::path::PathBuf::from("."),
+            defaults_hash: 7,
+            flags: dch_config::SessionOverlay::new(),
+            overlay: dch_config::SessionOverlay::new(),
+            refused_overlay: Vec::new(),
+            dropped_overlay: Vec::new(),
+            effective: crate::tui::test_support::unreachable_config(),
+            permission_named: false,
+        };
+        let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (telemetry, _join) = recorder_over(&kept);
+        let (saver, _, _) = launch_identity(
+            (&mut app, &state),
+            ResumeControl::Resumed(outcome),
+            (&runner, &telemetry),
+            &launch,
+            dch_config::PermissionMode::Interactive,
+            "m".to_string(),
+            std::path::Path::new("/repo/b"),
+        );
+        saver
+            .save_at(
+                &[dch_tui::TuiMessage::User {
+                    text: "the resumed turn".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    steered: false,
+                    unsent: false,
+                }],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the launch's first publish lands");
+        let written: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(sessions.join(session_id.to_string()).join("session.json"))
+                .expect("the file reads"),
+        )
+        .expect("the file parses");
+        assert_eq!(
+            written["workdir"],
+            serde_json::json!("/repo/b"),
+            "the run's working directory over the file's: marked after the settling"
+        );
+        let _report = telemetry.shutdown(std::time::Duration::from_secs(5));
+        drop(home_env);
+    }
+
+    #[tokio::test]
+    async fn a_launch_model_flag_is_marked_into_the_layer_over_the_saved_name() {
+        // A session whose layer names `m-first` is launched with `--model
+        // m-cli`: the flag names the run's model and the envelope says so,
+        // and the launch saver marks the layer's `api.model` entry to the
+        // flag's name after the settle, so the first publish writes it and
+        // the next resume resolves the model the envelope names; the
+        // document's theme stands as it was.
+        let runner = crate::tui::test_support::unreachable_runner().await;
+        let (_, state) = TuiObserverState::new().into_observer();
+        let mut app = TuiApp::from_observer_state(
+            crate::tui::test_support::unreachable_config(),
+            state.clone(),
+        );
+        let home = tempfile::tempdir().expect("a home");
+        let home_env = loopctl::testing::EnvGuard::acquire(&["HOME"]);
+        home_env.set("HOME", home.path().to_str().expect("a utf-8 home"));
+        let sessions = home.path().join(".dch").join("sessions");
+        let session_id = uuid::Uuid::new_v4();
+        let mut stored = dch_config::SessionOverlay::new();
+        stored.set("display.theme", toml::Value::String("dark".to_string()));
+        stored.set("api.model", toml::Value::String("m-first".to_string()));
+        crate::session::SessionSaver::with_base_dir(
+            session_id,
+            "m-first".to_string(),
+            sessions.clone(),
+        )
+        .with_overlay(stored.clone())
+        .settled()
+        .save_at(
+            &[dch_tui::TuiMessage::User {
+                text: "the saved turn".to_string(),
+                timestamp: chrono::Utc::now(),
+                steered: false,
+                unsent: false,
+            }],
+            crate::session::SessionTokens::default(),
+            chrono::Utc::now(),
+        )
+        .expect("the resumed file stands as saved");
+        let outcome = crate::resume::ResumeOutcome {
+            session_id,
+            model: "m-first".to_string(),
+            messages: Vec::new(),
+            machine: None,
+            tokens: crate::session::SessionTokens::default(),
+            machine_compactions: 0,
+            title: None,
+            permission_mode: None,
+            overlay: stored.clone(),
+            history: Vec::new(),
+            defaults_hash: Some(7),
+            saved_at: chrono::Utc::now(),
+        };
+        let mut flags = dch_config::SessionOverlay::new();
+        flags.set("api.model", toml::Value::String("m-cli".to_string()));
+        let launch = LaunchConfig {
+            defaults: crate::tui::test_support::unreachable_config(),
+            defaults_source: None,
+            defaults_dir: std::path::PathBuf::from("."),
+            defaults_hash: 7,
+            flags,
+            overlay: stored,
+            refused_overlay: Vec::new(),
+            dropped_overlay: Vec::new(),
+            effective: crate::tui::test_support::unreachable_config(),
+            permission_named: false,
+        };
+        let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (telemetry, _join) = recorder_over(&kept);
+        let (saver, _, _) = launch_identity(
+            (&mut app, &state),
+            ResumeControl::Resumed(outcome),
+            (&runner, &telemetry),
+            &launch,
+            dch_config::PermissionMode::Interactive,
+            "m-cli".to_string(),
+            std::path::Path::new("."),
+        );
+        saver
+            .save_at(
+                &[dch_tui::TuiMessage::User {
+                    text: "the resumed turn".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    steered: false,
+                    unsent: false,
+                }],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the launch's first publish lands");
+        let held = crate::session::load_with_meta_in(session_id, &sessions).expect("the file");
+        assert_eq!(held.model, "m-cli", "the envelope names the flag's model");
+        assert_eq!(
+            held.overlay.get("api.model"),
+            Some(&toml::Value::String("m-cli".to_string())),
+            "and the layer's entry follows it: the next resume resolves what the envelope names"
+        );
+        assert_eq!(
+            held.overlay.get("display.theme"),
+            Some(&toml::Value::String("dark".to_string())),
+            "and the document's theme stands as it was"
+        );
+        let _report = telemetry.shutdown(std::time::Duration::from_secs(5));
+        drop(home_env);
+    }
+
+    #[tokio::test]
     async fn a_launch_flag_mode_is_marked_over_the_settled_adoption_and_nothing_else() {
         // A session saved under `auto` is launched with `--permission-mode
         // read-only`: the flag is the process's standing override, marked
@@ -2703,7 +2937,10 @@ mod tests {
             flags: dch_config::SessionOverlay::new(),
             overlay: adopted,
             refused_overlay: Vec::new(),
-            dropped_overlay: vec!["runner.max_turns".to_string()],
+            dropped_overlay: vec![(
+                "runner.max_turns".to_string(),
+                toml::Value::String("not-a-number".to_string()),
+            )],
             effective: crate::tui::test_support::unreachable_config(),
             permission_named: false,
         };

@@ -158,8 +158,9 @@ impl SessionOverlay {
     /// The trust boundary's cut, in path order: each stated leaf is read
     /// against [`session_may_carry`](crate::config::fields::session_may_carry)
     /// — the session keeps its own keys and loses the operator's — and the
-    /// refused paths come back named, so a resume can say what the saved
-    /// document tried to carry. An array the document states whole is one
+    /// refused entries come back named with the value stated at each, so a
+    /// resume can say what the saved document tried to carry and take it
+    /// out by that value. An array the document states whole is one
     /// entry, refused or kept as a unit; a table is cut leaf by leaf, so a
     /// section holding both a session's key and the operator's keeps the one
     /// and refuses the other. Nothing of a refused entry is kept in part. Each
@@ -169,14 +170,14 @@ impl SessionOverlay {
     /// spells a path is refused rather than read as that path — and what is
     /// kept keeps the shape it was stated in.
     #[must_use]
-    pub fn session_owned(&self) -> (SessionOverlay, Vec<String>) {
+    pub fn session_owned(&self) -> (SessionOverlay, Vec<(String, toml::Value)>) {
         let mut kept = SessionOverlay::new();
         let mut refused = Vec::new();
         for (segments, value) in self.leaves() {
             if crate::config::fields::session_may_carry_segments(&segments) {
                 kept.set_segments(&segments, value);
             } else {
-                refused.push(segments.join("."));
+                refused.push((segments.join("."), value));
             }
         }
         (kept, refused)
@@ -341,8 +342,11 @@ mod tests {
         );
         assert_eq!(
             refused,
-            vec!["display.theme".to_string()],
-            "the quoted key is refused by the only spelling a notice has"
+            vec![(
+                "display.theme".to_string(),
+                toml::Value::String("nord".to_string()),
+            )],
+            "the quoted key is refused by the only spelling a notice has, with the value stated at it"
         );
     }
 

@@ -669,13 +669,13 @@ struct Changes {
     /// a save in between names the defaults the loop still runs.
     hash: Option<(Option<u64>, u64)>,
 
-    /// The overlay keys that moved: the value each took — `None` where it
-    /// was removed — and the revision marked at.
+    /// The overlay keys that moved: the mark each took
+    /// ([`OverlayMark`]) and the revision marked at.
     ///
     /// Keyed by dotted path as the overlay's leaves spell it, so a save
     /// puts a moved key over the file's and leaves every other key of the
     /// file's overlay as it found it.
-    overlay: std::collections::BTreeMap<String, (Option<toml::Value>, u64)>,
+    overlay: std::collections::BTreeMap<String, (OverlayMark, u64)>,
 
     /// The recall entries added since the saver's list last stood as the
     /// file's: the text, which occurrence of it in the saver's list this
@@ -758,7 +758,13 @@ impl Changes {
             let (was, is) = (from.get(path), to.get(path));
             if was != is {
                 let at = self.mark();
-                self.overlay.insert(path.clone(), (is.cloned(), at));
+                self.overlay.insert(
+                    path.clone(),
+                    (
+                        is.cloned().map_or(OverlayMark::Remove, OverlayMark::Set),
+                        at,
+                    ),
+                );
             }
         }
     }
@@ -853,9 +859,9 @@ impl Changes {
         Self::carry_slot(title, from.title.as_ref(), &mut next);
         Self::carry_slot(mode, from.mode.as_ref(), &mut next);
         Self::carry_slot(hash, from.hash.as_ref(), &mut next);
-        for (path, (value, _)) in &from.overlay {
+        for (path, (mark, _)) in &from.overlay {
             if !overlay.contains_key(path) {
-                overlay.insert(path.clone(), (value.clone(), next()));
+                overlay.insert(path.clone(), (mark.clone(), next()));
             }
         }
         for (entry, occurrence, _) in &from.recall {
@@ -898,7 +904,9 @@ impl Changes {
 
     /// A setting marked moved takes the value it was marked with, and every other setting
     /// stands as the file has it, whoever wrote it. The overlay key by
-    /// key, a removal taking its key out. The recall is the file's list
+    /// key: a moved key over the file's, a removal taking its key out, a
+    /// refused entry's removal only while the file still holds the refused
+    /// value. The recall is the file's list
     /// under the entries added since; each addition lands to its occurrence
     /// and never past it, so a prompt re-sent after another is kept and an
     /// older envelope's replayed addition adds nothing.
@@ -918,13 +926,18 @@ impl Changes {
         if let Some((hash, _)) = &self.hash {
             file.defaults_hash = *hash;
         }
-        for (path, (value, _)) in &self.overlay {
-            match value {
-                Some(value) => {
+        for (path, (mark, _)) in &self.overlay {
+            match mark {
+                OverlayMark::Set(value) => {
                     file.overlay.set(path, value.clone());
                 }
-                None => {
+                OverlayMark::Remove => {
                     file.overlay.remove(path);
+                }
+                OverlayMark::RemoveIf(refused) => {
+                    if file.overlay.get(path) == Some(refused) {
+                        file.overlay.remove(path);
+                    }
                 }
             }
         }
@@ -946,6 +959,31 @@ impl Changes {
     }
 }
 
+/// What a marked overlay key takes at the write.
+///
+/// The three ways [`over`](Changes::over) answers a marked key against the
+/// file's value, so the record never spells a removal as one kind of thing:
+/// a `/unset` removes whatever stands, and a resume's cleanup removes only
+/// what it refused.
+#[derive(Debug, Clone)]
+enum OverlayMark {
+    /// The key is set to this value.
+    ///
+    /// A `/set`'s or a flag's word, over whatever the file holds.
+    Set(toml::Value),
+
+    /// The key leaves, whatever the file holds.
+    ///
+    /// A `/unset`'s removal: the key was the session's to drop, and no
+    /// value another instance put there since is a reason to keep it.
+    Remove,
+
+    /// The key leaves only while the file holds this value: a refused
+    /// entry's cleanup, which must not take a valid value another instance
+    /// put at the key since the resume read the refused one.
+    RemoveIf(toml::Value),
+}
+
 #[cfg(test)]
 thread_local! {
     /// A pin's hook, run once between a publish's snapshot of the record
@@ -964,6 +1002,32 @@ thread_local! {
 #[cfg(test)]
 fn publish_snapshotted() {
     PUBLISH_SNAPSHOTTED.with_borrow_mut(|hook| {
+        if let Some(hook) = hook.take() {
+            hook();
+        }
+    });
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A pin's hook, run once between a carry's snapshot of the replaced
+    /// record and its merge into this one, where a write may land in the
+    /// TUI.
+    ///
+    /// Taken when it runs, so one carry consumes one hook; the pin that
+    /// sets it is the one proving a mark a write landed meanwhile does not
+    /// come back from the snapshot.
+    static CARRY_SNAPSHOTTED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run and clear the carry's snapshot hook, for a pin.
+///
+/// Nothing to a run that set no hook: the carry's seam exists only where a
+/// pin stands in it.
+#[cfg(test)]
+fn carry_snapshotted() {
+    CARRY_SNAPSHOTTED.with_borrow_mut(|hook| {
         if let Some(hook) = hook.take() {
             hook();
         }
@@ -1250,9 +1314,10 @@ impl SessionSaver {
         self.changed(|changes| {
             let at = changes.mark();
             changes.mode = Some((Some(mode), at));
-            changes
-                .overlay
-                .insert("runner.permission_mode".to_string(), (Some(entry), at));
+            changes.overlay.insert(
+                "runner.permission_mode".to_string(),
+                (OverlayMark::Set(entry), at),
+            );
         });
         self
     }
@@ -1323,11 +1388,19 @@ impl SessionSaver {
         if let Some((hash, _)) = &pending.hash {
             copy.defaults_hash = *hash;
         }
-        for (path, (value, _)) in &pending.overlay {
-            if let Some(set) = value {
-                copy.overlay.set(path, set.clone());
-            } else {
-                copy.overlay.remove(path);
+        for (path, (mark, _)) in &pending.overlay {
+            match mark {
+                OverlayMark::Set(set) => {
+                    copy.overlay.set(path, set.clone());
+                }
+                OverlayMark::Remove => {
+                    copy.overlay.remove(path);
+                }
+                OverlayMark::RemoveIf(refused) => {
+                    if copy.overlay.get(path) == Some(refused) {
+                        copy.overlay.remove(path);
+                    }
+                }
             }
         }
         for (entry, occurrence, _) in &pending.recall {
@@ -1354,30 +1427,58 @@ impl SessionSaver {
     /// stands. The copy's record is left as it stands, and nothing of its
     /// numbering is read here beyond the marks themselves: what its line
     /// has already landed it no longer holds
-    /// ([`record`](Self::record)).
+    /// ([`record`](Self::record)). A saver that shares this record carries
+    /// nothing: the record holds every mark it had, less what a write has
+    /// acknowledged since, and a mark a write landed between the snapshot
+    /// and the merge must not come back from the snapshot.
     pub(crate) fn carry_pending_of(&self, replaced: &Self) {
+        if Arc::ptr_eq(&self.changes, &replaced.changes) {
+            return;
+        }
         let from = replaced.record();
+        #[cfg(test)]
+        carry_snapshotted();
         self.changed(|changes| changes.carry_unmarked(&from));
     }
 
-    /// Mark the saved layer's `paths` removed: an adoption's cleanup, key
-    /// by key.
+    /// Record a launch flag's model as the layer's own, over whatever name
+    /// the layer carried.
+    ///
+    /// A `--model` flag names the run's model, and the envelope says so. The
+    /// layer's `api.model` entry — the name a `/model` or an earlier resume
+    /// left — would otherwise still name another model, and the next resume
+    /// would resolve that one over the envelope's. The entry is marked to
+    /// the flag's name, so the layer, the envelope and the next resume
+    /// agree; nothing else of the layer moves.
+    #[must_use]
+    pub(crate) fn with_named_model(self, model: &str) -> Self {
+        let mut named = self.overlay.clone();
+        named.set("api.model", toml::Value::String(model.to_string()));
+        self.with_overlay(named)
+    }
+
+    /// Mark the saved layer's refused `entries` out — each path with the
+    /// value the document stated at it — while the file still holds that
+    /// value: an adoption's cleanup, key by key.
     ///
     /// A resume that refused or dropped entries of the document's layer
     /// adopts the rest, and the file still carries every entry as it was
-    /// saved. Each refused or dropped path is marked removed, and
-    /// [`over`](Changes::over) takes that key out while every other entry
-    /// of the file's overlay, and its recall, stand as the file has them:
-    /// a preset another instance selected, or a prompt it saved, between
-    /// the resume's read and this saver's write survives the cleanup. The
-    /// saver's own overlay already lacks the entries; nothing else is
-    /// marked.
+    /// saved. Each is marked removed on its value, and
+    /// [`over`](Changes::over) takes the key out only while the file holds
+    /// what was refused, leaving every other entry of the file's overlay,
+    /// and its recall, as the file has them: a preset another instance
+    /// selected, a prompt it saved, or a valid value it put at a refused
+    /// key, between the resume's read and this saver's write survives the
+    /// cleanup. The saver's own overlay already lacks the entries; nothing
+    /// else is marked.
     #[must_use]
-    pub(crate) fn with_overlay_entries_removed(self, paths: &[String]) -> Self {
+    pub(crate) fn with_overlay_entries_removed(self, entries: &[(String, toml::Value)]) -> Self {
         self.changed(|changes| {
-            for path in paths {
+            for (path, value) in entries {
                 let at = changes.mark();
-                changes.overlay.insert(path.clone(), (None, at));
+                changes
+                    .overlay
+                    .insert(path.clone(), (OverlayMark::RemoveIf(value.clone()), at));
             }
         });
         self
@@ -1446,6 +1547,15 @@ impl SessionSaver {
     #[must_use]
     pub fn title(&self) -> Option<&str> {
         self.title.as_deref()
+    }
+
+    /// The directory the session runs in, as the envelope records it.
+    ///
+    /// A read-only view for the retarget: the saver a live resume builds
+    /// marks the run's working directory afresh, and this is the one the run
+    /// has been using — `None` for a saver that never recorded one.
+    pub(crate) fn workdir(&self) -> Option<&str> {
+        self.workdir.as_deref()
     }
 
     /// The model the session runs, as the envelope records it.
@@ -1911,6 +2021,27 @@ impl SessionSaver {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         copied_through != u64::MAX && std::sync::Arc::ptr_eq(&line, &theirs.acknowledged)
+    }
+
+    /// Forget the standing override's marks — the mode and its overlay
+    /// entry — when marked at or before `through`.
+    ///
+    /// The writer's settle of a restamped entry the worker wrote: the copy's
+    /// save carried exactly those two marks of the live record's, so exactly
+    /// those two go as written. A removal the resume marked below them, and
+    /// a commit marked above, stand for the entry carrying them; the running
+    /// process's mode does not move.
+    pub(crate) fn settle_standing(&self, through: u64) {
+        let mut record = self
+            .changes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if record.mode.as_ref().is_some_and(|(_, at)| *at <= through) {
+            record.mode = None;
+        }
+        record
+            .overlay
+            .retain(|path, (_, at)| !(path == "runner.permission_mode" && *at <= through));
     }
 
     /// Settle this saver's record through `written`, a revision another
@@ -3750,6 +3881,172 @@ mod tests {
     }
 
     #[test]
+    fn a_carry_from_a_shared_record_does_not_bring_back_what_a_write_landed_meanwhile() {
+        // A live saver marks `nord`, and an envelope is pinned from a saver
+        // sharing its record. The envelope's write lands — `nord` on disk,
+        // acknowledged on the shared record — another instance saves
+        // `gruvbox`, and a commit's carry from the envelope precedes its
+        // save. The carry takes nothing from a record the saver shares, so
+        // the commit's save leaves `gruvbox`: where a snapshot is taken at
+        // all, the pin's hook lands the envelope's write between it and the
+        // merge, and a mark the write landed must not come back from the
+        // snapshot; a carry from a shared record takes none, and the write is
+        // landed after it.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        let mut dark = dch_config::SessionOverlay::new();
+        dark.set("display.theme", toml::Value::String("dark".to_string()));
+        write_envelope_with(dir.path(), id, stamp(10), &rows[..1], dark, None);
+        let path = dir.path().join(id.to_string()).join("session.json");
+        let mut nord = dch_config::SessionOverlay::new();
+        nord.set("display.theme", toml::Value::String("nord".to_string()));
+        let live = saver(dir.path(), id).with_overlay(nord);
+        let queued = live.with_identity(id, "test-model".to_string());
+        let landed = std::rc::Rc::new(std::cell::Cell::new(false));
+        {
+            let for_hook = queued.with_identity(id, "test-model".to_string());
+            let landed = std::rc::Rc::clone(&landed);
+            CARRY_SNAPSHOTTED.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    assert!(
+                        for_hook
+                            .rewrite_metadata()
+                            .expect("the envelope's write lands"),
+                        "the file stood"
+                    );
+                    landed.set(true);
+                }));
+            });
+        }
+        live.carry_pending_of(&queued);
+        if !landed.get() {
+            assert!(
+                queued
+                    .rewrite_metadata()
+                    .expect("the envelope's write lands"),
+                "the file stood"
+            );
+        }
+        let mut gruvbox = dch_config::SessionOverlay::new();
+        gruvbox.set("display.theme", toml::Value::String("gruvbox".to_string()));
+        let other = saver(dir.path(), id).with_overlay(gruvbox);
+        assert!(
+            other
+                .rewrite_metadata()
+                .expect("another instance's save lands"),
+            "the file stood"
+        );
+        assert!(
+            live.rewrite_metadata().expect("the commit's save lands"),
+            "the file stood"
+        );
+        let held = load_envelope(&path, id, dir.path()).expect("the file");
+        assert_eq!(
+            held.config.get("display.theme"),
+            Some(&toml::Value::String("gruvbox".to_string())),
+            "the landed nord is not re-marked from a stale snapshot: another instance's theme stands"
+        );
+    }
+
+    #[test]
+    fn a_standing_settle_forgets_the_two_standing_marks_and_nothing_below_them() {
+        // A resume's saver marks a refused path removed, the standing
+        // override above it, and a commit above that. Settled through the
+        // standing marks' revision, the mode and its entry go; the removal
+        // below and the commit above stand, and the mode the saver runs
+        // under does not move.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let overlay = dch_config::SessionOverlay::new();
+        let saver = saver(dir.path(), id)
+            .settled()
+            .with_overlay_entries_removed(&[(
+                "runner.max_turns".to_string(),
+                toml::Value::String("not-a-number".to_string()),
+            )])
+            .with_standing_override(dch_config::PermissionMode::ReadOnly, &overlay)
+            .with_title(Some("the later commit".to_string()));
+        let through = saver
+            .mode_marked_at()
+            .expect("the standing marks are marked");
+        assert_eq!(
+            through, 2,
+            "the removal below, the standing marks, the commit above"
+        );
+        saver.settle_standing(through);
+        let record = saver.record();
+        assert!(
+            record.mode.is_none() && !record.overlay.contains_key("runner.permission_mode"),
+            "the two standing marks go as written"
+        );
+        assert!(
+            record.overlay.contains_key("runner.max_turns") && record.title.is_some(),
+            "the removal below and the commit above stand"
+        );
+        assert_eq!(
+            saver.permission_mode(),
+            Some(dch_config::PermissionMode::ReadOnly),
+            "and the mode the saver runs under does not move"
+        );
+    }
+
+    #[test]
+    fn a_refused_entry_s_removal_spares_a_valid_value_another_instance_put_at_the_key() {
+        // A resume dropped the saved layer's preset selection — today's
+        // defaults refuse that preset — and marks it removed on its value.
+        // Before the cleanup write lands, another instance selects a preset
+        // the defaults accept, at the same key. The removal is the refused
+        // entry's, not the key's: the file keeps the valid selection, and
+        // the refused value is gone with the write that carried it.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        let mut saved = dch_config::SessionOverlay::new();
+        saved.set(
+            "permissions.preset",
+            toml::Value::String("gone".to_string()),
+        );
+        saved.set("display.theme", toml::Value::String("dark".to_string()));
+        saver(dir.path(), id)
+            .with_overlay(saved.clone())
+            .save_at(&rows[..1], SessionTokens::default(), stamp(10))
+            .expect("the file stands with the refused selection");
+        let path = dir.path().join(id.to_string()).join("session.json");
+        let mut adopted = saved;
+        adopted.remove("permissions.preset");
+        let resumed = saver(dir.path(), id)
+            .with_overlay(adopted)
+            .settled()
+            .with_overlay_entries_removed(&[(
+                "permissions.preset".to_string(),
+                toml::Value::String("gone".to_string()),
+            )]);
+        let mut valid = dch_config::SessionOverlay::new();
+        valid.set(
+            "permissions.preset",
+            toml::Value::String("work".to_string()),
+        );
+        let other = saver(dir.path(), id).with_overlay(valid);
+        assert!(
+            other
+                .rewrite_metadata()
+                .expect("another instance's save lands"),
+            "the file stood"
+        );
+        assert!(
+            resumed.rewrite_metadata().expect("the cleanup write lands"),
+            "the file stood"
+        );
+        let held = load_envelope(&path, id, dir.path()).expect("the file");
+        assert_eq!(
+            held.config.get("permissions.preset"),
+            Some(&toml::Value::String("work".to_string())),
+            "the removal takes the refused value alone: a valid selection at the key stands"
+        );
+    }
+
+    #[test]
     fn a_record_is_detached_only_from_the_line_it_was_copied_on() {
         // The worker's qualification before it transfers an acknowledgement:
         // a copy is detached from its source and from whatever shares the
@@ -4277,7 +4574,10 @@ mod tests {
             .with_overlay(adopted)
             .settled()
             .with_defaults_hash(Some(7))
-            .with_overlay_entries_removed(&["runner.max_turns".to_string()]);
+            .with_overlay_entries_removed(&[(
+                "runner.max_turns".to_string(),
+                toml::Value::String("not-a-number".to_string()),
+            )]);
         let mut preset = dch_config::SessionOverlay::new();
         preset.set("display.theme", toml::Value::String("light".to_string()));
         let other = saver(dir.path(), id)

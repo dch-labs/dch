@@ -131,9 +131,11 @@ Resume a saved session — the restored conversation seeds the display
 and the agent's context (tool blocks carry their retained command
 and output, so the model remembers what its tools returned),
 further auto-saves keep writing the same session file, and the run
-uses the current configuration's model and provider (the model the
-session was saved under is provenance for `--list-sessions`;
-`--model` overrides the configuration):
+continues on the model the session last ran — a saved model that names
+a configured `[[models]]` entry selects that entry's provider and
+endpoint for the restored context, the current configuration's model
+applying only when the saved one names none; `--model` overrides both,
+and `--list-sessions` shows the saved model for each entry):
 
 ```bash
 dch --resume 01234567-89ab-cdef-0123-456789abcdef   # in the TUI

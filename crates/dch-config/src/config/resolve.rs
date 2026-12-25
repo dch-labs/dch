@@ -115,20 +115,26 @@ pub struct AdoptedOverlay {
     /// the telemetry are built from, and what the saver writes back.
     pub overlay: SessionOverlay,
 
-    /// The stated paths a saved session may not carry, refused before anything was built.
+    /// The stated paths a saved session may not carry, refused before
+    /// anything was built, each with the value the document stated at it.
     ///
     /// The operator's territory in the saved document — an MCP server command,
     /// the containment opt-out, rule or preset definitions, a telemetry
-    /// collector, a credential — named in path order so the operator learns
-    /// the file tried to carry them. Never adopted, never written back.
-    pub refused: Vec<String>,
+    /// collector, a credential — named in path order so an operator learns
+    /// the file tried to carry them. Never adopted, never written back; the
+    /// value rides beside the name so a resume's cleanup takes the entry out
+    /// only while the file still holds what was refused, and a valid value
+    /// another instance put at the key since stands.
+    pub refused: Vec<(String, toml::Value)>,
 
-    /// The stated paths the current defaults refuse.
+    /// The stated paths the current defaults refuse, each with the value the
+    /// document stated at it.
     ///
     /// Session keys the defaults no longer accept — re-bounded, re-typed,
     /// re-validated — named so the operator can state them in the defaults
-    /// file to carry them again.
-    pub dropped: Vec<String>,
+    /// file to carry them again; the value rides beside the name as a
+    /// refusal's does, for the same conditional cleanup.
+    pub dropped: Vec<(String, toml::Value)>,
 }
 
 /// Adopt a resumed overlay against today's defaults, refusing what a session may not carry.
@@ -206,22 +212,22 @@ pub fn adopt_resumed_overlay(
         if resolve(defaults, &candidate, flags).is_ok() {
             adopted.set(path.as_str(), value);
         } else {
-            dropped.push(path);
+            dropped.push((path, value));
         }
     }
     loop {
         match resolve(defaults, &adopted, flags) {
             Ok(_) => break,
             Err(err) => {
-                let Some((path, _)) = adopted.entries().pop() else {
+                let Some((path, value)) = adopted.entries().pop() else {
                     return Err(err);
                 };
                 adopted.remove(path.as_str());
-                dropped.push(path);
+                dropped.push((path, value));
             }
         }
     }
-    dropped.sort();
+    dropped.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(AdoptedOverlay {
         overlay: adopted,
         refused,
@@ -301,6 +307,12 @@ fn deep_merge(document: &mut serde_json::Value, from: serde_json::Value) {
 
 #[cfg(test)]
 mod tests {
+
+    /// The names alone of a refused or dropped list, for the pins that read
+    /// them in path order.
+    fn paths(entries: &[(String, toml::Value)]) -> Vec<String> {
+        entries.iter().map(|(path, _)| path.clone()).collect()
+    }
     use super::*;
     use crate::ModelProfile;
     use crate::Verbosity;
@@ -546,7 +558,7 @@ mod tests {
         } = adopt_resumed_overlay(&defaults, &SessionOverlay::new(), &resumed)
             .expect("the boundary refuses, it does not fail");
         assert_eq!(
-            refused,
+            paths(&refused),
             vec![
                 "api.api_key".to_string(),
                 "mcp.servers".to_string(),
@@ -660,7 +672,7 @@ mod tests {
             "the selection is the session's to carry"
         );
         assert_eq!(
-            refused,
+            paths(&refused),
             vec!["permissions.presets.work.command".to_string()],
             "the definition is not"
         );
@@ -677,7 +689,7 @@ mod tests {
         } = adopt_resumed_overlay(&DchConfig::default(), &SessionOverlay::new(), &resumed)
             .expect("an unknown path is a refusal, never an error");
         assert_eq!(
-            refused,
+            paths(&refused),
             vec!["display.colour".to_string()],
             "the unknown path is named as the operator's territory"
         );
@@ -715,7 +727,7 @@ mod tests {
         } = adopt_resumed_overlay(&defaults, &SessionOverlay::new(), &resumed)
             .expect("the recovery answers");
         assert_eq!(
-            dropped,
+            paths(&dropped),
             vec!["permissions.preset".to_string()],
             "only the preset is dropped"
         );
@@ -928,7 +940,7 @@ mod tests {
         } = adopt_resumed_overlay(&DchConfig::default(), &SessionOverlay::new(), &resumed)
             .expect("the adoption resolves");
         assert_eq!(
-            dropped,
+            paths(&dropped),
             vec!["runner.turn_timeout_secs".to_string()],
             "the below-floor entry is named"
         );
@@ -994,7 +1006,7 @@ mod tests {
         } = adopt_resumed_overlay(&defaults, &SessionOverlay::new(), &resumed)
             .expect("the adoption resolves");
         assert_eq!(
-            dropped,
+            paths(&dropped),
             vec!["permissions.preset".to_string()],
             "the preset the defaults no longer define is the one entry that leaves"
         );
@@ -1021,7 +1033,7 @@ mod tests {
         } = adopt_resumed_overlay(&DchConfig::default(), &SessionOverlay::new(), &resumed)
             .expect("the adoption resolves");
         assert_eq!(
-            dropped,
+            paths(&dropped),
             Vec::<String>::new(),
             "nothing to drop is nothing dropped"
         );
