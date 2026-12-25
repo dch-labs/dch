@@ -132,6 +132,14 @@ pub struct SessionSaver {
     /// with the session's own prompts and nothing else's.
     pub(crate) history: Vec<String>,
 
+    /// How many times each text has been sent, as this saver has counted.
+    ///
+    /// Seeded by the first list the saver is given and advanced by every
+    /// entry the composer appends, and never reduced by the composer's
+    /// evictions: the number a re-sent text's occurrence is taken from, where
+    /// the list's own count of it has shrunk back with the oldest copy gone.
+    submitted: std::collections::HashMap<String, usize>,
+
     /// The defaults file's hash when this session last loaded it.
     ///
     /// Eight bytes, no values: a resume that finds a different hash says
@@ -689,9 +697,9 @@ struct Changes {
     overlay: std::collections::BTreeMap<Vec<String>, (OverlayMark, u64)>,
 
     /// The recall entries added since the saver's list last stood as the
-    /// file's: the text, which occurrence of it in the saver's list this
-    /// is — the first `A` of `A, B, A` is the first, the last the second —
-    /// and the revision marked at.
+    /// file's: the text, which submission of it this is — the first `A` of
+    /// `A, B, A` the first, the last the second, a re-sent text after its
+    /// oldest copy left the next — and the revision marked at.
     ///
     /// Append-only by construction: an entry the composer's cap dropped
     /// from the saver's list is no removal here, and the file's list only
@@ -795,33 +803,18 @@ impl Changes {
         }
     }
 
-    /// Record the recall entries `to` holds beyond `from`, in order and by
-    /// occurrence.
+    /// Record the recall entries the composer appended, each under the
+    /// submission number the saver counted for its text.
     ///
-    /// Counted as the editor lists them: an entry of `to` beyond what
-    /// `from` holds of the same text is an addition, numbered by how many
-    /// of that text `to` holds up to and including it, and one `from` held
-    /// that `to` dropped — the composer's cap at work — is no removal,
-    /// since the file's list is only ever added to. Whether the file's list
-    /// already holds an addition is read where it lands
-    /// ([`Self::over`]), by the same count.
-    fn recall_added(&mut self, from: &[String], to: &[String]) {
-        let mut counted = std::collections::HashMap::<&str, usize>::new();
-        for entry in from {
-            let count = counted.entry(entry.as_str()).or_default();
-            *count = count.saturating_add(1);
-        }
-        let mut seen = std::collections::HashMap::<&str, usize>::new();
-        for entry in to {
-            let occurrence = seen.entry(entry.as_str()).or_default();
-            *occurrence = occurrence.saturating_add(1);
-            match counted.get_mut(entry.as_str()) {
-                Some(left) if *left > 0 => *left = left.saturating_sub(1),
-                _ => {
-                    let at = self.mark();
-                    self.recall.push((entry.clone(), *occurrence, at));
-                }
-            }
+    /// An entry the composer evicted is no removal, since the file's list is
+    /// only ever added to, and a text re-sent after its oldest copy left is
+    /// an addition under its next number, not the one the list still shows.
+    /// Whether the file's list already holds an addition is read where it
+    /// lands ([`Self::over`]), by the same number.
+    fn recall_added(&mut self, additions: &[(String, usize)]) {
+        for (entry, occurrence) in additions {
+            let at = self.mark();
+            self.recall.push((entry.clone(), *occurrence, at));
         }
     }
 
@@ -829,12 +822,30 @@ impl Changes {
     /// landed write read its record at; a change marked after it stands.
     ///
     /// A slot, a key and a recall entry are judged by the same line: the
-    /// revision stamped into each when it was marked. The
-    /// revision is published to the line's copies first, so a detached one
-    /// reading it after this sees exactly what this write landed.
+    /// revision stamped into each when it was marked. The revision is
+    /// published to this record's counter, and a copy's landing also
+    /// publishes to the line what it persisted of the marks it inherited —
+    /// every one at or below its boundary was in the record the write read —
+    /// so a record carrying them watches the line and sees them landed; its
+    /// own marks, above the boundary, stay on its counter alone. A carried
+    /// mark the write read is published the same way to the line that owes
+    /// it, so a copy's landing of a mark it took from its source settles
+    /// every record carrying it from the source.
     fn acknowledge(&mut self, written: u64) {
         self.own
             .fetch_max(written, std::sync::atomic::Ordering::AcqRel);
+        if self.copied_through != u64::MAX {
+            let inherited = written.min(self.copied_through);
+            self.acknowledged
+                .fetch_max(inherited, std::sync::atomic::Ordering::AcqRel);
+        }
+        for carried in &self.carried {
+            if carried.here <= written {
+                carried
+                    .line
+                    .fetch_max(carried.at, std::sync::atomic::Ordering::AcqRel);
+            }
+        }
         Self::forget(&mut self.model, written);
         Self::forget(&mut self.workdir, written);
         Self::forget(&mut self.title, written);
@@ -875,6 +886,56 @@ impl Changes {
             }
         }
         self.carried = kept;
+    }
+
+    /// Note every mark above this record's boundary that no note names yet,
+    /// as a copy of this record is taken.
+    ///
+    /// The marks a copy takes whole from a source above the source's own
+    /// boundary are the source's own, or ones it carried in: the copy's
+    /// landing forgets them on the copy, and the source's landing of them
+    /// must settle the copy too — so each is noted with its provenance
+    /// ([`provenance_of`](Self::provenance_of)) while the source's boundary
+    /// and counter still stand, the one input the lookup reads. A mark that
+    /// already carries its note keeps it.
+    fn note_above_boundary(&mut self) {
+        let boundary = self.copied_through;
+        let mut owed = Vec::new();
+        let mut note = |key: CarriedKey, at: u64, changes: &Changes| {
+            if at > boundary
+                && !changes
+                    .carried
+                    .iter()
+                    .any(|carried| carried.key == key && carried.here == at)
+            {
+                let (line, at, bound) = changes.provenance_of(&key, at);
+                owed.push(Carried {
+                    key,
+                    line,
+                    at,
+                    here: at,
+                    bound,
+                });
+            }
+        };
+        for slot in [
+            (CarriedKey::Model, self.model.as_ref().map(|(_, at)| at)),
+            (CarriedKey::Workdir, self.workdir.as_ref().map(|(_, at)| at)),
+            (CarriedKey::Title, self.title.as_ref().map(|(_, at)| at)),
+            (CarriedKey::Mode, self.mode.as_ref().map(|(_, at)| at)),
+            (CarriedKey::Hash, self.hash.as_ref().map(|(_, at)| at)),
+        ] {
+            if let Some(at) = slot.1 {
+                note(slot.0, *at, self);
+            }
+        }
+        for (keys, (_, at)) in &self.overlay {
+            note(CarriedKey::Overlay(keys.clone()), *at, self);
+        }
+        for (entry, occurrence, at) in &self.recall {
+            note(CarriedKey::Recall(entry.clone(), *occurrence), *at, self);
+        }
+        self.carried.extend(owed);
     }
 
     /// Add every mark `from` holds for a slot, an overlay leaf or a recall
@@ -1406,6 +1467,32 @@ pub(crate) struct SessionTokens {
     pub(crate) context_tokens: u64,
 }
 
+/// The entries the composer appended to `from` to reach `to`, in order.
+///
+/// The composer's list is append-only with the oldest entry leaving first
+/// at the cap, so `to` is `from` past its evictions followed by what was
+/// appended: the shortest eviction prefix after which `from` begins `to`
+/// names the fewest entries appended, and everything after that prefix is
+/// new. A list that is a prefix of the next one has appended nothing to
+/// nothing evicted, and a list the composer reset appends nothing.
+#[must_use]
+fn appended_since(from: &[String], to: &[String]) -> Vec<String> {
+    let begins = |dropped: usize| {
+        from.len().saturating_sub(dropped) <= to.len()
+            && from
+                .iter()
+                .skip(dropped)
+                .zip(to)
+                .all(|(kept, new)| kept == new)
+    };
+    let kept = (0..=from.len()).find(|dropped| begins(*dropped));
+    let kept = kept.unwrap_or(from.len());
+    to.iter()
+        .skip(from.len().saturating_sub(kept))
+        .cloned()
+        .collect()
+}
+
 impl SessionSaver {
     /// Construct a saver that records the given model in the envelope.
     ///
@@ -1422,6 +1509,7 @@ impl SessionSaver {
             permission_mode: None,
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
+            submitted: std::collections::HashMap::new(),
             defaults_hash: None,
             base_dir: sessions_dir(),
             changes: Arc::new(Mutex::new(Changes::default())),
@@ -1442,6 +1530,7 @@ impl SessionSaver {
             permission_mode: None,
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
+            submitted: std::collections::HashMap::new(),
             defaults_hash: None,
             base_dir,
             changes: Arc::new(Mutex::new(Changes::default())),
@@ -1514,6 +1603,7 @@ impl SessionSaver {
             permission_mode: self.permission_mode,
             overlay: self.overlay.clone(),
             history: self.history.clone(),
+            submitted: self.submitted.clone(),
             defaults_hash: self.defaults_hash,
             base_dir: self.base_dir.clone(),
         }
@@ -1535,13 +1625,22 @@ impl SessionSaver {
     ///
     /// The composer's recall across a restart: one session's own list,
     /// capped like the editor's, written beside the transcript so a
-    /// resume seeds the editor with it. The entries the new list holds
-    /// beyond the saver's are recorded as additions ([`Changes`]), and a
-    /// save lands them after the file's own list rather than its copy over
-    /// it.
+    /// resume seeds the editor with it. The entries the composer appended
+    /// since the list the saver last held are recorded as additions
+    /// ([`Changes`]), each under its submission number
+    /// ([`submitted`](Self::submitted)), and a save lands them after the
+    /// file's own list rather than its copy over it. The first list a
+    /// saver is given seeds the count: the resumed document's, every entry
+    /// of it a submission the file already holds.
     #[must_use]
     pub fn with_history(mut self, history: Vec<String>) -> Self {
-        self.changed(|changes| changes.recall_added(&self.history, &history));
+        let mut additions = Vec::new();
+        for entry in appended_since(&self.history, &history) {
+            let count = self.submitted.entry(entry.clone()).or_default();
+            *count = count.saturating_add(1);
+            additions.push((entry, *count));
+        }
+        self.changed(|changes| changes.recall_added(&additions));
         self.history = history;
         self
     }
@@ -1664,6 +1763,7 @@ impl SessionSaver {
             permission_mode: self.permission_mode,
             overlay: self.overlay.clone(),
             history: self.history.clone(),
+            submitted: self.submitted.clone(),
             defaults_hash: self.defaults_hash,
             base_dir: self.base_dir.clone(),
         };
@@ -1700,6 +1800,7 @@ impl SessionSaver {
         for (entry, occurrence, _) in &pending.recall {
             Changes::add_occurrence(&mut copy.history, entry, *occurrence);
         }
+        pending.note_above_boundary();
         pending.copied_through = pending.copied_through.min(pending.revision);
         pending.own = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         *copy
@@ -4668,6 +4769,226 @@ mod tests {
             held.permission_mode,
             Some(dch_config::PermissionMode::Interactive),
             "the live record's save leaves the other writer's mode alone"
+        );
+    }
+
+    #[test]
+    fn a_copy_s_landing_publishes_the_inherited_marks_it_persisted_to_the_line() {
+        // A rebound copy carries an inherited `nord` below its boundary, and
+        // a commit carries that mark from the copy into the live record, its
+        // note naming the ancestor's line. The copy's write persists `nord`
+        // and publishes it to the line — the write read the inherited mark —
+        // so another instance's `gruvbox` stands under the live record's
+        // save, its carried note gone as landed.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        let mut dark = dch_config::SessionOverlay::new();
+        dark.set("display.theme", toml::Value::String("dark".to_string()));
+        write_envelope_with(dir.path(), id, stamp(10), &rows[..1], dark, None);
+        let path = dir.path().join(id.to_string()).join("session.json");
+        let mut nord = dch_config::SessionOverlay::new();
+        nord.set("display.theme", toml::Value::String("nord".to_string()));
+        let root = saver(dir.path(), id).with_overlay(nord);
+        let copy = saver(dir.path(), id).settled().with_pending_of(&root);
+        let live = saver(dir.path(), id).settled();
+        live.carry_pending_of(&copy);
+        assert!(
+            copy.rewrite_metadata().expect("the copy's write lands"),
+            "the file stood"
+        );
+        assert_eq!(
+            load_envelope(&path, id, dir.path())
+                .expect("the file")
+                .config
+                .get("display.theme"),
+            Some(&toml::Value::String("nord".to_string())),
+            "the fixture: the copy's write persisted the inherited mark"
+        );
+        let mut gruvbox = dch_config::SessionOverlay::new();
+        gruvbox.set("display.theme", toml::Value::String("gruvbox".to_string()));
+        let other = saver(dir.path(), id).with_overlay(gruvbox);
+        assert!(
+            other
+                .rewrite_metadata()
+                .expect("another instance's save lands"),
+            "the file stood"
+        );
+        let record = live.record();
+        assert!(
+            !record
+                .overlay
+                .keys()
+                .any(|keys| keys.as_slice() == ["display", "theme"]),
+            "the carried nord went as the copy's write landed it on the line"
+        );
+        assert!(
+            live.rewrite_metadata()
+                .expect("the live record's save lands"),
+            "the file stood"
+        );
+        let held = load_envelope(&path, id, dir.path()).expect("the file");
+        assert_eq!(
+            held.config.get("display.theme"),
+            Some(&toml::Value::String("gruvbox".to_string())),
+            "and the live record's save leaves the newer theme alone"
+        );
+    }
+
+    #[test]
+    fn a_copy_notes_the_marks_it_takes_above_its_source_s_boundary() {
+        // A source copy taken through revision 1 marks its standing override
+        // at 2 on its own counter, above its boundary, and a second copy is
+        // taken of it: the standing marks ride along, noted as owed to the
+        // source's counter — the copy's boundary cannot reach them. The
+        // source's write lands them, and the copy reads them as landed. A
+        // third copy that lands them itself forgets them on its own record,
+        // and its landing settles them for a live record carrying them from
+        // the source: either write that persisted them.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        let mut nord = dch_config::SessionOverlay::new();
+        nord.set("display.theme", toml::Value::String("nord".to_string()));
+        saver(dir.path(), id)
+            .settled()
+            .save_at(&rows, SessionTokens::default(), stamp(10))
+            .expect("the file stands with nothing pending");
+        let standing = |record: &Changes| {
+            record.mode.is_some()
+                && record
+                    .overlay
+                    .keys()
+                    .any(|keys| keys.as_slice() == ["runner", "permission_mode"])
+        };
+        let source = |theme: &str| {
+            let mut overlay = dch_config::SessionOverlay::new();
+            overlay.set("display.theme", toml::Value::String(theme.to_string()));
+            let root = saver(dir.path(), id).with_overlay(overlay.clone());
+            saver(dir.path(), id)
+                .settled()
+                .with_pending_of(&root)
+                .with_standing_override(dch_config::PermissionMode::ReadOnly, &overlay)
+        };
+        let first = source("nord");
+        let copy = saver(dir.path(), id).settled().with_pending_of(&first);
+        assert!(
+            standing(&copy.record()),
+            "the fixture: the copy holds the source's standing marks above its boundary"
+        );
+        assert!(
+            first.rewrite_metadata().expect("the source's write lands"),
+            "the file stood"
+        );
+        assert!(
+            !standing(&copy.record()),
+            "the source's landing settles the copy: its note names the source's counter"
+        );
+        let again = saver(dir.path(), id).settled().with_pending_of(&first);
+        assert!(
+            again
+                .rewrite_metadata()
+                .expect("the copy's own write lands"),
+            "the file stood"
+        );
+        assert!(
+            !again.has_pending(),
+            "a copy that lands them itself forgets them on its own record"
+        );
+        let second = source("light");
+        let live = saver(dir.path(), id).settled();
+        live.carry_pending_of(&second);
+        assert!(
+            standing(&live.record()),
+            "the fixture: the live record carries the standing marks from the source"
+        );
+        let third = saver(dir.path(), id).settled().with_pending_of(&second);
+        assert!(
+            third
+                .rewrite_metadata()
+                .expect("the third copy's write lands"),
+            "the file stood"
+        );
+        assert!(
+            !standing(&live.record()),
+            "and the copy's landing of them settles the live record too: the write published them to the source's counter"
+        );
+    }
+
+    #[test]
+    fn a_resent_prompt_whose_oldest_copy_left_is_recorded_under_its_next_number() {
+        // The recall stands full: `P`, then the rest. The composer evicts
+        // `P` as the user sends it again, so its list holds `P` once as
+        // before — the oldest copy gone, the new one at the end. The entry
+        // is found as appended past the eviction and recorded under its
+        // second submission, not the one the list still shows, so the file
+        // appends it: after a restart the recall ends in `P`, and Up
+        // recalls it first.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        let cap = dch_tui::InputHistory::max_entries();
+        let full: Vec<String> = std::iter::once("P".to_string())
+            .chain((1..cap).map(|n| format!("prompt {n}")))
+            .collect();
+        write_document(
+            dir.path(),
+            id,
+            stamp(10),
+            &rows[..1],
+            dch_config::SessionOverlay::new(),
+            None,
+            full.clone(),
+        );
+        let path = dir.path().join(id.to_string()).join("session.json");
+        let mut resent = full[1..].to_vec();
+        resent.push("P".to_string());
+        let saver = saver(dir.path(), id).with_history(full).settled();
+        saver
+            .with_history(resent.clone())
+            .rewrite_metadata()
+            .expect("the save lands");
+        let held = load_envelope(&path, id, dir.path()).expect("the file");
+        assert_eq!(
+            held.history, resent,
+            "the re-sent P lands under its next number, the oldest copy leaving at the cap"
+        );
+        assert_eq!(
+            held.history.last().map(String::as_str),
+            Some("P"),
+            "and Up recalls it first after a restart"
+        );
+    }
+
+    #[test]
+    fn a_resent_prompt_below_the_cap_keeps_its_running_numbers() {
+        // Below the cap nothing is evicted: `A` sent again after `B` is the
+        // second `A`, `B` the first, as the lists themselves count them.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        write_document(
+            dir.path(),
+            id,
+            stamp(10),
+            &rows[..1],
+            dch_config::SessionOverlay::new(),
+            None,
+            vec!["A".to_string()],
+        );
+        let path = dir.path().join(id.to_string()).join("session.json");
+        let saver = saver(dir.path(), id)
+            .with_history(vec!["A".to_string()])
+            .settled();
+        saver
+            .with_history(vec!["A".to_string(), "B".to_string(), "A".to_string()])
+            .rewrite_metadata()
+            .expect("the save lands");
+        let held = load_envelope(&path, id, dir.path()).expect("the file");
+        assert_eq!(
+            held.history,
+            vec!["A".to_string(), "B".to_string(), "A".to_string()],
+            "B first, A second: the additions under their running numbers"
         );
     }
 
