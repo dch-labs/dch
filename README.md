@@ -131,14 +131,29 @@ Resume a saved session — the restored conversation seeds the display
 and the agent's context (tool blocks carry their retained command
 and output, so the model remembers what its tools returned),
 further auto-saves keep writing the same session file, and the run
-uses the current configuration's model and provider (the model the
-session was saved under is provenance for `--list-sessions`;
-`--model` overrides the configuration):
+continues on the model the session last ran — a saved model that names
+a configured `[[models]]` entry selects that entry's provider and
+endpoint for the restored context, the current configuration's model
+applying only when the saved one names none; `--model` overrides both,
+and `--list-sessions` shows the saved model for each entry):
 
 ```bash
 dch --resume 01234567-89ab-cdef-0123-456789abcdef   # in the TUI
 dch "keep going" --resume 01234567-89ab-cdef-0123-456789abcdef
 ```
+
+A session file carries the settings and the prompt recall this version
+gave it, under the format tag `dch.v1`. An older `dch` can still resume
+such a file — the format is the same — but re-saves it without what it
+does not know: from that save on the file holds neither the session's own
+settings nor its recall, and the next launch of this version reads
+nothing back. Before running an older binary against a session store this
+version has written, keep a copy of the store, or keep the older binary
+on a store of its own. With `[security] redact_secrets` on, the saved
+recall is scrubbed under the same rule as the model's view and the
+display — the file holds the placeholder, never the secret — while the
+composer's own memory keeps what was typed, so `Up` still recalls it
+in-session.
 
 Continue the most recently saved session — the `--resume` id hunt,
 skipped:
@@ -209,7 +224,7 @@ Common options:
 | `--telemetry-kind KIND` | Show only these record kinds in a timeline; repeatable — the totals still cover the whole session |
 | `--telemetry-full` | Add each shown record's `data` as JSON under its line: what the file holds, scrubbed and capped as it was written |
 | `--telemetry-dir PATH` | The telemetry root to read, when the file sink was not the default one |
-| `-v, --verbose` / `-q, --quiet` | Adjust verbosity — repeat `-v` to step up (`-v` narrates a single run, `-vv` adds token and duration detail; in the TUI the flags set the initial tool-line verbosity). A single-run invocation is quiet by default |
+| `-v, --verbose` / `-q, --quiet` | Adjust verbosity — repeat `-v` to step up (`-v` narrates a single run, `-vv` adds token and duration detail; in the TUI the flags set the initial detail level — Quiet is one dim line per tool call and no thinking sections, Normal adds elapsed times, Verbose each tool's raw name and input). A single-run invocation is quiet by default |
 
 Themes: `dch` (the house palette and the default — an
 `opencode`-leaning blend of `opencode` and `autumn_night`),
@@ -285,7 +300,7 @@ Anywhere:
 
 | Key | Action |
 | --- | --- |
-| `F2` | Cycle tool-line verbosity (Quiet → Normal → Verbose; initial mode from `display.verbosity`) |
+| `F2` | Cycle the conversation's detail level (Quiet → Normal → Verbose → Quiet; initial mode from `display.verbosity`): Quiet shows one dim line per tool call and no thinking sections, Normal adds elapsed times, Verbose shows each tool's raw name and input |
 | `Ctrl-C` `Ctrl-C` | While a run is in flight, the double press is one action: the fire cancels the run exactly as `Esc Esc` cancels it (same stop, same `Agent cancelled` record) and terminates the program on the same press. (A permission ask on screen owns the keyboard and `Ctrl-C` under it denies the ask — see the sheet's own row below — so the chord runs only once the sheet is closed.) The first press only arms and says so; a stray key between the presses stands the whole action down. Text in the composer clears first wherever it stands, run or not — clearing is not consenting, and a paste never feeds an exit it was not offered to — so the ladder is always clear, then arm, then fire. At rest, with an empty composer, first press arms, second press quits. A prompt with its `Agent cancelled` record beside it was stopped deliberately and stays stopped. The prompts still waiting when the exit fires were never sent at all, and do not vanish with the process: each is written into the transcript as an unclaimed row — the record a resume reads, because the waiting queue itself is process state and dies with the process. The row renders dimmed: the model never read those words, so lift them from the transcript and re-send them if you still want them |
 | `Esc` `Esc` | Cancel the run in flight — only that turn, and the prompts waiting behind it keep their place in the queue and run next (see [Waiting prompts](#waiting-prompts)). One press arms and says so on the notice (the right edge of the place row), the next fires, any other key between stands it down. Permission asks, questions, and the waiting section own Esc first — under them, close the sheet or release the section and the cancel is two presses away |
 | `Ctrl-Shift-C` | Copy the selected transcript text (where the terminal reports the modifier) |
@@ -544,6 +559,35 @@ config file: what one session chose cannot govern the next.
 
 ## Configuration
 
+Configuration resolves in layers, each winning over the one below:
+
+1. **Built-in defaults** — what an unconfigured `dch` runs.
+2. **Your defaults file** — `~/.dch/config.toml` (a
+   `~/.dch/config.local.toml`, when present, replaces it; `--config PATH`
+   replaces both). Changes only by hand or by `/setg` and `/unsetg`, which
+   edit one key in place, keep your comments and line endings (a file that
+   mixes the two conventions takes its first line's), and validate before
+   writing, under a companion lock file — `flock(2)` on Unix, so two `dch`
+   sessions cannot lose each other's edit; where the kernel has no advisory
+   lock, the atomic staging is the only guard.
+3. **The session's own choices** — every `/set <key> <value>` (and
+   `/preset`, `/model`) lands on the session's overlay, stored beside
+   the transcript. A `/unset` drops one; a `/clear` drops them all but
+   keeps the `/preset` selection; a resume carries them. They never touch
+   your file. A launch `--model` outranks `/model` for the whole run.
+4. **Launch flags** — this run's words: `--model`, `--theme`,
+   `--reasoning-effort`, `--no-redact`, and the rest. Never stored — with
+   one exception: `--permission-mode` becomes the opened session's
+   standing override and is saved with it, until a `/clear`.
+
+A session that never overrode a key follows your file when it changes
+(the model excepted: a resume keeps the model the session last ran —
+whichever command moved it; a mode the session opened under stands the
+same way until a `/clear`); `/config` shows every value with its origin —
+`s` set for this session, `f` from a flag, `*` differing from your default. A credential is
+refused in session scope: put it in the defaults file
+(`/setg api_key …`) or the provider's environment variable.
+
 Configuration lives in `~/.dch/config.toml`; a
 `~/.dch/config.local.toml`, when present, is loaded instead of it —
 a complete replacement, not a field-level merge. Every field has a
@@ -664,17 +708,35 @@ log when `RUST_LOG` names none (an `http` sink, an `otlp` sink and a
 `langfuse` sink are built in the default build: the first posts its
 records as NDJSON to its URL, stripped of every class its `capture` line
 does not list; the second exports the run's spans and metrics over OTLP —
-its `capture` list also deciding whether the prompt rides the shared
+its `capture` list — narrowing the file's own `[telemetry] capture`, so a
+class the file does not list rides no sink — deciding what content rides
+the spans, at `detail = "full"` or `"trace"` alone (`prompts` and
+`responses` together the turn's input and reply as `input.value` and
+`output.value` — listed alone, neither leaves; `tool_io` a tool call's
+arguments and result; each cut as the file's records are, and scrubbed when
+`[security] redact_secrets` is on — a `/setg redact_secrets` moves the
+spans' scrubbing once the rebuilt loop commits its new default, and leaves
+it standing if the rebuild fails, while the file recorder keeps the policy
+it started with until the next start;
+`/set` refuses the key, redaction being the operator's and never a
+session's — the raw `query`
+never sent) and whether the prompt rides the shared
 events every sink records, the file's among them; the third, the run as a
 Langfuse trace with its scores, filed under the session's id — a resumed
 session's runs beside the ones before it — metadata only,
-the native route carrying no content by construction); a TUI on a terminal
+the native route carrying no content by construction, or at `traces =
+"otel"` the trace carried by the `otlp` sink and this one posting the
+scores); a TUI on a terminal
 whose log file cannot be
 opened logs nothing rather than into the drawing, and says so on start.
 The reader reads it back without a run: `--telemetry-list`,
 `--telemetry-show <session>` and `--telemetry-tail <session>` — one line
 per record, numbers and identifiers only, content under `--telemetry-full`
-and only as the file holds it.
+and only as the file holds it. The run's own log is no content destination
+at any level: it records events alone and never a span's fields, so the
+prompt, the reply and a tool call's arguments and result — which ride the
+engine's spans for the exporters that capture them — reach no log line, in
+text or in JSON, under `debug` as under `info`.
 
 ## License
 

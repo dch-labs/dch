@@ -2908,8 +2908,12 @@ pub struct Served {
     /// The headers, in the order they came.
     pub headers: Vec<(String, String)>,
 
-    /// The body.
+    /// The body, as text — non-UTF-8 bytes replaced.
     pub body: String,
+
+    /// The body as it came, byte for byte: what a binary protocol put on
+    /// the wire, where the text form would have replaced its bytes.
+    pub raw_body: Vec<u8>,
 }
 
 /// A scripted HTTP server on `127.0.0.1`, a thread per connection.
@@ -3060,6 +3064,7 @@ fn read_served(stream: &mut TcpStream) -> Option<Served> {
         path: parts.next().unwrap_or_default().to_owned(),
         headers,
         body: String::from_utf8_lossy(&body).into_owned(),
+        raw_body: body,
     })
 }
 

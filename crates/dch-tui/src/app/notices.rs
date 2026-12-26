@@ -4,16 +4,18 @@
 
 use super::TuiApp;
 use super::caches::BakeCause;
+use super::note_paragraph_units;
 use super::todos::ToolDetail;
 use std::collections::HashMap;
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use super::todos::ThinkingMode;
+use crate::cells::char_cells;
 use crate::cells::str_width;
-use crate::cells::{char_cells, display_width};
 use crate::message::{ContentBlock, TuiMessage};
 use crate::observer::{HealthNotice, ToolResultDisplay, TurnPublication};
 use crate::todo_view;
+use dch_config::Verbosity;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use std::sync::PoisonError;
@@ -23,17 +25,23 @@ use std::time::Instant;
 impl TuiApp {
     /// The live thinking section's rows, and where its row sits.
     ///
-    /// Renders while a reasoning stream is living and the turn's
-    /// reply text has not begun: one row carrying the marker, label,
-    /// and running duration, with the capped italic body below it under
-    /// Follow and nothing under Suppressed — and every returned row a
-    /// click target for the Follow/Suppressed mode, as tool rows are.
-    /// The reply's first text delta folds the lane for the rest of
-    /// the turn; reasoning deltas keep accumulating out of sight. The
-    /// breathing bar itself lives in the pinned strip above the
-    /// composer, not here. The second slot is the block's first row
-    /// within the returned lines, for click registration.
+    /// Under Quiet nothing renders — no row and no click target —
+    /// while the stream keeps accumulating, so the level leaving Quiet
+    /// shows it again. Otherwise renders while a reasoning stream is
+    /// living and the turn's reply text has not begun: one row carrying
+    /// the marker, label, and running duration, with the capped italic
+    /// body below it under Follow and nothing under Suppressed — and
+    /// every returned row a click target for the Follow/Suppressed
+    /// mode, as tool rows are. The reply's first text delta folds the
+    /// lane for the rest of the turn; reasoning deltas keep
+    /// accumulating out of sight. The breathing bar itself lives in
+    /// the pinned strip above the composer, not here. The second slot
+    /// is the block's first row within the returned lines, for click
+    /// registration.
     pub(crate) fn live_thinking_lines(&self, width: u16) -> (Vec<Line<'static>>, Option<usize>) {
+        if !thinking_renders(self.display.verbosity) {
+            return (Vec::new(), None);
+        }
         if !self
             .state
             .agent_running
@@ -139,6 +147,49 @@ impl TuiApp {
                 Style::default().fg(dim),
             ),
         ])]
+    }
+
+    /// Render one thinking block into the conversation rows, or nothing at all.
+    ///
+    /// Under Quiet nothing is laid down and nothing is registered; the
+    /// caller's unit bookkeeping still gives the block its slot, so a
+    /// message's block count holds in every level. Otherwise the section
+    /// lays its fold row and, when opened, its body, registers every row
+    /// under the key the press handlers toggle it by, and notes its
+    /// paragraph units for the scroll pin.
+    pub(crate) fn push_thinking_block_lines(
+        &self,
+        block: &ContentBlock,
+        key: &str,
+        width: u16,
+        lines: &mut Vec<Line<'static>>,
+        thinking_lines: &mut HashMap<usize, String>,
+        units: &mut Vec<usize>,
+    ) {
+        let ContentBlock::Thinking {
+            text,
+            redacted,
+            duration_ms,
+            ..
+        } = block
+        else {
+            return;
+        };
+        if !thinking_renders(self.display.verbosity) {
+            return;
+        }
+        let first = lines.len();
+        let expanded = self.expansion.expanded_thinking.contains(key);
+        lines.extend(thinking_section_lines(
+            text,
+            *redacted,
+            *duration_ms,
+            expanded,
+            usize::from(width),
+            self.theme.ui.dim,
+        ));
+        index_summary_rows(thinking_lines, first, lines.len(), key);
+        note_paragraph_units(lines, first, units);
     }
 
     /// Render one completed tool block into the conversation rows.
@@ -396,6 +447,7 @@ impl TuiApp {
     /// through the turn-end channel is dropped so it cannot linger.
     pub(crate) fn settle_compaction_summary(&mut self, publications: &[TurnPublication]) {
         if self.compaction_summary_owed.is_empty() {
+            self.hold_publications(publications);
             return;
         }
         let owed = self.compaction_summary_owed.clone();
@@ -405,6 +457,7 @@ impl TuiApp {
                 publications
                     .iter()
                     .rev()
+                    .chain(self.compaction_publications_held.iter().rev())
                     .find(|publication| publication.passes == pass)
                     .and_then(|publication| marked_compaction_summary(&publication.history))
             });
@@ -416,6 +469,31 @@ impl TuiApp {
         }
         self.compaction_summary_owed
             .retain(|(pass, _)| !settled.contains(pass));
+        self.compaction_publications_held
+            .retain(|publication| !settled.contains(&publication.passes));
+        self.hold_publications(publications);
+    }
+
+    /// Keep the publications no notice has answered yet, the newest few.
+    ///
+    /// A publication whose pass is owed here is not held: it was just
+    /// offered to the row and settled it or found no marked head, and a
+    /// filing that settles nothing is dropped so it cannot linger. The
+    /// rest wait for the pass they carry, bounded to the newest four so a
+    /// long idle stretch with no compaction cannot grow the list.
+    fn hold_publications(&mut self, publications: &[TurnPublication]) {
+        for publication in publications {
+            if self
+                .compaction_summary_owed
+                .iter()
+                .any(|(pass, _)| pass == &publication.passes)
+            {
+                continue;
+            }
+            self.compaction_publications_held.push(publication.clone());
+        }
+        let over = self.compaction_publications_held.len().saturating_sub(4);
+        self.compaction_publications_held.drain(..over);
     }
 
     /// Take the filing stamped for `pass`, when one is filed.
@@ -460,10 +538,10 @@ impl TuiApp {
     /// attach mutates a row the bake may already hold rendered, so it
     /// bumps the conversation's generation and rebakes whole — the
     /// same discipline any mutation of a baked row keeps — and, since
-    /// the notice grows by the summary's rows, it notes the notice's
-    /// block first the way any expansion site does, so a detached
-    /// reader below it is spared the growth. A row that no longer sits
-    /// where the drain named it takes nothing.
+    /// an expanded notice grows by the summary's rows, it notes the
+    /// notice's block first the way any expansion site does, so a
+    /// detached reader below it is spared the growth. A row that no
+    /// longer sits where the drain named it takes nothing.
     pub(crate) fn attach_compaction_summary(&mut self, index: usize, summary: String) {
         let attached = match self.conversation.get_mut(index) {
             Some(TuiMessage::Compacted {
@@ -623,45 +701,18 @@ pub(crate) fn marked_compaction_summary(history: &[loopctl::message::Message]) -
     }
 }
 
-/// The collapsed row's one-line peek at the pass's summary.
-///
-/// The ledger header is boilerplate every pass carries; the reader's
-/// question is what the pass kept, so the preview is the first line
-/// with content past any headers, capped to the pane in display
-/// cells — a wide glyph spends two — with the ellipsis reserved
-/// inside the budget, the same measure every column fit keeps.
-/// `None` when the summary holds no content line at all.
-fn summary_preview_line(summary: &str, width: usize) -> Option<String> {
-    let clean = crate::tool_capture::sanitize_for_display(summary);
-    let line = clean
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && !line.starts_with("## "))?;
-    let budget = width.saturating_sub(2).max(1);
-    if display_width(line) <= budget {
-        return Some(line.to_string());
-    }
-    let cell_budget = budget.saturating_sub(1);
-    let mut used = 0usize;
-    let mut kept = String::new();
-    for glyph in line.chars() {
-        let span = char_cells(glyph);
-        if used.saturating_add(span) > cell_budget {
-            break;
-        }
-        kept.push(glyph);
-        used = used.saturating_add(span);
-    }
-    Some(format!("{kept}…"))
-}
-
 /// The rows a compaction notice renders as.
 ///
 /// Collapsed, one dim row — the marker and the pass duration a
-/// scrolling reader needs, with a one-line peek at the summary when
-/// the row carries one; expanded, the pass's remaining facts follow
-/// beneath. The marker mirrors the thinking sections' shape so one
-/// gesture vocabulary covers every expandable row.
+/// scrolling reader needs — and nothing else, whatever the pass left
+/// behind: the summary is the expansion's to show, never a second
+/// collapsed row, so a folded pass takes one line of a scrolling
+/// reader's screen exactly as a settled tool call does. Expanded, the
+/// pass's remaining facts follow beneath — the token figures, the
+/// evictions, the reason, the compactor and the compression — and the
+/// summary itself after them. The marker mirrors the thinking
+/// sections' shape so one gesture vocabulary covers every expandable
+/// row.
 pub(crate) fn compaction_notice_lines(
     message: &TuiMessage,
     expanded: bool,
@@ -692,13 +743,6 @@ pub(crate) fn compaction_notice_lines(
         format!("{marker} Compacted · {}", format_duration(duration_ms)),
         dim,
     )];
-    if !expanded
-        && let Some(preview) = summary
-            .as_deref()
-            .and_then(|text| summary_preview_line(text, usize::from(width)))
-    {
-        lines.push(Line::styled(format!("  {preview}"), dim));
-    }
     if expanded {
         let saved = tokens_before.saturating_sub(tokens_after);
         lines.push(Line::styled(
@@ -793,6 +837,19 @@ pub(crate) fn thinking_section_lines(
     }
     lines
 }
+/// Whether a thinking block renders any row at this level.
+///
+/// Quiet is the glanceable level: a tool call is one dim line and
+/// reasoning renders nothing — neither the live section nor a graduated
+/// one, body, fold row or redaction placeholder. The two thinking
+/// renderers read the level through this one predicate, so they cannot
+/// disagree about what Quiet hides; Normal and Verbose render thinking
+/// identically.
+#[must_use]
+pub(crate) fn thinking_renders(verbosity: Verbosity) -> bool {
+    !matches!(verbosity, Verbosity::Quiet)
+}
+
 /// The largest elapsed span a persisted tool block may carry.
 ///
 /// `Duration::from_secs_f64` panics past its own representable
@@ -1206,45 +1263,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_compaction_preview_budgets_by_the_painted_width() {
-        // The preview's gate once measured the raw cluster (two
-        // cells) and passed a line that paints at eight; it now
-        // truncates under the same budget, so the collapsed notice
-        // never renders wider than the pane it sits in.
-        let summary =
-            "## Kept\n\nkept \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} decisions follow"
-                .to_string();
-        let preview = summary_preview_line(&summary, 28).expect("a content line exists");
-        assert!(
-            preview.ends_with('…'),
-            "the over-budget line truncates: {preview:?}"
-        );
-        assert!(
-            display_width(&preview) <= 26,
-            "the preview fits the budget it paints against: {}",
-            display_width(&preview)
-        );
-    }
-
-    #[test]
-    fn a_wide_script_summary_preview_caps_by_display_cells() {
-        // Forty wide glyphs read as forty characters but spend eighty
-        // cells; the preview must fit the pane's cells, ellipsis
-        // reserved inside the budget — the same measure every column
-        // fit keeps.
-        let summary = format!("## Conversation summary (compacted)\n{}", "題".repeat(40));
-        let preview = summary_preview_line(&summary, 78).expect("a content line");
-        assert!(
-            str_width(&preview) <= 78,
-            "the preview fits the pane's cells, a wide glyph spending \
-                 two: {} cells",
-            str_width(&preview)
-        );
-        assert!(
-            preview.ends_with('…'),
-            "an over-long line is ellipsized inside the budget, never \
-                 clipped past it"
-        );
+    fn a_compaction_notice_collapses_to_one_row_whether_or_not_it_carries_a_summary() {
+        // The shape every collapsed block has — a tool call's, a
+        // thinking section's — is one row, whether or not a summary
+        // stands behind it: two passes never read at different heights
+        // for a reason the reader cannot see. The summary is the
+        // expansion's, and the width stops mattering to a collapsed row.
+        let dim = Color::Rgb(1, 2, 3);
+        for summary in [
+            None,
+            Some("## Conversation summary\nkept the ledger".to_string()),
+        ] {
+            let message = TuiMessage::Compacted {
+                tokens_before: 16_686,
+                tokens_after: 4_231,
+                reason: "threshold".to_string(),
+                evicted: 7,
+                duration_ms: 312,
+                compactor: Some("qa".to_string()),
+                compression_ratio: Some(3.9),
+                summary,
+                timestamp: chrono::Utc::now(),
+            };
+            for width in [24_u16, 120] {
+                let collapsed = compaction_notice_lines(&message, false, dim, width);
+                assert_eq!(
+                    collapsed.len(),
+                    1,
+                    "a collapsed notice is one row at width {width}, with or without a summary"
+                );
+                let row = collapsed.first().expect("the summary row");
+                let joined: String = row.spans.iter().map(|span| span.content.as_ref()).collect();
+                assert!(
+                    joined.contains("▸ Compacted · <1s"),
+                    "the row reads as one label: {joined}"
+                );
+            }
+            let expanded = compaction_notice_lines(&message, true, dim, 120);
+            assert!(
+                expanded.len() > 1,
+                "the expansion is where the pass's facts and its summary show"
+            );
+        }
     }
 
     #[test]
@@ -1381,7 +1441,7 @@ mod tests {
 
     use crate::app::TuiApp;
     use crate::app::test_support::*;
-    use crate::cells::{display_width, str_width};
+    use crate::cells::str_width;
     use crate::commands::{self};
     use crate::message::TuiMessage;
     use crate::observer::{CompactionEvent, CompactionFiling, HealthNotice, TurnPublication};
@@ -1423,11 +1483,11 @@ mod tests {
     fn a_crafted_compaction_summary_bakes_clean_into_its_rows() {
         // The pass's own words are producer-controlled prose. A
         // summary carrying escape sequences must reach the rows as
-        // the words alone — the collapsed preview and the expanded
-        // body both. The pin reads the debris the old code left: the
-        // terminal drops the escape byte itself, so what painted was
-        // the sequence's parameter bytes beside the words, and the
-        // rows' width was measured on them.
+        // the words alone, and the expanded body is where they reach
+        // it — a collapsed row carries none of them. The pin reads the
+        // debris the old code left: the terminal drops the escape byte
+        // itself, so what painted was the sequence's parameter bytes
+        // beside the words, and the rows' width was measured on them.
         let mut app = app();
         app.push_message(TuiMessage::Compacted {
             tokens_before: 16_686,
@@ -1459,28 +1519,35 @@ mod tests {
                 "no escape parameter bytes paint as debris in the {} rows: {painted:?}",
                 if expanded { "expanded" } else { "collapsed" }
             );
-            assert!(
-                painted.contains("kept") && painted.contains("the ledger"),
-                "the words on either side of the sequence stand: {painted:?}"
-            );
             if expanded {
+                assert!(
+                    painted.contains("kept") && painted.contains("the ledger"),
+                    "the words on either side of the sequence stand: {painted:?}"
+                );
                 assert!(
                     painted.contains("this too"),
                     "the second line's words stand too: {painted:?}"
+                );
+            } else {
+                assert!(
+                    !painted.contains("the ledger") && !painted.contains("this too"),
+                    "a collapsed row carries none of the summary — the words \
+                     wait for the expansion: {painted:?}"
                 );
             }
         }
     }
 
     #[test]
-    fn a_lone_carriage_return_in_a_summary_splits_before_the_preview_measures() {
+    fn a_lone_carriage_return_in_a_summary_splits_before_the_expanded_rows_measure() {
         // A lone carriage return inside a source line: the sanitizer
         // folds it into a line break, so sanitizing after the split
         // handed one "line" an embedded newline — the terminal then
         // dropped the byte and glued the two halves into one word.
         // Sanitizing the whole summary first makes the fold a real
-        // split: the preview reads the first half alone, and the
-        // expanded body shows the halves on their own rows.
+        // split: the expanded body shows the halves on their own rows,
+        // never the glued pair. A collapsed row carries no summary at
+        // all — the one-row pin holds that.
         let mut app = app();
         app.push_message(TuiMessage::Compacted {
             tokens_before: 16_686,
@@ -1495,12 +1562,6 @@ mod tests {
         });
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 24)).expect("terminal");
-        terminal.draw(|frame| app.render(frame)).expect("draw");
-        let collapsed = buffer_text(terminal.backend().buffer());
-        assert!(
-            collapsed.contains("head") && !collapsed.contains("headfoot"),
-            "the collapsed preview reads the first half alone, never the glued pair: {collapsed:?}"
-        );
         app.expansion.expanded_compactions.insert("m0".to_string());
         app.bake.conversation_generation = app.bake.conversation_generation.saturating_add(1);
         terminal.draw(|frame| app.render(frame)).expect("draw");
@@ -1540,9 +1601,9 @@ mod tests {
             "the collapsed row carries the pass duration like every other block: {collapsed}"
         );
         assert!(
-            collapsed.contains("mapped the login flow"),
-            "the collapsed row peeks at the pass's own words — the text \
-             the model continues from, without the expansion: {collapsed}"
+            !collapsed.contains("mapped the login flow"),
+            "the summary waits for the expansion with the other details — a \
+             collapsed row is the one line every collapsed block is: {collapsed}"
         );
         assert!(
             !collapsed.contains("16686"),
@@ -1645,6 +1706,7 @@ mod tests {
             .expect("the turn-history lock")
             .push(TurnPublication {
                 passes: 1,
+                boundary: 0,
                 history: std::sync::Arc::clone(&folded),
             });
         app.state
@@ -1652,6 +1714,8 @@ mod tests {
             .lock()
             .expect("the compaction lock")
             .push(CompactionEvent {
+                boundary: 0,
+                seq: 0,
                 pass: 1,
                 record: TuiMessage::Compacted {
                     tokens_before: 10,
@@ -1686,6 +1750,7 @@ mod tests {
             .expect("the turn-history lock")
             .push(TurnPublication {
                 passes: 1,
+                boundary: 0,
                 history: std::sync::Arc::new(vec![loopctl::message::Message::user(
                     "the original first prompt",
                 )]),
@@ -1695,6 +1760,8 @@ mod tests {
             .lock()
             .expect("the compaction lock")
             .push(CompactionEvent {
+                boundary: 0,
+                seq: 0,
                 pass: 1,
                 record: TuiMessage::Compacted {
                     tokens_before: 10,
@@ -1741,6 +1808,8 @@ mod tests {
             .lock()
             .expect("the compaction lock")
             .push(CompactionEvent {
+                boundary: 0,
+                seq: 0,
                 pass: 1,
                 record: TuiMessage::Compacted {
                     tokens_before: 10,
@@ -1789,12 +1858,17 @@ mod tests {
         *app.state
             .machine_history
             .lock()
-            .expect("the machine-history lock") = Some(std::sync::Arc::clone(&stale));
+            .expect("the machine-history lock") = Some(crate::observer::MachineHistory {
+            session: None,
+            messages: std::sync::Arc::clone(&stale),
+        });
         app.state
             .compactions
             .lock()
             .expect("the compaction lock")
             .push(CompactionEvent {
+                boundary: 0,
+                seq: 0,
                 pass: 1,
                 record: TuiMessage::Compacted {
                     tokens_before: 10,
@@ -1945,24 +2019,21 @@ mod tests {
     }
 
     #[test]
-    fn a_set_of_the_api_key_masks_the_value_in_the_notice() {
-        // The set-side twin of the `/config` and `/unset` masks: a
-        // secret's value must never ride the notice lane — the notice is
-        // a persisted message, so the raw key would outlive the moment
-        // the user typed it. The set itself still lands; only its echo
-        // is masked, and the clearing spelling `unset` stays legible.
+    fn a_set_of_the_api_key_refuses_and_never_echoes_the_value() {
+        // A credential is refused in session scope outright — the
+        // notice points at the scopes it belongs in, and the secret
+        // never appears in the transcript at all, masked or otherwise.
         let mut app = TuiApp::new(dch_config::DchConfig::default());
-        let out = command_output(&mut app, "/set api_key sk-live-supersecret");
-        assert!(out.contains("••••"), "the notice masks the secret: {out:?}");
+        let out = command_output(&mut app, "/set api_key sk-live-123");
         assert!(
-            !out.contains("sk-live-supersecret"),
-            "the raw secret never rides the notice: {out:?}"
+            out.contains("not a session setting") && out.contains("/setg api_key"),
+            "the refusal names the scopes a credential belongs in: {out:?}"
         );
-        assert_eq!(
-            app.config.api.api_key.as_deref(),
-            Some("sk-live-supersecret"),
-            "the masked echo still lands the real value"
+        assert!(
+            !out.contains("sk-live-123"),
+            "the secret itself never reaches the transcript: {out:?}"
         );
+        assert!(app.config.api.api_key.is_none(), "nothing stood in");
     }
 
     #[test]

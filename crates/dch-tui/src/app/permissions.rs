@@ -366,8 +366,22 @@ impl TuiApp {
     /// the driver rebuilds the loop under the mode the config now
     /// names, a rebuild whose failure is the driver's to undo, from
     /// the loop's own config. Skipping any half of it leaves the
-    /// display naming one mode while the gate enforces another.
-    pub(crate) fn move_permission_mode_live(&mut self) {
+    /// display naming one mode while the gate enforces another. The
+    /// command carries the move as a delta — whether the session's layer
+    /// states the mode after it, as a `/mode` does and an `/unset
+    /// permission_mode` does not — dated with the display's overlay count,
+    /// and the driver applies it to its own copy of the layer, so the
+    /// save target records the choice the session made and an edit keyed
+    /// for an ended session carries none of that session into the fresh
+    /// one. A `/setg` of the mode hands the written defaults over with the
+    /// move: the build under the new mode adopts them, and a build that
+    /// cannot stand leaves them unadopted. Answers whether the command
+    /// crossed to a loop.
+    pub(crate) fn move_permission_mode_live(
+        &mut self,
+        defaults: Option<Box<dch_config::DchConfig>>,
+        defaults_hash: Option<u64>,
+    ) -> bool {
         if let Some(cell) = self.permission.permission_mode_cell.as_ref() {
             *cell
                 .lock()
@@ -376,7 +390,11 @@ impl TuiApp {
         }
         self.send_command(SessionCommand::Mode {
             mode: self.config.runner.permission_mode,
-        });
+            stated: self.config_state.overlay.contains("runner.permission_mode"),
+            generation: self.config_state.overlay_generation,
+            defaults,
+            defaults_hash,
+        })
     }
 
     /// Install the session's remembered-permission memory.
@@ -556,16 +574,6 @@ pub(crate) struct PermissionState {
     /// re-number the rows under the number the user is about to name,
     /// which would hand the press a stranger to remove.
     pub(crate) permission_listing_configured: usize,
-
-    /// The permission mode and preset selection this session started
-    /// under.
-    ///
-    /// The stand-in a config save writes without a wired file
-    /// restores these — the boot-time pair, flag- or file-stated — so
-    /// a `/mode` or `/preset` swap rides no save into a file it
-    /// promised never to touch, while an initial `--permission-mode`
-    /// or `--permissions-preset` also rides no save *out* of one.
-    pub(crate) permission_session_start: (dch_config::PermissionMode, Option<String>),
 
     /// The permission state the last `/permissions` listing rendered.
     ///

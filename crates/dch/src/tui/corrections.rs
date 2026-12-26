@@ -213,12 +213,14 @@ pub(crate) fn apply_correction_cut(
             .errors
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(
-                "the conversation was rewritten since the superseded turn began — a compaction \
-                 folded it into the summary that stands there now, so the correction follows \
-                 the fold rather than cutting into the turns that came after it"
+            .push(dch_tui::RunFailure {
+                boundary: state.overlay_generation.load(Ordering::SeqCst),
+                text: "the conversation was rewritten since the superseded turn began — a \
+                       compaction folded it into the summary that stands there now, so the \
+                       correction follows the fold rather than cutting into the turns that \
+                       came after it"
                     .to_string(),
-            );
+            });
         return;
     }
     let removed = runner.rewind_history_to(before);
@@ -234,7 +236,10 @@ pub(crate) fn apply_correction_cut(
             .errors
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(notice);
+            .push(dch_tui::RunFailure {
+                boundary: state.overlay_generation.load(Ordering::SeqCst),
+                text: notice,
+            });
     }
 }
 
@@ -410,6 +415,7 @@ mod tests {
             errors
                 .first()
                 .expect("the notice is present")
+                .text
                 .contains("rewritten since the superseded turn began"),
             "the notice names the fold the correction rides on: {:?}",
             errors.first()
@@ -800,7 +806,7 @@ mod tests {
             assert!(
                 !errors
                     .iter()
-                    .any(|row| row == &loopctl::error::LoopError::Cancelled.to_string()),
+                    .any(|row| row.text == loopctl::error::LoopError::Cancelled.to_string()),
                 "the nudge's cancel is the correction's own hand, not an \
                  error to report — the corrected turn is the next story: \
                  {errors:?}"
@@ -928,7 +934,12 @@ mod tests {
         // reports a cancel.
         let mut both_answered = false;
         for _ in 0..3600 {
-            let history = state.machine_history.lock().expect("history lock").clone();
+            let history = state
+                .machine_history
+                .lock()
+                .expect("history lock")
+                .as_ref()
+                .map(|cached| std::sync::Arc::clone(&cached.messages));
             let answered = history.is_some_and(|messages| {
                 let texts = assistant_texts(&messages[..]);
                 texts.iter().any(|text| text.as_str() == "second answered")
@@ -948,8 +959,8 @@ mod tests {
                 .lock()
                 .expect("history lock")
                 .as_ref()
-                .map(|messages| {
-                    assistant_texts(&messages[..])
+                .map(|cached| {
+                    assistant_texts(&cached.messages[..])
                         .iter()
                         .map(|text| text.as_str())
                         .collect::<Vec<_>>()
@@ -1041,7 +1052,7 @@ mod tests {
             assert!(
                 !errors
                     .iter()
-                    .any(|row| row == &loopctl::error::LoopError::Cancelled.to_string()),
+                    .any(|row| row.text == loopctl::error::LoopError::Cancelled.to_string()),
                 "a cancel the correction raised is not an error to report — \
                  the corrected turn is the next story: {errors:?}"
             );
@@ -1311,7 +1322,7 @@ mod tests {
         {
             let errors = state.errors.lock().expect("errors lock");
             assert_eq!(
-                errors.first().map(String::as_str),
+                errors.first().map(|failure| failure.text.as_str()),
                 Some(loopctl::error::LoopError::Cancelled.to_string().as_str()),
                 "the cancelled run's failure is the first thing the session \
                  learned; the revived turn is still waiting on its own \
@@ -1424,7 +1435,9 @@ mod tests {
         );
         let errors = state.errors.lock().expect("errors lock");
         assert!(
-            errors.iter().any(|error| error.contains("compacted away")),
+            errors
+                .iter()
+                .any(|error| error.text.contains("compacted away")),
             "a correction whose turn the history had already shrunk past says so, rather than leaving the superseded wording standing inside a summary the user cannot see: {errors:?}"
         );
         drop(errors);
@@ -1483,18 +1496,18 @@ mod tests {
         assert!(
             errors
                 .first()
-                .is_some_and(|error| error.contains("Context window exceeded")),
+                .is_some_and(|error| error.text.contains("Context window exceeded")),
             "the precondition this test exists for: the turn died at the window guard, before any \
              provider request: {errors:?}"
         );
         assert!(
             errors
                 .iter()
-                .any(|error| error.contains("stopped before it wrote anything")),
+                .any(|error| error.text.contains("stopped before it wrote anything")),
             "the correction names the stopped turn it replaces, not a compaction: {errors:?}"
         );
         assert!(
-            !errors.iter().any(|error| error.contains("compacted")),
+            !errors.iter().any(|error| error.text.contains("compacted")),
             "nothing folded — the history never shrank — so no row claims it did: {errors:?}"
         );
         drop(errors);
@@ -1541,7 +1554,7 @@ mod tests {
              its own: {errors:?}"
         );
         assert!(
-            !errors.iter().any(|error| error.contains("compacted")),
+            !errors.iter().any(|error| error.text.contains("compacted")),
             "a clean cut of the salvaged prompt is not a fold, and must not be reported as one: {errors:?}"
         );
     }

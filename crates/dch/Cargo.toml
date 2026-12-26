@@ -14,8 +14,9 @@ autotests = false
 default = ["telemetry-http", "telemetry-otel", "telemetry-langfuse"]
 telemetry-http = ["dch-telemetry/http-sink"]
 telemetry-otel = ["dep:loopctl-otel", "dep:opentelemetry", "dep:opentelemetry-otlp"]
+telemetry-otel-logs = ["telemetry-otel", "dep:opentelemetry-sdk", "dep:reqwest"]
 telemetry-langfuse = ["dep:loopctl-langfuse"]
-telemetry-otel-grpc = ["telemetry-otel", "loopctl-otel/grpc"]
+telemetry-otel-grpc = ["telemetry-otel", "loopctl-otel/grpc", "dep:tonic"]
 
 [[bin]]
 name = "dch"
@@ -70,6 +71,9 @@ name = "todo_exit_summary"
 name = "resume_stale_real"
 
 [[test]]
+name = "headless_resume_overlay"
+
+[[test]]
 name = "tui_final_settle"
 
 [[test]]
@@ -84,9 +88,12 @@ dch-tools   = { workspace = true }
 dch-telemetry = { workspace = true }
 loopctl    = { workspace = true, features = ["metrics"] }
 loopctl-otel     = { workspace = true, optional = true }
-loopctl-langfuse = { workspace = true, optional = true }
+loopctl-langfuse = { workspace = true, optional = true, features = ["otel"] }
 opentelemetry     = { workspace = true, optional = true }
 opentelemetry-otlp = { workspace = true, optional = true }
+opentelemetry-sdk = { workspace = true, optional = true }
+tonic       = { workspace = true, optional = true }
+reqwest     = { workspace = true, optional = true }
 clap       = { workspace = true }
 tokio      = { workspace = true, features = ["signal", "net", "io-util"] }
 serde       = { workspace = true }

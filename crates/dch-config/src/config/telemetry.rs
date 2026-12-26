@@ -450,8 +450,9 @@ pub enum SinkConfig {
         capture: Vec<CaptureConfig>,
     },
 
-    /// The run as a Langfuse trace, with its scores, over the batch-ingest
-    /// API.
+    /// The run as a Langfuse trace, with its scores: over the batch-ingest
+    /// API, or — at `traces = "otel"` — carried by the `otlp` sink, with
+    /// this sink posting the scores to the scores API.
     ///
     /// Built in the binary's default build, its `telemetry-langfuse`
     /// feature, and skipped with a notice in a build without it. The keys
@@ -471,7 +472,42 @@ pub enum SinkConfig {
         /// host — the order Langfuse's own SDK reads them in.
         #[serde(default)]
         host: Option<String>,
+
+        /// Which route carries a run's trace: `ingest`, the default, or
+        /// `otel`.
+        ///
+        /// `otel` hands the trace to the `otlp` sink — pointed at the
+        /// instance's `/api/public/otel`, its headers carrying the Basic
+        /// auth pair and `x-langfuse-ingestion-version: 4` — and leaves
+        /// this sink the scores, each posted to the scores API under the
+        /// trace's `OpenTelemetry` id. The route a v4 instance in its default
+        /// `events_only` write mode is served whole on; without an `otlp`
+        /// sink beside it every run falls back to `ingest`.
+        #[serde(default)]
+        traces: LangfuseTracesConfig,
     },
+}
+
+/// The `langfuse` sink's `traces` knob: which route carries a run's trace.
+///
+/// `ingest` is the default and `otel` is accepted at load; the binary maps
+/// each onto the exporter's own route, and any other spelling is refused
+/// at load, as a misspelt value anywhere in the section is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LangfuseTracesConfig {
+    /// This build's own envelopes over the batch-ingest API, the default.
+    ///
+    /// The sink speaks to Langfuse directly and carries the whole trace
+    /// itself, scores included.
+    #[default]
+    Ingest,
+
+    /// The `otlp` sink carries the trace.
+    ///
+    /// The `langfuse` sink sends the scores and nothing else, posted
+    /// under the trace the `otlp` sink exported.
+    Otel,
 }
 
 /// The OTLP sink's transport.
@@ -752,7 +788,7 @@ impl TelemetryConfig {
                     require_url_scheme(endpoint, "the otlp sink's endpoint")?;
                     validate_headers_env(headers_env)?;
                 }
-                SinkConfig::Langfuse { host } => {
+                SinkConfig::Langfuse { host, .. } => {
                     if let Some(host) = host {
                         require_url_scheme(host, "the langfuse sink's host")?;
                     }
@@ -872,6 +908,271 @@ fn require_url_scheme(address: &str, what: &str) -> Result<(), DchConfigError> {
     Err(DchConfigError::Invalid(format!(
         "{what} must start with http:// or https://"
     )))
+}
+
+/// Require `https://` for `address`, or `http://` on a loopback host with no proxy configured.
+///
+/// For an address a credential travels to — the Langfuse sink sends its
+/// public and secret keys to its host on every route — cleartext reaches
+/// only the operator's own machine, and only when nothing stands between:
+/// the sink's client is the exporter's own and honors the environment's
+/// proxies, so an `http://` loopback host behind a configured forward proxy
+/// would hand the keys to that proxy in the clear, and nothing on this side
+/// can make the client connect directly. With no proxy variable in the
+/// environment the connection is direct by construction, and the loopback
+/// exception holds; with one, the host must be `https://`, which a proxy
+/// carries encrypted — unless the bypass list names the host, in which case
+/// the client connects directly and nothing stands between. The address is
+/// parsed the way the client will parse
+/// it, so a scheme prefix alone proves nothing: a URL without a host, or
+/// malformed — an unclosed `IPv6` bracket — is refused by name, as `what`
+/// says, never echoed. Applied where the sink's host is validated wherever
+/// it comes from — the table, `LANGFUSE_HOST`, or the exporter's build for
+/// an endpoint a credential rides. The proxy question is read from the
+/// environment here and nowhere else in the rule, for the address's own
+/// host (`proxy_configured_for_with`); `require_secure_url_with` is the same
+/// rule with the answer supplied, and [`require_secure_url_from`] the same
+/// rule with the environment read through a lookup the caller names.
+///
+/// # Errors
+///
+/// [`DchConfigError::Invalid`] naming the setting otherwise — never the
+/// address, which may carry a credential in its userinfo or its query and
+/// reaches the terminal through the error's text unscrubbed.
+pub fn require_secure_url(address: &str, what: &str) -> Result<(), DchConfigError> {
+    require_secure_url_from(address, what, |name| std::env::var_os(name))
+}
+
+/// [`require_secure_url`] with the environment read through a lookup the caller names.
+///
+/// The rule apart from its one read of the process environment, so a test
+/// can answer the proxy variables and the bypass list for a host without
+/// touching the process it shares: the proxy question is asked for the
+/// address's own host, and an address the parser cannot read is refused as
+/// the rule refuses it.
+///
+/// # Errors
+///
+/// As [`require_secure_url`].
+pub fn require_secure_url_from(
+    address: &str,
+    what: &str,
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<(), DchConfigError> {
+    let Some(host) = url::Url::parse(address).ok().and_then(|parsed| {
+        parsed
+            .host_str()
+            .filter(|host| !host.is_empty())
+            .map(str::to_owned)
+    }) else {
+        return require_secure_url_with(address, what, false);
+    };
+    require_secure_url_with(address, what, proxy_configured_for_with(&host, lookup))
+}
+
+/// [`require_secure_url`] with the proxy question answered by the caller.
+///
+/// The rule apart from its one reading of the environment, so a test can
+/// judge both answers without touching the process's variables.
+///
+/// # Errors
+///
+/// As [`require_secure_url`].
+pub fn require_secure_url_with(
+    address: &str,
+    what: &str,
+    proxy_configured: bool,
+) -> Result<(), DchConfigError> {
+    let refusal =
+        || DchConfigError::Invalid(format!("{what} must be an https:// URL naming a host"));
+    let parsed = url::Url::parse(address).map_err(|_| refusal())?;
+    let Some(host) = parsed.host_str().filter(|host| !host.is_empty()) else {
+        return Err(refusal());
+    };
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if is_loopback_host(host) && !proxy_configured => Ok(()),
+        "http" if is_loopback_host(host) => Err(DchConfigError::Invalid(format!(
+            "{what} must be https:// — cleartext to a loopback host is refused while a proxy is \
+             configured in the environment"
+        ))),
+        _ => Err(refusal()),
+    }
+}
+
+/// Whether the environment names a proxy the sink's client would honor.
+///
+/// The six variables `reqwest` reads for its environment proxy — any of
+/// them set to anything stands between the client and its host — and
+/// nothing else: the one `reqwest` this workspace links is built without
+/// its system-proxy support, every declaration of it naming
+/// `default-features = false`, so no proxy configured in a platform's own
+/// settings reaches the client behind this list's back. Should that ever
+/// change, a system proxy on macOS or Windows would stand between the
+/// client and its host with none of these variables set, and the list
+/// would have to grow or the cleartext loopback exception go.
+/// Whether a proxy stands between the client and `host`, read through a lookup the caller names.
+///
+/// The rule apart from its one read of the process environment, so a test
+/// can answer for a variable the test never sets on the process it shares:
+/// any of the six names set to a non-empty value stands between the client
+/// and its host — an empty value names no proxy — unless the bypass list
+/// names that host, which leaves the connection direct.
+fn proxy_configured_for_with(
+    host: &str,
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> bool {
+    proxy_configured_from(|name| lookup(name)) && !no_proxy_bypasses(host, lookup)
+}
+
+/// Whether a proxy variable stands between the client and any host at all.
+///
+/// Any of the six names set to a non-empty value; the bypass list is not
+/// consulted here, since it is read for one host at a time by
+/// [`proxy_configured_for_with`].
+fn proxy_configured_from(lookup: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .iter()
+    .any(|name| lookup(name).is_some_and(|value| !value.is_empty()))
+}
+
+/// Whether `host`, as the URL parser spells it, names the operator's own machine.
+///
+/// `localhost` by spelling, `127.0.0.0/8` and `::1` by the address's own
+/// answer; the parser hands `IPv6` hosts bracketed, and the brackets are not
+/// the name.
+fn is_loopback_host(host: &str) -> bool {
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    unbracketed.eq_ignore_ascii_case("localhost")
+        || unbracketed
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Whether the environment's bypass list names `host`.
+///
+/// `NO_PROXY`, either case, as the exporter's client reads it: comma-separated
+/// entries, each filed as an address — an IP, or a network in CIDR spelling —
+/// or, whatever else it spells, as a domain. A host that is an IP literal is
+/// matched against the addresses alone, where `*` never arrives: the client
+/// sends `127.0.0.1` and `::1` through the proxy under `NO_PROXY=*`, and the
+/// rule must call no connection direct that the client would not. A hostname
+/// is matched as the client's domain matcher does — `*`, the entry itself, a
+/// leading-dot entry naming the domain and its subdomains, and a plain
+/// entry's subdomains — so the rule and the client part on no host.
+fn no_proxy_bypasses(host: &str, lookup: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    let Some(list) = lookup("NO_PROXY").or_else(|| lookup("no_proxy")) else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let list = list.to_string_lossy();
+    let entries: Vec<&str> = list
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => entries.iter().any(|entry| address_entry_covers(entry, ip)),
+        Err(_) => entries.iter().any(|entry| domain_entry_names(entry, host)),
+    }
+}
+
+/// Whether `entry` is an address entry covering `ip`.
+///
+/// The address itself by name, or a network in CIDR spelling whose prefix
+/// covers it; an entry spelling anything else names no address, whatever the
+/// client would make of it as a domain.
+fn address_entry_covers(entry: &str, ip: std::net::IpAddr) -> bool {
+    if entry
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|address| address == ip)
+    {
+        return true;
+    }
+    let Some((network, prefix)) = entry.split_once('/') else {
+        return false;
+    };
+    let Ok(prefix) = prefix.parse::<u32>() else {
+        return false;
+    };
+    match (network.parse::<std::net::IpAddr>(), ip) {
+        (Ok(std::net::IpAddr::V4(network)), std::net::IpAddr::V4(ip)) => {
+            network_covers(u32::from(network).into(), u32::from(ip).into(), prefix, 32)
+        }
+        (Ok(std::net::IpAddr::V6(network)), std::net::IpAddr::V6(ip)) => {
+            network_covers(network.into(), ip.into(), prefix, 128)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the `bits`-wide network `network`/`prefix` covers `ip`.
+///
+/// Both addresses are the network's own width — 32 for `IPv4`, 128 for `IPv6` —
+/// and the prefix's mask is applied to each before they are compared; a
+/// prefix past the width names no network, and a zero prefix is every
+/// address of the family.
+fn network_covers(network: u128, ip: u128, prefix: u32, bits: u32) -> bool {
+    if prefix > bits {
+        return false;
+    }
+    let full = u128::MAX >> 128u32.saturating_sub(bits);
+    let mask = match prefix {
+        0 => 0,
+        prefix if prefix == bits => full,
+        prefix => full ^ (full >> prefix),
+    };
+    network & mask == ip & mask
+}
+
+/// Whether `entry` is a domain entry naming `host`, as the client's matcher spells it.
+///
+/// The client's own rules, read in its matcher: `*` names every hostname,
+/// an entry names the host itself, a leading-dot entry names the domain and
+/// its subdomains, and a plain entry names its subdomains as well — the
+/// suffix must end a label, so `internal` names `collector.internal` and
+/// never `internal.example`. Case never matters on either side.
+fn domain_entry_names(entry: &str, host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    let entry = entry.to_ascii_lowercase();
+    if entry == "*" || entry == host || entry.strip_prefix('.').is_some_and(|domain| domain == host)
+    {
+        return true;
+    }
+    let at = host.len().saturating_sub(entry.len());
+    host.get(at..).is_some_and(|tail| tail == entry)
+        && (entry.starts_with('.') || host.as_bytes().get(at.saturating_sub(1)) == Some(&b'.'))
+}
+
+/// Whether a header's name is one a credential rides.
+///
+/// `Authorization` in any spelling — the Langfuse Basic credential the
+/// `traces = "otel"` recipe hands the OTLP sink rides it — and the
+/// `api-key` spellings collectors take beside it. Judged by name alone,
+/// before any value is read: the exporter's builder reads it once a value
+/// rides the header and judges the endpoint by the rule a credential's host
+/// is ([`require_secure_url`]); a header set naming none of them keeps the
+/// scheme check the loader made, since nothing authenticated rides it.
+#[must_use]
+pub fn is_credential_header(name: &str) -> bool {
+    [
+        "authorization",
+        "proxy-authorization",
+        "x-api-key",
+        "api-key",
+    ]
+    .iter()
+    .any(|credential| name.eq_ignore_ascii_case(credential))
 }
 
 /// Every `headers_env` entry of a sink, neither side empty.
@@ -1021,7 +1322,7 @@ host = "https://us.cloud.langfuse.com"
             "the metrics mode as given"
         );
         assert_eq!(service_name, "my-agent", "the service name as given");
-        let SinkConfig::Langfuse { host } = &telemetry.sinks[3] else {
+        let SinkConfig::Langfuse { host, .. } = &telemetry.sinks[3] else {
             panic!("the fourth sink is the langfuse sink");
         };
         assert_eq!(
@@ -1039,7 +1340,7 @@ host = "https://us.cloud.langfuse.com"
         let config =
             load("[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"langfuse\"\n")
                 .expect("a langfuse table without a host parses");
-        let SinkConfig::Langfuse { host } = &config.telemetry.sinks[0] else {
+        let SinkConfig::Langfuse { host, .. } = &config.telemetry.sinks[0] else {
             panic!("the first sink is the langfuse sink");
         };
         assert_eq!(host.as_deref(), None, "no host in the table, none here");
@@ -1135,6 +1436,40 @@ host = "https://us.cloud.langfuse.com"
             err.contains("everything"),
             "the refusal names the value: {err}"
         );
+    }
+
+    #[test]
+    fn the_langfuse_traces_knob_takes_its_two_spellings_and_refuses_a_third() {
+        // `ingest` is the default and `otel` the carried route; any other
+        // value is refused by name, as a misspelt enum anywhere in the
+        // section is.
+        let default =
+            load("[[telemetry.sinks]]\ntype = \"langfuse\"\n").expect("a langfuse table loads");
+        match default.telemetry.sinks.first() {
+            Some(SinkConfig::Langfuse { traces, .. }) => assert_eq!(
+                *traces,
+                LangfuseTracesConfig::Ingest,
+                "a table without the knob takes the ingest route"
+            ),
+            other => panic!("the langfuse table stands first: {other:?}"),
+        }
+        let carrying = load("[[telemetry.sinks]]\ntype = \"langfuse\"\ntraces = \"otel\"\n")
+            .expect("the carried route loads");
+        match carrying.telemetry.sinks.first() {
+            Some(SinkConfig::Langfuse { traces, host, .. }) => {
+                assert_eq!(*traces, LangfuseTracesConfig::Otel);
+                assert_eq!(
+                    host.as_deref(),
+                    None,
+                    "the knob stands without a host; LANGFUSE_HOST is the exporter's to read"
+                );
+            }
+            other => panic!("the langfuse table stands first: {other:?}"),
+        }
+        let err = load("[[telemetry.sinks]]\ntype = \"langfuse\"\ntraces = \"otlp\"\n")
+            .expect_err("a misspelt route is a parse error")
+            .to_string();
+        assert!(err.contains("otlp"), "the refusal names the value: {err}");
     }
 
     #[test]
@@ -1266,6 +1601,342 @@ host = "https://us.cloud.langfuse.com"
         assert!(
             message.starts_with("the langfuse sink's host must start with http:// or https://"),
             "{message}"
+        );
+    }
+
+    #[test]
+    fn a_credentialed_export_table_loads_on_its_scheme_alone() {
+        // The loader judges an export table's scheme alone, whatever header
+        // its `headers_env` maps: a table whose variable is unset, or whose
+        // exporter will not start, is dormant, and refusing it here would
+        // refuse a launch that builds no exporter. The transport a
+        // credential's endpoint must satisfy is judged where the exporter is
+        // built, once a value rides the header.
+        load(concat!(
+            "[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://collector.example:4318\"\n",
+            "headers_env = { Authorization = \"DCH_OTLP_TOKEN\" }\n"
+        ))
+        .expect(
+            "a credentialed cleartext OTLP table loads; its exporter's build judges the transport",
+        );
+        load(concat!(
+            "[[telemetry.sinks]]\ntype = \"http\"\nurl = \"http://collector.example/x\"\n",
+            "headers_env = { Authorization = \"DCH_TELEMETRY_TOKEN\" }\n"
+        ))
+        .expect("a credentialed cleartext HTTP table loads the same way");
+        let message = refusal(concat!(
+            "[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"collector:4318\"\n",
+            "headers_env = { Authorization = \"DCH_OTLP_TOKEN\" }\n"
+        ));
+        assert!(
+            message.starts_with("the otlp sink's endpoint must start with http:// or https://"),
+            "the scheme check alone: {message}"
+        );
+    }
+
+    #[test]
+    fn a_bypass_list_naming_the_host_leaves_the_loopback_connection_direct() {
+        // A proxy variable set stands between the client and every host
+        // unless the bypass list names the host: `localhost`, the loopback
+        // literal, or `*` leave the connection direct and the cleartext
+        // loopback exception holds; a list naming another host, or none,
+        // leaves the proxy between, and the exception is refused.
+        let env = |proxy: &'static str, no_proxy: Option<&'static str>| {
+            let no_proxy = no_proxy.map(std::ffi::OsString::from);
+            move |name: &str| match name {
+                "HTTP_PROXY" => Some(std::ffi::OsString::from(proxy)),
+                "NO_PROXY" => no_proxy.clone(),
+                _ => None,
+            }
+        };
+        let endpoint = "http://localhost:3100/api/public/otel";
+        for no_proxy in [Some("localhost"), Some("*"), Some("example.com, localhost")] {
+            assert!(
+                require_secure_url_from(
+                    endpoint,
+                    "the otlp sink's endpoint",
+                    env("http://proxy.example:3128", no_proxy)
+                )
+                .is_ok(),
+                "NO_PROXY={no_proxy:?}: the list names the host, the connection is direct"
+            );
+        }
+        assert!(
+            require_secure_url_from(
+                "http://127.0.0.1:3100/api/public/otel",
+                "the otlp sink's endpoint",
+                env("http://proxy.example:3128", Some("127.0.0.1"))
+            )
+            .is_ok(),
+            "the loopback literal is named plainly"
+        );
+        for no_proxy in [None, Some("example.com")] {
+            let refusal = require_secure_url_from(
+                endpoint,
+                "the otlp sink's endpoint",
+                env("http://proxy.example:3128", no_proxy),
+            )
+            .expect_err("a proxy the connection would use stands between");
+            assert_eq!(
+                refusal.to_string(),
+                "invalid config: the otlp sink's endpoint must be https:// — cleartext to a loopback \
+                 host is refused while a proxy is configured in the environment",
+                "NO_PROXY={no_proxy:?}"
+            );
+        }
+        assert!(
+            require_secure_url_from(
+                endpoint,
+                "the otlp sink's endpoint",
+                env("", Some("example.com"))
+            )
+            .is_ok(),
+            "no proxy set, the list is not consulted and the connection is direct"
+        );
+        let refusal =
+            require_secure_url_from("http://[::1", "the otlp sink's endpoint", env("", None))
+                .expect_err("a malformed address is refused by name");
+        assert_eq!(
+            refusal.to_string(),
+            "invalid config: the otlp sink's endpoint must be an https:// URL naming a host"
+        );
+    }
+
+    #[test]
+    fn a_star_in_the_bypass_list_reaches_hostnames_alone_as_the_client_files_it() {
+        let env = |no_proxy: &'static str| {
+            move |name: &str| match name {
+                "HTTP_PROXY" => Some(std::ffi::OsString::from("http://proxy.example:3128")),
+                "NO_PROXY" => Some(std::ffi::OsString::from(no_proxy)),
+                _ => None,
+            }
+        };
+        for endpoint in [
+            "http://127.0.0.1:3100/api/public/otel",
+            "http://[::1]:3100/api/public/otel",
+        ] {
+            let refusal = require_secure_url_from(endpoint, "the otlp sink's endpoint", env("*"))
+                .expect_err("the client sends an IP literal through the proxy under NO_PROXY=*");
+            assert!(
+                refusal.to_string().contains(
+                    "cleartext to a loopback host is refused while a proxy is configured"
+                ),
+                "{endpoint}: {refusal}"
+            );
+        }
+        assert!(
+            require_secure_url_from(
+                "http://localhost:3100/api/public/otel",
+                "the otlp sink's endpoint",
+                env("*")
+            )
+            .is_ok(),
+            "a hostname is filed under `*` and goes direct"
+        );
+        for (endpoint, list) in [
+            ("http://127.0.0.1:3100/api/public/otel", "127.0.0.1"),
+            ("http://127.12.34.56:3100/api/public/otel", "127.0.0.0/8"),
+            ("http://[::1]:3100/api/public/otel", "::1"),
+        ] {
+            assert!(
+                require_secure_url_from(endpoint, "the otlp sink's endpoint", env(list)).is_ok(),
+                "NO_PROXY={list}: the address is named for {endpoint}"
+            );
+        }
+        let refusal = require_secure_url_from(
+            "http://[::1]:3100/api/public/otel",
+            "the otlp sink's endpoint",
+            env("127.0.0.0/8"),
+        )
+        .expect_err("a network of the other family names no address");
+        assert!(refusal.to_string().contains("cleartext to a loopback host"));
+        for (entry, host) in [
+            ("internal", "collector.internal"),
+            (".internal", "collector.internal"),
+            (".internal", "internal"),
+            ("LOCALHOST", "localhost"),
+        ] {
+            assert!(
+                domain_entry_names(entry, host),
+                "NO_PROXY={entry} names {host}, as the client's matcher does"
+            );
+        }
+        assert!(
+            !domain_entry_names("internal", "internal.example")
+                && !domain_entry_names("*.internal", "collector.internal")
+                && !domain_entry_names("127.0.0.0/8", "127.0.0.1"),
+            "a superdomain, a wildcard spelling and an address entry name no hostname"
+        );
+        assert!(
+            address_entry_covers("10.0.0.0/8", "10.1.2.3".parse().expect("an address"))
+                && !address_entry_covers("10.0.0.0/8", "127.0.0.1".parse().expect("an address"))
+                && !address_entry_covers("::1", "127.0.0.1".parse().expect("an address")),
+            "a network covers its addresses alone, by family"
+        );
+    }
+
+    #[test]
+    fn the_credential_headers_are_judged_by_their_name_in_any_spelling() {
+        for header in [
+            "Authorization",
+            "authorization",
+            "Proxy-Authorization",
+            "X-Api-Key",
+            "api-key",
+        ] {
+            assert!(is_credential_header(header), "{header}");
+        }
+        for header in [
+            "x-tenant",
+            "X-Test-Credential",
+            "x-langfuse-ingestion-version",
+        ] {
+            assert!(!is_credential_header(header), "{header}");
+        }
+    }
+
+    #[test]
+    fn a_langfuse_table_host_loads_on_its_scheme_alone_whatever_its_transport() {
+        for host in [
+            "http://langfuse.example.com",
+            "http://localhost:3000",
+            "https://cloud.langfuse.com",
+            "https://",
+        ] {
+            let loaded = load(&format!(
+                "[[telemetry.sinks]]\ntype = \"langfuse\"\nhost = \"{host}\"\n"
+            ))
+            .expect("a dormant table never stops the launch on its transport");
+            let SinkConfig::Langfuse { host: stated, .. } = &loaded.telemetry.sinks[0] else {
+                panic!("the first sink is the langfuse sink");
+            };
+            assert_eq!(stated.as_deref(), Some(host));
+        }
+        let message =
+            refusal("[[telemetry.sinks]]\ntype = \"langfuse\"\nhost = \"cloud.langfuse.com\"\n");
+        assert!(
+            message.starts_with("the langfuse sink's host must start with http:// or https://"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_langfuse_host_is_parsed_before_it_is_judged() {
+        for host in [
+            "https://cloud.langfuse.com",
+            "https://127.0.0.1:3000",
+            "https://[::1]:3000",
+            "https://user:pass@cloud.langfuse.com/api",
+        ] {
+            assert!(
+                require_secure_url_with(host, "the langfuse sink's host", true).is_ok(),
+                "{host} carries the keys safely, proxy or not"
+            );
+        }
+        for host in [
+            "http://cloud.langfuse.com",
+            "https://",
+            "http://[::1",
+            "cloud.langfuse.com",
+            "ftp://cloud.langfuse.com",
+        ] {
+            let refusal = require_secure_url_with(host, "the langfuse sink's host", false)
+                .expect_err("cleartext to a stranger, hostless or malformed is refused");
+            assert_eq!(
+                refusal.to_string(),
+                "invalid config: the langfuse sink's host must be an https:// URL naming a host",
+                "{host}: the rule named, the host never echoed"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cleartext_loopback_host_is_direct_only_while_no_proxy_stands_between() {
+        for host in [
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "http://127.12.34.56",
+            "http://[::1]:3000",
+            "http://user:pass@localhost:3000/api",
+        ] {
+            assert!(
+                require_secure_url_with(host, "the langfuse sink's host", false).is_ok(),
+                "{host} is direct with no proxy"
+            );
+            let refusal = require_secure_url_with(host, "the langfuse sink's host", true)
+                .expect_err("a proxy stands between");
+            assert_eq!(
+                refusal.to_string(),
+                "invalid config: the langfuse sink's host must be https:// — cleartext to a \
+                 loopback host is refused while a proxy is configured in the environment",
+                "{host}: named, never echoed"
+            );
+        }
+        for host in [
+            "http://10.0.0.5:3000",
+            "http://0.0.0.0:3000",
+            "http://localhost.evil.example",
+        ] {
+            assert!(
+                require_secure_url_with(host, "the langfuse sink's host", false).is_err(),
+                "{host} is not the operator's own machine, proxy or not"
+            );
+        }
+    }
+
+    #[test]
+    fn a_configured_proxy_is_read_by_name_and_only_by_a_non_empty_value() {
+        // The environment the rule reads, answered through a lookup the
+        // test owns: each of the six names stands between the client and
+        // its host on its own, an empty value names no proxy, `NO_PROXY`
+        // is no proxy, and a variable the list does not name is nothing —
+        // the list is the whole of what reqwest consults in this build.
+        let stands_between = |set: &[&str]| {
+            proxy_configured_from(|name| {
+                set.contains(&name)
+                    .then(|| std::ffi::OsString::from("http://proxy.invalid:3128"))
+            })
+        };
+        for name in [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            assert!(
+                stands_between(&[name]),
+                "{name} set to an address stands between the client and its host"
+            );
+        }
+        assert!(
+            !stands_between(&[]),
+            "with none of them set the client connects to its host directly"
+        );
+        assert!(
+            !proxy_configured_from(|name| (name == "HTTPS_PROXY").then(std::ffi::OsString::new)),
+            "an empty value names no proxy"
+        );
+        assert!(
+            !stands_between(&["NO_PROXY", "no_proxy"]),
+            "a bypass for some hosts is not a proxy"
+        );
+        assert!(
+            !stands_between(&["FTP_PROXY", "ftp_proxy", "RSYNC_PROXY"]),
+            "and a variable the list does not name is nothing to this client"
+        );
+        let refusal = require_secure_url_with(
+            "http://127.0.0.1:3000",
+            "the langfuse sink's host",
+            stands_between(&["all_proxy"]),
+        )
+        .expect_err("a proxy read by its name refuses the cleartext loopback");
+        assert!(
+            refusal
+                .to_string()
+                .contains("while a proxy is configured in the environment"),
+            "and the rule answers it as the environment's answer: {refusal}"
         );
     }
 

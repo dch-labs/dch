@@ -28,27 +28,32 @@ mod config;
 pub use self::config::api::{
     ApiConfig, ApiType, FALLBACK_CONTEXT_WINDOW, REASONING_EFFORT_WIRE_NAMES, is_reasoning_effort,
 };
+pub use self::config::defaults::{WrittenDefaults, remove_default, set_default};
 pub use self::config::display::{
     CaretDisplay, DiffLayout, DiffPalette, DisplayConfig, PathStyle, SplashColors, StripPosition,
     StripStyle, Verbosity,
 };
+pub use self::config::fields;
 pub use self::config::mcp::{McpConfig, McpServerConfig};
 pub use self::config::models::ModelProfile;
+pub use self::config::overlay::SessionOverlay;
 pub use self::config::permissions::{
     MatcherParts, PermissionMode, PermissionRuleConfig, PermissionRuleOutcome, PermissionsConfig,
     SharedPermissionMode,
 };
 pub use self::config::project::{ProjectConfig, TechProfile};
+pub use self::config::resolve::{AdoptedOverlay, adopt_resumed_overlay, resolve};
 pub use self::config::runner::{
     CompactorSelection, Role, RoleOverride, RunnerConfig, TURN_TIMEOUT_FLOOR_SECS,
     check_repetition_min_period_bytes,
 };
 pub use self::config::security::SecurityConfig;
 pub use self::config::telemetry::{
-    CAPTURE_CONFIG_ALL, CaptureConfig, DetailConfig, LOG_LEVEL_NAMES, MetricsModeConfig,
-    ProtocolConfig, SinkConfig, TelemetryConfig, is_log_level,
+    CAPTURE_CONFIG_ALL, CaptureConfig, DetailConfig, LOG_LEVEL_NAMES, LangfuseTracesConfig,
+    MetricsModeConfig, ProtocolConfig, SinkConfig, TelemetryConfig, is_credential_header,
+    is_log_level, require_secure_url, require_secure_url_from,
 };
-pub use self::config::{DchConfig, DchConfigError, config_dir};
+pub use self::config::{DchConfig, DchConfigError, LoadedConfig, config_dir, defaults_hash};
 
 #[cfg(test)]
 mod tests {
@@ -260,6 +265,7 @@ mod tests {
             },
             SinkConfig::Langfuse {
                 host: Some("https://cloud.langfuse.com".to_string()),
+                traces: LangfuseTracesConfig::Otel,
             },
         ];
         config

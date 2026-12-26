@@ -247,6 +247,7 @@ fn a_response_graduates_the_thinking_with_its_reply_and_clears_the_buffer() {
         Graduation::Reply {
             text,
             thinking: block,
+            ..
         },
     ] = graduations.as_slice()
     else {
@@ -419,6 +420,7 @@ fn a_failed_turn_graduates_its_partial_thinking() {
                     redacted,
                     duration_ms,
                 }),
+            ..
         } => {
             assert!(
                 text.is_empty(),
@@ -497,7 +499,7 @@ fn a_stale_stream_never_graduates_onto_a_new_reply() {
     let graduations = kept.graduations.lock().expect("the graduations lock");
     let Some(reply) = graduations.iter().rev().find_map(|g| match g {
         Graduation::Reply { thinking, .. } => Some(thinking),
-        Graduation::Tool(_) | Graduation::RunEnded { .. } | Graduation::Sent { .. } => None,
+        Graduation::Tool { .. } | Graduation::RunEnded { .. } | Graduation::Sent { .. } => None,
     }) else {
         panic!("the reply still graduates");
     };
@@ -519,6 +521,31 @@ fn a_turn_change_discards_rather_than_splices_living_reasoning() {
          terminal event never arrived"
     );
     assert_eq!(stream.turn, 1);
+}
+
+#[test]
+fn a_turn_end_stamps_its_history_with_the_figure_the_run_graduates_under() {
+    let (observer, kept) = state_and_observer();
+    kept.overlay_generation
+        .store(3, std::sync::atomic::Ordering::SeqCst);
+    let mut success = turn_end(0, 10, 20);
+    success.success = true;
+    success.history = Arc::new(vec![loopctl::message::Message::user("read the note")]);
+    observer.on_turn_end(&success);
+    let stamps: Vec<u64> = kept
+        .turn_histories
+        .lock()
+        .expect("the histories lock")
+        .iter()
+        .map(|publication| publication.boundary)
+        .collect();
+    assert_eq!(
+        stamps,
+        vec![3],
+        "the publication carries the driver's count at its push, as every \
+         graduation does — the drain reads it to say which histories a held \
+         claim's turn owns"
+    );
 }
 
 #[test]
@@ -637,7 +664,7 @@ fn a_response_hands_the_finalized_reply_to_the_display_buffer() {
         .iter()
         .filter_map(|event| match event {
             Graduation::Reply { text, .. } => Some(text.clone()),
-            Graduation::Tool(_) | Graduation::RunEnded { .. } | Graduation::Sent { .. } => None,
+            Graduation::Tool { .. } | Graduation::RunEnded { .. } | Graduation::Sent { .. } => None,
         })
         .collect();
     assert_eq!(
@@ -662,6 +689,7 @@ fn a_response_without_deltas_keeps_the_only_reply_copy() {
     assert_eq!(
         kept.graduations.lock().unwrap().clone(),
         vec![Graduation::Reply {
+            boundary: 0,
             text: "the whole reply".to_string(),
             thinking: None,
         }],
@@ -694,7 +722,7 @@ fn a_tool_post_moves_the_active_tool_to_results() {
 
     assert!(kept.active_tools.lock().unwrap().is_empty());
     let results = kept.graduations.lock().unwrap().clone();
-    let Graduation::Tool(result) = results.first().expect("one completed result") else {
+    let Graduation::Tool { result, .. } = results.first().expect("one completed result") else {
         panic!("a completed tool graduates as a Tool event");
     };
     assert_eq!(result.name, "Edit");
@@ -774,7 +802,10 @@ fn reset_clears_every_buffer_and_the_private_maps() {
     observer.on_tool_call_received(&received("call-1", "Edit", json!("x")));
     observer.on_tool_pre(&pre("call-1", "Edit"));
     observer.on_stream_success(&stream(0, 10, 20));
-    kept.errors.lock().unwrap().push("run failed".to_string());
+    kept.errors.lock().unwrap().push(dch_tui::RunFailure {
+        boundary: 0,
+        text: "run failed".to_string(),
+    });
     observer.reset();
 
     assert!(kept.streaming_text.lock().unwrap().is_empty());
@@ -1012,8 +1043,12 @@ fn a_reset_keeps_a_row_owed_to_a_prompt_that_already_sent() {
     // happened, and a transcript missing it reads as a prompt never asked.
     // Every other graduation is the run's own work and goes with it.
     let (observer, kept) = TuiObserverState::new().into_observer();
-    kept.push_sent("sent while a run was being torn down".to_string());
+    kept.push_sent(
+        uuid::Uuid::new_v4(),
+        "sent while a run was being torn down".to_string(),
+    );
     kept.graduations.lock().unwrap().push(Graduation::Reply {
+        boundary: 0,
         text: "a reply still in flight when the sweep came".to_string(),
         thinking: None,
     });

@@ -45,16 +45,18 @@ pub mod tool_render;
 
 pub use app::TuiApp;
 pub use app::clipboard::CopyAnswer;
+pub use app::session_commands::DefaultsTarget;
 pub use commands::{Command, CommandSpec, CompletionSources, Parsed};
 pub use events::TerminalEvents;
 pub use guidance::Guidance;
+pub use input::ComposerHistory;
 pub use input::{InputAction, InputEditor, InputHistory};
 pub use markdown::cells;
 pub use markdown::cells::{char_cells, display_width, for_display, str_width};
 pub use message::{ActiveTool, ContentBlock, TokenCounts, TuiMessage};
 pub use observer::{
-    CompactionEvent, CompactionFiling, Graduation, HealthNotice, ToolResultDisplay, TuiObserver,
-    TuiObserverState, TurnPublication,
+    CompactionEvent, CompactionFiling, Graduation, HealthNotice, MachineHistory, RunFailure,
+    ToolResultDisplay, TuiObserver, TuiObserverState, TurnPublication,
 };
 pub use permission::PermissionRequest;
 pub use question::{QuestionChoice, QuestionPrompt};

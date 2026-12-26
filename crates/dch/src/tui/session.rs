@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+use dch_tui::MachineHistory;
 use dch_tui::ResumedTokens;
 use dch_tui::SessionUpdate;
 use dch_tui::TerminalGuard;
@@ -16,7 +17,7 @@ use dch_tui::TuiObserverState;
 use tokio::sync::mpsc;
 
 use crate::args::Args;
-use crate::headless::resolve_session_config_pair;
+use crate::headless::{LaunchConfig, resolve_launch};
 use crate::resume::ResumeControl;
 
 use super::commands::{adopt_resumed_permissions, post_session_notice};
@@ -26,7 +27,8 @@ use super::permissions_bridge::{
     wire_permission_memory,
 };
 use super::transcript::{
-    MachineSnapshot, TranscriptHandle, TranscriptWorker, recorded_compactions, snapshot_tokens,
+    AdoptedState, MachineSnapshot, TranscriptHandle, TranscriptWorker, recorded_compactions,
+    snapshot_tokens,
 };
 
 /// Publish the resumed machine history to the shared state and the
@@ -47,7 +49,7 @@ fn seed_resumed_machine(
         return;
     };
     let adopted = filtered_machine_history(&std::sync::Arc::new(machine.to_vec()));
-    store_machine_history(state, &adopted);
+    store_machine_history(state, Some(transcript.session_id()), &adopted);
     let compactions = recorded_compactions(conversation);
     transcript.send_machine(machine_snapshot(adopted, compactions));
 }
@@ -62,7 +64,7 @@ fn seed_resumed_machine(
 /// definition.
 fn seed_resumed_tokens(state: &TuiObserverState, control: &ResumeControl) {
     if let ResumeControl::Resumed(outcome) = control {
-        seed_token_counters(state, outcome.tokens);
+        seed_token_counters(state, Some(outcome.session_id), outcome.tokens);
     }
 }
 
@@ -71,8 +73,18 @@ fn seed_resumed_tokens(state: &TuiObserverState, control: &ResumeControl) {
 /// The accounting core both resume paths drive — the launch through
 /// [`seed_resumed_tokens`], a mid-session `/resume` directly — so the
 /// four figures continue as one set: the cumulative totals, the last
-/// turn's input, and the context the display's bar reads.
-fn seed_token_counters(state: &TuiObserverState, from: crate::session::SessionTokens) {
+/// turn's input, and the context the display's bar reads. The seed also
+/// names the session the counters belong to, so a publish that reads them
+/// before the save target has moved can tell whose accounting it holds.
+pub(crate) fn seed_token_counters(
+    state: &TuiObserverState,
+    session: Option<uuid::Uuid>,
+    from: crate::session::SessionTokens,
+) {
+    *state
+        .token_session
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = session;
     let mut tokens = state
         .tokens
         .lock()
@@ -102,16 +114,27 @@ fn machine_snapshot(
     }
 }
 
-/// Publish the adopted machine history into the shared state.
+/// Publish a machine history into the shared state under the session it belongs to.
 ///
-/// The cell both resume paths hand the display and the driver to read
-/// the engine's history from; the filter is the caller's, so what
-/// stands in the cell is exactly what the caller adopted.
-fn store_machine_history(state: &TuiObserverState, adopted: &Arc<Vec<loopctl::message::Message>>) {
+/// The cell both resume paths and every run resolution hand the display
+/// and the driver to read the engine's history from; the filter is the
+/// caller's, so what stands in the cell is exactly what the caller adopted.
+/// `session` names the save target the history stands for — the one the
+/// driver is about to move onto, for a live resume's store, which precedes
+/// the retarget; the panel reads the cache under that session alone
+/// ([`MachineHistory`]).
+pub(crate) fn store_machine_history(
+    state: &TuiObserverState,
+    session: Option<uuid::Uuid>,
+    adopted: &Arc<Vec<loopctl::message::Message>>,
+) {
     *state
         .machine_history
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(adopted));
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(MachineHistory {
+        session,
+        messages: Arc::clone(adopted),
+    });
 }
 
 /// Cancel the runner the session ends on, through the shared cell.
@@ -134,20 +157,132 @@ fn cancel_the_live_runner(state: &TuiObserverState) {
 /// The launch's saver, built in one call so the setup reads as the
 /// wiring it is; the title is the resumed session's own — `None` on a
 /// fresh start, where the first claimed prompt's naming call coins
-/// one.
+/// one. The resumed document's facts are the file's own, settled when the
+/// adoption took them whole and marked whole when today's defaults
+/// refused or dropped an entry, so the first publish writes the adopted
+/// layer over the file's; a standing `--permission-mode` flag is marked
+/// over the settle as the launch's own change; and the loop's model is
+/// re-identified over them: where a launch model flag differs from the
+/// document's, the file records the flag's.
 pub(crate) fn launch_saver(
     session_id: uuid::Uuid,
     model: String,
     workdir: &std::path::Path,
     title: Option<String>,
     permission_mode: Option<dch_config::PermissionMode>,
+    resumed: ResumedFacts,
 ) -> Arc<crate::session::SessionSaver> {
-    Arc::new(
-        crate::session::SessionSaver::with_model(session_id, model)
-            .with_workdir(workdir)
-            .with_title(title)
-            .with_permission_mode(permission_mode),
+    let ResumedFacts {
+        overlay,
+        history,
+        defaults_hash,
+        model: document_model,
+        refused,
+        flag_mode,
+        flag_model,
+        coupling,
+        redact,
+    } = resumed;
+    let built = crate::session::SessionSaver::with_model(
+        session_id,
+        document_model.unwrap_or_else(|| model.clone()),
     )
+    .with_title(title)
+    .with_permission_mode(permission_mode)
+    .with_overlay(overlay.clone())
+    .with_history(history)
+    .with_defaults_hash(Some(defaults_hash));
+    let built = built
+        .settled()
+        .with_defaults_hash(Some(defaults_hash))
+        .with_overlay_entries_removed(&refused)
+        .with_workdir(workdir);
+    let built = match flag_model {
+        Some(model) => built.with_named_model(&model),
+        None => built,
+    };
+    let built = match flag_mode {
+        Some(mode) => built.with_standing_override(mode, &overlay),
+        None => built,
+    };
+    Arc::new(
+        built
+            .with_identity(session_id, model)
+            .with_coupling(coupling)
+            .with_redaction(redact),
+    )
+}
+
+/// The resumed session's carried facts a launch saver records.
+///
+/// The adopted session's own layer and recall, beside the defaults
+/// hash the fresh load read — everything the envelope carries beside
+/// the transcript, arriving at the saver as one value.
+pub(crate) struct ResumedFacts {
+    /// The session's own configuration choices, from the envelope.
+    ///
+    /// They land on the saver so the next save records them again.
+    pub(crate) overlay: dch_config::SessionOverlay,
+
+    /// The prompts the session sent, oldest first, from the envelope.
+    ///
+    /// They ride so the recall a restart would have had is not lost.
+    pub(crate) history: Vec<String>,
+
+    /// The defaults hash the launching process read.
+    ///
+    /// The same figure the launch notice compares the stored one
+    /// against; recorded so the next resume can compare again.
+    pub(crate) defaults_hash: u64,
+
+    /// The model the document names, when a resume was adopted.
+    ///
+    /// The baseline the launch saver is built under, so that a loop
+    /// starting on another model — a `--model` flag — is recorded as the
+    /// model moving, and the file comes to name the loop that runs.
+    pub(crate) model: Option<String>,
+
+    /// The paths of the saved layer's entries today's defaults refused or
+    /// dropped, when any stand.
+    ///
+    /// Each is marked removed on the saver — the file still carries them as
+    /// saved — and nothing else of the layer is marked, so the first
+    /// publish takes out the entry the launch notice named and leaves the
+    /// file's other entries as the file has them.
+    pub(crate) refused: Vec<(Vec<String>, toml::Value)>,
+
+    /// The mode a launch flag names, when one stands.
+    ///
+    /// The process's standing override: once the adoption settles, the
+    /// launch saver marks the mode and its overlay entry as its own
+    /// change, so the first publish writes them and the next resume
+    /// without a flag finds them on disk.
+    pub(crate) flag_mode: Option<dch_config::PermissionMode>,
+
+    /// The configuration's pair of coupled runner limits, as the launch
+    /// resolved under it.
+    ///
+    /// What the saver judges a merged layer's pair against at the write: two
+    /// edits each valid against the configuration their writer saw can meet
+    /// on disk into a pair the loader refuses.
+    pub(crate) coupling: dch_config::fields::RunnerCoupling,
+
+    /// Whether `security.redact_secrets` is on, as the launch's effective
+    /// configuration states it.
+    ///
+    /// The operator's setting as the flags leave it: no session layer
+    /// carries it, and `--no-redact` turns it off over the defaults. The
+    /// saver takes it as given, and the saved recall is scrubbed under it at
+    /// the write, as the model's view and the display are.
+    pub(crate) redact: bool,
+
+    /// The model a launch flag names, when one stands.
+    ///
+    /// Read off the launch flags layer, where `--model` states it: the
+    /// launch saver marks the adopted layer's `api.model` entry to the
+    /// flag's name, so the layer, the envelope and the next resume agree on
+    /// the model the session last ran.
+    pub(crate) flag_model: Option<String>,
 }
 
 /// The launch identity and the save target it writes through.
@@ -168,12 +303,15 @@ pub(crate) fn launch_saver(
 /// The id also becomes telemetry's session for the run. A resumed
 /// session keeps the restored id, and the runner built for it takes the
 /// same id as its engine's, so the recorder and the exporters alike file
-/// the continuation under the restored session's name.
+/// the continuation under the restored session's name. The shared state
+/// takes it as the adopted session
+/// ([`note_adoption`](dch_tui::TuiObserverState::note_adoption)), the
+/// first of the three transitions that name one.
 pub(crate) fn launch_identity(
-    app: &mut TuiApp,
+    (app, state): (&mut TuiApp, &TuiObserverState),
     control: ResumeControl,
     built: (&dch_loop::Runner, &dch_telemetry::TelemetryHandle),
-    args: &Args,
+    launch: &LaunchConfig,
     flag_mode: dch_config::PermissionMode,
     model: String,
     workdir: &std::path::Path,
@@ -186,11 +324,15 @@ pub(crate) fn launch_identity(
     let mut resumed_machine: Option<Vec<loopctl::message::Message>> = None;
     let mut resumed_title: Option<String> = None;
     let mut resumed_permission_mode: Option<dch_config::PermissionMode> = None;
+    let mut resumed_history: Vec<String> = Vec::new();
+    let mut resumed_model: Option<String> = None;
     let session_id = match control {
         ResumeControl::Resumed(outcome) => {
             resumed_machine = outcome.machine;
             resumed_title = outcome.title;
             resumed_permission_mode = outcome.permission_mode;
+            resumed_history = outcome.history;
+            resumed_model = Some(outcome.model);
             app.seed_messages(outcome.messages);
             outcome.session_id
         }
@@ -200,8 +342,9 @@ pub(crate) fn launch_identity(
         }
     };
     app.set_session_id(session_id.to_string());
+    state.note_adoption(session_id);
     telemetry.set_session_override(Some(session_id));
-    let permission_override = if args.permission_mode.is_some() {
+    let permission_override = if launch.permission_named {
         Some(flag_mode)
     } else {
         resumed_permission_mode
@@ -213,6 +356,27 @@ pub(crate) fn launch_identity(
             workdir,
             resumed_title,
             permission_override,
+            ResumedFacts {
+                overlay: launch.overlay.clone(),
+                history: resumed_history,
+                defaults_hash: launch.defaults_hash,
+                model: resumed_model,
+                refused: launch
+                    .refused_overlay
+                    .iter()
+                    .chain(launch.dropped_overlay.iter())
+                    .cloned()
+                    .collect(),
+                flag_mode: launch.permission_named.then_some(flag_mode),
+                flag_model: launch
+                    .flags
+                    .get("api.model")
+                    .and_then(toml::Value::as_str)
+                    .filter(|model| !model.trim().is_empty())
+                    .map(str::to_string),
+                coupling: launch.coupling,
+                redact: launch.redacts_recall(),
+            },
         ),
         session_id,
         resumed_machine,
@@ -357,7 +521,7 @@ fn forced_exit_hook(
 /// Wire the display whole, and open the run's channels.
 ///
 /// Both halves of the app's wiring in one place — the persisting half
-/// (both config halves, the submit and save channels, the directory,
+/// (the resolved config, the save target, the submit and save channels, the directory,
 /// persist target, and branch the place row shows) and the
 /// interactive half (the permission lane's receiver and memory beside
 /// it, the lane cells the display mirrors and steers through, and the
@@ -368,8 +532,8 @@ fn forced_exit_hook(
 /// the app.
 fn wire_display_app(
     app: &mut TuiApp,
-    config_base: dch_config::DchConfig,
-    config_file: dch_config::DchConfig,
+    launch: &LaunchConfig,
+    composer_history: &dch_tui::input::ComposerHistory,
     permission_rx: mpsc::UnboundedReceiver<dch_tui::PermissionRequest>,
     prompt_rx: mpsc::UnboundedReceiver<dch_tui::QuestionPrompt>,
     lanes: &InteractiveLanes,
@@ -380,12 +544,17 @@ fn wire_display_app(
 ) {
     let (submit_tx, submit_rx) = mpsc::unbounded_channel();
     let (session_tx, session_rx) = mpsc::unbounded_channel();
-    app.set_config_base(config_base);
-    app.set_config_file(config_file);
+    app.set_config_defaults(launch.defaults.clone());
+    app.set_config_flags(launch.flags.clone());
+    app.set_session_overlay(launch.overlay.clone());
+    app.set_defaults_target(Some(dch_tui::DefaultsTarget {
+        source: launch.defaults_source.clone(),
+        dir: launch.defaults_dir.clone(),
+    }));
+    app.set_composer_history(composer_history.clone());
     app.set_submit_tx(submit_tx);
     app.set_session_requests(session_rx);
     app.set_working_dir(workdir);
-    app.set_config_persist_dir(Some(dch_config::config_dir()));
     app.set_git_branch(git_branch(workdir));
     app.set_permission_requests(permission_rx);
     app.set_permission_memory(lanes.memory.clone());
@@ -425,12 +594,14 @@ fn stage_transcript_worker(
     permission_memory: &dch_tui::PermissionMemory,
     resumed: bool,
     on_damaged_restore: impl FnOnce(&mut TuiApp),
+    composer_history: &dch_tui::input::ComposerHistory,
 ) -> (
     TranscriptHandle,
     TranscriptWorker,
     Arc<std::sync::Mutex<Arc<crate::session::SessionSaver>>>,
 ) {
     let (transcript_handle, transcript_worker) = TranscriptWorker::spawn(saver);
+    transcript_handle.set_history_cell(composer_history.clone());
     let initial_transcript = transcript_handle.clone();
     let permission_restore = wire_permission_memory(permission_memory, &initial_transcript);
     if permission_restore.damage_stands() {
@@ -554,6 +725,15 @@ async fn close_the_session_run(
     session
 }
 
+/// The names alone of a refused or dropped list, in its order.
+///
+/// The notice's spelling: an operator reads which settings a resume
+/// refused or dropped by name, and the value beside each name in the list
+/// is the saver's to act on, not the terminal's to print.
+fn paths_of(entries: &[(Vec<String>, toml::Value)]) -> Vec<String> {
+    entries.iter().map(|(keys, _)| keys.join(".")).collect()
+}
+
 /// Host one interactive session end to end.
 ///
 /// Every construction step — config, working directory, agent,
@@ -581,7 +761,27 @@ pub(crate) async fn run_tui_session(
     install: Arc<crate::telemetry::TracingInstall>,
 ) -> Result<(), String> {
     report_startup_warn(&control);
-    let (config, config_base, config_file) = resolve_session_config_pair(args, &control)?;
+    let mut launch = resolve_launch(args, &control)?;
+    if let crate::resume::ResumeControl::Resumed(outcome) = &control
+        && outcome
+            .defaults_hash
+            .is_some_and(|stored| stored != launch.defaults_hash)
+    {
+        crate::signals::report(&format!("dch: {}", crate::resume::DEFAULTS_MOVED));
+    }
+    if !launch.refused_overlay.is_empty() {
+        crate::signals::report(&format!(
+            "dch: refused session setting(s) a saved session may not carry: {}",
+            paths_of(&launch.refused_overlay).join(", ")
+        ));
+    }
+    if !launch.dropped_overlay.is_empty() {
+        crate::signals::report(&format!(
+            "dch: dropped session setting(s) the current defaults refuse: {}",
+            paths_of(&launch.dropped_overlay).join(", ")
+        ));
+    }
+    let config = launch.effective.clone();
     let notices = crate::telemetry::OperatorNotices::default();
     let telemetry = crate::telemetry::Recorder::new(crate::telemetry::configure(
         &install,
@@ -592,11 +792,8 @@ pub(crate) async fn run_tui_session(
         &control,
     ));
     let outcome = Box::pin(session_under_recorder(
-        args,
         control,
-        config,
-        config_base,
-        config_file,
+        &mut launch,
         &notices,
         &SessionTelemetry {
             recorder: &telemetry,
@@ -624,14 +821,12 @@ pub(crate) async fn run_tui_session(
 /// A human-readable message when the cwd cannot be read, the session's
 /// runner cannot be constructed, or the terminal fails.
 async fn session_under_recorder(
-    args: &Args,
     control: ResumeControl,
-    config: dch_config::DchConfig,
-    config_base: dch_config::DchConfig,
-    config_file: dch_config::DchConfig,
+    launch: &mut LaunchConfig,
     notices: &crate::telemetry::OperatorNotices,
     telemetry: &SessionTelemetry<'_>,
 ) -> Result<(), String> {
+    let config = launch.effective.clone();
     let flag_mode = config.runner.permission_mode;
     let workdir = std::env::current_dir().map_err(|err| format!("cannot determine cwd: {err}"))?;
     let state = new_display_state(config.security.redact_secrets);
@@ -647,14 +842,14 @@ async fn session_under_recorder(
     let questions = lanes.open(&runner);
     let model = config.api.model.clone();
     let mut driver_config = config.clone();
-    let driver_base = Arc::new(config_base.clone());
-    let file_permission_default = config_file.runner.permission_mode;
+    let composer_history = dch_tui::input::ComposerHistory::new();
     let mut app = TuiApp::from_observer_state(config, state.clone());
     app.set_guidance(guidance);
+    seed_resumed_recall(&control, &composer_history, &mut app);
     let (submit_rx, session_tx) = wire_display_app(
         &mut app,
-        config_base,
-        config_file,
+        launch,
+        &composer_history,
         permission_rx,
         prompt_rx,
         &lanes,
@@ -672,10 +867,10 @@ async fn session_under_recorder(
     });
     let resumed = matches!(control, ResumeControl::Resumed(_));
     let (saver, _session_id, resumed_machine) = launch_identity(
-        &mut app,
+        (&mut app, &state),
         control,
         (&runner, &telemetry.recorder.handle),
-        args,
+        launch,
         flag_mode,
         model,
         &workdir,
@@ -689,6 +884,7 @@ async fn session_under_recorder(
         |app| {
             fail_permission_restore_closed_at_startup(app, &mut driver_config, &lanes, &session_tx);
         },
+        &composer_history,
     );
     let (guard, mut terminal) =
         match open_session_terminal(&mut app, driver_config.display.mouse_capture) {
@@ -710,16 +906,14 @@ async fn session_under_recorder(
         app.conversation(),
         &initial_transcript,
     );
-    let mut driver_context = session_driver_context(
+    let driver_context = session_driver_context(
         driver_config,
-        driver_base,
+        launch,
         workdir.clone(),
         state.clone(),
         Arc::clone(&shutting_down),
         lanes,
-        args,
     );
-    driver_context.overrides.permission_default = file_permission_default;
     let driver = spawn_session_driver(
         runner,
         submit_rx,
@@ -749,39 +943,40 @@ async fn session_under_recorder(
 
 /// Assemble the driver's context from the session's resolved pieces.
 ///
-/// The session builder hands over its live and base configs, its
+/// The session builder hands over the resolved config and the launch's
+/// layers (defaults, overlay, flags, and the hash the file carries), its
 /// shared state, and the run's CLI statements, and the sessions root
 /// and flag overrides land here — the one place that knows where the
 /// driver loads resumes from and which flags it owes precedence for
 /// the session's whole life.
 pub(crate) fn session_driver_context(
     config: dch_config::DchConfig,
-    config_base: Arc<dch_config::DchConfig>,
+    layers: &LaunchConfig,
     workdir: std::path::PathBuf,
     state: TuiObserverState,
     shutting_down: Arc<AtomicBool>,
     lanes: InteractiveLanes,
-    args: &Args,
 ) -> DriverContext {
+    let settled_mode = config.runner.permission_mode;
     DriverContext {
         config,
-        config_base,
+        settled_mode,
+        defaults: Arc::new(layers.defaults.clone()),
+        defaults_hash: Some(layers.defaults_hash),
+        flags: Arc::new(layers.flags.clone()),
+        overlay: layers.overlay.clone(),
         workdir,
         sessions_root: crate::session::sessions_dir(),
         state,
         shutting_down,
         lanes,
         overrides: RunOverrides {
-            model: args.model.clone(),
-            reasoning_effort: args.config.reasoning_effort.clone(),
-            permission_named: args.permission_mode.is_some(),
-            permission_default: dch_config::PermissionMode::default(),
+            permission_named: layers.permission_named,
         },
     }
 }
 
-/// Join the writer inside the deaf window, then print the exit lines
-/// as one write.
+/// Join the writer inside the deaf window, then print the exit lines as one write.
 ///
 /// The transcript writer joins with fatal signals deaf so a straggler
 /// interrupt cannot take the process out mid-join, and before the
@@ -796,7 +991,11 @@ pub(crate) fn session_driver_context(
 /// session the LAST save wrote, whatever a `/clear` rotation or a
 /// `/resume` retarget left in the cell, never the id the session
 /// started under. A target no prompt opened has no file: there is no
-/// session to resume, and the exit prints nothing.
+/// session to resume, and the exit prints no command for it. What the
+/// writer still owed after the join's one last ask is said beside
+/// whatever else is printed — an accepted setting or a finished turn
+/// the storage refused is otherwise lost in silence, and the next
+/// resume reads the file without it ([`session_exit_text`]).
 fn restore_and_print_exit(
     transcript_worker: TranscriptWorker,
     guard: dch_tui::TerminalGuard,
@@ -804,16 +1003,31 @@ fn restore_and_print_exit(
     todos_undone: Option<usize>,
 ) {
     dch_tui::enter_signal_deaf_window();
-    transcript_worker.join();
+    let lines = exit_text_after_join(transcript_worker, saver, todos_undone);
     dch_tui::exit_signal_deaf_window();
     dch_tui::ignore_fatal_signals();
     drop(guard);
+    if let Some(lines) = lines {
+        print_session_exit(&lines);
+    }
+}
+
+/// The exit text, composed once the writer has joined.
+///
+/// The join's own answer — the saves it still owed after its one ask —
+/// rides into the text beside the resume command and the plan's figure
+/// ([`session_exit_text`]), read off the save target as it stands after the
+/// last write.
+fn exit_text_after_join(
+    transcript_worker: TranscriptWorker,
+    saver: &Arc<std::sync::Mutex<Arc<crate::session::SessionSaver>>>,
+    todos_undone: Option<usize>,
+) -> Option<String> {
+    let owed = transcript_worker.join();
     let saver = saver
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(lines) = session_exit_line_for(&saver, todos_undone) {
-        print_session_exit(&lines);
-    }
+    session_exit_text(&saver, todos_undone, owed)
 }
 
 /// Assemble the session's runner builder with every host axis attached.
@@ -859,6 +1073,7 @@ pub(crate) fn assemble_runner_builder<'a>(
         .with_permission_config_rules(lanes.config_rules_view())
         .with_permission_memory(lanes.memory_snapshot())
         .with_retirement_sink(retirements)
+        .with_request_prompt_sink(dch_telemetry::hold_request_prompt)
         .with_todo_nudge(
             move |_reminder| {
                 // No row: the reminder must not surface as the user's
@@ -888,6 +1103,27 @@ fn resumed_session_of(control: &ResumeControl) -> Option<uuid::Uuid> {
         ResumeControl::Resumed(outcome) => Some(outcome.session_id),
         ResumeControl::Fresh { .. } => None,
     }
+}
+
+/// Seed a launch's composer recall from its resume.
+///
+/// A resumed session's own prompts — exactly as its envelope recorded
+/// them, oldest first — become what the editor recalls and what the
+/// shared cell carries to the save lane, before any prompt can land; a
+/// fresh launch seeds neither with anything. One list for both holders,
+/// so a restart opens on the recall the session already carried instead
+/// of overwriting it with whatever is typed next.
+fn seed_resumed_recall(
+    control: &ResumeControl,
+    cell: &dch_tui::input::ComposerHistory,
+    app: &mut TuiApp,
+) {
+    let history = match control {
+        ResumeControl::Resumed(outcome) => outcome.history.clone(),
+        ResumeControl::Fresh { .. } => Vec::new(),
+    };
+    cell.replace(history.clone());
+    app.seed_composer_history(history);
 }
 
 /// The machine history a resumed launch seeds the engine with.
@@ -1024,20 +1260,43 @@ pub(crate) async fn tear_down_driver_bounded(driver: tokio::task::JoinHandle<()>
 
 /// Install the session's turn-end persistence hook.
 ///
-/// Every hook fire publishes the conversation and then the machine
-/// half beside it — display first, machine second, so the machine
-/// stamp stays the newer of the pair — and each taken publish replays
-/// the permission write-through after it when something stands to
-/// write: the opening one, the first prompt's, lands a rule remembered
-/// before that prompt and withheld, the target having no file, and the
-/// pair as it stands is written then.
+/// Every hook fire publishes one completion — the conversation and the
+/// machine half beside it — under one saver, pinned once under the saver
+/// lock: the target's own while it still stands on the panel's session,
+/// otherwise the saver the retarget retired, so a completion that drains
+/// after a resume is filed under the conversation that produced it
+/// instead of dropped, and never under the session that followed. A
+/// rotation's window is not this publish's: the clear empties the view
+/// at its keystroke and nothing of it is published until the verdict.
+/// Both halves enter the queue in that one
+/// locked step; with each half taking its own pin, a resume landing
+/// between the two filed the outgoing session's history under the
+/// incoming one's saver. The publish stamps the display half first and
+/// the machine half never before it, so the pair rule on resume reads
+/// the engine half as the newer of the pair. The publish that opens the
+/// target replays the permission write-through after it when something
+/// stands to write — the first prompt's lands a rule remembered before
+/// that prompt and withheld, the target having no file, and the pair as
+/// it stands is written then; a resumed target is opened by the retarget,
+/// so a completion filed under a retired saver never replays it.
 /// The engine truth comes from the
 /// fire's own history when a turn end just graduated, and otherwise
-/// from the newest history however it was last known: a run's
+/// from the newest history however it was last known — only under the
+/// panel's own session: the driver stores a resumed session's history
+/// before the verdict moves the panel, and that cache is never filed
+/// under the conversation the panel still holds. A run's
 /// trailing error rows re-stamp the display half after the engine
 /// half's own publish, and without a re-stamp beside them the pair
 /// rule would read the engine half stale and the next resume would
 /// derive from the display transcript instead of adopting.
+/// A settings commit is no publish of
+/// this hook's: its envelope reaches the file through the saver's own
+/// metadata save, with no live history or totals read for it, so a
+/// verdict taken after a resume moved the saver can never carry the
+/// resumed session's counters under the ended one. The counters are read
+/// only when they are stamped for the panel's session: a resume seeds them
+/// before it moves the saver, and a completion draining in that window is
+/// published under the session's own last totals instead.
 fn install_turn_end_hook(
     app: &mut TuiApp,
     state: &dch_tui::TuiObserverState,
@@ -1049,26 +1308,35 @@ fn install_turn_end_hook(
     let memory = memory.clone();
     app.set_turn_end_hook(Box::new(move |conversation, machine| {
         let was_opened = transcript_handle.is_opened();
-        let published =
-            transcript_handle.send(conversation.to_vec(), snapshot_tokens(&hook_tokens));
+        let panel_session = *hook_state
+            .panel_session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let history = machine
+            .map(Arc::clone)
+            .or_else(|| hook_state.cached_machine_history());
+        let machine = history.map(|history| MachineSnapshot {
+            messages: filtered_machine_history(&history),
+            saved_at: chrono::Utc::now(),
+            compactions: recorded_compactions(conversation),
+            saver: None,
+        });
+        let counters_own = *hook_state
+            .token_session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let counters_are_the_panel_s =
+            counters_own.is_none_or(|owned| panel_session.is_none_or(|panel| owned == panel));
+        let Some(published) = transcript_handle.send_pair_as(
+            panel_session,
+            conversation.to_vec(),
+            counters_are_the_panel_s.then(|| snapshot_tokens(&hook_tokens)),
+            machine,
+        ) else {
+            return;
+        };
         if published && !was_opened && memory.stands_to_write() {
             memory.persist_now();
-        }
-        let history = machine.map(Arc::clone).or_else(|| {
-            hook_state
-                .machine_history
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()
-        });
-        if let Some(history) = history {
-            let compactions = recorded_compactions(conversation);
-            transcript_handle.send_machine(MachineSnapshot {
-                messages: filtered_machine_history(&history),
-                saved_at: chrono::Utc::now(),
-                compactions,
-                saver: None,
-            });
         }
     }));
 }
@@ -1097,11 +1365,12 @@ pub(crate) fn filtered_machine_history(
 /// A `Resume with:` label, then the copy-pasteable command on its own
 /// line — and, when the session ends with unfinished plan entries, a
 /// third line stating that work as a fact (`N todo item(s) left
-/// unfinished`). Nothing else, so the exit leaves exactly the
-/// instruction and the standing work behind. Printed after the
-/// transcript writer joins and the terminal is restored, on clean
-/// exits and failures alike, and only for a session whose file stands
-/// ([`session_exit_line_for`]).
+/// unfinished`). Nothing else of its own — a save the writer still owed
+/// is said beside these lines by [`session_exit_text`] — so the exit
+/// leaves exactly the instruction and the standing work behind.
+/// Printed after the transcript writer joins and the terminal is
+/// restored, on clean exits and failures alike, and only for a session
+/// whose file stands ([`session_exit_line_for`]).
 fn session_exit_line(session_id: uuid::Uuid, todos_undone: Option<usize>) -> String {
     let resume = format!("Resume with:\ndch --resume {session_id}");
     match todos_undone {
@@ -1132,6 +1401,46 @@ fn session_exit_line_for(
     saver
         .exists()
         .then(|| session_exit_line(saver.session_id(), todos_undone))
+}
+
+/// The exit text: the session's lines, then any saves still owed at the join.
+///
+/// A session whose file stands is named with the plan's figure beside
+/// the command; one whose file does not is not — and a save the writer
+/// still owed is said either way, since a write the session accepted
+/// and the storage refused is otherwise lost in silence, whichever
+/// session it belonged to. `None` when there is nothing to say.
+fn session_exit_text(
+    saver: &crate::session::SessionSaver,
+    todos_undone: Option<usize>,
+    owed: usize,
+) -> Option<String> {
+    let mut lines = session_exit_line_for(saver, todos_undone).unwrap_or_default();
+    if owed > 0 {
+        if !lines.is_empty() {
+            lines.push('\n');
+        }
+        lines.push_str(&unsaved_save_verdict(owed));
+    }
+    (!lines.is_empty()).then_some(lines)
+}
+
+/// The exit line for the saves the writer still owed when the process quit.
+///
+/// Names the count the join answered
+/// ([`TranscriptWorker::join`](crate::tui::transcript::TranscriptWorker::join)):
+/// what the session accepted and ran with, and what the file does not hold.
+/// The next resume is the reader that meets the gap, so the line says where
+/// it shows.
+fn unsaved_save_verdict(owed: usize) -> String {
+    match owed {
+        1 => "1 session save could not be written; the next resume reads the file without it"
+            .to_string(),
+        n => format!(
+            "{n} session saves could not be written; the next resume reads the files without \
+             them"
+        ),
+    }
 }
 
 /// Print the exit lines as one write, once the terminal is restored.
@@ -1187,29 +1496,53 @@ fn git_branch(workdir: &Path) -> Option<String> {
     detached.then(|| head.chars().take(7).collect())
 }
 
-/// Fold the identity's newest queued snapshots into a loaded resume.
+/// Fold the identity's newest queued state into a loaded resume.
 ///
-/// A snapshot still waiting on the writer is newer than the file it
-/// will become: the adopted outcome reads the queued display, totals,
-/// and machine history — compaction count included — instead of the
-/// stale file contents, so the resumed runner cannot step back over
-/// a publish the stalled writer has not flushed yet. The queued
-/// state's own model, permission mode, and recorded name ride with
-/// it — each is newer than the file's record whenever the queued
-/// snapshot exists — and a launch-flag-named mode still outranks the
-/// queued one.
+/// The envelope — model, permission mode, recorded name, layer, recall,
+/// defaults hash — rides the adoption whenever the save lane holds any
+/// queued state of the session: each is newer than the file's record, and
+/// a commit whose transcript the writer already drained reaches the resume
+/// through the metadata save it queued. A transcript still waiting on the
+/// writer is newer than the file it will become too, and the adopted
+/// outcome then reads the queued display, totals, and machine history —
+/// compaction count included — instead of the stale file contents, so the
+/// resumed runner cannot step back over a publish the stalled writer has
+/// not flushed yet; with none waiting, the file's content stands under the
+/// queued envelope. A launch-flag-named mode still outranks the queued one.
+///
+/// None of this lands over a record the writer wrote after the newest
+/// queued save was handed over: that record already carries the envelope —
+/// a publish clones the saver as it stands — and its recall is the fresher,
+/// so folding the older queue over it would trade a finished prompt's
+/// recall for the queue's. The record stands whole in that case.
 fn adopt_queued_snapshots(
     outcome: &mut crate::resume::ResumeOutcome,
     queued: crate::tui::transcript::QueuedForResume,
 ) {
-    outcome.messages = queued.messages;
-    outcome.tokens = queued.tokens;
+    if outcome.saved_at > queued.saved_at {
+        return;
+    }
+    outcome.saved_at = queued.saved_at;
     outcome.model = queued.model;
     outcome.permission_mode = queued.permission_mode;
+    let (owned, refused) = queued.overlay.session_owned();
+    debug_assert!(
+        refused.is_empty(),
+        "the saver's layer is the adopted one and can hold only what a session may carry: \
+         {refused:?}"
+    );
+    outcome.overlay = owned;
+    outcome.history = queued.history;
+    outcome.defaults_hash = queued.defaults_hash;
     if queued.title.is_some() {
         outcome.title = queued.title;
     }
-    if let Some((machine, compactions)) = queued.machine {
+    let Some(transcript) = queued.transcript else {
+        return;
+    };
+    outcome.messages = transcript.messages;
+    outcome.tokens = transcript.tokens;
+    if let Some((machine, compactions)) = transcript.machine {
         outcome.machine = Some(
             std::sync::Arc::try_unwrap(machine).unwrap_or_else(|shared| shared.as_ref().clone()),
         );
@@ -1226,6 +1559,7 @@ fn adopt_queued_snapshots(
 /// recorded, since an absent one means the configuration governs.
 fn resumed_modes(
     context: &DriverContext,
+    config: &dch_config::DchConfig,
     outcome: &crate::resume::ResumeOutcome,
 ) -> (
     dch_config::PermissionMode,
@@ -1234,9 +1568,7 @@ fn resumed_modes(
     let standing_mode = if context.overrides.permission_named {
         context.config.runner.permission_mode
     } else {
-        outcome
-            .permission_mode
-            .unwrap_or(context.overrides.permission_default)
+        config.runner.permission_mode
     };
     let recorded_mode = if context.overrides.permission_named {
         Some(standing_mode)
@@ -1246,14 +1578,42 @@ fn resumed_modes(
     (standing_mode, recorded_mode)
 }
 
+/// Write the mode a launch flag named onto the resumed session's adopted
+/// layer, or leave the layer as it was adopted.
+///
+/// The launch's rule ([`resolve_launch`]
+/// writes the flag last, over the adopted record), mid-session: a flag
+/// named at launch is the process's own standing override, so it
+/// replaces whatever entry the resumed file carried — the loop runs that
+/// mode, and the layer and the file must say so rather than record a
+/// mode nothing enforces. Without a flag the adopted layer is already
+/// right: the file's own entry stands, and one the defaults refused
+/// stays dropped instead of being written back.
+fn adopt_resumed_permission_mode(
+    overlay: &mut dch_config::SessionOverlay,
+    named: Option<dch_config::PermissionMode>,
+) {
+    if let Some(mode) = named {
+        overlay.set(
+            "runner.permission_mode",
+            toml::Value::String(mode.as_str().to_string()),
+        );
+    }
+}
+
 /// Load the session a `/resume` asks for, or say why it cannot.
 ///
 /// The reading half of the mid-session resume: an id that is not one,
 /// a file that will not load — each posts its notice and comes back
-/// `None`, leaving the loop's decision to the caller. A session with
-/// a newer queued snapshot than the file's own adopts it first, so
-/// the pair the resume works from is the freshest the save lane ever
-/// settled, never the file alone.
+/// `None`, leaving the loop's decision to the caller. The session's
+/// newest queued state is folded over the file's: a transcript still
+/// waiting on the writer is adopted in place of the stale file, and the
+/// envelope of any queued save — a commit the writer has not landed —
+/// over the file's own, whatever the writer's timing. The disk machine
+/// snapshot is judged against the transcript the resume keeps, chosen by
+/// the same rule before the machine file is read: the queued transcript's
+/// stamp when the queue is the newer record, the disk's own when the disk
+/// was written after the queued envelope.
 fn load_resumable_session(
     id: &str,
     transcript: &TranscriptHandle,
@@ -1268,9 +1628,15 @@ fn load_resumable_session(
         return None;
     };
     let queued = transcript.latest_queued_for(target);
-    let machine_floor = queued.as_ref().map(|waiting| waiting.saved_at);
+    let stamps = queued.as_ref().map(|queued| crate::resume::QueuedStamps {
+        envelope: queued.saved_at,
+        transcript: queued
+            .transcript
+            .as_ref()
+            .map(|transcript| transcript.saved_at),
+    });
     let Ok(mut outcome) =
-        crate::resume::load_for_resume_in_with_floor(target, sessions_root, machine_floor)
+        crate::resume::load_for_resume_in_with_floor(target, sessions_root, stamps.as_ref())
     else {
         post_session_notice(
             session_tx,
@@ -1284,32 +1650,102 @@ fn load_resumable_session(
     Some((target, outcome))
 }
 
-/// The config a resumed run executes on, from the file's own record.
+/// The error a live resume answers when the adopted session's own layer
+/// cannot resolve against today's defaults.
 ///
-/// The model half of a resume's shaping, worded the way the launch
-/// shapes its own: the session continues on the model it ended on —
-/// the envelope's record, selected through the base config so a
-/// profile's own entry is honored outright — unless the run's
-/// `--model` flag named one, and the run's reasoning-effort flag
-/// reapplies over the resumed file, exactly as a fresh resolution
-/// would.
+/// The per-entry adoption and the whole-set refinement have already run,
+/// each dropping what today's defaults refuse and naming it, so what
+/// still refuses is the defaults' own fault: a genuine refusal, not a
+/// silently inherited default.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ResumedConfigError {
+    /// The layers still refuse after the per-entry adoption and the
+    /// whole-set refinement.
+    ///
+    /// Carries the loader's own message, which names the field and the
+    /// bound the merged document breaks.
+    #[error("{0}")]
+    Unresolvable(String),
+}
+
+/// What the live resume's read of the saved layer hands back.
+///
+/// The resolved configuration, the adopted layer, the notice naming what
+/// was refused or dropped, and those entries by their keys and values for
+/// the saver's removal.
+type AdoptedLayer = (
+    dch_config::DchConfig,
+    dch_config::SessionOverlay,
+    Option<String>,
+    Vec<(Vec<String>, toml::Value)>,
+);
+
+/// Resolve the resumed session's own layer over the defaults, with this
+/// run's flags above it.
+///
+/// The trust boundary runs first, as it does at a launch: a path a saved
+/// session may not carry — a server command, the containment opt-out, a
+/// rule or preset definition, a credential — is refused by name before the
+/// defaults see the layer, and nothing of it reaches the runner or the
+/// saver. The session's choices that remain ride the adoption; the mirrors
+/// seed what the overlay lacks; a flag outranks them both — the same
+/// precedence a launch resolution gives them. Entries the defaults refuse
+/// are dropped one by one and named (the launch path's own rule, on the
+/// live path), and the live preset selection is lane state the adoption
+/// must not withdraw. What the cut refused and the defaults dropped comes
+/// back as one text rather than being posted here: the notice row holds
+/// one text, and the resume's own verdict may have more to say — a
+/// defaults move, damaged permissions — so the caller joins them. The
+/// paths come back beside the text, for the saver's removal marks.
+///
+/// # Errors
+///
+/// Returns [`ResumedConfigError::Unresolvable`] when the layers still
+/// refuse after the per-entry adoption — the caller refuses the resume
+/// rather than running a session on the previous session's provider.
 fn resumed_run_config(
     context: &DriverContext,
     outcome: &crate::resume::ResumeOutcome,
-) -> dch_config::DchConfig {
-    let mut config = context.config.clone();
-    if context.overrides.model.is_none() && !outcome.model.trim().is_empty() {
-        let mut fresh = context.config_base.as_ref().clone();
-        if fresh.select_model(Some(&outcome.model)).is_err() {
-            fresh.api.model.clone_from(&outcome.model);
-        }
-        config.api = fresh.api;
+) -> Result<AdoptedLayer, ResumedConfigError> {
+    let mut overlay = outcome.overlay.clone();
+    if overlay.get("api.model").is_none() && !outcome.model.trim().is_empty() {
+        overlay.set("api.model", toml::Value::String(outcome.model.clone()));
     }
-    crate::headless::reapply_reasoning_effort(
-        &mut config,
-        context.overrides.reasoning_effort.as_deref(),
-    );
-    config
+    if overlay.get("runner.permission_mode").is_none()
+        && let Some(mode) = outcome.permission_mode
+    {
+        overlay.set(
+            "runner.permission_mode",
+            toml::Value::String(mode.as_str().to_string()),
+        );
+    }
+    let dch_config::AdoptedOverlay {
+        overlay,
+        refused,
+        dropped,
+    } = dch_config::adopt_resumed_overlay(&context.defaults, &context.flags, &overlay)
+        .map_err(|err| ResumedConfigError::Unresolvable(err.to_string()))?;
+    let refused_notice = (!refused.is_empty()).then(|| {
+        format!(
+            "refused session setting(s) a saved session may not carry: {} — the rest is \
+             your defaults file's",
+            paths_of(&refused).join(", ")
+        )
+    });
+    let dropped_notice = (!dropped.is_empty()).then(|| {
+        format!(
+            "dropped session setting(s) the current defaults refuse: {}",
+            paths_of(&dropped).join(", ")
+        )
+    });
+    let layer_notice = join_notices(refused_notice, dropped_notice);
+    let config = crate::headless::resolve(&context.defaults, &overlay, &context.flags)
+        .map_err(|err| ResumedConfigError::Unresolvable(err.to_string()))?;
+    Ok((config, overlay, layer_notice, {
+        let mut refused = refused;
+        refused.extend(dropped);
+        refused
+    }))
 }
 
 /// Adopt the rebuilt runner for the resumed session, or refuse.
@@ -1363,26 +1799,29 @@ async fn adopt_resumed_runner(
 /// the engine will actually run under replaces the resumed standing
 /// in the session's config, and the repair notice — worded once here
 /// — says what stands until `/permissions` repair.
+/// Enforce the resumed session's permissions, and say so when its saved permissions are damaged.
+///
+/// The gate's half of the adoption. A damaged record drops the remembered
+/// rules and tightens to the configured ones, with side effects asking,
+/// until `/permissions repair`: the notice is answered for the caller to
+/// post beside whatever else the adoption has to say, since the notice row
+/// holds one text and a second post would replace the first.
 fn enforce_resumed_permissions(
     transcript: &TranscriptHandle,
     context: &mut DriverContext,
     standing_mode: dch_config::PermissionMode,
-    session_tx: &mpsc::UnboundedSender<SessionUpdate>,
-) -> dch_config::PermissionMode {
+) -> (dch_config::PermissionMode, Option<String>) {
     let (enforced_mode, permissions_damaged) =
         adopt_resumed_permissions(transcript, context, standing_mode);
-    if permissions_damaged {
+    let damage = permissions_damaged.then(|| {
         context.config.runner.permission_mode = enforced_mode;
-        post_session_notice(
-            session_tx,
-            "the saved permissions are damaged — remembered rules were dropped; \
-             side effects ask, and the configured rules stay tightened, until \
-             /permissions repair (the damage marker rides inside the permissions \
-             file — hand-fixing the file leaves it standing)"
-                .to_string(),
-        );
-    }
-    enforced_mode
+        "the saved permissions are damaged — remembered rules were dropped; \
+         side effects ask, and the configured rules stay tightened, until \
+         /permissions repair (the damage marker rides inside the permissions \
+         file — hand-fixing the file leaves it standing)"
+            .to_string()
+    });
+    (enforced_mode, damage)
 }
 
 /// The display's report of a resume that happened.
@@ -1395,6 +1834,9 @@ fn resumed_session_update(
     target: uuid::Uuid,
     outcome: crate::resume::ResumeOutcome,
     permission_mode: dch_config::PermissionMode,
+    overlay: dch_config::SessionOverlay,
+    history: Vec<String>,
+    generation: u64,
 ) -> SessionUpdate {
     SessionUpdate::Resumed {
         id: target.to_string(),
@@ -1406,6 +1848,59 @@ fn resumed_session_update(
             context_tokens: outcome.tokens.context_tokens,
         },
         permission_mode,
+        overlay,
+        history,
+        generation,
+    }
+}
+
+/// Tell the display a resume was refused: the current session stands.
+///
+/// Sent on every refusal of a live resume — a target that cannot be
+/// loaded, settings that no longer resolve, a runner that cannot be built
+/// — so the display stops waiting for the adopted session and lets go of
+/// the prompts it kept aside for it, the current recall never having lost
+/// them.
+fn refuse_resume(session_tx: &mpsc::UnboundedSender<SessionUpdate>) {
+    if session_tx.send(SessionUpdate::ResumeRefused).is_err() {
+        tracing::warn!("the refused resume landed but the display is gone");
+    }
+}
+
+/// The notice that says the defaults file moved under a resumed session, when it did.
+///
+/// The launch statement's wording for the live path
+/// ([`DEFAULTS_MOVED`](crate::resume::DEFAULTS_MOVED)): a target saved against
+/// a different defaults file than the one the session runs on is resumed
+/// with the current defaults, and the notice row says so — the display keys
+/// and limits the target never set follow them from here on, an override is
+/// how one value is pinned. Answered only when both the saved record and
+/// the running session carry a hash and the two differ: an older session
+/// that recorded no hash says nothing, since nothing was recorded to move
+/// from, and neither does a session whose defaults were never hashed. The
+/// caller posts it, joined with whatever else the adoption has to say: the
+/// notice row holds one text, and a second post would replace the first.
+fn defaults_moved_notice(recorded: Option<u64>, running: Option<u64>) -> Option<String> {
+    (matches!(
+        (recorded, running),
+        (Some(recorded), Some(running)) if recorded != running
+    ))
+    .then(|| crate::resume::DEFAULTS_MOVED.to_string())
+}
+
+/// Two notices the lane could only hold one of, said in one text, the first before the second.
+///
+/// The notice row is a single slot: two posts in one verdict would leave
+/// only the second standing. Both sentences ride one text instead, in the
+/// order the caller joins them — on a resume, what the trust boundary
+/// refused first, since it says what the file tried to carry; the defaults
+/// move next, which explains what the session now runs under; the damage
+/// last — each as it would have stood alone.
+fn join_notices(first: Option<String>, second: Option<String>) -> Option<String> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(format!("{first} {second}")),
+        (Some(only), None) | (None, Some(only)) => Some(only),
+        (None, None) => None,
     }
 }
 
@@ -1421,7 +1916,12 @@ fn resumed_session_update(
 /// save target onto the session's own file, and publishes the machine
 /// snapshot under it — the target must own the pin before the adopted
 /// history publishes, or the write lands under the outgoing session
-/// and its newer stamp hands a later resume the wrong pair. Only then
+/// and its newer stamp hands a later resume the wrong pair. Once the
+/// runner stands, a target saved against a different defaults file than
+/// the running session's is said to have moved under it
+/// ([`defaults_moved_notice`]) — the adoption goes through on the current
+/// defaults either way — and that sentence and the damage notice, when
+/// both apply, ride one text: the notice row holds a single notice. Only then
 /// does the loaded transcript travel to the display, which re-seeds
 /// from it. Every failure — a malformed id, an unreadable session, a
 /// refused rebuild — posts a notice and leaves the loop exactly as it
@@ -1439,13 +1939,45 @@ pub(crate) async fn resume_into_session(
     let Some((target, outcome)) =
         load_resumable_session(&id, transcript, &context.sessions_root, session_tx)
     else {
+        refuse_resume(session_tx);
         return false;
     };
-    let machine =
-        crate::resume::history_for_resume(&outcome, context.config.security.redact_secrets);
-    let mut config = resumed_run_config(context, &outcome);
-    let (standing_mode, recorded_mode) = resumed_modes(context, &outcome);
+    let resumed_history = outcome.history.clone();
+    let recorded_hash = outcome.defaults_hash;
+    let (config, adopted_overlay, layer_notice, refused) =
+        match resumed_run_config(context, &outcome) {
+            Ok(pieces) => pieces,
+            Err(err) => {
+                refuse_resume(session_tx);
+                post_session_notice(
+                    session_tx,
+                    format!(
+                        "session {id} could not be adopted — its settings no longer resolve \
+                     against the current defaults ({err}); the loop kept its conversation"
+                    ),
+                );
+                return false;
+            }
+        };
+    // The target's own redaction policy scrubs its history: the config just
+    // resolved names it, and the ended session's setting must not stand in
+    // for a target that redacts where that one did not — an older unredacted
+    // tool result would otherwise reach a runner whose config says redact.
+    let machine = crate::resume::history_for_resume(&outcome, config.security.redact_secrets);
+    let (standing_mode, recorded_mode) = resumed_modes(context, &config, &outcome);
+    let mut config = config;
     config.runner.permission_mode = standing_mode;
+    let mut adopted_overlay = adopted_overlay;
+    // The adopted layer stands as `resumed_run_config` adopted it — the
+    // mode the file stated rides its own entry, and one the defaults
+    // refused stays dropped — unless a launch flag named a mode: the
+    // flag is the process's own standing override and writes over the
+    // file's entry, the launch's rule. The standing mode runs from the
+    // retained config and the verdict update either way.
+    adopt_resumed_permission_mode(
+        &mut adopted_overlay,
+        context.overrides.permission_named.then_some(standing_mode),
+    );
     let previous = context.lanes.telemetry.session();
     let restore = SessionRestore::armed(&context.lanes.telemetry, previous);
     quiesce_naming_then_adopt(transcript, &context.lanes.telemetry, outcome.session_id).await;
@@ -1459,37 +1991,64 @@ pub(crate) async fn resume_into_session(
     )
     .await
     else {
+        refuse_resume(session_tx);
         return false;
     };
     restore.commit();
     record_resumed_reads(&built, &outcome).await;
     *runner = built;
     adopt_live_runner(&context.state, runner);
-    context.config = config;
+    super::rebuilds::commit_running_config(context, transcript, config);
+    let defaults_moved = defaults_moved_notice(recorded_hash, context.defaults_hash);
+    context.overlay = adopted_overlay.clone();
+    context
+        .state
+        .overlay_generation
+        .fetch_add(1, Ordering::SeqCst);
     *context
         .lanes
         .mode_cell
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = standing_mode;
-    seed_token_counters(&context.state, outcome.tokens);
+    seed_token_counters(&context.state, Some(target), outcome.tokens);
     let adopted = filtered_machine_history(&Arc::new(machine));
-    store_machine_history(&context.state, &adopted);
+    store_machine_history(&context.state, Some(target), &adopted);
     transcript.retarget(
         target,
         &context.config.api.model,
         outcome.title.clone(),
         recorded_mode,
+        AdoptedState {
+            overlay: adopted_overlay.clone(),
+            history: resumed_history.clone(),
+            adopted_at: outcome.saved_at,
+            tokens: outcome.tokens,
+            standing: context.overrides.permission_named.then_some(standing_mode),
+            refused,
+        },
     );
+    context.state.note_adoption(target);
     context
         .lanes
         .telemetry
         .set_session_override(Some(outcome.session_id));
-    let enforced_mode = enforce_resumed_permissions(transcript, context, standing_mode, session_tx);
+    let (enforced_mode, damage) = enforce_resumed_permissions(transcript, context, standing_mode);
+    context.settled_mode = enforced_mode;
+    if let Some(text) = join_notices(layer_notice, join_notices(defaults_moved, damage)) {
+        post_session_notice(session_tx, text);
+    }
     transcript.send_machine(machine_snapshot(
         adopted,
         recorded_compactions(&outcome.messages),
     ));
-    let update = resumed_session_update(target, outcome, enforced_mode);
+    let update = resumed_session_update(
+        target,
+        outcome,
+        enforced_mode,
+        adopted_overlay,
+        resumed_history,
+        context.state.overlay_generation.load(Ordering::SeqCst),
+    );
     if session_tx.send(update).is_err() {
         tracing::warn!("session resumed but the display is gone");
     }
@@ -1577,6 +2136,1062 @@ async fn quiesce_naming_then_adopt(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_queued_snapshot_adopts_its_layer_recall_and_hash_with_the_conversation() {
+        // The stalled-writer case: the queued conversation is the
+        // freshest the save lane settled, and its layer, recall, and
+        // defaults hash are newer than the file's whenever the writer
+        // stalled — the adoption takes them beside the messages, so
+        // the next save writes what the session actually ran.
+        let mut outcome = crate::resume::ResumeOutcome {
+            session_id: uuid::Uuid::new_v4(),
+            model: "stale".to_string(),
+            messages: Vec::new(),
+            machine: None,
+            tokens: crate::session::SessionTokens::default(),
+            machine_compactions: 0,
+            title: Some("the file's title".to_string()),
+            permission_mode: None,
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            defaults_hash: Some(1),
+            saved_at: chrono::Utc::now(),
+        };
+        let mut queued_overlay = dch_config::SessionOverlay::new();
+        queued_overlay.set("display.theme", toml::Value::String("nord".to_string()));
+        let queued = crate::tui::transcript::QueuedForResume {
+            transcript: Some(crate::tui::transcript::QueuedTranscript {
+                messages: Vec::new(),
+                tokens: crate::session::SessionTokens::default(),
+                machine: None,
+                saved_at: chrono::Utc::now(),
+            }),
+            model: "fresh".to_string(),
+            permission_mode: None,
+            title: None,
+            overlay: queued_overlay,
+            saved_at: chrono::Utc::now(),
+            history: vec!["the queued prompt".to_string()],
+            defaults_hash: Some(2),
+        };
+        adopt_queued_snapshots(&mut outcome, queued);
+        assert_eq!(
+            outcome
+                .overlay
+                .get("display.theme")
+                .and_then(toml::Value::as_str),
+            Some("nord"),
+            "the queued layer rides the adoption"
+        );
+        assert_eq!(
+            outcome.history,
+            vec!["the queued prompt".to_string()],
+            "the queued recall rides the adoption"
+        );
+        assert_eq!(
+            outcome.defaults_hash,
+            Some(2),
+            "the queued defaults hash rides the adoption"
+        );
+    }
+
+    fn user(text: &str) -> dch_tui::TuiMessage {
+        dch_tui::TuiMessage::User {
+            text: text.to_string(),
+            timestamp: chrono::Utc::now(),
+            steered: false,
+            unsent: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn every_transition_names_the_adopted_session() {
+        let mut runner = crate::tui::test_support::unreachable_runner().await;
+        let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (telemetry, _join) = recorder_over(&kept);
+        let (_, state) = TuiObserverState::new().into_observer();
+        let mut app = TuiApp::from_observer_state(
+            crate::tui::test_support::unreachable_config(),
+            state.clone(),
+        );
+        let launch = LaunchConfig {
+            defaults: crate::tui::test_support::unreachable_config(),
+            defaults_source: None,
+            defaults_dir: std::path::PathBuf::from("."),
+            defaults_hash: 0,
+            flags: dch_config::SessionOverlay::new(),
+            overlay: dch_config::SessionOverlay::new(),
+            refused_overlay: Vec::new(),
+            dropped_overlay: Vec::new(),
+            effective: crate::tui::test_support::unreachable_config(),
+            permission_named: false,
+            coupling: dch_config::fields::RunnerCoupling::of(&dch_config::DchConfig::default()),
+        };
+        let (saver, launched, _machine) = launch_identity(
+            (&mut app, &state),
+            ResumeControl::Fresh {
+                session_id: None,
+                warn: None,
+            },
+            (&runner, &telemetry),
+            &launch,
+            dch_config::PermissionMode::default(),
+            "m".to_string(),
+            std::path::Path::new("."),
+        );
+        let adopted = || {
+            *state
+                .adopted_session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        assert_eq!(
+            adopted(),
+            Some(launched),
+            "the launch names the session the saver stands on"
+        );
+
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let (transcript, _worker) = TranscriptWorker::spawn(saver);
+        let mut context = DriverContext {
+            settled_mode: crate::tui::test_support::unreachable_config()
+                .runner
+                .permission_mode,
+            config: crate::tui::test_support::unreachable_config(),
+            defaults: Arc::new(crate::tui::test_support::unreachable_config()),
+            defaults_hash: None,
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
+            workdir: std::path::PathBuf::from("."),
+            sessions_root: dir.path().to_path_buf(),
+            state: state.clone(),
+            shutting_down: crate::tui::test_support::shutdown_flag(false),
+            lanes: InteractiveLanes::detached(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
+        };
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        let rotated = crate::tui::commands::apply_session_command(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            dch_tui::SessionCommand::Clear,
+            &mut context,
+        )
+        .await;
+        assert!(rotated, "the clear lands");
+        let fresh = transcript.current_session_id();
+        assert_ne!(
+            fresh, launched,
+            "the rotation moved off the launched session"
+        );
+        assert_eq!(
+            adopted(),
+            Some(fresh),
+            "and the rotation names the fresh one"
+        );
+
+        let target = uuid::Uuid::new_v4();
+        crate::session::SessionSaver::with_base_dir(
+            target,
+            "test-model".to_string(),
+            dir.path().to_path_buf(),
+        )
+        .save_at(
+            &[dch_tui::TuiMessage::User {
+                text: "the resumed turn".to_string(),
+                timestamp: chrono::Utc::now(),
+                steered: false,
+                unsent: false,
+            }],
+            crate::session::SessionTokens::default(),
+            chrono::Utc::now(),
+        )
+        .expect("the resumed session lands");
+        let resumed = crate::tui::commands::apply_session_command(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            dch_tui::SessionCommand::Resume {
+                id: target.to_string(),
+            },
+            &mut context,
+        )
+        .await;
+        assert!(resumed, "the resume lands");
+        assert_eq!(
+            adopted(),
+            Some(target),
+            "and the resume names the adopted session"
+        );
+        assert_eq!(
+            transcript.current_session_id(),
+            target,
+            "the same one the save target now stands on"
+        );
+    }
+
+    #[test]
+    fn the_machine_floor_follows_the_transcript_the_resume_keeps() {
+        let base = tempfile::tempdir().expect("sessions tempdir");
+        let id = uuid::Uuid::new_v4();
+        let saver = crate::session::SessionSaver::with_base_dir(
+            id,
+            "the model".to_string(),
+            base.path().to_path_buf(),
+        );
+        let handle = TranscriptHandle::handle_without_writer(Arc::new(
+            crate::session::SessionSaver::with_base_dir(
+                id,
+                "the model".to_string(),
+                base.path().to_path_buf(),
+            ),
+        ));
+        let now = chrono::Utc::now();
+        handle.send(
+            vec![user("T1's turn")],
+            crate::session::SessionTokens::default(),
+        );
+        saver
+            .save_at(
+                &[user("T2's completed turn")],
+                crate::session::SessionTokens::default(),
+                now + chrono::Duration::hours(1),
+            )
+            .expect("the disk record is the newer");
+        saver
+            .save_machine(
+                &[loopctl::message::Message::user("M1's history")],
+                now + chrono::Duration::minutes(30),
+                0,
+            )
+            .expect("the machine snapshot lands between the two");
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_, outcome) =
+            load_resumable_session(&id.to_string(), &handle, base.path(), &tx).expect("it loads");
+        assert!(
+            outcome
+                .messages
+                .iter()
+                .any(|message| matches!(message, dch_tui::TuiMessage::User { text, .. } if text == "T2's completed turn")),
+            "the disk transcript is the one the resume keeps"
+        );
+        assert!(
+            outcome.machine.is_none(),
+            "so M1, fresh against the set-aside T1, is stale against the transcript the resume keeps"
+        );
+
+        let queued_base = tempfile::tempdir().expect("sessions tempdir");
+        let queued_id = uuid::Uuid::new_v4();
+        let queued_saver = crate::session::SessionSaver::with_base_dir(
+            queued_id,
+            "the model".to_string(),
+            queued_base.path().to_path_buf(),
+        );
+        let queued_handle = TranscriptHandle::handle_without_writer(Arc::new(
+            crate::session::SessionSaver::with_base_dir(
+                queued_id,
+                "the model".to_string(),
+                queued_base.path().to_path_buf(),
+            ),
+        ));
+        queued_saver
+            .save_at(
+                &[user("the older disk turn")],
+                crate::session::SessionTokens::default(),
+                now - chrono::Duration::hours(1),
+            )
+            .expect("the disk record is the older");
+        queued_handle.send(
+            vec![user("T1's newer turn")],
+            crate::session::SessionTokens::default(),
+        );
+        queued_saver
+            .save_machine(
+                &[loopctl::message::Message::user("M1's history")],
+                now + chrono::Duration::seconds(1),
+                0,
+            )
+            .expect("the machine snapshot lands after the queued publish");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_, outcome) = load_resumable_session(
+            &queued_id.to_string(),
+            &queued_handle,
+            queued_base.path(),
+            &tx,
+        )
+        .expect("it loads");
+        assert!(
+            outcome
+                .messages
+                .iter()
+                .any(|message| matches!(message, dch_tui::TuiMessage::User { text, .. } if text == "T1's newer turn")),
+            "the queued transcript is the one the resume keeps"
+        );
+        assert!(
+            outcome.machine.is_some_and(|machine| !machine.is_empty()),
+            "and M1, fresh against it, is adopted with it"
+        );
+    }
+
+    #[test]
+    fn a_live_resume_adopts_a_commit_the_writer_has_not_landed() {
+        // The session's file stands under the old model and layer. The
+        // session then accepted a new overlay and model after its transcript
+        // had drained, so the commit queued a metadata save alone. A resume
+        // read that needed a published transcript would load the file's
+        // envelope and reinstall the old theme and model. The save reaches
+        // the resume on its own: the file's content under the committed
+        // envelope, whatever the writer's timing.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let id = uuid::Uuid::new_v4();
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            id,
+            "the file's model".to_string(),
+            dir.path().to_path_buf(),
+        ));
+        let (handle, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
+        handle.send(
+            vec![dch_tui::TuiMessage::User {
+                text: "the saved turn".to_string(),
+                timestamp: chrono::Utc::now(),
+                steered: false,
+                unsent: false,
+            }],
+            crate::session::SessionTokens::default(),
+        );
+        worker.join();
+        let handle = TranscriptHandle::handle_without_writer(saver);
+        let mut committed = dch_config::SessionOverlay::new();
+        committed.set("display.theme", toml::Value::String("nord".to_string()));
+        handle.set_overlay(committed);
+        handle.relabel_model("the committed model");
+        assert!(
+            handle.persist_metadata(),
+            "the fixture: the commit's save waits"
+        );
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_, outcome) = load_resumable_session(&id.to_string(), &handle, dir.path(), &tx)
+            .expect("the file loads");
+        assert_eq!(
+            outcome.model, "the committed model",
+            "the resume adopts the committed model, not the file's older one"
+        );
+        assert_eq!(
+            outcome
+                .overlay
+                .get("display.theme")
+                .and_then(toml::Value::as_str),
+            Some("nord"),
+            "and the committed layer — no old theme rides back"
+        );
+        assert!(
+            outcome
+                .messages
+                .iter()
+                .any(|message| matches!(message, dch_tui::TuiMessage::User { text, .. } if text == "the saved turn")),
+            "the file's content stands under it: no transcript waits, so nothing replaces it"
+        );
+    }
+
+    #[test]
+    fn a_resume_keeps_the_newer_disk_recall_over_an_older_queued_envelope() {
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let id = uuid::Uuid::new_v4();
+        let first = chrono::Utc::now();
+        let saver = crate::session::SessionSaver::with_base_dir(
+            id,
+            "the model".to_string(),
+            dir.path().to_path_buf(),
+        )
+        .with_history(vec!["the earlier prompt".to_string()]);
+        saver
+            .save_at(
+                &[dch_tui::TuiMessage::User {
+                    text: "the earlier prompt".to_string(),
+                    timestamp: first,
+                    steered: false,
+                    unsent: false,
+                }],
+                crate::session::SessionTokens::default(),
+                first,
+            )
+            .expect("the session's file stands");
+        let handle = TranscriptHandle::handle_without_writer(Arc::new(
+            crate::session::SessionSaver::with_base_dir(
+                id,
+                "the model".to_string(),
+                dir.path().to_path_buf(),
+            )
+            .with_history(vec!["the earlier prompt".to_string()]),
+        ));
+        let mut committed = dch_config::SessionOverlay::new();
+        committed.set("display.theme", toml::Value::String("nord".to_string()));
+        handle.set_overlay(committed.clone());
+        assert!(
+            handle.persist_metadata(),
+            "the fixture: the commit's save waits behind a stalled writer"
+        );
+        let newer = crate::session::SessionSaver::with_base_dir(
+            id,
+            "the model".to_string(),
+            dir.path().to_path_buf(),
+        )
+        .with_overlay(committed)
+        .with_history(vec![
+            "the earlier prompt".to_string(),
+            "the finished turn".to_string(),
+        ]);
+        newer
+            .save_at(
+                &[
+                    dch_tui::TuiMessage::User {
+                        text: "the earlier prompt".to_string(),
+                        timestamp: first,
+                        steered: false,
+                        unsent: false,
+                    },
+                    dch_tui::TuiMessage::User {
+                        text: "the finished turn".to_string(),
+                        timestamp: first,
+                        steered: false,
+                        unsent: false,
+                    },
+                ],
+                crate::session::SessionTokens::default(),
+                first + chrono::Duration::seconds(1),
+            )
+            .expect("the writer lands the newer record");
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_, outcome) = load_resumable_session(&id.to_string(), &handle, dir.path(), &tx)
+            .expect("the file loads");
+        assert_eq!(
+            outcome.history,
+            vec![
+                "the earlier prompt".to_string(),
+                "the finished turn".to_string()
+            ],
+            "the newer disk recall stands over the older queued envelope's"
+        );
+        assert_eq!(
+            outcome.overlay.get("display.theme"),
+            Some(&toml::Value::String("nord".to_string())),
+            "and the record's own layer, which the publish's cloned saver already carried"
+        );
+        assert!(
+            outcome
+                .messages
+                .iter()
+                .any(|message| matches!(message, dch_tui::TuiMessage::User { text, .. } if text == "the finished turn")),
+            "with the finished prompt's row beside its recall"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_launch_saver_marks_the_run_s_workdir_over_the_file_s() {
+        // A session saved under `/repo/a` is launched from `/repo/b` with
+        // every entry of its layer adopted. The launch saver marks the run's
+        // working directory after the settle, where an earlier mark would
+        // have been cleared, so the first publish moves the file's working
+        // directory to the one the runner uses.
+        let runner = crate::tui::test_support::unreachable_runner().await;
+        let (_, state) = TuiObserverState::new().into_observer();
+        let mut app = TuiApp::from_observer_state(
+            crate::tui::test_support::unreachable_config(),
+            state.clone(),
+        );
+        let home = tempfile::tempdir().expect("a home");
+        let home_env = loopctl::testing::EnvGuard::acquire(&["HOME"]);
+        home_env.set("HOME", home.path().to_str().expect("a utf-8 home"));
+        let sessions = home.path().join(".dch").join("sessions");
+        let session_id = uuid::Uuid::new_v4();
+        let overlay = dch_config::SessionOverlay::new();
+        crate::session::SessionSaver::with_base_dir(session_id, "m".to_string(), sessions.clone())
+            .with_workdir(std::path::Path::new("/repo/a"))
+            .with_overlay(overlay.clone())
+            .settled()
+            .save_at(
+                &[dch_tui::TuiMessage::User {
+                    text: "the saved turn".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    steered: false,
+                    unsent: false,
+                }],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the resumed file stands under the old directory");
+        let outcome = crate::resume::ResumeOutcome {
+            session_id,
+            model: "m".to_string(),
+            messages: Vec::new(),
+            machine: None,
+            tokens: crate::session::SessionTokens::default(),
+            machine_compactions: 0,
+            title: None,
+            permission_mode: None,
+            overlay,
+            history: Vec::new(),
+            defaults_hash: Some(7),
+            saved_at: chrono::Utc::now(),
+        };
+        let launch = LaunchConfig {
+            defaults: crate::tui::test_support::unreachable_config(),
+            defaults_source: None,
+            defaults_dir: std::path::PathBuf::from("."),
+            defaults_hash: 7,
+            flags: dch_config::SessionOverlay::new(),
+            overlay: dch_config::SessionOverlay::new(),
+            refused_overlay: Vec::new(),
+            dropped_overlay: Vec::new(),
+            effective: crate::tui::test_support::unreachable_config(),
+            permission_named: false,
+            coupling: dch_config::fields::RunnerCoupling::of(&dch_config::DchConfig::default()),
+        };
+        let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (telemetry, _join) = recorder_over(&kept);
+        let (saver, _, _) = launch_identity(
+            (&mut app, &state),
+            ResumeControl::Resumed(outcome),
+            (&runner, &telemetry),
+            &launch,
+            dch_config::PermissionMode::Interactive,
+            "m".to_string(),
+            std::path::Path::new("/repo/b"),
+        );
+        saver
+            .save_at(
+                &[dch_tui::TuiMessage::User {
+                    text: "the resumed turn".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    steered: false,
+                    unsent: false,
+                }],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the launch's first publish lands");
+        let written: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(sessions.join(session_id.to_string()).join("session.json"))
+                .expect("the file reads"),
+        )
+        .expect("the file parses");
+        assert_eq!(
+            written["workdir"],
+            serde_json::json!("/repo/b"),
+            "the run's working directory over the file's: marked after the settling"
+        );
+        let _report = telemetry.shutdown(std::time::Duration::from_secs(5));
+        drop(home_env);
+    }
+
+    #[tokio::test]
+    async fn a_launch_coupling_comes_from_below_the_session_overlay() {
+        // The defaults put the read limit at 40 000 and the cap at 70 000,
+        // and the resumed session's layer overrides the read limit to
+        // 65 000 — so the effective configuration carries 65 000. The saver's
+        // pair is the layer below the overlay: the user unsets the override
+        // and sets a cap of 50 000, valid over the configuration's own 40 000,
+        // and the launch's first publish writes it — where a pair read from
+        // the effective configuration would hold the unset 65 000 as the
+        // fallback and refuse the cap.
+        let runner = crate::tui::test_support::unreachable_runner().await;
+        let (_, state) = TuiObserverState::new().into_observer();
+        let mut app = TuiApp::from_observer_state(
+            crate::tui::test_support::unreachable_config(),
+            state.clone(),
+        );
+        let home = tempfile::tempdir().expect("a home");
+        let home_env = loopctl::testing::EnvGuard::acquire(&["HOME"]);
+        home_env.set("HOME", home.path().to_str().expect("a utf-8 home"));
+        let sessions = home.path().join(".dch").join("sessions");
+        let session_id = uuid::Uuid::new_v4();
+        let mut defaults = dch_config::DchConfig::default();
+        defaults.runner.read_max_bytes = 40_000;
+        defaults.runner.max_tool_output_chars = 70_000;
+        let mut stored = dch_config::SessionOverlay::new();
+        stored.set("runner.read_max_bytes", toml::Value::Integer(65_000));
+        let flags = dch_config::SessionOverlay::new();
+        let effective = dch_config::resolve(&defaults, &stored, &flags).expect("it resolves");
+        assert_eq!(
+            effective.runner.read_max_bytes, 65_000,
+            "the fixture: the effective configuration carries the override"
+        );
+        let outcome = crate::resume::ResumeOutcome {
+            session_id,
+            model: "m".to_string(),
+            messages: Vec::new(),
+            machine: None,
+            tokens: crate::session::SessionTokens::default(),
+            machine_compactions: 0,
+            title: None,
+            permission_mode: None,
+            overlay: stored,
+            history: Vec::new(),
+            defaults_hash: Some(7),
+            saved_at: chrono::Utc::now(),
+        };
+        let launch = LaunchConfig {
+            defaults,
+            defaults_source: None,
+            defaults_dir: std::path::PathBuf::from("."),
+            defaults_hash: 7,
+            flags,
+            overlay: dch_config::SessionOverlay::new(),
+            refused_overlay: Vec::new(),
+            dropped_overlay: Vec::new(),
+            effective,
+            coupling: dch_config::fields::RunnerCoupling::below_overlay(
+                &dch_config::DchConfig::default(),
+                &dch_config::SessionOverlay::new(),
+            ),
+            permission_named: false,
+        };
+        let launch = LaunchConfig {
+            coupling: dch_config::fields::RunnerCoupling::below_overlay(
+                &launch.defaults,
+                &launch.flags,
+            ),
+            ..launch
+        };
+        let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (telemetry, _join) = recorder_over(&kept);
+        let (saver, _, _) = launch_identity(
+            (&mut app, &state),
+            ResumeControl::Resumed(outcome),
+            (&runner, &telemetry),
+            &launch,
+            dch_config::PermissionMode::Interactive,
+            "m".to_string(),
+            std::path::Path::new("."),
+        );
+        let mut after_unset = dch_config::SessionOverlay::new();
+        after_unset.set("runner.max_tool_output_chars", toml::Value::Integer(50_000));
+        let saver = saver
+            .with_identity(session_id, "m".to_string())
+            .with_overlay(after_unset);
+        saver
+            .save_at(
+                &[dch_tui::TuiMessage::User {
+                    text: "the resumed turn".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    steered: false,
+                    unsent: false,
+                }],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the launch's first publish lands");
+        let written: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(sessions.join(session_id.to_string()).join("session.json"))
+                .expect("the file reads"),
+        )
+        .expect("the file parses");
+        assert_eq!(
+            written["config"]["runner"]["max_tool_output_chars"],
+            serde_json::json!(50_000),
+            "the cap lands over the configuration's own read limit: the override unset is not the fallback"
+        );
+        assert!(
+            written["config"]["runner"]["read_max_bytes"].is_null(),
+            "and the unset override stays unset"
+        );
+        let _report = telemetry.shutdown(std::time::Duration::from_secs(5));
+        drop(home_env);
+    }
+
+    #[tokio::test]
+    async fn a_launch_model_flag_is_marked_into_the_layer_over_the_saved_name() {
+        // A session whose layer names `m-first` is launched with `--model
+        // m-cli`: the flag names the run's model and the envelope says so,
+        // and the launch saver marks the layer's `api.model` entry to the
+        // flag's name after the settle, so the first publish writes it and
+        // the next resume resolves the model the envelope names; the
+        // document's theme stands as it was.
+        let runner = crate::tui::test_support::unreachable_runner().await;
+        let (_, state) = TuiObserverState::new().into_observer();
+        let mut app = TuiApp::from_observer_state(
+            crate::tui::test_support::unreachable_config(),
+            state.clone(),
+        );
+        let home = tempfile::tempdir().expect("a home");
+        let home_env = loopctl::testing::EnvGuard::acquire(&["HOME"]);
+        home_env.set("HOME", home.path().to_str().expect("a utf-8 home"));
+        let sessions = home.path().join(".dch").join("sessions");
+        let session_id = uuid::Uuid::new_v4();
+        let mut stored = dch_config::SessionOverlay::new();
+        stored.set("display.theme", toml::Value::String("dark".to_string()));
+        stored.set("api.model", toml::Value::String("m-first".to_string()));
+        crate::session::SessionSaver::with_base_dir(
+            session_id,
+            "m-first".to_string(),
+            sessions.clone(),
+        )
+        .with_overlay(stored.clone())
+        .settled()
+        .save_at(
+            &[dch_tui::TuiMessage::User {
+                text: "the saved turn".to_string(),
+                timestamp: chrono::Utc::now(),
+                steered: false,
+                unsent: false,
+            }],
+            crate::session::SessionTokens::default(),
+            chrono::Utc::now(),
+        )
+        .expect("the resumed file stands as saved");
+        let outcome = crate::resume::ResumeOutcome {
+            session_id,
+            model: "m-first".to_string(),
+            messages: Vec::new(),
+            machine: None,
+            tokens: crate::session::SessionTokens::default(),
+            machine_compactions: 0,
+            title: None,
+            permission_mode: None,
+            overlay: stored.clone(),
+            history: Vec::new(),
+            defaults_hash: Some(7),
+            saved_at: chrono::Utc::now(),
+        };
+        let mut flags = dch_config::SessionOverlay::new();
+        flags.set("api.model", toml::Value::String("m-cli".to_string()));
+        let launch = LaunchConfig {
+            defaults: crate::tui::test_support::unreachable_config(),
+            defaults_source: None,
+            defaults_dir: std::path::PathBuf::from("."),
+            defaults_hash: 7,
+            flags,
+            overlay: stored,
+            refused_overlay: Vec::new(),
+            dropped_overlay: Vec::new(),
+            effective: crate::tui::test_support::unreachable_config(),
+            permission_named: false,
+            coupling: dch_config::fields::RunnerCoupling::of(&dch_config::DchConfig::default()),
+        };
+        let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (telemetry, _join) = recorder_over(&kept);
+        let (saver, _, _) = launch_identity(
+            (&mut app, &state),
+            ResumeControl::Resumed(outcome),
+            (&runner, &telemetry),
+            &launch,
+            dch_config::PermissionMode::Interactive,
+            "m-cli".to_string(),
+            std::path::Path::new("."),
+        );
+        saver
+            .save_at(
+                &[dch_tui::TuiMessage::User {
+                    text: "the resumed turn".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    steered: false,
+                    unsent: false,
+                }],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the launch's first publish lands");
+        let held = crate::session::load_with_meta_in(session_id, &sessions).expect("the file");
+        assert_eq!(held.model, "m-cli", "the envelope names the flag's model");
+        assert_eq!(
+            held.overlay.get("api.model"),
+            Some(&toml::Value::String("m-cli".to_string())),
+            "and the layer's entry follows it: the next resume resolves what the envelope names"
+        );
+        assert_eq!(
+            held.overlay.get("display.theme"),
+            Some(&toml::Value::String("dark".to_string())),
+            "and the document's theme stands as it was"
+        );
+        let _report = telemetry.shutdown(std::time::Duration::from_secs(5));
+        drop(home_env);
+    }
+
+    #[tokio::test]
+    async fn a_launch_flag_mode_is_marked_over_the_settled_adoption_and_nothing_else() {
+        // A session saved under `auto` is launched with `--permission-mode
+        // read-only`: the flag is the process's standing override, marked
+        // over the settle as the launch's own change — the mode and the
+        // overlay entry it resolves to, nothing else — so the first publish
+        // writes them over the document's, and the document's title and
+        // theme stand as they were.
+        let runner = crate::tui::test_support::unreachable_runner().await;
+        let (_, state) = TuiObserverState::new().into_observer();
+        let mut app = TuiApp::from_observer_state(
+            crate::tui::test_support::unreachable_config(),
+            state.clone(),
+        );
+        let home = tempfile::tempdir().expect("a home");
+        let home_env = loopctl::testing::EnvGuard::acquire(&["HOME"]);
+        home_env.set("HOME", home.path().to_str().expect("a utf-8 home"));
+        let sessions = home.path().join(".dch").join("sessions");
+        let session_id = uuid::Uuid::new_v4();
+        let mut stored = dch_config::SessionOverlay::new();
+        stored.set("display.theme", toml::Value::String("dark".to_string()));
+        stored.set(
+            "runner.permission_mode",
+            toml::Value::String(dch_config::PermissionMode::Auto.as_str().to_string()),
+        );
+        crate::session::SessionSaver::with_base_dir(session_id, "m".to_string(), sessions.clone())
+            .with_title(Some("the saved title".to_string()))
+            .with_overlay(stored.clone())
+            .with_permission_mode(Some(dch_config::PermissionMode::Auto))
+            .settled()
+            .save_at(
+                &[dch_tui::TuiMessage::User {
+                    text: "the saved turn".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    steered: false,
+                    unsent: false,
+                }],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the resumed file stands as saved");
+        let mut resolved = stored.clone();
+        resolved.set(
+            "runner.permission_mode",
+            toml::Value::String(dch_config::PermissionMode::ReadOnly.as_str().to_string()),
+        );
+        let outcome = crate::resume::ResumeOutcome {
+            session_id,
+            model: "m".to_string(),
+            messages: Vec::new(),
+            machine: None,
+            tokens: crate::session::SessionTokens::default(),
+            machine_compactions: 0,
+            title: Some("the saved title".to_string()),
+            permission_mode: Some(dch_config::PermissionMode::Auto),
+            overlay: stored,
+            history: Vec::new(),
+            defaults_hash: Some(7),
+            saved_at: chrono::Utc::now(),
+        };
+        let launch = LaunchConfig {
+            defaults: crate::tui::test_support::unreachable_config(),
+            defaults_source: None,
+            defaults_dir: std::path::PathBuf::from("."),
+            defaults_hash: 7,
+            flags: dch_config::SessionOverlay::new(),
+            overlay: resolved,
+            refused_overlay: Vec::new(),
+            dropped_overlay: Vec::new(),
+            effective: crate::tui::test_support::unreachable_config(),
+            permission_named: true,
+            coupling: dch_config::fields::RunnerCoupling::of(&dch_config::DchConfig::default()),
+        };
+        let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (telemetry, _join) = recorder_over(&kept);
+        let (saver, _, _) = launch_identity(
+            (&mut app, &state),
+            ResumeControl::Resumed(outcome),
+            (&runner, &telemetry),
+            &launch,
+            dch_config::PermissionMode::ReadOnly,
+            "m".to_string(),
+            std::path::Path::new("."),
+        );
+        saver
+            .save_at(
+                &[dch_tui::TuiMessage::User {
+                    text: "the resumed turn".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    steered: false,
+                    unsent: false,
+                }],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the launch's first publish lands");
+        let held = crate::session::load_with_meta_in(session_id, &sessions).expect("the file");
+        assert_eq!(
+            held.permission_mode,
+            Some(dch_config::PermissionMode::ReadOnly),
+            "the flag's mode is written over the document's"
+        );
+        assert_eq!(
+            held.overlay.get("runner.permission_mode"),
+            Some(&toml::Value::String("read_only".to_string())),
+            "and the entry it resolves to"
+        );
+        assert_eq!(
+            held.title.as_deref(),
+            Some("the saved title"),
+            "and no unrelated field: the document's title stands"
+        );
+        assert_eq!(
+            held.overlay.get("display.theme"),
+            Some(&toml::Value::String("dark".to_string())),
+            "nor its theme"
+        );
+        assert_eq!(
+            held.defaults_hash,
+            Some(7),
+            "and the launch's defaults hash is written: marked after the settle, with the flag"
+        );
+        let _report = telemetry.shutdown(std::time::Duration::from_secs(5));
+        drop(home_env);
+    }
+
+    #[tokio::test]
+    async fn a_launch_saver_records_the_adopted_layer_not_the_file_as_stored() {
+        // The resume adoption drops the entries today's defaults refuse,
+        // and the launch notice names them; the saver must carry the
+        // adopted layer, so the first save does not write the refused
+        // entries straight back behind the notice.
+        let runner = crate::tui::test_support::unreachable_runner().await;
+        let (_, state) = TuiObserverState::new().into_observer();
+        let mut app = TuiApp::from_observer_state(
+            crate::tui::test_support::unreachable_config(),
+            state.clone(),
+        );
+        let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (telemetry, join) = recorder_over(&kept);
+
+        let session_id = uuid::Uuid::new_v4();
+        let mut stored = dch_config::SessionOverlay::new();
+        stored.set("display.theme", toml::Value::String("nord".to_string()));
+        stored.set(
+            "runner.max_turns",
+            toml::Value::String("not-a-number".to_string()),
+        );
+        let mut adopted = dch_config::SessionOverlay::new();
+        adopted.set("display.theme", toml::Value::String("nord".to_string()));
+        let outcome = || crate::resume::ResumeOutcome {
+            session_id,
+            model: "m".to_string(),
+            messages: Vec::new(),
+            machine: None,
+            tokens: crate::session::SessionTokens::default(),
+            machine_compactions: 0,
+            title: None,
+            permission_mode: None,
+            overlay: stored.clone(),
+            history: Vec::new(),
+            defaults_hash: Some(7),
+            saved_at: chrono::Utc::now(),
+        };
+        let launch = LaunchConfig {
+            defaults: crate::tui::test_support::unreachable_config(),
+            defaults_source: None,
+            defaults_dir: std::path::PathBuf::from("."),
+            defaults_hash: 7,
+            flags: dch_config::SessionOverlay::new(),
+            overlay: adopted,
+            refused_overlay: Vec::new(),
+            dropped_overlay: vec![(
+                vec!["runner".to_string(), "max_turns".to_string()],
+                toml::Value::String("not-a-number".to_string()),
+            )],
+            effective: crate::tui::test_support::unreachable_config(),
+            permission_named: false,
+            coupling: dch_config::fields::RunnerCoupling::of(&dch_config::DchConfig::default()),
+        };
+        let (saver, id, _machine) = launch_identity(
+            (&mut app, &state),
+            ResumeControl::Resumed(outcome()),
+            (&runner, &telemetry),
+            &launch,
+            dch_config::PermissionMode::Interactive,
+            "m".to_string(),
+            std::path::Path::new("."),
+        );
+        assert_eq!(id, session_id, "the resumed identity stands");
+        let carried = saver.overlay().clone();
+        assert_eq!(
+            carried.get("display.theme").and_then(toml::Value::as_str),
+            Some("nord"),
+            "the adopted entry rides the saver"
+        );
+        assert!(
+            carried.get("runner.max_turns").is_none(),
+            "the refused entry is not written back behind the notice"
+        );
+        let _report = telemetry.shutdown(std::time::Duration::from_secs(5));
+
+        let home = tempfile::tempdir().expect("a home");
+        let home_env = loopctl::testing::EnvGuard::acquire(&["HOME"]);
+        home_env.set("HOME", home.path().to_str().expect("a utf-8 home"));
+        let sessions = home.path().join(".dch").join("sessions");
+        crate::session::SessionSaver::with_base_dir(session_id, "m".to_string(), sessions.clone())
+            .with_overlay(stored.clone())
+            .save_at(
+                &[dch_tui::TuiMessage::User {
+                    text: "the stored turn".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    steered: false,
+                    unsent: false,
+                }],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the resumed file stands as stored, the dropped entry in it");
+        let mut newer = dch_config::SessionOverlay::new();
+        newer.set(
+            "display.statusline",
+            toml::Value::String("short".to_string()),
+        );
+        crate::session::SessionSaver::with_base_dir(session_id, "m".to_string(), sessions.clone())
+            .with_overlay(newer)
+            .rewrite_metadata()
+            .expect("another instance's save lands before the launch's first publish");
+        let runner = crate::tui::test_support::unreachable_runner().await;
+        let (telemetry, _join) = recorder_over(&kept);
+        let (saver, _, _) = launch_identity(
+            (&mut app, &state),
+            ResumeControl::Resumed(outcome()),
+            (&runner, &telemetry),
+            &launch,
+            dch_config::PermissionMode::Interactive,
+            "m".to_string(),
+            std::path::Path::new("."),
+        );
+        saver
+            .save_at(
+                &[dch_tui::TuiMessage::User {
+                    text: "the resumed turn".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    steered: false,
+                    unsent: false,
+                }],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the launch's first publish lands");
+        let held = crate::session::load_with_meta_in(session_id, &sessions).expect("the file");
+        assert!(
+            held.overlay.get("runner.max_turns").is_none(),
+            "the first publish puts the adopted layer over the file's: the dropped entry is gone: {:?}",
+            held.overlay.entries()
+        );
+        assert_eq!(
+            held.overlay
+                .get("display.theme")
+                .and_then(toml::Value::as_str),
+            Some("nord"),
+            "and the adopted entry stands"
+        );
+        assert_eq!(
+            held.defaults_hash,
+            Some(7),
+            "and the launch's defaults hash with it, marked on the settled saver"
+        );
+        assert_eq!(
+            held.overlay.get("display.statusline"),
+            Some(&toml::Value::String("short".to_string())),
+            "and a newer entry another instance saved stands: the publish marks the dropped key alone"
+        );
+        let _report = telemetry.shutdown(std::time::Duration::from_secs(5));
+        drop(home_env);
+        if let Some(join) = join {
+            join.join().expect("the recorder exits");
+        }
+    }
     /// A recorder over a sink that keeps every record, for the pins below.
     fn recorder_over(
         kept: &Arc<std::sync::Mutex<Vec<dch_telemetry::Record>>>,
@@ -1788,8 +3403,8 @@ mod tests {
             session_id: None,
             warn: None,
         };
-        let err = resolve_session_config_pair(&args, &control)
-            .expect_err("a typo'd selection refuses the startup");
+        let err =
+            resolve_launch(&args, &control).expect_err("a typo'd selection refuses the startup");
         assert!(
             err.contains("rust-dev"),
             "the refusal names the preset that does exist: {err}"
@@ -1943,6 +3558,703 @@ mod tests {
     }
 
     #[test]
+    fn the_exit_says_what_the_writer_still_owed_at_the_join() {
+        // The writer's last ask leaves a save owed: the exit names it,
+        // beside the resume command when the file stands and on its own when
+        // it does not; nothing owed adds nothing.
+        let (saver, dir, id) = crate::tui::test_support::worker_saver();
+        assert_eq!(
+            session_exit_text(&saver, Some(0), 1),
+            Some(
+                "1 session save could not be written; the next resume reads the file without \
+                 it"
+                .to_string(),
+            ),
+            "a file-less session's exit is the verdict alone"
+        );
+        saver
+            .save_at(
+                &[],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the save");
+        assert_eq!(
+            session_exit_text(&saver, Some(2), 0),
+            Some(session_exit_line(id, Some(2))),
+            "nothing owed: the exit lines stand as they were"
+        );
+        assert_eq!(
+            session_exit_text(&saver, Some(2), 3),
+            Some(format!(
+                "{}\n3 session saves could not be written; the next resume reads the files \
+                 without them",
+                session_exit_line(id, Some(2))
+            )),
+            "the verdict follows the plan's figure"
+        );
+        drop(dir);
+    }
+
+    #[test]
+    fn a_completion_drained_before_the_resume_verdict_is_saved_under_its_own_session() {
+        // A's reply drains after the saver moved onto B: filed under the
+        // saver the retarget kept for A, rows and engine history both, never
+        // under B, and the history adoptable under the pair rule.
+        let (saver, dir, first) = crate::tui::test_support::worker_saver();
+        let (handle, worker) = TranscriptWorker::spawn(saver);
+        let memory = dch_tui::PermissionMemory::default();
+        let state = TuiObserverState::new();
+        state.note_panel_session(Some(first));
+        *state
+            .machine_history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(MachineHistory {
+            session: Some(first),
+            messages: Arc::new(vec![loopctl::message::Message::user(
+                "A's question, as the engine holds it",
+            )]),
+        });
+        let mut app = TuiApp::from_observer_state(
+            crate::tui::test_support::unreachable_config(),
+            state.clone(),
+        );
+        install_turn_end_hook(&mut app, &state, handle.clone(), &memory);
+        app.seed_messages(vec![dch_tui::TuiMessage::User {
+            text: "A's first question".to_string(),
+            timestamp: chrono::Utc::now(),
+            steered: false,
+            unsent: false,
+        }]);
+        app.flush_turn_end();
+        let second = uuid::Uuid::new_v4();
+        handle.retarget(
+            second,
+            "m",
+            None,
+            None,
+            AdoptedState {
+                overlay: dch_config::SessionOverlay::new(),
+                history: Vec::new(),
+                adopted_at: chrono::Utc::now(),
+                tokens: crate::session::SessionTokens::default(),
+                refused: Vec::new(),
+                standing: None,
+            },
+        );
+        app.push_message(dch_tui::TuiMessage::Assistant {
+            blocks: vec![dch_tui::message::ContentBlock::Text {
+                text: "A's reply, drained after the saver moved".to_string(),
+            }],
+            timestamp: chrono::Utc::now(),
+            duration_ms: None,
+        });
+        app.flush_turn_end();
+        assert!(
+            handle.latest_queued_for(second).is_none(),
+            "nothing of A's conversation is queued for B"
+        );
+        app.apply_session_update(dch_tui::SessionUpdate::Resumed {
+            id: second.to_string(),
+            transcript: Vec::new(),
+            tokens: dch_tui::ResumedTokens {
+                cumulative_input: 0,
+                cumulative_output: 0,
+                last_input: 0,
+                context_tokens: 0,
+            },
+            permission_mode: dch_config::PermissionMode::default(),
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            generation: 1,
+        });
+        app.push_message(dch_tui::TuiMessage::User {
+            text: "B's first question".to_string(),
+            timestamp: chrono::Utc::now(),
+            steered: false,
+            unsent: false,
+        });
+        app.flush_turn_end();
+        assert_eq!(
+            worker.join(),
+            0,
+            "every save lands: A's under the saver kept for it, B's under its own"
+        );
+        let saved_a = crate::tui::test_support::saved_messages(dir.path(), first);
+        assert_eq!(
+            saved_a.len(),
+            2,
+            "A's file carries its opening publish and the reply that drained after the saver \
+             moved: {saved_a:?}"
+        );
+        assert!(
+            saved_a
+                .iter()
+                .any(|row| format!("{row:?}").contains("A's reply")),
+            "A's reply rows reach A's file, filed under the saver kept for A"
+        );
+        let loaded = crate::session::load_with_meta_in(first, dir.path()).expect("A's file stands");
+        let (machine, _) = crate::session::load_machine_in(first, dir.path(), loaded.saved_at)
+            .expect(
+                "A's history is filed under A, stamped no earlier than the rows beside it: \
+                 the pair rule keeps it adoptable",
+            );
+        assert!(
+            format!("{machine:?}").contains("as the engine holds it"),
+            "under A's saver, the engine history the hook published: {machine:?}"
+        );
+        let saved_b = crate::tui::test_support::saved_messages(dir.path(), second);
+        assert_eq!(
+            saved_b.len(),
+            1,
+            "B's file carries B's own publish and none of A's rows: {saved_b:?}"
+        );
+        assert!(
+            !saved_b
+                .iter()
+                .any(|row| format!("{row:?}").contains("A's reply")),
+            "A's reply, filed under its own session, never reaches B's file"
+        );
+        assert!(
+            !dir.path()
+                .join(second.to_string())
+                .join("machine.json")
+                .exists(),
+            "and nothing of A's engine history reaches B's: the exit's own publish reads the \
+             cache under the panel's session alone"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_exit_text_carries_what_the_join_still_owed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // The join runs inside the exit's composition: a save the storage
+        // still refused at the quit is named in the text, beside the resume
+        // command the standing file earns; a writer that owes nothing adds
+        // nothing.
+        let (saver, dir, id) = crate::tui::test_support::worker_saver();
+        let (handle, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
+        handle.send(
+            vec![dch_tui::TuiMessage::User {
+                text: "the only turn".to_string(),
+                timestamp: chrono::Utc::now(),
+                steered: false,
+                unsent: false,
+            }],
+            crate::session::SessionTokens::default(),
+        );
+        let session_dir = dir.path().join(id.to_string());
+        for _ in 0..2000 {
+            if session_dir.join("session.json").exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::fs::set_permissions(&session_dir, std::fs::Permissions::from_mode(0o555))
+            .expect("the session directory goes read-only");
+        handle.relabel_model("the committed model");
+        assert!(handle.persist_metadata(), "the commit queues its save");
+        drop(handle);
+        let cell = Arc::new(std::sync::Mutex::new(Arc::clone(&saver)));
+        let text = exit_text_after_join(worker, &cell, Some(0)).expect("the file stands");
+        let _ = std::fs::set_permissions(&session_dir, std::fs::Permissions::from_mode(0o755));
+        assert!(
+            text.contains(&format!("dch --resume {id}")),
+            "the standing file still earns its command: {text}"
+        );
+        assert!(
+            text.contains(
+                "1 session save could not be written; the next resume reads the file \
+                           without it"
+            ),
+            "and the save the join still owed is named: {text}"
+        );
+
+        let (saver, dir, id) = crate::tui::test_support::worker_saver();
+        let (handle, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
+        handle.send(
+            vec![dch_tui::TuiMessage::User {
+                text: "the only turn".to_string(),
+                timestamp: chrono::Utc::now(),
+                steered: false,
+                unsent: false,
+            }],
+            crate::session::SessionTokens::default(),
+        );
+        drop(handle);
+        let cell = Arc::new(std::sync::Mutex::new(Arc::clone(&saver)));
+        let text = exit_text_after_join(worker, &cell, Some(0)).expect("the file stands");
+        assert!(
+            text.contains(&format!("dch --resume {id}")) && !text.contains("could not be written"),
+            "nothing owed names nothing: {text}"
+        );
+        drop(dir);
+    }
+
+    #[test]
+    fn a_launch_resume_stores_the_adopted_history_under_the_session_it_seeds() {
+        // The launch's seed is the first store the panel reads, stamped with
+        // the session the worker stands on — the resumed one — so the
+        // panel's substitution finds it from the first turn on.
+        let (saver, _dir, id) = crate::tui::test_support::worker_saver();
+        let (handle, worker) = TranscriptWorker::spawn(saver);
+        let state = TuiObserverState::new();
+        seed_resumed_machine(
+            Some(&[loopctl::message::Message::user("resumed")]),
+            &state,
+            &[],
+            &handle,
+        );
+        let cached = state
+            .machine_history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .expect("the launch stored the adopted history");
+        assert_eq!(
+            cached.session,
+            Some(id),
+            "under the session the worker stands on"
+        );
+        assert_eq!(cached.messages.len(), 1, "with the history itself");
+        drop(handle);
+        assert_eq!(worker.join(), 0, "every save lands");
+    }
+
+    #[test]
+    fn a_cache_stored_for_the_resumed_session_is_not_published_under_the_panel_s() {
+        // The driver stored the resumed session's history before the panel
+        // applied the verdict; the panel's transcript still belongs to the
+        // session it left. A publish the hook takes in that window files the
+        // rows under their own session and no history from a cache stored
+        // for another.
+        let (saver, dir, first) = crate::tui::test_support::worker_saver();
+        let (handle, worker) = TranscriptWorker::spawn(saver);
+        let memory = dch_tui::PermissionMemory::default();
+        let state = TuiObserverState::new();
+        state.note_panel_session(Some(first));
+        let second = uuid::Uuid::new_v4();
+        *state
+            .machine_history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(MachineHistory {
+            session: Some(second),
+            messages: Arc::new(vec![loopctl::message::Message::user("B's resumed history")]),
+        });
+        let mut app = TuiApp::from_observer_state(
+            crate::tui::test_support::unreachable_config(),
+            state.clone(),
+        );
+        install_turn_end_hook(&mut app, &state, handle, &memory);
+        app.seed_messages(vec![dch_tui::TuiMessage::User {
+            text: "A's last question".to_string(),
+            timestamp: chrono::Utc::now(),
+            steered: false,
+            unsent: false,
+        }]);
+        app.flush_turn_end();
+        assert_eq!(worker.join(), 0, "the rows land");
+        assert_eq!(
+            crate::tui::test_support::saved_messages(dir.path(), first).len(),
+            1,
+            "A's rows are filed under A"
+        );
+        assert!(
+            !dir.path()
+                .join(first.to_string())
+                .join("machine.json")
+                .exists(),
+            "and no engine history is filed under A: the cache belongs to the session the \
+             driver moved on to"
+        );
+    }
+
+    /// A session with its turn on disk, its hook installed, a `/clear` keyed and pending, and a late reply queued.
+    ///
+    /// With `turn_end`, the reply comes behind its run end and publication,
+    /// so the drain that lands it fires the hook; without, the reply lands
+    /// alone and the drain fires nothing, leaving the save to the exit's own
+    /// flush.
+    fn cleared_view_with_a_late_row(
+        turn_end: bool,
+    ) -> (
+        tempfile::TempDir,
+        uuid::Uuid,
+        TranscriptHandle,
+        TranscriptWorker,
+        TuiApp,
+    ) {
+        let (saver, dir, first) = crate::tui::test_support::worker_saver();
+        let (handle, worker) = TranscriptWorker::spawn(saver);
+        let memory = dch_tui::PermissionMemory::default();
+        let state = TuiObserverState::new();
+        state.note_panel_session(Some(first));
+        let mut app = TuiApp::from_observer_state(
+            crate::tui::test_support::unreachable_config(),
+            state.clone(),
+        );
+        install_turn_end_hook(&mut app, &state, handle.clone(), &memory);
+        app.seed_messages(vec![
+            dch_tui::TuiMessage::User {
+                text: "A's first question".to_string(),
+                timestamp: chrono::Utc::now(),
+                steered: false,
+                unsent: false,
+            },
+            dch_tui::TuiMessage::Assistant {
+                blocks: vec![dch_tui::message::ContentBlock::Text {
+                    text: "A's answer".to_string(),
+                }],
+                timestamp: chrono::Utc::now(),
+                duration_ms: None,
+            },
+        ]);
+        app.flush_turn_end();
+        let file = dir.path().join(first.to_string()).join("session.json");
+        for _ in 0..2000 {
+            if file.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            crate::tui::test_support::saved_messages(dir.path(), first).len(),
+            2,
+            "the fixture: the ended conversation's file holds its turn"
+        );
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_submit_tx(tx);
+        app.run_command(dch_tui::Command::Clear);
+        assert!(
+            app.conversation().is_empty(),
+            "the view empties as the command is keyed"
+        );
+        if turn_end {
+            state
+                .graduations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(dch_tui::Graduation::RunEnded {
+                    duration_ms: 1_000,
+                    success: true,
+                    boundary: 0,
+                });
+            state
+                .turn_histories
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(dch_tui::TurnPublication {
+                    passes: 0,
+                    boundary: 0,
+                    history: Arc::new(vec![loopctl::message::Message::user("A's question")]),
+                });
+        }
+        state
+            .graduations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(dch_tui::Graduation::Reply {
+                text: "A's late reply, completed as the clear was keyed".to_string(),
+                thinking: None,
+                boundary: 0,
+            });
+        (dir, first, handle, worker, app)
+    }
+
+    fn the_ended_file_holds_its_turn_and_the_late_reply(
+        dir: &tempfile::TempDir,
+        first: uuid::Uuid,
+    ) {
+        let saved = crate::tui::test_support::saved_messages(dir.path(), first);
+        let texts: Vec<String> = saved.iter().map(|row| format!("{row:?}")).collect();
+        assert_eq!(
+            texts.len(),
+            3,
+            "the original prompt, its answer and the late reply: {texts:?}"
+        );
+        assert!(
+            texts[0].contains("A's first question")
+                && texts[1].contains("A's answer")
+                && texts[2].contains("A's late reply"),
+            "in their order: {texts:?}"
+        );
+    }
+
+    fn the_fresh_file_is_not_built_from_the_ended_rows(dir: &tempfile::TempDir, fresh: uuid::Uuid) {
+        assert!(
+            !dir.path()
+                .join(fresh.to_string())
+                .join("session.json")
+                .exists(),
+            "the fresh session's file is not built from the ended conversation's rows"
+        );
+    }
+
+    #[test]
+    fn a_refused_clear_leaves_the_file_whole_through_the_next_publish() {
+        // The driver refuses the rewind: the session stands, the keystroke's
+        // emptied rows come back with the late reply behind them, and the
+        // file holds the turn and the reply — never an emptied view.
+        let (dir, first, _handle, worker, mut app) = cleared_view_with_a_late_row(true);
+        app.apply_session_update(dch_tui::SessionUpdate::ClearRefused);
+        app.drain_late_graduations_at_exit();
+        assert_eq!(worker.join(), 0, "every save lands");
+        the_ended_file_holds_its_turn_and_the_late_reply(&dir, first);
+        assert!(
+            app.conversation().len() == 3,
+            "and the standing session's view holds them too: {:?}",
+            app.conversation()
+        );
+    }
+
+    #[test]
+    fn a_turn_end_drained_while_a_clear_is_pending_saves_the_ended_conversation_as_it_stands() {
+        // The clear empties the view at its keystroke and keeps the rows; a
+        // run that ended just before drains its turn end after it. The
+        // publish carries the kept rows followed by the late reply — the
+        // ended conversation as it stands, never the emptied view alone —
+        // under the session the panel still names.
+        let (dir, first, _handle, worker, mut app) = cleared_view_with_a_late_row(true);
+        app.drain_late_graduations_at_exit();
+        assert_eq!(worker.join(), 0, "every save lands");
+        the_ended_file_holds_its_turn_and_the_late_reply(&dir, first);
+    }
+
+    #[test]
+    fn the_landed_clear_drops_the_kept_rows_with_the_file_already_whole() {
+        // The verdict that lands the rotation lets the kept rows go: the
+        // ended session's file already holds the turn and its late reply,
+        // and the view and the stash stand empty for the fresh session.
+        let (dir, first, handle, worker, mut app) = cleared_view_with_a_late_row(true);
+        let fresh = handle.rotate("m", crate::session::SessionTokens::default());
+        app.drain_late_graduations_at_exit();
+        app.apply_session_update(dch_tui::SessionUpdate::SessionId {
+            id: fresh.clone(),
+            cleared: true,
+            generation: 1,
+        });
+        assert_eq!(worker.join(), 0, "every save lands");
+        the_ended_file_holds_its_turn_and_the_late_reply(&dir, first);
+        assert!(
+            app.conversation().is_empty(),
+            "the view stands empty for the fresh session: {:?}",
+            app.conversation()
+        );
+        let fresh = uuid::Uuid::parse_str(&fresh).expect("the rotation mints an id");
+        the_fresh_file_is_not_built_from_the_ended_rows(&dir, fresh);
+    }
+
+    #[test]
+    fn the_exit_s_flush_during_a_pending_clear_saves_the_ended_conversation_too() {
+        // The exit drains the late graduations and then fires the hook
+        // itself, and a clear keyed just before it has already emptied the
+        // view. The same conversation reaches the hook — the kept rows and
+        // the late reply — under the ended session's saver.
+        let (dir, first, _handle, worker, mut app) = cleared_view_with_a_late_row(true);
+        app.drain_late_graduations_at_exit();
+        app.flush_turn_end();
+        assert_eq!(worker.join(), 0, "every save lands");
+        the_ended_file_holds_its_turn_and_the_late_reply(&dir, first);
+    }
+
+    #[test]
+    fn the_exit_s_flush_saves_a_late_reply_no_drain_fired_the_hook_for() {
+        let (dir, first, _handle, worker, mut app) = cleared_view_with_a_late_row(false);
+        app.drain_late_graduations_at_exit();
+        app.flush_turn_end();
+        assert_eq!(worker.join(), 0, "every save lands");
+        the_ended_file_holds_its_turn_and_the_late_reply(&dir, first);
+    }
+
+    #[test]
+    fn a_turn_end_drained_after_the_rotation_but_before_its_verdict_is_filed_under_the_retired_saver()
+     {
+        // The driver rotated meanwhile: the live saver is the fresh
+        // session's, and the publish goes through the one the rotation
+        // retired. The fresh session's file takes none of the ended rows.
+        let (dir, first, handle, worker, mut app) = cleared_view_with_a_late_row(true);
+        let fresh = handle.rotate("m", crate::session::SessionTokens::default());
+        app.drain_late_graduations_at_exit();
+        assert_eq!(worker.join(), 0, "every save lands");
+        the_ended_file_holds_its_turn_and_the_late_reply(&dir, first);
+        let fresh = uuid::Uuid::parse_str(&fresh).expect("the rotation mints an id");
+        the_fresh_file_is_not_built_from_the_ended_rows(&dir, fresh);
+    }
+
+    #[test]
+    fn a_retired_completion_carries_its_own_session_s_totals_not_the_resumed_counters() {
+        // A's completion drains after the resume reseeded the shared
+        // counters with B's totals: filed under A's retired saver, it
+        // carries the totals A's last save did — the rows and their
+        // accounting stay one session's — and B's own publish carries B's.
+        let (saver, dir, first) = crate::tui::test_support::worker_saver();
+        let (handle, worker) = TranscriptWorker::spawn(saver);
+        let memory = dch_tui::PermissionMemory::default();
+        let state = TuiObserverState::new();
+        state.note_panel_session(Some(first));
+        let mut app = TuiApp::from_observer_state(
+            crate::tui::test_support::unreachable_config(),
+            state.clone(),
+        );
+        install_turn_end_hook(&mut app, &state, handle.clone(), &memory);
+        let mut counts = state
+            .tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        counts.cumulative_input = 7;
+        counts.cumulative_output = 3;
+        counts.input = 5;
+        counts.context_tokens = 11;
+        drop(counts);
+        app.seed_messages(vec![dch_tui::TuiMessage::User {
+            text: "A's first question".to_string(),
+            timestamp: chrono::Utc::now(),
+            steered: false,
+            unsent: false,
+        }]);
+        app.flush_turn_end();
+        let file = dir.path().join(first.to_string()).join("session.json");
+        for _ in 0..2000 {
+            if file.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let second = uuid::Uuid::new_v4();
+        handle.retarget(
+            second,
+            "m",
+            None,
+            None,
+            AdoptedState {
+                overlay: dch_config::SessionOverlay::new(),
+                history: Vec::new(),
+                adopted_at: chrono::Utc::now(),
+                tokens: crate::session::SessionTokens::default(),
+                refused: Vec::new(),
+                standing: None,
+            },
+        );
+        seed_token_counters(
+            &state,
+            Some(second),
+            crate::session::SessionTokens {
+                cumulative_input: 90,
+                cumulative_output: 80,
+                last_input_tokens: 70,
+                context_tokens: 60,
+            },
+        );
+        app.push_message(dch_tui::TuiMessage::Assistant {
+            blocks: vec![dch_tui::message::ContentBlock::Text {
+                text: "A's reply, drained after the saver moved".to_string(),
+            }],
+            timestamp: chrono::Utc::now(),
+            duration_ms: None,
+        });
+        app.flush_turn_end();
+        app.apply_session_update(dch_tui::SessionUpdate::Resumed {
+            id: second.to_string(),
+            transcript: Vec::new(),
+            tokens: dch_tui::ResumedTokens {
+                cumulative_input: 90,
+                cumulative_output: 80,
+                last_input: 70,
+                context_tokens: 60,
+            },
+            permission_mode: dch_config::PermissionMode::default(),
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            generation: 1,
+        });
+        app.seed_messages(vec![dch_tui::TuiMessage::User {
+            text: "B's first question".to_string(),
+            timestamp: chrono::Utc::now(),
+            steered: false,
+            unsent: false,
+        }]);
+        app.flush_turn_end();
+        assert_eq!(worker.join(), 0, "every save lands");
+        let a = crate::session::load_with_meta_in(first, dir.path()).expect("A's file stands");
+        assert_eq!(
+            (a.tokens.cumulative_input, a.tokens.cumulative_output),
+            (7, 3),
+            "A's late completion carries the totals A's last save did, never the resumed \
+             session's"
+        );
+        assert_eq!(
+            a.messages.len(),
+            2,
+            "A's prompt and its late reply: {:?}",
+            a.messages
+        );
+        let b = crate::session::load_with_meta_in(second, dir.path()).expect("B's file stands");
+        assert_eq!(
+            (b.tokens.cumulative_input, b.tokens.cumulative_output),
+            (90, 80),
+            "and B's own publish carries B's totals"
+        );
+        assert_eq!(b.messages.len(), 1, "B's prompt alone: {:?}", b.messages);
+    }
+
+    #[test]
+    fn a_completion_drained_before_the_target_moves_keeps_its_totals_once_the_counters_are_the_resumed_session_s()
+     {
+        let (saver, dir, first) = crate::tui::test_support::worker_saver();
+        let (handle, worker) = TranscriptWorker::spawn(saver);
+        let memory = dch_tui::PermissionMemory::default();
+        let state = TuiObserverState::new();
+        state.note_panel_session(Some(first));
+        let mut app = TuiApp::from_observer_state(
+            crate::tui::test_support::unreachable_config(),
+            state.clone(),
+        );
+        install_turn_end_hook(&mut app, &state, handle, &memory);
+        let mut counts = state
+            .tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        counts.cumulative_input = 7;
+        counts.cumulative_output = 3;
+        drop(counts);
+        app.seed_messages(vec![dch_tui::TuiMessage::User {
+            text: "A's first question".to_string(),
+            timestamp: chrono::Utc::now(),
+            steered: false,
+            unsent: false,
+        }]);
+        app.flush_turn_end();
+        let resumed = uuid::Uuid::new_v4();
+        seed_token_counters(
+            &state,
+            Some(resumed),
+            crate::session::SessionTokens {
+                cumulative_input: 90,
+                cumulative_output: 80,
+                last_input_tokens: 40,
+                context_tokens: 60,
+            },
+        );
+        app.push_message(dch_tui::TuiMessage::Assistant {
+            blocks: vec![dch_tui::message::ContentBlock::Text {
+                text: "A's reply, drained before the target moved".to_string(),
+            }],
+            timestamp: chrono::Utc::now(),
+            duration_ms: None,
+        });
+        app.flush_turn_end();
+        assert_eq!(worker.join(), 0, "every save lands");
+        let a = crate::session::load_with_meta_in(first, dir.path())
+            .expect("the outgoing session's file");
+        assert_eq!(
+            (a.tokens.cumulative_input, a.tokens.cumulative_output),
+            (7, 3),
+            "A's rows carry A's own totals, never the resumed session's"
+        );
+    }
+
+    #[test]
     fn the_opening_publish_replays_the_permission_write_through() {
         // A rule remembered while the launch still has no session is
         // withheld — the directory must not appear before a prompt does
@@ -2011,7 +4323,7 @@ mod tests {
             first,
             "before any move, the opening id stands"
         );
-        let rotated = handle.rotate("m");
+        let rotated = handle.rotate("m", crate::session::SessionTokens::default());
         worker.join();
         assert_eq!(
             exit_reads().to_string(),
@@ -2019,7 +4331,20 @@ mod tests {
             "a cleared session's exit names the fresh id"
         );
         let adopted = uuid::Uuid::new_v4();
-        handle.retarget(adopted, "m", None, None);
+        handle.retarget(
+            adopted,
+            "m",
+            None,
+            None,
+            AdoptedState {
+                overlay: dch_config::SessionOverlay::new(),
+                history: Vec::new(),
+                adopted_at: chrono::Utc::now(),
+                tokens: crate::session::SessionTokens::default(),
+                refused: Vec::new(),
+                standing: None,
+            },
+        );
         assert_eq!(
             exit_reads(),
             adopted,
@@ -2062,7 +4387,7 @@ mod tests {
         // on the way in.
         let (_observer, state) = TuiObserverState::new().into_observer();
         let adopted = std::sync::Arc::new(Vec::new());
-        store_machine_history(&state, &adopted);
+        store_machine_history(&state, None, &adopted);
         let cell = state
             .machine_history
             .lock()
@@ -2070,7 +4395,7 @@ mod tests {
             .clone()
             .expect("the publish lands");
         assert!(
-            std::sync::Arc::ptr_eq(&cell, &adopted),
+            std::sync::Arc::ptr_eq(&cell.messages, &adopted),
             "the shared cell hands back exactly the history adopted — no copy, no filter"
         );
     }
@@ -2084,6 +4409,7 @@ mod tests {
         let (_observer, state) = TuiObserverState::new().into_observer();
         seed_token_counters(
             &state,
+            None,
             crate::session::SessionTokens {
                 cumulative_input: 11,
                 cumulative_output: 7,
@@ -2114,6 +4440,63 @@ mod tests {
     }
 
     #[test]
+    fn a_launch_seeds_both_recall_holders_with_the_resumed_session_s_own_prompts() {
+        // Both holders take the same list before anything is typed: Up
+        // recalls the resumed session's newest prompt, and the cell the
+        // save lane stamps holds the whole list — never a run's first
+        // prompts standing in for the session's history. A fresh launch
+        // seeds neither with anything.
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        let cell = dch_tui::input::ComposerHistory::new();
+        seed_resumed_recall(
+            &ResumeControl::Fresh {
+                session_id: None,
+                warn: None,
+            },
+            &cell,
+            &mut app,
+        );
+        assert!(
+            cell.snapshot().is_empty(),
+            "a fresh launch carries no recall"
+        );
+        let outcome = crate::resume::ResumeOutcome {
+            session_id: uuid::Uuid::new_v4(),
+            model: "model-a".into(),
+            messages: Vec::new(),
+            tokens: crate::session::SessionTokens::default(),
+            machine: None,
+            machine_compactions: 0,
+            title: None,
+            permission_mode: None,
+            overlay: dch_config::SessionOverlay::new(),
+            history: vec!["first".to_string(), "second".to_string()],
+            defaults_hash: None,
+            saved_at: chrono::Utc::now(),
+        };
+        seed_resumed_recall(&ResumeControl::Resumed(outcome), &cell, &mut app);
+        assert_eq!(
+            cell.snapshot(),
+            vec!["first".to_string(), "second".to_string()],
+            "the cell carries the session's own prompts, oldest first"
+        );
+        assert!(
+            app.handle_event(&crossterm::event::Event::Key(
+                crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Up,
+                    crossterm::event::KeyModifiers::NONE,
+                )
+            )),
+            "Up is taken as a recall"
+        );
+        assert_eq!(
+            app.input(),
+            "second",
+            "and Up recalls the newest of the session's own prompts"
+        );
+    }
+
+    #[test]
     fn only_a_resumed_control_carries_a_launch_history() {
         // A fresh start mounts no history by definition; a resumed
         // control's own machine record is what the shared build rides.
@@ -2137,11 +4520,61 @@ mod tests {
             machine_compactions: 0,
             title: None,
             permission_mode: None,
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            defaults_hash: None,
+            saved_at: chrono::Utc::now(),
         };
         let history = resume_history_for_launch(&ResumeControl::Resumed(outcome), false);
         assert!(
             history.is_some_and(|history| history.is_empty()),
             "a resumed control mounts its own machine record, whatever it holds"
+        );
+    }
+
+    #[test]
+    fn a_flag_named_mode_writes_over_the_resumed_file_s_own_entry() {
+        // The launch's rule, mid-session: a flag named at launch is the
+        // process's standing override, so the adopted layer says the
+        // mode the loop runs rather than the entry the file carried.
+        let mut overlay = dch_config::SessionOverlay::new();
+        overlay.set(
+            "runner.permission_mode",
+            toml::Value::String(dch_config::PermissionMode::Interactive.as_str().to_string()),
+        );
+        adopt_resumed_permission_mode(&mut overlay, Some(dch_config::PermissionMode::ReadOnly));
+        assert_eq!(
+            overlay
+                .get("runner.permission_mode")
+                .and_then(toml::Value::as_str),
+            Some(dch_config::PermissionMode::ReadOnly.as_str()),
+            "the flag's mode replaces the file's entry"
+        );
+    }
+
+    #[test]
+    fn without_a_flag_the_adopted_layer_stands_as_it_was_adopted() {
+        // No flag: the layer is `resumed_run_config`'s. One that
+        // inherits stays absent, and one the defaults refused stays
+        // dropped — the recorded mode rides the saver's own field, not
+        // a layer entry written back over the refusal.
+        let mut inherited = dch_config::SessionOverlay::new();
+        adopt_resumed_permission_mode(&mut inherited, None);
+        assert!(
+            !inherited.contains("runner.permission_mode"),
+            "an inherited layer gains no entry"
+        );
+        let mut own = dch_config::SessionOverlay::new();
+        own.set(
+            "runner.permission_mode",
+            toml::Value::String(dch_config::PermissionMode::Auto.as_str().to_string()),
+        );
+        adopt_resumed_permission_mode(&mut own, None);
+        assert_eq!(
+            own.get("runner.permission_mode")
+                .and_then(toml::Value::as_str),
+            Some(dch_config::PermissionMode::Auto.as_str()),
+            "the file's own entry stands"
         );
     }
 
@@ -2165,14 +4598,26 @@ mod tests {
             machine_compactions: 0,
             title: None,
             permission_mode: None,
+            overlay: dch_config::SessionOverlay::new(),
+            history: Vec::new(),
+            defaults_hash: None,
+            saved_at: chrono::Utc::now(),
         };
-        let update = resumed_session_update(target, outcome, dch_config::PermissionMode::default());
+        let update = resumed_session_update(
+            target,
+            outcome,
+            dch_config::PermissionMode::default(),
+            dch_config::SessionOverlay::new(),
+            Vec::new(),
+            0,
+        );
         match update {
             SessionUpdate::Resumed {
                 id,
                 transcript,
                 tokens,
                 permission_mode,
+                ..
             } => {
                 assert_eq!(
                     id,
