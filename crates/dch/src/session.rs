@@ -147,6 +147,25 @@ pub struct SessionSaver {
     /// differently. `None` on sessions saved before the record existed.
     pub(crate) defaults_hash: Option<u64>,
 
+    /// The configuration's pair of coupled runner limits, as the process
+    /// launched under it.
+    ///
+    /// What a write judges the merged layer's pair against
+    /// ([`dch_config::fields::coupled_pair_broken`]): two edits each valid
+    /// against the configuration their writer saw can meet on disk into a
+    /// pair the loader refuses, and the write drops the one invalid against
+    /// the file's newer companion rather than leaving it for a later resume
+    /// to refuse. `None` for a saver built outside a launch, which judges
+    /// nothing.
+    coupling: Option<dch_config::fields::RunnerCoupling>,
+
+    /// The edits this saver's line has dropped at a write, each with why.
+    ///
+    /// Shared across the copies like the record, so a publish's temporary
+    /// reports where the live saver reads; the operator's log carries each
+    /// as it happens.
+    dropped: Arc<Mutex<Vec<(String, String)>>>,
+
     /// The root sessions directory, injectable for tests.
     ///
     /// Every path the saver touches derives from it, so pointing it
@@ -1510,6 +1529,8 @@ impl SessionSaver {
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
             submitted: std::collections::HashMap::new(),
+            coupling: None,
+            dropped: Arc::default(),
             defaults_hash: None,
             base_dir: sessions_dir(),
             changes: Arc::new(Mutex::new(Changes::default())),
@@ -1531,6 +1552,8 @@ impl SessionSaver {
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
             submitted: std::collections::HashMap::new(),
+            coupling: None,
+            dropped: Arc::default(),
             defaults_hash: None,
             base_dir,
             changes: Arc::new(Mutex::new(Changes::default())),
@@ -1583,7 +1606,11 @@ impl SessionSaver {
     /// acknowledges for both, and a model that differs from the saver's
     /// joins the record as a setting moved. A different id gets a record of
     /// its own: a `/clear`'s fresh saver records its resets there, and the
-    /// ended session's pending save applies only its own changes.
+    /// ended session's pending save applies only its own changes. The
+    /// submission counts ([`submitted`](Self::submitted)) go the same way:
+    /// a same-id copy keeps them, and a new identity starts them afresh —
+    /// the first `A` a `/clear`'d session sends is its first, not the next
+    /// of the session before it.
     #[must_use]
     pub fn with_identity(&self, session_id: Uuid, model: String) -> Self {
         let changes = if session_id == self.session_id {
@@ -1594,6 +1621,11 @@ impl SessionSaver {
         } else {
             Arc::new(Mutex::new(Changes::default()))
         };
+        let submitted = if session_id == self.session_id {
+            self.submitted.clone()
+        } else {
+            std::collections::HashMap::new()
+        };
         Self {
             changes,
             session_id,
@@ -1603,7 +1635,9 @@ impl SessionSaver {
             permission_mode: self.permission_mode,
             overlay: self.overlay.clone(),
             history: self.history.clone(),
-            submitted: self.submitted.clone(),
+            submitted,
+            coupling: self.coupling,
+            dropped: Arc::clone(&self.dropped),
             defaults_hash: self.defaults_hash,
             base_dir: self.base_dir.clone(),
         }
@@ -1668,6 +1702,34 @@ impl SessionSaver {
         self.defaults_hash = defaults_hash;
         self.changed(|changes| changes.hash = Some((defaults_hash, changes.mark())));
         self
+    }
+
+    /// Judge this saver's writes against the configuration's pair of
+    /// coupled runner limits.
+    ///
+    /// Set once at the launch that builds the saver, from the configuration
+    /// the run resolves under; every copy carries it, a `/clear`'s fresh
+    /// identity and a live resume's among them. A key the configuration
+    /// moves at runtime rides the layer or is not judged: the pair is the
+    /// launch's.
+    #[must_use]
+    pub(crate) fn with_coupling(mut self, coupling: dch_config::fields::RunnerCoupling) -> Self {
+        self.coupling = Some(coupling);
+        self
+    }
+
+    /// The edits this saver's line has dropped at a write, each with why.
+    ///
+    /// A read-only view for the pins: the operator's log carries each drop
+    /// as it happens, and this is the same list, newest last, shared across
+    /// the copies so a publish's temporary reports where the live saver
+    /// reads.
+    #[cfg(test)]
+    pub(crate) fn dropped_edits(&self) -> Vec<(String, String)> {
+        self.dropped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// The saver whose settings stand as the file's own.
@@ -1764,6 +1826,8 @@ impl SessionSaver {
             overlay: self.overlay.clone(),
             history: self.history.clone(),
             submitted: self.submitted.clone(),
+            coupling: self.coupling,
+            dropped: Arc::clone(&self.dropped),
             defaults_hash: self.defaults_hash,
             base_dir: self.base_dir.clone(),
         };
@@ -2216,6 +2280,86 @@ impl SessionSaver {
         Ok(())
     }
 
+    /// Drop this record's marks of the coupled pair while the merged layer
+    /// breaks the pair's rule, until the layer stands as the loader accepts
+    /// it.
+    ///
+    /// Two writers can each move one of the pair validly against the
+    /// configuration they saw and meet on disk into a pair neither chose;
+    /// the write that meets it drops the edit invalid against the file's
+    /// newer companion — this record's mark for the read limit first, then
+    /// for the cap — and writes the rest, so the file keeps the other
+    /// writer's choice and the next resume adopts it whole. The runner's
+    /// own value is untouched: only the file forgoes the edit. A first
+    /// file's fallback carries this saver's block whatever the marks, so a
+    /// dropped key leaves the layer there too. The pair the file holds
+    /// broken on its own, with nothing of this record's in it, is written as
+    /// it stands and said in the log.
+    fn settle_coupled(
+        &self,
+        record: &mut Changes,
+        settings: &mut Settings,
+        base: &Settings,
+        first_file: bool,
+        coupling: dch_config::fields::RunnerCoupling,
+    ) {
+        let mut changed = false;
+        for keys in [
+            ["runner", "read_max_bytes"],
+            ["runner", "max_tool_output_chars"],
+        ] {
+            if !dch_config::fields::coupled_pair_broken(&settings.overlay, coupling) {
+                break;
+            }
+            let key = CarriedKey::Overlay(keys.iter().map(ToString::to_string).collect());
+            if record.mark_revision(&key).is_none() {
+                continue;
+            }
+            let spelled = keys.join(".");
+            let value = settings
+                .overlay
+                .get(&spelled)
+                .map_or_else(|| "unset".to_string(), ToString::to_string);
+            let why = "the file's newer value for its coupled companion refuses it".to_string();
+            record.forget_mark(&key);
+            self.changes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .forget_mark(&key);
+            self.dropped
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((spelled.clone(), why.clone()));
+            tracing::warn!(
+                target: "dch::session",
+                key = %spelled,
+                value = %value,
+                "a settings edit was dropped at the write: {why}"
+            );
+            changed = true;
+            break;
+        }
+        if changed {
+            *settings = record.over(base.clone());
+            if first_file {
+                for spelled in dch_config::fields::COUPLED_KEYS {
+                    let marked = record.overlay.keys().any(|keys| keys.join(".") == spelled);
+                    if !marked {
+                        settings.overlay.remove(spelled);
+                    }
+                }
+            }
+            self.settle_coupled(record, settings, base, first_file, coupling);
+            return;
+        }
+        if dch_config::fields::coupled_pair_broken(&settings.overlay, coupling) {
+            tracing::warn!(
+                target: "dch::session",
+                "the file's own read limit stands above its tool-output cap; written as it stands"
+            );
+        }
+    }
+
     /// The typed core of [`SessionSaver::save_at`]: one turn's publish.
     ///
     /// The rows, the totals and the stamp are the caller's, last writer
@@ -2249,13 +2393,18 @@ impl SessionSaver {
             Err(SessionError::NotFound(_) | SessionError::Corrupt(_)) => None,
             Err(err) => return Err(err),
         };
-        let record = self.record();
+        let mut record = self.record();
         #[cfg(test)]
         publish_snapshotted();
-        let mut settings = record.over(match file {
-            Some(file) => Settings::of(&file),
+        let first_file = file.is_none();
+        let base = match &file {
+            Some(file) => Settings::of(file),
             None => self.settings(),
-        });
+        };
+        let mut settings = record.over(base.clone());
+        if let Some(coupling) = self.coupling {
+            self.settle_coupled(&mut record, &mut settings, &base, first_file, coupling);
+        }
         settings.cap_the_recall();
         let stored = StoredSession {
             format: FORMAT.to_string(),
@@ -2499,12 +2648,17 @@ impl SessionSaver {
     /// revision of the record read.
     ///
     /// The file's settings under the record ([`Changes::over`]), its rows,
-    /// totals and stamp as they were read; the revision is what the write
-    /// of this envelope acknowledges once it lands.
+    /// totals and stamp as they were read, the coupled pair judged as a
+    /// publish judges it ([`Self::settle_coupled`]); the revision is what
+    /// the write of this envelope acknowledges once it lands.
     fn envelope_over(&self, read: &StoredSession) -> (StoredSession, u64) {
-        let record = self.record();
+        let mut record = self.record();
         let mut envelope = read.clone();
-        let mut settings = record.over(Settings::of(read));
+        let base = Settings::of(read);
+        let mut settings = record.over(base.clone());
+        if let Some(coupling) = self.coupling {
+            self.settle_coupled(&mut record, &mut settings, &base, false, coupling);
+        }
         settings.cap_the_recall();
         settings.apply(&mut envelope);
         (envelope, record.revision)
@@ -4989,6 +5143,203 @@ mod tests {
             held.history,
             vec!["A".to_string(), "B".to_string(), "A".to_string()],
             "B first, A second: the additions under their running numbers"
+        );
+    }
+
+    #[test]
+    fn a_new_identity_starts_its_submission_counts_afresh_and_a_relabel_keeps_them() {
+        // A saver resumed on `[A, B, A]` has counted two submissions of `A`.
+        // A `/clear`'s new identity starts its counts empty: the first `A`
+        // it sends is recorded as its first, and the new file's recall is
+        // `[A]` — a carried count makes it the third and the file `[A, A]`.
+        // A copy under the same id keeps the counts: its next `A` is the
+        // third, and the file grows by it.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        write_document(
+            dir.path(),
+            id,
+            stamp(10),
+            &rows[..1],
+            dch_config::SessionOverlay::new(),
+            None,
+            vec!["A".to_string(), "B".to_string(), "A".to_string()],
+        );
+        let resumed = saver(dir.path(), id)
+            .with_history(vec!["A".to_string(), "B".to_string(), "A".to_string()])
+            .settled();
+        let fresh = resumed
+            .with_identity(Uuid::new_v4(), "test-model".to_string())
+            .with_history(Vec::new());
+        let fresh_id = fresh.session_id();
+        fresh
+            .with_history(vec!["A".to_string()])
+            .save_at(&rows, SessionTokens::default(), stamp(20))
+            .expect("the fresh file stands with the one prompt");
+        let path = dir.path().join(fresh_id.to_string()).join("session.json");
+        let held = load_envelope(&path, fresh_id, dir.path()).expect("the file");
+        assert_eq!(
+            held.history,
+            vec!["A".to_string()],
+            "the new identity's first A is its first: no count carried over"
+        );
+        resumed
+            .with_identity(id, "test-model".to_string())
+            .with_history(vec![
+                "A".to_string(),
+                "B".to_string(),
+                "A".to_string(),
+                "A".to_string(),
+            ])
+            .rewrite_metadata()
+            .expect("the relabel's save lands");
+        let path = dir.path().join(id.to_string()).join("session.json");
+        let held = load_envelope(&path, id, dir.path()).expect("the file");
+        assert_eq!(
+            held.history,
+            vec![
+                "A".to_string(),
+                "B".to_string(),
+                "A".to_string(),
+                "A".to_string()
+            ],
+            "a same-id copy keeps the counts: its next A is the third, and the file grows by it"
+        );
+    }
+
+    #[test]
+    fn an_edit_that_breaks_the_coupled_pair_against_the_file_s_newer_companion_is_dropped_at_the_write()
+     {
+        // Two instances start from one configuration — the read limit at
+        // 40 000, the tool-output cap at 70 000 — and one file. One raises
+        // the read limit to 65 000, valid under the cap it saw; the other
+        // lowers the cap to 50 000, valid over the read limit it saw. The
+        // first edit lands. The second's write meets the raised limit on
+        // disk and finds its own cap under it: the cap is dropped at the
+        // write — the file keeps the read limit and forgoes the cap, a pair
+        // the loader accepts — and the drop is reported where it happens,
+        // never left for a resume to refuse silently.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        write_envelope_with(
+            dir.path(),
+            id,
+            stamp(10),
+            &rows[..1],
+            dch_config::SessionOverlay::new(),
+            None,
+        );
+        let path = dir.path().join(id.to_string()).join("session.json");
+        let coupling = dch_config::fields::RunnerCoupling {
+            read_max_bytes: 40_000,
+            max_tool_output_chars: 70_000,
+        };
+        let mut raised = dch_config::SessionOverlay::new();
+        raised.set("runner.read_max_bytes", toml::Value::Integer(65_000));
+        let first = saver(dir.path(), id)
+            .with_coupling(coupling)
+            .with_overlay(raised);
+        assert!(
+            first.rewrite_metadata().expect("the first edit lands"),
+            "the file stood"
+        );
+        let mut lowered = dch_config::SessionOverlay::new();
+        lowered.set("runner.max_tool_output_chars", toml::Value::Integer(50_000));
+        let second = saver(dir.path(), id)
+            .with_coupling(coupling)
+            .with_overlay(lowered);
+        assert!(
+            second.rewrite_metadata().expect("the second write lands"),
+            "the file stood"
+        );
+        let held = load_envelope(&path, id, dir.path()).expect("the file");
+        assert_eq!(
+            held.config.get("runner.read_max_bytes"),
+            Some(&toml::Value::Integer(65_000)),
+            "the other writer's read limit stands"
+        );
+        assert_eq!(
+            held.config.get("runner.max_tool_output_chars"),
+            None,
+            "and the cap that would have broken the pair is forgone: the configuration's stands"
+        );
+        let dropped = second.dropped_edits();
+        assert_eq!(
+            dropped
+                .iter()
+                .map(|(key, _)| key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["runner.max_tool_output_chars"],
+            "the dropped edit is reported at the write, with why"
+        );
+        assert!(
+            !second.has_pending(),
+            "and acknowledged with the write: nothing is left to retry"
+        );
+        let mut defaults = dch_config::DchConfig::default();
+        defaults.runner.read_max_bytes = 40_000;
+        defaults.runner.max_tool_output_chars = 70_000;
+        let dch_config::AdoptedOverlay {
+            refused, dropped, ..
+        } = dch_config::adopt_resumed_overlay(
+            &defaults,
+            &dch_config::SessionOverlay::new(),
+            &held.config,
+        )
+        .expect("the next resume adopts the file");
+        assert!(
+            refused.is_empty() && dropped.is_empty(),
+            "whole, with nothing refused: {refused:?} {dropped:?}"
+        );
+    }
+
+    #[test]
+    fn a_first_file_s_own_broken_pair_drops_the_read_limit_before_the_cap() {
+        // A fresh session's first file carries its own block alone, and its
+        // record marks both of the pair: a read limit of 65 000 over a cap
+        // of 50 000. The write judges the pair as the loader would, drops
+        // the read limit — the edit invalid against the companion — and
+        // leaves it out of the first file's layer too, where the fallback
+        // would otherwise have carried it: the file states the cap and the
+        // configuration's read limit stands under it.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        let coupling = dch_config::fields::RunnerCoupling {
+            read_max_bytes: 40_000,
+            max_tool_output_chars: 70_000,
+        };
+        let mut both = dch_config::SessionOverlay::new();
+        both.set("runner.read_max_bytes", toml::Value::Integer(65_000));
+        both.set("runner.max_tool_output_chars", toml::Value::Integer(50_000));
+        let saver = saver(dir.path(), id)
+            .with_coupling(coupling)
+            .with_overlay(both);
+        saver
+            .save_at(&rows, SessionTokens::default(), stamp(10))
+            .expect("the first file stands");
+        let path = dir.path().join(id.to_string()).join("session.json");
+        let held = load_envelope(&path, id, dir.path()).expect("the file");
+        assert_eq!(
+            held.config.get("runner.read_max_bytes"),
+            None,
+            "the read limit is dropped out of the first file's layer"
+        );
+        assert_eq!(
+            held.config.get("runner.max_tool_output_chars"),
+            Some(&toml::Value::Integer(50_000)),
+            "and the cap stands"
+        );
+        assert_eq!(
+            saver
+                .dropped_edits()
+                .iter()
+                .map(|(key, _)| key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["runner.read_max_bytes"],
+            "reported at the write"
         );
     }
 

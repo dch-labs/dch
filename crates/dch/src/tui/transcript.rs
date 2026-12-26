@@ -5568,6 +5568,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_clear_s_first_prompt_is_not_repeated_in_the_fresh_file_s_recall() {
+        // The session was resumed on `[A, B, A]` and the user `/clear`s:
+        // the fresh identity drops the history, and with it the counts the
+        // resumed saver kept. One `A` is sent; the fresh file's recall holds
+        // it once, and Up after a restart recalls it once — a carried count
+        // records it as the third, and the first file's fallback list holds
+        // it twice.
+        let (saver, dir, _id) = worker_saver();
+        let saver = Arc::new(
+            Arc::try_unwrap(saver)
+                .unwrap_or_else(|_| panic!("the saver is held here alone"))
+                .with_history(vec!["A".to_string(), "B".to_string(), "A".to_string()])
+                .settled(),
+        );
+        let handle = TranscriptHandle::handle_without_writer(saver);
+        let fresh = handle.rotate("worker-model", crate::session::SessionTokens::default());
+        let cell = dch_tui::ComposerHistory::new();
+        cell.push("A".to_string());
+        handle.set_history_cell(cell);
+        assert!(handle.send(vec![user("A")], crate::session::SessionTokens::default(),));
+        let attempted = take_as_the_writer(&handle);
+        assert!(
+            settled_as_the_writer(&handle, &attempted).is_none(),
+            "the fresh session's publish lands"
+        );
+        let held = crate::session::load_with_meta_in(
+            uuid::Uuid::parse_str(&fresh).expect("the fresh id"),
+            dir.path(),
+        )
+        .expect("the fresh file");
+        assert_eq!(
+            held.history,
+            vec!["A".to_string()],
+            "the cleared session's first A stands once in its own file"
+        );
+    }
+
     /// When the session's waiting envelope was queued, for a resume to adopt
     /// it by.
     fn queued_at_of(handle: &TranscriptHandle, id: uuid::Uuid) -> chrono::DateTime<chrono::Utc> {

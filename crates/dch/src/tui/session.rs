@@ -180,6 +180,7 @@ pub(crate) fn launch_saver(
         refused,
         flag_mode,
         flag_model,
+        coupling,
     } = resumed;
     let built = crate::session::SessionSaver::with_model(
         session_id,
@@ -203,7 +204,11 @@ pub(crate) fn launch_saver(
         Some(mode) => built.with_standing_override(mode, &overlay),
         None => built,
     };
-    Arc::new(built.with_identity(session_id, model))
+    Arc::new(
+        built
+            .with_identity(session_id, model)
+            .with_coupling(coupling),
+    )
 }
 
 /// The resumed session's carried facts a launch saver records.
@@ -251,6 +256,14 @@ pub(crate) struct ResumedFacts {
     /// change, so the first publish writes them and the next resume
     /// without a flag finds them on disk.
     pub(crate) flag_mode: Option<dch_config::PermissionMode>,
+
+    /// The configuration's pair of coupled runner limits, as the launch
+    /// resolved under it.
+    ///
+    /// What the saver judges a merged layer's pair against at the write: two
+    /// edits each valid against the configuration their writer saw can meet
+    /// on disk into a pair the loader refuses.
+    pub(crate) coupling: dch_config::fields::RunnerCoupling,
 
     /// The model a launch flag names, when one stands.
     ///
@@ -350,6 +363,7 @@ pub(crate) fn launch_identity(
                     .and_then(toml::Value::as_str)
                     .filter(|model| !model.trim().is_empty())
                     .map(str::to_string),
+                coupling: dch_config::fields::RunnerCoupling::of(&launch.effective),
             },
         ),
         session_id,

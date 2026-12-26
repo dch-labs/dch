@@ -515,6 +515,77 @@ pub fn parse_value_deferring_relations(
     parse_value_with(context, key, value, Relations::Deferred)
 }
 
+/// The configuration's pair of coupled runner limits, for judging a
+/// session layer the way a value parse judges one value.
+///
+/// `read_max_bytes` must not exceed `max_tool_output_chars` unless the cap
+/// is `0`, the rule a value parse enforces; a session layer is judged against the pair
+/// as it effectively stands — the layer's own value where it states one of
+/// them, the configuration's where it does not — so a saver carrying the
+/// pair can judge a merged layer at the write, where two edits each valid
+/// against the configuration they saw can meet into a pair neither chose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunnerCoupling {
+    /// The file-read byte limit the configuration states.
+    ///
+    /// The ceiling a layer's own `runner.read_max_bytes` replaces where it
+    /// states one; otherwise the value the pair is judged with.
+    pub read_max_bytes: usize,
+
+    /// The tool-output cap the configuration states, `0` for no cap.
+    ///
+    /// The cap a layer's own `runner.max_tool_output_chars` replaces where
+    /// it states one; a cap of `0` leaves the read limit unbounded, as the
+    /// loader reads it.
+    pub max_tool_output_chars: usize,
+}
+
+impl RunnerCoupling {
+    /// The pair as `config` states it.
+    ///
+    /// Read from the resolved configuration a saver's process launched
+    /// under: the baseline its writes judge a merged session layer against,
+    /// where the layer states one of the pair and leaves the other to the
+    /// configuration.
+    #[must_use]
+    pub fn of(config: &DchConfig) -> Self {
+        Self {
+            read_max_bytes: config.runner.read_max_bytes,
+            max_tool_output_chars: config.runner.max_tool_output_chars,
+        }
+    }
+}
+
+/// The dotted spellings of the coupled pair as a session layer states them.
+///
+/// The keys a saver looks its marks of the pair up by, in the layer's own
+/// spelling; the read limit first, the cap second, which is the order a
+/// write drops them in when the pair it meets is broken.
+pub const COUPLED_KEYS: [&str; 2] = ["runner.read_max_bytes", "runner.max_tool_output_chars"];
+
+/// Whether a session layer's coupled pair breaks its rule as the layer
+/// effectively stands over `coupling`.
+///
+/// Read as the loader would read the pair at a resume: each key the layer
+/// states as a whole number is the effective value, and one it does not
+/// state is the configuration's. The rule is the parse's: the read limit
+/// above a cap that is not `0`.
+#[must_use]
+pub fn coupled_pair_broken(
+    overlay: &super::overlay::SessionOverlay,
+    coupling: RunnerCoupling,
+) -> bool {
+    let stated = |key: &str| {
+        overlay
+            .get(key)
+            .and_then(toml::Value::as_integer)
+            .and_then(|value| usize::try_from(value).ok())
+    };
+    let read = stated("runner.read_max_bytes").unwrap_or(coupling.read_max_bytes);
+    let cap = stated("runner.max_tool_output_chars").unwrap_or(coupling.max_tool_output_chars);
+    cap != 0 && read > cap
+}
+
 /// Whether a value parse checks the relations between fields.
 ///
 /// The two doors into [`parse_value_with`]: a session's `/set` checks the

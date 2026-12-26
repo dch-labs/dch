@@ -402,7 +402,9 @@ fn headless_saver(
         Some(mode) => saver.with_standing_override(mode, facts.overlay),
         None => saver,
     };
-    saver.with_identity(session_id, facts.model.to_string())
+    saver
+        .with_identity(session_id, facts.model.to_string())
+        .with_coupling(facts.coupling)
 }
 
 /// The launch flags the headless saver records as the session's own.
@@ -467,6 +469,14 @@ struct RunFacts<'a> {
     /// Marked removed on the saver with [`refused`](Self::refused), so the
     /// first publish takes them out of the file.
     dropped: &'a [(Vec<String>, toml::Value)],
+
+    /// The configuration's pair of coupled runner limits, as the run
+    /// resolved under it.
+    ///
+    /// What the saver judges a merged layer's pair against at the write: two
+    /// edits each valid against the configuration their writer saw can meet
+    /// on disk into a pair the loader refuses.
+    coupling: dch_config::fields::RunnerCoupling,
 }
 
 /// Run the headless pipeline and produce a structured outcome.
@@ -562,6 +572,7 @@ async fn run_headless_inner(
             overlay: &built.resumed_overlay,
             refused: &built.refused_overlay,
             dropped: &built.dropped_overlay,
+            coupling: built.coupling,
         },
         session_id,
         saver_root.as_deref(),
@@ -1017,6 +1028,14 @@ struct ConstructedRun {
     /// later resume can say the defaults moved under the session.
     defaults_hash: u64,
 
+    /// The configuration's pair of coupled runner limits, as the run
+    /// resolved under it.
+    ///
+    /// What the session's saver judges a merged layer's pair against at the
+    /// write: two edits each valid against the configuration their writer
+    /// saw can meet on disk into a pair the loader refuses.
+    coupling: dch_config::fields::RunnerCoupling,
+
     /// Whether the observer narrates the run while it happens.
     ///
     /// False at the quiet default, where the observer writes nothing to
@@ -1213,6 +1232,7 @@ async fn construct_run(
         model,
         api: config.api.clone(),
         defaults_hash: launch.defaults_hash,
+        coupling: dch_config::fields::RunnerCoupling::of(&config),
         resumed_overlay: launch.overlay.clone(),
         refused_overlay: launch.refused_overlay.clone(),
         dropped_overlay: launch.dropped_overlay.clone(),
@@ -2003,6 +2023,10 @@ mod tests {
             overlay: &adopted,
             refused: std::slice::from_ref(&refused),
             dropped: std::slice::from_ref(&dropped),
+            coupling: dch_config::fields::RunnerCoupling {
+                read_max_bytes: 40_000,
+                max_tool_output_chars: 70_000,
+            },
         };
         let control = crate::resume::ResumeControl::Resumed(crate::resume::ResumeOutcome {
             session_id: id,
@@ -2102,6 +2126,10 @@ mod tests {
             overlay: &layer,
             refused: &[],
             dropped: &[],
+            coupling: dch_config::fields::RunnerCoupling {
+                read_max_bytes: 40_000,
+                max_tool_output_chars: 70_000,
+            },
         };
         let control = crate::resume::ResumeControl::Resumed(crate::resume::ResumeOutcome {
             session_id: id,
@@ -2178,6 +2206,10 @@ mod tests {
             overlay: &adopted,
             refused: &[],
             dropped: &[],
+            coupling: dch_config::fields::RunnerCoupling {
+                read_max_bytes: 40_000,
+                max_tool_output_chars: 70_000,
+            },
         };
         let control = crate::resume::ResumeControl::Resumed(crate::resume::ResumeOutcome {
             session_id: id,
