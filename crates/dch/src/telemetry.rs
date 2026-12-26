@@ -38,6 +38,14 @@ pub(crate) use session::Mode;
 pub(crate) use shutdown::forced;
 
 use std::sync::atomic::AtomicBool;
+
+/// How a variable of the environment is read.
+///
+/// The process environment in a run; a pin's own table, so no test writes
+/// the environment its siblings read on other threads. The sinks' headers
+/// and keys and the exporters' proxy and header variables all come through
+/// it.
+pub(crate) type EnvLookup<'a> = &'a dyn Fn(&str) -> Result<String, std::env::VarError>;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use dch_telemetry::{Closing, SinkReporter};

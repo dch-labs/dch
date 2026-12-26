@@ -49,6 +49,7 @@ opentelemetry = "0.33"
 opentelemetry-otlp = { version = "0.33", features = ["reqwest-rustls"] }
 opentelemetry-sdk = { version = "0.33", package = "opentelemetry_sdk", features = ["logs"] }
 tonic = { version = "0.14", default-features = false }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 portable-pty = "0.9"
 
 dch-loop    = { path = "crates/dch-loop" }

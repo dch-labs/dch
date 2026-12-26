@@ -82,13 +82,37 @@ pub(crate) struct LogsBuilt {
 /// that admits the traces admits the logs. Built only once the trace
 /// exporter stood: the transport refusals are that builder's, judged before
 /// either is made, and a table it refuses builds no logs pipeline either.
+/// The logs' own transport refusal is made here, for the environment the
+/// logs exporter reads that the trace exporter does not: a credential the
+/// `OTEL_EXPORTER_OTLP_LOGS_HEADERS` variable states rides a cleartext
+/// endpoint as a table's would, and is refused the same way.
 ///
 /// # Errors
 ///
-/// The exporter's own reason, when the endpoint cannot parse or the client
+/// The transport refusal for a credential over a cleartext endpoint — the
+/// table's headers and the environment's for the logs signal judged alike;
+/// the exporter's own reason, when the endpoint cannot parse or the client
 /// cannot start; over gRPC, a header tonic's metadata cannot carry; and a
 /// `grpc` table in a build without the feature that speaks it, by name.
-pub(crate) fn layers(otlp: &OtlpSinkOptions, policy: &ContentPolicy) -> Result<LogsBuilt, String> {
+pub(crate) fn layers(
+    otlp: &OtlpSinkOptions,
+    policy: &ContentPolicy,
+    lookup: super::EnvLookup<'_>,
+) -> Result<LogsBuilt, String> {
+    let environment = export::environment_header_names(export::LOGS_HEADERS_VAR, lookup);
+    let headers = otlp
+        .headers
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .chain(environment.iter().map(String::as_str));
+    if let Some(refusal) = export::credential_transport_refusal(
+        &otlp.endpoint,
+        "the otlp logs sink's endpoint",
+        headers,
+        |name| lookup(name).ok().map(std::ffi::OsString::from),
+    ) {
+        return Err(refusal);
+    }
     let exporter = exporter(otlp)?;
     Ok(over_exporter(
         exporter,
@@ -110,25 +134,63 @@ fn exporter(otlp: &OtlpSinkOptions) -> Result<LogExporter, String> {
 }
 
 /// The HTTP log exporter: the signal path appended to the endpoint, as the
-/// trace exporter appends its own, and the headers on the client.
+/// trace exporter appends its own, the headers on the client, and a client
+/// that follows no redirect.
 ///
-/// The client is the SDK's own, so the headers ride as it takes them — a
-/// malformed one is dropped rather than refused, and its `Debug` prints the
-/// rest as given, a credential's value among them: the exporter is never
-/// logged.
+/// The client is dch's own ([`http_client`]) for that last reason alone;
+/// otherwise the headers ride as the SDK's client takes them — a malformed
+/// one is dropped rather than refused, and the exporter's `Debug` prints
+/// the rest as given, a credential's value among them: the exporter is
+/// never logged.
 ///
 /// # Errors
 ///
 /// The builder's reason, when the endpoint cannot parse or the client cannot
-/// start.
+/// start, and the client's own when it cannot be built.
 fn http_exporter(otlp: &OtlpSinkOptions) -> Result<LogExporter, String> {
     let base = otlp.endpoint.trim_end_matches('/');
     LogExporter::builder()
         .with_http()
+        .with_http_client(http_client()?)
         .with_endpoint(format!("{base}/v1/logs"))
+        .with_timeout(std::time::Duration::from_secs(10))
         .with_headers(otlp.headers.iter().cloned().collect())
         .build()
         .map_err(|error| format!("OTLP logs exporter construction failed: {error}"))
+}
+
+/// The HTTP client the logs exporter posts through: a blocking one that
+/// follows no redirect, built on a thread of its own.
+///
+/// The transport refusal judges the configured endpoint, and a client that
+/// followed a redirect would carry the table's headers — `X-Api-Key` among
+/// them, which the client keeps across origins — to whatever host answered,
+/// over whatever scheme it named. reqwest's default follows ten hops; this
+/// one hands the exporter the redirect as its answer, and nothing is sent on
+/// to the target. Blocking, because the exporter posts from the SDK's batch
+/// thread, where no runtime stands; and built on a spawned thread, because
+/// the blocking builder refuses to run on a runtime's own thread — the
+/// SDK's default client is made the same way.
+///
+/// # Errors
+///
+/// The OS's reason when the thread is refused, or the builder's when the
+/// client cannot be built.
+fn http_client() -> Result<reqwest::blocking::Client, String> {
+    std::thread::Builder::new()
+        .name("dch-otlp-logs-client".to_string())
+        .spawn(|| {
+            reqwest::blocking::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+        })
+        .map_err(|error| {
+            format!("the OTLP logs HTTP client's thread could not be started: {error}")
+        })?
+        .join()
+        .map_err(|_| "the thread building the OTLP logs HTTP client panicked".to_string())?
+        .map_err(|error| format!("the OTLP logs HTTP client could not be built: {error}"))
 }
 
 /// The gRPC log exporter over the endpoint as the table states it, the
@@ -556,6 +618,123 @@ mod tests {
             unset_headers: Vec::new(),
             capture: std::collections::BTreeSet::default(),
         }
+    }
+
+    fn cleartext(protocol: Protocol) -> OtlpSinkOptions {
+        OtlpSinkOptions {
+            endpoint: "http://collector.example:4318".to_owned(),
+            ..table(protocol, &[])
+        }
+    }
+
+    fn stating(
+        name: &'static str,
+        value: &'static str,
+    ) -> impl Fn(&str) -> Result<String, std::env::VarError> {
+        move |variable: &str| {
+            if variable == name {
+                Ok(value.to_string())
+            } else {
+                Err(std::env::VarError::NotPresent)
+            }
+        }
+    }
+
+    #[test]
+    fn a_credential_the_environment_states_for_the_logs_refuses_the_logs_pipeline() {
+        let policy = ContentPolicy::with_default_capture(dch_telemetry::Detail::Full);
+        let refusal = layers(
+            &cleartext(Protocol::Http),
+            &policy,
+            &stating(
+                "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+                "Authorization=Bearer the-pin-s-token",
+            ),
+        )
+        .err()
+        .expect("the logs' own variable is refused");
+        assert!(
+            refusal.contains("the otlp logs sink's endpoint must be an https:// URL naming a host")
+                && !refusal.contains("the-pin-s-token"),
+            "in the transport rule's words, naming neither the endpoint nor the credential: {refusal}"
+        );
+        let refusal = layers(
+            &cleartext(Protocol::Http),
+            &policy,
+            &stating("OTEL_EXPORTER_OTLP_HEADERS", "x-api-key=the-pin-s-token"),
+        )
+        .err()
+        .expect("the common variable is refused too");
+        assert!(
+            refusal.contains("the otlp logs sink's endpoint must be an https:// URL"),
+            "{refusal}"
+        );
+        let built = layers(
+            &cleartext(Protocol::Http),
+            &policy,
+            &stating(
+                "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+                "Authorization=Bearer the-pin-s-token",
+            ),
+        )
+        .expect("the traces' variable is not the logs exporter's");
+        let _ = built.provider.shutdown_with_timeout(Duration::from_secs(1));
+        let names = export::environment_header_names(
+            export::LOGS_HEADERS_VAR,
+            &stating("OTEL_EXPORTER_OTLP_LOGS_HEADERS", " a = b , ,c=d,e="),
+        );
+        assert_eq!(names, ["a", "c"], "the names as the SDK reads them");
+    }
+
+    #[test]
+    fn the_http_exporter_follows_no_redirect() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        let redirecting = TcpListener::bind("127.0.0.1:0").expect("the endpoint listens");
+        let target = TcpListener::bind("127.0.0.1:0").expect("the redirect target listens");
+        let endpoint = redirecting.local_addr().expect("the endpoint's address");
+        let elsewhere = target.local_addr().expect("the target's address");
+        let answering = std::thread::spawn(move || {
+            let (mut socket, _) = redirecting.accept().expect("the export arrives");
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request);
+            let answer = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{elsewhere}/v1/logs\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(answer.as_bytes());
+        });
+        target.set_nonblocking(true).expect("the target polls");
+        let otlp = OtlpSinkOptions {
+            endpoint: format!("http://{endpoint}"),
+            ..table(Protocol::Http, &[("x-api-key", "the-pin-s-token")])
+        };
+        let policy = ContentPolicy::with_default_capture(dch_telemetry::Detail::Full);
+        let built = layers(&otlp, &policy, &stating("", ""))
+            .expect("the pipeline builds over the loopback endpoint");
+        super::test_support::say(
+            &built.provider,
+            false,
+            || tracing::info!(target: "dch::session", "the export"),
+        );
+        built
+            .provider
+            .shutdown_with_timeout(Duration::from_secs(5))
+            .expect("the provider shuts down");
+        answering.join().expect("the endpoint answered");
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        let followed = loop {
+            match target.accept() {
+                Ok(_) => break true,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break false,
+            }
+        };
+        assert!(
+            !followed,
+            "the redirect is the exporter's answer: the target receives no request, and no header with it"
+        );
     }
 
     fn recording() -> Recording {

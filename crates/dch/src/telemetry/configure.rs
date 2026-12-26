@@ -46,6 +46,7 @@ use loopctl_langfuse::{
     LangfuseConfig, LangfuseGuard, LangfuseInstallError, LangfuseLayer, TraceRoute,
 };
 
+use super::EnvLookup;
 use super::install::{ExportLayers, TracingInstall};
 use super::session::{self, Mode};
 use crate::args::Args;
@@ -126,12 +127,6 @@ pub(crate) fn options_from(
 ) -> TelemetryOptions {
     options_from_with(config, args, instance, &process_env)
 }
-
-/// How a header's variable is read.
-///
-/// The process environment in a run; a pin's own table, so no test writes
-/// the environment its siblings read on other threads.
-type EnvLookup<'a> = &'a dyn Fn(&str) -> Result<String, std::env::VarError>;
 
 /// The process environment, as a run reads it.
 ///
@@ -504,7 +499,9 @@ pub(crate) fn configure_with(
     let mut extra_layers: ExportLayers = Vec::new();
     #[cfg(feature = "telemetry-otel-logs")]
     let mut logs: Option<opentelemetry_sdk::logs::SdkLoggerProvider> = None;
-    #[cfg(not(feature = "telemetry-otel-logs"))]
+    #[cfg(all(feature = "telemetry-otel", not(feature = "telemetry-otel-logs")))]
+    let mut logs: Option<()> = None;
+    #[cfg(not(feature = "telemetry-otel"))]
     let logs: Option<()> = None;
     #[cfg(feature = "telemetry-langfuse")]
     let anything_to_build = exporter.is_some() || langfuse_config.is_some();
@@ -514,18 +511,17 @@ pub(crate) fn configure_with(
         (TelemetryHandle::disabled(), None, false)
     } else {
         let (agent, store) = metrics_hooks();
+        #[cfg(feature = "telemetry-otel")]
+        let hooks: MetricsHooks = (Arc::clone(&agent), Arc::clone(&store));
         #[cfg(not(feature = "telemetry-otel"))]
         let exporter_layer: Option<export::SharedOtel> = None;
         #[cfg(feature = "telemetry-otel")]
         let exporter_layer = match exporter {
             Some(otlp) => {
                 let policy = SinkOptions::Otlp(otlp.clone()).policy(&options.policy);
-                match export::build(&otlp, &policy, Arc::clone(&agent), Arc::clone(&store)) {
+                match export::build(&otlp, &policy, hooks.0, hooks.1, lookup) {
                     Ok(layer) => {
-                        #[cfg(feature = "telemetry-otel-logs")]
-                        {
-                            logs = logs_beside(&otlp, &policy, &mut extra_layers, &mut said);
-                        }
+                        logs = logs_beside(&otlp, &policy, &mut extra_layers, &mut said, lookup);
                         Some(layer)
                     }
                     Err(text) => {
@@ -634,15 +630,18 @@ type MetricsHooks = (Arc<MetricsObserver>, Arc<MetricsRegistry>);
 /// credential over cleartext, an endpoint it cannot parse — ships no logs
 /// either. Its layer joins the extra layers and its provider is the
 /// caller's to shut down with the exporter; `None` when the exporter stood
-/// and the pipeline could not be built, which is said as its own skip.
-#[cfg(feature = "telemetry-otel-logs")]
+/// and the pipeline could not be built, which is said as its own skip —
+/// a credential the logs' own environment variable states over a cleartext
+/// endpoint among those refusals.
+#[cfg(all(feature = "telemetry-otel", feature = "telemetry-otel-logs"))]
 fn logs_beside(
     otlp: &OtlpSinkOptions,
     policy: &ContentPolicy,
     layers: &mut ExportLayers,
     said: &mut Vec<(&'static str, String)>,
+    lookup: EnvLookup<'_>,
 ) -> Option<SdkLoggerProvider> {
-    match crate::telemetry::otel_logs::layers(otlp, policy) {
+    match crate::telemetry::otel_logs::layers(otlp, policy, lookup) {
         Ok(built) => {
             layers.extend(built.layers);
             Some(built.provider)
@@ -655,6 +654,21 @@ fn logs_beside(
             None
         }
     }
+}
+
+/// [`logs_beside`] in a build without the logs pipeline.
+///
+/// Nothing stands beside the exporter and nothing is said: the caller's one
+/// line reads the same in every build, and the logs are a feature away.
+#[cfg(all(feature = "telemetry-otel", not(feature = "telemetry-otel-logs")))]
+fn logs_beside(
+    _otlp: &OtlpSinkOptions,
+    _policy: &ContentPolicy,
+    _layers: &mut ExportLayers,
+    _said: &mut Vec<(&'static str, String)>,
+    _lookup: EnvLookup<'_>,
+) -> Option<()> {
+    None
 }
 
 /// Start the recorder the sinks and the exporters run on.
@@ -1612,7 +1626,7 @@ fn build_sinks_with(
                 if let Some(refusal) = export::credential_transport_refusal(
                     &http.url,
                     "the http sink's url",
-                    &http.headers,
+                    http.headers.iter().map(|(name, _)| name.as_str()),
                     |name| lookup(name).ok().map(std::ffi::OsString::from),
                 ) {
                     said.push((
@@ -3756,8 +3770,14 @@ mod tests {
         let otlp = otlp.expect("the otlp table is the exporter's");
         let policy = SinkOptions::Otlp(otlp.clone()).policy(&options.policy);
         let (agent, store) = metrics_hooks();
-        let exporter = export::build(&otlp, &policy, Arc::clone(&agent), Arc::clone(&store))
-            .expect("the exporter builds");
+        let exporter = export::build(
+            &otlp,
+            &policy,
+            Arc::clone(&agent),
+            Arc::clone(&store),
+            &no_env,
+        )
+        .expect("the exporter builds");
         let install = TracingInstall::detached(false, None);
         let mut layers = ExportLayers::new();
         let stood = arm_exporters(
@@ -4095,9 +4115,11 @@ mod tests {
             said[0].1
         );
     }
-    /// A lookup over a table of the pin's own: the two key variables, with
-    /// `None` for one left unset — the shape of a key exported empty, or
-    /// never exported at all.
+
+    fn no_env(_: &str) -> Result<String, std::env::VarError> {
+        Err(std::env::VarError::NotPresent)
+    }
+
     #[cfg(feature = "telemetry-langfuse")]
     #[cfg(feature = "telemetry-otel")]
     #[test]
@@ -4124,6 +4146,7 @@ mod tests {
             &narrowed(&options),
             Arc::new(MetricsObserver::new()),
             Arc::new(MetricsRegistry::default()),
+            &no_env,
         )
         .expect("a credential-free cleartext endpoint builds on its scheme alone");
         let _ = exporter.shut_down();
@@ -4136,6 +4159,7 @@ mod tests {
             &narrowed(&options),
             Arc::new(MetricsObserver::new()),
             Arc::new(MetricsRegistry::default()),
+            &no_env,
         )
         .err()
         .expect("a credentialed cleartext endpoint is refused at the build");
@@ -4192,9 +4216,6 @@ mod tests {
     #[tokio::test]
     async fn the_armed_flush_shuts_the_logs_provider_down_after_the_exporter() {
         use crate::telemetry::otel_logs::test_support::{Recording, say, slow};
-        fn no_env(_: &str) -> Result<String, std::env::VarError> {
-            Err(std::env::VarError::NotPresent)
-        }
         let _environment = CAPTURE_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -4210,8 +4231,14 @@ mod tests {
         let otlp = otlp.expect("the otlp table is the exporter's");
         let policy = SinkOptions::Otlp(otlp.clone()).policy(&options.policy);
         let (agent, store) = metrics_hooks();
-        let exporter = export::build(&otlp, &policy, Arc::clone(&agent), Arc::clone(&store))
-            .expect("the exporter builds");
+        let exporter = export::build(
+            &otlp,
+            &policy,
+            Arc::clone(&agent),
+            Arc::clone(&store),
+            &no_env,
+        )
+        .expect("the exporter builds");
         let file =
             config_with("[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"file\"\n");
         let (handle, _install, _) = configured_with_warnings(&file, &instance, &no_env);
@@ -4333,9 +4360,6 @@ mod tests {
     #[test]
     fn the_logs_scrub_under_the_pass_the_span_content_path_takes() {
         use crate::telemetry::otel_logs::test_support::{Recording, kept, say, slow};
-        fn no_env(_: &str) -> Result<String, std::env::VarError> {
-            Err(std::env::VarError::NotPresent)
-        }
         let _environment = CAPTURE_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -4385,7 +4409,7 @@ mod tests {
         // the bypass list names the host — then the connection is direct and
         // nothing stands between; a list naming another host, or none,
         // leaves the proxy between and the endpoint refused.
-        let headers = vec![(
+        let headers = [(
             "Authorization".to_string(),
             "Basic cHJpdmF0ZQ==".to_string(),
         )];
@@ -4397,11 +4421,12 @@ mod tests {
                 _ => None,
             }
         };
+        let names = || headers.iter().map(|(name, _)| name.as_str());
         assert_eq!(
             export::credential_transport_refusal(
                 endpoint,
                 "the otlp sink's endpoint",
-                &headers,
+                names(),
                 behind(Some("localhost"))
             ),
             None,
@@ -4410,7 +4435,7 @@ mod tests {
         let refusal = export::credential_transport_refusal(
             endpoint,
             "the otlp sink's endpoint",
-            &headers,
+            names(),
             behind(Some("example.com")),
         )
         .expect("a proxy the connection would use stands between");
@@ -4422,7 +4447,7 @@ mod tests {
             export::credential_transport_refusal(
                 endpoint,
                 "the otlp sink's endpoint",
-                &[("x-tenant".to_string(), "acme".to_string())],
+                ["x-tenant"],
                 behind(None),
             ),
             None,
@@ -4524,6 +4549,126 @@ mod tests {
             )
         });
         (handle, install, buffer.text())
+    }
+
+    #[cfg(feature = "telemetry-otel")]
+    #[test]
+    fn a_credential_the_environment_states_for_the_traces_refuses_a_cleartext_endpoint() {
+        let full = ContentPolicy::with_default_capture(Detail::Full);
+        let options = OtlpSinkOptions {
+            endpoint: "http://collector.example:4318".to_owned(),
+            service_name: "dch".to_owned(),
+            ..OtlpSinkOptions::default()
+        };
+        let narrowed = SinkOptions::Otlp(options.clone()).policy(&full);
+        let build = |lookup: super::EnvLookup<'_>| {
+            export::build(
+                &options,
+                &narrowed,
+                Arc::new(MetricsObserver::new()),
+                Arc::new(MetricsRegistry::default()),
+                lookup,
+            )
+        };
+        let stating = |name: &'static str, value: &'static str| {
+            move |variable: &str| {
+                if variable == name {
+                    Ok(value.to_string())
+                } else {
+                    Err(std::env::VarError::NotPresent)
+                }
+            }
+        };
+        let transport = "the otlp sink's endpoint must be an https:// URL naming a host";
+        let refusal = build(&stating(
+            "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+            "Authorization=Bearer the-pin-s-token,x-tenant=acme",
+        ))
+        .err()
+        .expect("the traces' own variable is refused");
+        assert!(
+            refusal.contains(transport) && !refusal.contains("the-pin-s-token"),
+            "in the transport rule's words, naming neither the endpoint nor the credential: {refusal}"
+        );
+        let refusal = build(&stating(
+            "OTEL_EXPORTER_OTLP_HEADERS",
+            "authorization=Bearer the-pin-s-token",
+        ))
+        .err()
+        .expect("the common variable is refused too");
+        assert!(refusal.contains(transport), "{refusal}");
+        let _ = build(&stating(
+            "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+            "Authorization=Bearer the-pin-s-token",
+        ))
+        .expect("the logs' variable is not the trace exporter's")
+        .shut_down();
+        let both = |variable: &str| match variable {
+            "OTEL_EXPORTER_OTLP_TRACES_HEADERS" => Ok("x-tenant=acme".to_string()),
+            "OTEL_EXPORTER_OTLP_HEADERS" => Ok("Authorization=Bearer the-pin-s-token".to_string()),
+            _ => Err(std::env::VarError::NotPresent),
+        };
+        let _ = build(&both)
+            .expect("the signal's own variable stands alone: the common one is read only when it is unset")
+            .shut_down();
+        let _ = build(&stating(
+            "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+            "Authorization=, x-tenant=acme",
+        ))
+        .expect("an entry with an empty value is dropped, as the exporter drops it")
+        .shut_down();
+        assert_eq!(
+            export::environment_header_names(
+                "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+                &stating("OTEL_EXPORTER_OTLP_TRACES_HEADERS", " a = b , ,c=d,e="),
+            ),
+            ["a", "c"],
+            "the names as the SDK reads them: pairs split on commas, both sides trimmed, empties dropped"
+        );
+    }
+
+    #[cfg(all(feature = "telemetry-otel", feature = "telemetry-otel-logs"))]
+    #[test]
+    fn a_credential_the_environment_states_for_the_logs_refuses_the_logs_pipeline_alone() {
+        let _environment = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _switch = crate::telemetry::test_support::lock_prompt_switch();
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = config_with(
+            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://collector.example:4318\"\n",
+        );
+        let lookup = |variable: &str| {
+            if variable == "OTEL_EXPORTER_OTLP_LOGS_HEADERS" {
+                Ok("Authorization=Bearer the-pin-s-token".to_string())
+            } else {
+                Err(std::env::VarError::NotPresent)
+            }
+        };
+        let (handle, install, text) = configured_with_warnings(&config, &instance, &lookup);
+        assert!(handle.is_on(), "a recorder stands for the exporter");
+        assert!(
+            !text.contains("the otlp sink could not be built"),
+            "the trace exporter stands: the logs' variable is not its: {text}"
+        );
+        assert!(
+            text.contains("the otlp logs sink could not be built and is skipped")
+                && text.contains(
+                    "the otlp logs sink's endpoint must be an https:// URL naming a host"
+                )
+                && !text.contains("the-pin-s-token"),
+            "and the logs pipeline is refused by the transport rule, naming neither the endpoint nor the credential: {text}"
+        );
+        assert_eq!(
+            install.layer_count(),
+            3,
+            "the exporter, the relay and the metrics layer: no logs layer over the cleartext endpoint"
+        );
+        let _report = handle.shutdown(std::time::Duration::from_secs(5));
+        let _ = handle
+            .export_flush()
+            .map(|flush| flush(std::time::Duration::from_secs(5)));
     }
 
     /// Events a recording layer saw, as target and level.

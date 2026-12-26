@@ -153,7 +153,8 @@ pub struct SessionSaver {
     ///
     /// Shared by every copy this saver's line makes — the live saver, a
     /// transcript still waiting, one the writer has taken, one owed a retry —
-    /// and read at each write ([`scrub_recall`](Self::scrub_recall)): the
+    /// and read at each write ([`write_under_policy`](Self::write_under_policy)),
+    /// under its lock until the write lands: the
     /// redactor is built once from the setting's pattern set when the policy
     /// moves, and a flip through [`set_redaction`](Self::set_redaction)
     /// reaches a save already in flight, whose copy took the cell and not
@@ -1445,6 +1446,30 @@ fn publish_snapshotted() {
 
 #[cfg(test)]
 thread_local! {
+    /// A pin's hook, run once between a write's scrub of the recall and its
+    /// staging, with the policy's lock held.
+    ///
+    /// Taken when it runs, so one write consumes one hook; the pin that sets
+    /// it is the one proving a flip asked for meanwhile waits for the landing.
+    static WRITE_SCRUBBED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run and clear the write's scrub hook, for a pin.
+///
+/// Nothing to a run that set no hook: the write's seam exists only where a
+/// pin stands in it.
+#[cfg(test)]
+fn write_scrubbed() {
+    WRITE_SCRUBBED.with_borrow_mut(|hook| {
+        if let Some(hook) = hook.take() {
+            hook();
+        }
+    });
+}
+
+#[cfg(test)]
+thread_local! {
     /// A pin's hook, run once between a carry's snapshot of the replaced
     /// record and its merge into this one, where a write may land in the
     /// TUI.
@@ -1841,26 +1866,43 @@ impl SessionSaver {
             .is_some()
     }
 
-    /// Scrub each entry of `recall` under the line's policy as it stands now,
-    /// in place of the list.
+    /// Scrub a document's recall under the line's policy as it stands now,
+    /// and land it with the policy's lock held until it has.
     ///
-    /// The write's one pass over the merged recall: the file's own entries
-    /// and the additions alike, so a prompt saved before the setting was
-    /// enabled is scrubbed by the next write under it, and a list is left
-    /// exactly as it was with the setting off. The policy is read here, at
-    /// the write, and not where the saver was built: a flip between the two
-    /// is what this read honors.
-    fn scrub_recall(&self, recall: &mut [String]) {
-        let redactor = self
+    /// The one scrub, at the write: the merged recall — the file's own
+    /// entries and the additions alike — is scrubbed as the document is
+    /// about to be staged, so a prompt saved before the setting was enabled
+    /// is scrubbed by the next write under it, and a list is left exactly as
+    /// it was with the setting off. The lock is held across `land`: a flip
+    /// asked for meanwhile waits for the write, so no document lands after a
+    /// flip under the policy the flip replaced, and one that lands before it
+    /// is the old policy's by right — the write and the flip are ordered,
+    /// where a policy read and released before the staging left a window a
+    /// commit could land inside. Every copy of the line shares the policy,
+    /// so the order holds for a write through any of them.
+    ///
+    /// # Errors
+    ///
+    /// Whatever `land` answers: a document that cannot be staged or landed,
+    /// or one that moved under the settings save, typed through a
+    /// [`SessionError`].
+    fn write_under_policy<T>(
+        &self,
+        stored: &mut StoredSession,
+        land: impl FnOnce(&StoredSession) -> Result<T, SessionError>,
+    ) -> Result<T, SessionError> {
+        let policy = self
             .redaction
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(redactor) = redactor {
-            for entry in recall.iter_mut() {
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(redactor) = policy.as_ref() {
+            for entry in &mut stored.history {
                 *entry = redactor.scrub_text(entry);
             }
         }
+        #[cfg(test)]
+        write_scrubbed();
+        land(stored)
     }
 
     /// The edits this saver's line has dropped at a write, each with why.
@@ -2581,8 +2623,7 @@ impl SessionSaver {
             Self::settle_coupled(&mut record, &mut settings, &base, first_file, coupling)
         });
         settings.cap_the_recall();
-        self.scrub_recall(&mut settings.recall);
-        let stored = StoredSession {
+        let mut stored = StoredSession {
             format: FORMAT.to_string(),
             session_id: self.session_id,
             model: settings.model,
@@ -2596,7 +2637,7 @@ impl SessionSaver {
             history: settings.recall,
             defaults_hash: settings.defaults_hash,
         };
-        self.write_locked(&stored)?;
+        self.write_locked(&mut stored)?;
         self.retire_refused(&refused);
         self.acknowledge(record.revision);
         Ok(())
@@ -2837,7 +2878,6 @@ impl SessionSaver {
             Self::settle_coupled(&mut record, &mut settings, &base, false, coupling)
         });
         settings.cap_the_recall();
-        self.scrub_recall(&mut settings.recall);
         settings.apply(&mut envelope);
         (envelope, record.revision, refused)
     }
@@ -2863,12 +2903,14 @@ impl SessionSaver {
         read: &StoredSession,
         current: &dyn Fn() -> Result<StoredSession, SessionError>,
     ) -> Result<u64, SessionError> {
-        let (envelope, written, refused) = self.envelope_over(read);
-        match self.write_stored_over(&envelope, envelope.saved_at, current) {
+        let (mut envelope, written, refused) = self.envelope_over(read);
+        let read_at = envelope.saved_at;
+        match self.write_stored_over(&mut envelope, read_at, current) {
             Err(SessionError::Moved(_)) => {
                 let newer = current()?;
-                let (envelope, written, refused) = self.envelope_over(&newer);
-                self.write_stored_over(&envelope, envelope.saved_at, current)
+                let (mut envelope, written, refused) = self.envelope_over(&newer);
+                let read_at = envelope.saved_at;
+                self.write_stored_over(&mut envelope, read_at, current)
                     .map(|()| self.retire_refused(&refused))
                     .map(|()| written)
             }
@@ -2890,38 +2932,36 @@ impl SessionSaver {
     /// and one that moved — typed through a [`SessionError`].
     fn write_stored_over(
         &self,
-        stored: &StoredSession,
+        stored: &mut StoredSession,
         read_at: chrono::DateTime<chrono::Utc>,
         current: &dyn Fn() -> Result<StoredSession, SessionError>,
     ) -> Result<(), SessionError> {
-        let staged = self.stage(stored)?;
-        if current()?.saved_at != read_at {
-            return Err(SessionError::Moved(self.session_id));
-        }
-        staged.land()
+        self.write_under_policy(stored, |stored| {
+            let staged = self.stage(stored)?;
+            if current()?.saved_at != read_at {
+                return Err(SessionError::Moved(self.session_id));
+            }
+            staged.land()
+        })
     }
 
-    /// Land one stored envelope on disk, whole and atomically.
+    /// Land one stored envelope on disk, whole and atomically, its recall
+    /// scrubbed under the policy as it stands.
     ///
-    /// The write every save shares: the document is serialized, staged in
-    /// a temporary file beside the target, synced, and renamed over the
-    /// target in one step — a crash mid-write leaves the previous good file
-    /// standing, and no reader sees a half-written one.
-    ///
-    /// Land one staged document over the file, for a caller that holds the
-    /// writer lock.
-    ///
-    /// Both save kinds take the lock first and come here: the document is
-    /// serialized, staged in a temporary file beside the target, synced, and
-    /// renamed over the target in one step — a crash mid-write leaves the
-    /// previous good file standing, and no reader sees a half-written one.
+    /// The publish's landing, for a caller that holds the writer lock: the
+    /// document's recall is scrubbed and the policy's lock held
+    /// ([`write_under_policy`](Self::write_under_policy)) across the write
+    /// itself — the document serialized, staged in a temporary file beside
+    /// the target, synced, and renamed over the target in one step, so a
+    /// crash mid-write leaves the previous good file standing and no reader
+    /// sees a half-written one.
     ///
     /// # Errors
     ///
     /// Fails when the directory or file cannot be created, written, synced
     /// or renamed — typed through a [`SessionError`].
-    fn write_locked(&self, stored: &StoredSession) -> Result<(), SessionError> {
-        self.stage(stored)?.land()
+    fn write_locked(&self, stored: &mut StoredSession) -> Result<(), SessionError> {
+        self.write_under_policy(stored, |stored| self.stage(stored)?.land())
     }
 
     /// The lock beside the transcript, taken exclusively and held by the
@@ -5785,6 +5825,66 @@ mod tests {
             held.history[0].contains("[REDACTED") && !held.history[0].contains("sk-live"),
             "a file saved before the setting was enabled is scrubbed by the next write under it: {}",
             held.history[0]
+        );
+    }
+    #[test]
+    fn a_flip_asked_during_a_write_waits_for_the_write_to_land() {
+        let secret = "rotate the key sk-live-0123456789abcdef now";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let writing = saver(dir.path(), id)
+            .with_redaction(false)
+            .with_history(vec![secret.to_string()]);
+        let flipping = writing.with_identity(id, "test-model".to_string());
+        let after = writing.with_identity(id, "test-model".to_string());
+        let rows = sample_messages();
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let (flipped_tx, flipped_rx) = std::sync::mpsc::channel::<()>();
+        let write = std::thread::spawn(move || {
+            WRITE_SCRUBBED.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let _ = paused_tx.send(());
+                    let _ = go_rx.recv();
+                }));
+            });
+            writing
+                .save_at(&rows, SessionTokens::default(), stamp(10))
+                .expect("the write lands");
+        });
+        paused_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the write pauses between its scrub and its staging");
+        let flip = std::thread::spawn(move || {
+            flipping.set_redaction(true);
+            let _ = flipped_tx.send(());
+        });
+        assert!(
+            flipped_rx
+                .recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "the flip waits for the landing: the write holds the policy's lock"
+        );
+        let _ = go_tx.send(());
+        write.join().expect("the writing thread ends");
+        flipped_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the flip proceeds once the write has landed");
+        flip.join().expect("the flipping thread ends");
+        let held = load_with_meta_in(id, dir.path()).expect("the file");
+        assert_eq!(
+            held.history,
+            vec![secret.to_string()],
+            "the write landed before the flip, under the policy it read"
+        );
+        after
+            .save_at(&sample_messages(), SessionTokens::default(), stamp(20))
+            .expect("the next write lands");
+        let held = load_with_meta_in(id, dir.path()).expect("the file");
+        assert_eq!(
+            held.history,
+            vec!["rotate the key [REDACTED:api_key] now".to_string()],
+            "and the next write lands scrubbed under the policy the flip left"
         );
     }
 
