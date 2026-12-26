@@ -281,7 +281,7 @@ pub(crate) async fn move_mode(
                 .contains("runner.permission_mode")
                 .then_some(mode);
             transcript.set_permission_mode(stated);
-            commit_running_config(context, config);
+            commit_running_config(context, transcript, config);
             announce_overlay_committed(session_tx, transcript, context);
             post_session_notice(
                 session_tx,
@@ -431,7 +431,7 @@ pub(crate) async fn switch_model(
                 })),
             );
             context.overlay = overlay;
-            commit_running_config(context, config);
+            commit_running_config(context, transcript, config);
             context
                 .state
                 .overlay_generation
@@ -614,9 +614,8 @@ pub(crate) async fn apply_reconfigure(
             transcript.relabel_model(&config.api.model);
         }
         context.overlay = overlay.clone();
-        commit_running_config(context, config.clone());
+        commit_running_config(context, transcript, config.clone());
         transcript.set_overlay(overlay.clone());
-        transcript.refresh_recall_redaction(config.security.redact_secrets);
         if adopted_new_defaults {
             transcript.set_defaults_hash(context.defaults_hash);
             transcript.refresh_coupling(dch_config::fields::RunnerCoupling::below_overlay(
@@ -777,13 +776,22 @@ fn restore_after_a_failed_build(
 /// config's `redact_secrets` differs from the one the context held, the
 /// span content switches are set again to match, so a `/set
 /// redact_secrets` that rebuilt the runner scrubs — or stops scrubbing —
-/// the spans exported after it. Nothing else of the telemetry moves.
-pub(crate) fn commit_running_config(context: &mut DriverContext, config: dch_config::DchConfig) {
+/// the spans exported after it, and the saved recall's scrubbing moves with
+/// it, so the two never part: a defaults reload that also moved the mode
+/// takes the mode rebuild's commit, and its next save would otherwise write
+/// the recall unredacted under a configuration that redacts. Nothing else
+/// of the telemetry moves.
+pub(crate) fn commit_running_config(
+    context: &mut DriverContext,
+    transcript: &TranscriptHandle,
+    config: dch_config::DchConfig,
+) {
     if config.security.redact_secrets != context.config.security.redact_secrets {
         crate::telemetry::refresh_redaction(
             &context.lanes.telemetry,
             config.security.redact_secrets,
         );
+        transcript.refresh_recall_redaction(config.security.redact_secrets);
     }
     let preset = config.permissions.preset.as_deref();
     let rules_moved = dch_loop::config_rules_at(&context.config, preset)
@@ -1038,7 +1046,7 @@ pub(crate) async fn switch_provider(
                 })),
             );
             context.overlay = overlay;
-            commit_running_config(context, config.clone());
+            commit_running_config(context, transcript, config.clone());
             context
                 .state
                 .overlay_generation
@@ -2844,6 +2852,65 @@ mod tests {
                 .defaults_hash,
             Some(0xBEEF),
             "stamped on the saver beside them"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mode_move_adopting_redacting_defaults_moves_the_saved_recall_s_scrubbing_too() {
+        let _switch = crate::telemetry::test_support::lock_prompt_switch();
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let mut runner = unreachable_runner().await;
+        let mut running = unreachable_config();
+        running.security.redact_secrets = false;
+        let mut defaults = dch_config::DchConfig::default();
+        defaults.security.redact_secrets = false;
+        let (mut context, transcript) = parked_context(dir.path(), running, defaults);
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        let mut written = dch_config::DchConfig::default();
+        written.security.redact_secrets = true;
+        written.api.model = "written-model".to_string();
+        written.api.context_window = Some(128_000);
+        assert!(
+            !context.config.security.redact_secrets,
+            "redaction off, as the session ran"
+        );
+        let saver = || {
+            transcript
+                .saver
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        };
+        assert!(
+            !saver().recalls_redacted(),
+            "and the saver wrote its recall as sent"
+        );
+        let live = context.state.overlay_generation.load(Ordering::SeqCst);
+        move_mode(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            &mut context,
+            ModeMove {
+                mode: dch_config::PermissionMode::Auto,
+                stated: true,
+                generation: live,
+                defaults: Some(Box::new(written)),
+                defaults_hash: Some(0xBEEF),
+            },
+        )
+        .await;
+        assert_eq!(
+            context.config.api.model, "written-model",
+            "the runner was built on the written defaults, so the commit is the mode path's"
+        );
+        assert!(
+            context.config.security.redact_secrets,
+            "and the committed configuration redacts"
+        );
+        assert!(
+            saver().recalls_redacted(),
+            "so the saver scrubs its recall from the next write: one commit moved both redactions"
         );
     }
 

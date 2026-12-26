@@ -14,6 +14,8 @@
 //! `session.open`, `session.config` and, on a resume, `session.resume` —
 //! once the recorder stands.
 
+#[cfg(feature = "telemetry-otel-logs")]
+use opentelemetry_sdk::logs::SdkLoggerProvider;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(feature = "telemetry-otel")]
@@ -500,19 +502,10 @@ pub(crate) fn configure_with(
     let langfuse_config = langfuse.map(|LangfuseOptions::Built(config)| *config);
     let mut registry: Option<Arc<MetricsRegistry>> = None;
     let mut extra_layers: ExportLayers = Vec::new();
-    // OTLP logs alongside the trace exporter: the host's `tracing` events
-    // become log records carrying the current span's ids, which is what
-    // Loki needs for the trace view's logs jump.
     #[cfg(feature = "telemetry-otel-logs")]
-    if let Some(otlp) = exporter.as_ref() {
-        match crate::telemetry::otel_logs::layers(&otlp.endpoint, &otlp.service_name) {
-            Ok(mut log_layers) => extra_layers.append(&mut log_layers),
-            Err(text) => said.push((
-                "otlp",
-                format!("the otlp logs sink could not be built and is skipped: {text}"),
-            )),
-        }
-    }
+    let mut logs: Option<opentelemetry_sdk::logs::SdkLoggerProvider> = None;
+    #[cfg(not(feature = "telemetry-otel-logs"))]
+    let logs: Option<()> = None;
     #[cfg(feature = "telemetry-langfuse")]
     let anything_to_build = exporter.is_some() || langfuse_config.is_some();
     #[cfg(not(feature = "telemetry-langfuse"))]
@@ -528,7 +521,13 @@ pub(crate) fn configure_with(
             Some(otlp) => {
                 let policy = SinkOptions::Otlp(otlp.clone()).policy(&options.policy);
                 match export::build(&otlp, &policy, Arc::clone(&agent), Arc::clone(&store)) {
-                    Ok(layer) => Some(layer),
+                    Ok(layer) => {
+                        #[cfg(feature = "telemetry-otel-logs")]
+                        {
+                            logs = logs_beside(&otlp, &policy, &mut extra_layers, &mut said);
+                        }
+                        Some(layer)
+                    }
                     Err(text) => {
                         said.push((
                             "otlp",
@@ -568,11 +567,11 @@ pub(crate) fn configure_with(
             let exporter_stood = arm_exporters(
                 install,
                 &handle,
-                &agent,
-                &store,
+                &(Arc::clone(&agent), Arc::clone(&store)),
                 exporter_layer,
                 langfuse_built,
                 &mut extra_layers,
+                logs,
             );
             (handle, join, exporter_stood)
         }
@@ -627,6 +626,37 @@ pub(crate) fn configure_with(
 /// exporter's layer must read the one pair.
 type MetricsHooks = (Arc<MetricsObserver>, Arc<MetricsRegistry>);
 
+/// Build the logs pipeline beside a trace exporter that stood, under the
+/// exporter's own policy, and answer its provider.
+///
+/// The companion's one place: built here and only here, where
+/// [`export::build`] answered `Ok`, so a table the exporter refuses — a
+/// credential over cleartext, an endpoint it cannot parse — ships no logs
+/// either. Its layer joins the extra layers and its provider is the
+/// caller's to shut down with the exporter; `None` when the exporter stood
+/// and the pipeline could not be built, which is said as its own skip.
+#[cfg(feature = "telemetry-otel-logs")]
+fn logs_beside(
+    otlp: &OtlpSinkOptions,
+    policy: &ContentPolicy,
+    layers: &mut ExportLayers,
+    said: &mut Vec<(&'static str, String)>,
+) -> Option<SdkLoggerProvider> {
+    match crate::telemetry::otel_logs::layers(otlp, policy) {
+        Ok(built) => {
+            layers.extend(built.layers);
+            Some(built.provider)
+        }
+        Err(text) => {
+            said.push((
+                "otlp",
+                format!("the otlp logs sink could not be built and is skipped: {text}"),
+            ));
+            None
+        }
+    }
+}
+
 /// Start the recorder the sinks and the exporters run on.
 ///
 /// The one spawn, as the run's telemetry starts it; a pin makes the next
@@ -672,25 +702,36 @@ fn metrics_hooks() -> MetricsHooks {
 /// flush callback handed to it, and a layer installed beside it would
 /// export spans after telemetry reported itself off, with no shutdown left
 /// to remove or flush it. So a disabled handle arms nothing: the exporter
-/// is shut down where it was built, over its one copy, and the Langfuse
-/// guard is dropped off the runtime, which is its shutdown; nothing reaches
-/// the slots or the handle. A live handle arms both. The answer is the one
-/// figure the span switches derive from: a build nothing armed serves
-/// nobody, and a recorder that could not start leaves them as a refused
-/// exporter does.
+/// is shut down where it was built, over its one copy, the logs provider
+/// beside it, and the Langfuse guard is dropped off the runtime, which is
+/// its shutdown; nothing reaches the slots or the handle. A live handle
+/// arms them all, the logs provider handed to the flush that shuts the
+/// exporter down. The answer is the one figure the span switches derive
+/// from: a build nothing armed serves nobody, and a recorder that could not
+/// start leaves them as a refused exporter does.
 fn arm_exporters(
     install: &TracingInstall,
     handle: &TelemetryHandle,
-    agent: &Arc<MetricsObserver>,
-    registry: &Arc<MetricsRegistry>,
+    hooks: &MetricsHooks,
     exporter: Option<export::SharedOtel>,
     #[cfg(feature = "telemetry-langfuse")] langfuse: Option<LangfuseBuilt>,
     #[cfg(not(feature = "telemetry-langfuse"))] langfuse: Option<()>,
     layers: &mut ExportLayers,
+    #[cfg(feature = "telemetry-otel-logs")] logs: Option<SdkLoggerProvider>,
+    #[cfg(not(feature = "telemetry-otel-logs"))] logs: Option<()>,
 ) -> bool {
     #[cfg(not(feature = "telemetry-langfuse"))]
     let _ = langfuse;
+    #[cfg(not(feature = "telemetry-otel-logs"))]
+    let _ = logs;
+    let (agent, registry) = hooks;
     if !handle.is_on() {
+        #[cfg(feature = "telemetry-otel-logs")]
+        if let Some(provider) = logs {
+            tokio::task::spawn_blocking(move || {
+                shut_logs(&provider, std::time::Duration::from_secs(5))
+            });
+        }
         #[cfg(feature = "telemetry-otel")]
         if let Some(exporter) = exporter {
             tokio::task::spawn_blocking(move || {
@@ -713,7 +754,7 @@ fn arm_exporters(
     let stood = exporter.is_some();
     #[cfg(feature = "telemetry-otel")]
     if let Some(exporter) = exporter {
-        arm_exporter(install, handle, agent, registry, exporter);
+        arm_exporter(install, handle, agent, registry, exporter, logs);
     }
     #[cfg(not(feature = "telemetry-otel"))]
     let stood = {
@@ -733,8 +774,12 @@ fn arm_exporters(
 ///
 /// A clone of the layer stays with the flush, which empties the slot
 /// before it shuts the one layer left down, once — a second flush finds
-/// nothing to do. The metrics pushes — the periodic task's and the
-/// flush's final one — go through [`arm_metrics_push`], one gate for both.
+/// nothing to do. The logs provider rides with it and is shut down after
+/// the exporter, within the flush's own bound ([`shut_logs`]): the global
+/// subscriber is never dropped, so the layer's copy of the provider would
+/// otherwise keep the batch tail from its collector until the process ends.
+/// The metrics pushes — the periodic task's and the flush's final one — go
+/// through [`arm_metrics_push`], one gate for both.
 #[cfg(feature = "telemetry-otel")]
 fn arm_exporter(
     install: &TracingInstall,
@@ -742,6 +787,8 @@ fn arm_exporter(
     agent: &Arc<MetricsObserver>,
     registry: &Arc<MetricsRegistry>,
     exporter: export::SharedOtel,
+    #[cfg(feature = "telemetry-otel-logs")] logs: Option<SdkLoggerProvider>,
+    #[cfg(not(feature = "telemetry-otel-logs"))] logs: Option<()>,
 ) {
     let agent = Arc::clone(agent);
     let registry = Arc::clone(registry);
@@ -760,17 +807,87 @@ fn arm_exporter(
                 tracing::debug!(target: "dch::telemetry", "the exporter's slot is gone before its flush");
             }
         },
-        move || {
+        move |bound| {
             let taken = flushed
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
-            taken.as_ref().map_or(Ok(()), export::SharedOtel::shut_down)
+            let traces = taken.as_ref().map_or(Ok(()), export::SharedOtel::shut_down);
+            finish_with_logs(logs.as_ref(), bound, traces)
         },
         || {},
     );
     install.set_otel(Some(exporter));
     handle.set_export_flush(flush);
+}
+
+/// The flush's last step with a logs provider beside the exporter: the
+/// exporter's shutdown answered, the logs provider's within `bound`, and the
+/// two results joined.
+///
+/// # Errors
+///
+/// Every failure either shutdown answered, joined with a semicolon; `Ok`
+/// when neither did.
+#[cfg(all(feature = "telemetry-otel", feature = "telemetry-otel-logs"))]
+fn finish_with_logs(
+    logs: Option<&SdkLoggerProvider>,
+    bound: std::time::Duration,
+    traces: Result<(), String>,
+) -> Result<(), String> {
+    let logs = logs.map_or(Ok(()), |provider| shut_logs(provider, bound));
+    joined(traces, logs)
+}
+
+/// The flush's last step in a build without the logs pipeline: the
+/// exporter's shutdown alone.
+///
+/// # Errors
+///
+/// The exporter's own failure.
+#[cfg(all(feature = "telemetry-otel", not(feature = "telemetry-otel-logs")))]
+fn finish_with_logs(
+    _logs: Option<&()>,
+    _bound: std::time::Duration,
+    traces: Result<(), String>,
+) -> Result<(), String> {
+    traces
+}
+
+/// Shut the logs provider down within `bound`, which flushes its batch.
+///
+/// The exit's step for the logs pipeline, after the trace exporter's own:
+/// the provider's bounded shutdown hands the batch processor what it still
+/// holds, and the exit never waits past `bound` for it.
+///
+/// # Errors
+///
+/// The SDK's reason when the provider did not shut down cleanly within the
+/// bound, in its words.
+#[cfg(feature = "telemetry-otel-logs")]
+fn shut_logs(provider: &SdkLoggerProvider, bound: std::time::Duration) -> Result<(), String> {
+    provider
+        .shutdown_with_timeout(bound)
+        .map_err(|error| format!("the otlp logs provider did not shut down cleanly: {error}"))
+}
+
+/// Two shutdown results as one, each failure named beside the other.
+///
+/// Neither exporter's failure hides the other's: both are attempted whatever
+/// the first answered, and the exit says them together.
+///
+/// # Errors
+///
+/// Every failure either shutdown answered, joined with a semicolon; `Ok`
+/// when neither did.
+#[cfg(feature = "telemetry-otel-logs")]
+fn joined(traces: Result<(), String>, logs: Result<(), String>) -> Result<(), String> {
+    let failed: Vec<String> = [traces.err(), logs.err()].into_iter().flatten().collect();
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(failed.join("; "))
+    }
 }
 
 /// One push of the metrics as they stand.
@@ -841,15 +958,17 @@ enum Flush {
 /// exporter's slot was already cleared and the shutdown callback alone
 /// holds the exporter — before the failure is published and the owner's own
 /// panic resumed; a shutdown that panics in turn is logged and not retried.
-/// `waiting` runs under the settled state's lock, the moment before a
-/// caller parks on the condvar — a seam a test uses to know the caller is
-/// in the wait path — and does nothing in production.
+/// `finish` is handed the bound the exit gave its flush, for the shutdowns
+/// that take one — the logs provider's. `waiting` runs under the settled
+/// state's lock, the moment before a caller parks on the condvar — a seam a
+/// test uses to know the caller is in the wait path — and does nothing in
+/// production.
 #[cfg(feature = "telemetry-otel")]
 fn arm_metrics_push(
     push: MetricsPush,
     every: std::time::Duration,
     before_final: impl Fn() + Send + Sync + 'static,
-    finish: impl Fn() -> Result<(), String> + Send + Sync + 'static,
+    finish: impl Fn(std::time::Duration) -> Result<(), String> + Send + Sync + 'static,
     waiting: impl Fn() + Send + Sync + 'static,
 ) -> ExportFlush {
     let stopped = Arc::new(Mutex::new(false));
@@ -880,7 +999,7 @@ fn arm_metrics_push(
     });
     let periodic = Mutex::new(periodic.map(|task| task.abort_handle()));
     let flush = Arc::new((Mutex::new(Flush::Open), std::sync::Condvar::new()));
-    Arc::new(move |_bound| {
+    Arc::new(move |bound| {
         {
             let (settled, settled_signal) = &*flush;
             let mut state = settled
@@ -920,19 +1039,22 @@ fn arm_metrics_push(
             }
         }));
         let result = match pushed {
-            Ok(()) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(&finish)) {
-                Ok(result) => result,
-                Err(payload) => {
-                    settle_flush(&flush, Err(FLUSH_PANICKED.to_string()));
-                    std::panic::resume_unwind(payload)
+            Ok(()) => {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| finish(bound))) {
+                    Ok(result) => result,
+                    Err(payload) => {
+                        settle_flush(&flush, Err(FLUSH_PANICKED.to_string()));
+                        std::panic::resume_unwind(payload)
+                    }
                 }
-            },
+            }
             Err(payload) => {
                 // The push panicked with the exporter already out of its
                 // slot: the shutdown is attempted once, and its own panic
                 // is logged rather than retried, since the owner's is the
                 // panic to resume — after the waiters have their answer.
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(&finish)).is_err() {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| finish(bound))).is_err()
+                {
                     tracing::warn!(
                         target: "dch::telemetry",
                         "the exporter's shutdown panicked after its final push did"
@@ -1091,7 +1213,20 @@ fn set_content_switches(turn: bool, tool: bool, redaction: Redaction, max_field_
     loopctl::tracing_spans::set_turn_content_capture(turn);
     loopctl::tracing_spans::set_tool_content_capture(tool);
     loopctl::tracing_spans::set_content_max_bytes(max_field_bytes);
-    loopctl::tracing_spans::set_content_redactor(content_redactor(redaction));
+    set_content_redactor(content_redactor(redaction));
+}
+
+/// Install `pass` as the content redaction, for the spans and the logs alike.
+///
+/// The one write behind both setters: the span content path reads it where
+/// the exporters format a field, and the logs pipeline, behind its feature,
+/// scrubs every text it carries under the same pass — so a flip reaches
+/// every record the run exports and no path keeps scrubbing by a setting
+/// the others have left.
+fn set_content_redactor(pass: Option<loopctl::tracing_spans::ContentRedactor>) {
+    #[cfg(feature = "telemetry-otel-logs")]
+    crate::telemetry::otel_logs::set_redaction(pass.clone());
+    loopctl::tracing_spans::set_content_redactor(pass);
 }
 
 /// The span content path's redaction pass, or none when redaction is off.
@@ -1136,7 +1271,7 @@ pub(crate) fn refresh_redaction(handle: &TelemetryHandle, redact: bool) {
     // would turn the class back on, exporting content the sink excluded;
     // scrubbing does not undo an exclusion.
     loopctl::tracing_spans::set_content_max_bytes(handle.max_field_bytes());
-    loopctl::tracing_spans::set_content_redactor(content_redactor(redaction));
+    set_content_redactor(content_redactor(redaction));
 }
 
 /// Build the Langfuse layer over `agent`, behind the native route's filter.
@@ -3176,7 +3311,7 @@ mod tests {
             push,
             std::time::Duration::from_millis(20),
             || {},
-            move || {
+            move |_bound| {
                 let mut shut_once = shut_once
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3284,7 +3419,7 @@ mod tests {
             push,
             std::time::Duration::from_secs(10),
             || {},
-            move || {
+            move |_bound| {
                 let mut shut_once = shut_once
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3402,7 +3537,7 @@ mod tests {
             push,
             std::time::Duration::from_secs(10),
             || {},
-            || Ok(()),
+            |_bound| Ok(()),
             move || {
                 let _ = waiting_tx.send(());
             },
@@ -3467,7 +3602,7 @@ mod tests {
             let shutdowns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let finish = {
                 let shutdowns = Arc::clone(&shutdowns);
-                move || {
+                move |_bound| {
                     shutdowns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     assert!(!shutdown_panics, "the scripted shutdown panics in turn");
                     Ok(())
@@ -3628,11 +3763,11 @@ mod tests {
         let stood = arm_exporters(
             &install,
             &TelemetryHandle::disabled(),
-            &agent,
-            &store,
+            &(agent, store),
             Some(exporter),
             None,
             &mut layers,
+            None,
         );
         assert!(
             !stood,
@@ -4014,6 +4149,234 @@ mod tests {
                 && !refusal.contains("cHJpdmF0ZQ"),
             "naming neither the endpoint nor the credential: {refusal}"
         );
+    }
+
+    #[cfg(all(feature = "telemetry-otel", feature = "telemetry-otel-logs"))]
+    #[test]
+    fn a_refused_exporter_builds_no_logs_pipeline_beside_the_file_sink() {
+        let _environment = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _switch = crate::telemetry::test_support::lock_prompt_switch();
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let lookup = |name: &str| match name {
+            "DCH_TEST_OTLP_TOKEN" => Ok("Basic cHJpdmF0ZQ==".to_string()),
+            _ => Err(std::env::VarError::NotPresent),
+        };
+        let config = config_with(concat!(
+            "[telemetry]\ndetail = \"full\"\n",
+            "[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://collector.example:4318\"\n",
+            "headers_env = { Authorization = \"DCH_TEST_OTLP_TOKEN\" }\n",
+            "[[telemetry.sinks]]\ntype = \"file\"\n",
+        ));
+        let (handle, install, text) = configured_with_warnings(&config, &instance, &lookup);
+        assert!(handle.is_on(), "the file sink keeps the recorder on");
+        assert!(
+            text.contains("the otlp sink could not be built and is skipped"),
+            "the exporter was refused: {text}"
+        );
+        assert!(
+            !text.contains("otlp logs sink"),
+            "and the logs pipeline was never attempted: {text}"
+        );
+        assert_eq!(
+            install.layer_count(),
+            2,
+            "the relay and the metrics layer: no exporter, and no logs layer beside the file sink"
+        );
+        let _report = handle.shutdown(std::time::Duration::from_secs(5));
+    }
+
+    #[cfg(all(feature = "telemetry-otel", feature = "telemetry-otel-logs"))]
+    #[tokio::test]
+    async fn the_armed_flush_shuts_the_logs_provider_down_after_the_exporter() {
+        use crate::telemetry::otel_logs::test_support::{Recording, say, slow};
+        fn no_env(_: &str) -> Result<String, std::env::VarError> {
+            Err(std::env::VarError::NotPresent)
+        }
+        let _environment = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _switch = crate::telemetry::test_support::lock_prompt_switch();
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = config_with(
+            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://127.0.0.1:1\"\n",
+        );
+        let options = options_from(&config, &flags(&[]), &instance);
+        let mut said = Vec::new();
+        let (_sinks, otlp, _, _) = build_sinks(&options, dir.path(), &mut said);
+        let otlp = otlp.expect("the otlp table is the exporter's");
+        let policy = SinkOptions::Otlp(otlp.clone()).policy(&options.policy);
+        let (agent, store) = metrics_hooks();
+        let exporter = export::build(&otlp, &policy, Arc::clone(&agent), Arc::clone(&store))
+            .expect("the exporter builds");
+        let file =
+            config_with("[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"file\"\n");
+        let (handle, _install, _) = configured_with_warnings(&file, &instance, &no_env);
+        assert!(handle.is_on(), "a live handle over the file sink");
+
+        let recording = Recording(Arc::new(std::sync::Mutex::new(Vec::new())));
+        let built = slow(recording.clone(), false);
+        let provider = built.provider.clone();
+        let install = TracingInstall::detached(false, None);
+        let mut layers = ExportLayers::new();
+        let stood = arm_exporters(
+            &install,
+            &handle,
+            &(Arc::clone(&agent), Arc::clone(&store)),
+            Some(exporter),
+            None,
+            &mut layers,
+            Some(built.provider),
+        );
+        assert!(stood, "the exporter stands");
+        say(
+            &provider,
+            false,
+            || tracing::info!(target: "dch::session", "opened"),
+        );
+        assert!(
+            recording
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "the batch waits for its interval"
+        );
+        let flush = handle.export_flush().expect("the flush is armed");
+        let started = std::time::Instant::now();
+        // The trace exporter's flush fails against the unreachable collector; the logs shutdown is not named.
+        let answered = flush(std::time::Duration::from_secs(5));
+        assert!(
+            !format!("{answered:?}").contains("otlp logs provider"),
+            "the logs provider shut down cleanly beside the trace exporter's refusal: {answered:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "within the bound: {:?}",
+            started.elapsed()
+        );
+        let delivered = recording
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            delivered.len(),
+            1,
+            "the tail went with the flush: {delivered:?}"
+        );
+        assert_eq!(delivered[0].body, "opened");
+        assert_eq!(
+            flush(std::time::Duration::from_secs(5)),
+            answered,
+            "a second flush answers the first's result and runs nothing"
+        );
+        assert_eq!(
+            recording
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            1,
+            "still one record: nothing ran twice"
+        );
+        let _report = handle.shutdown(std::time::Duration::from_secs(5));
+
+        let recording = Recording(Arc::new(std::sync::Mutex::new(Vec::new())));
+        let built = slow(recording.clone(), false);
+        let provider = built.provider.clone();
+        say(
+            &provider,
+            false,
+            || tracing::info!(target: "dch::session", "left unpublished"),
+        );
+        let stood = arm_exporters(
+            &install,
+            &TelemetryHandle::disabled(),
+            &(agent, store),
+            None,
+            None,
+            &mut layers,
+            Some(built.provider),
+        );
+        assert!(!stood, "nothing armed over a disabled handle");
+        let delivered = |recording: &Recording| {
+            recording
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while delivered(&recording).is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let delivered = delivered(&recording);
+        assert_eq!(
+            delivered.len(),
+            1,
+            "shut down where it was built: the tail went out: {delivered:?}"
+        );
+        assert_eq!(delivered[0].body, "left unpublished");
+        assert!(
+            provider
+                .shutdown_with_timeout(std::time::Duration::from_secs(1))
+                .is_err(),
+            "once: the provider is already shut down"
+        );
+    }
+
+    #[cfg(feature = "telemetry-otel-logs")]
+    #[test]
+    fn the_logs_scrub_under_the_pass_the_span_content_path_takes() {
+        use crate::telemetry::otel_logs::test_support::{Recording, kept, say, slow};
+        fn no_env(_: &str) -> Result<String, std::env::VarError> {
+            Err(std::env::VarError::NotPresent)
+        }
+        let _environment = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _switch = crate::telemetry::test_support::lock_prompt_switch();
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config =
+            config_with("[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"file\"\n");
+        let (handle, _install, _) = configured_with_warnings(&config, &instance, &no_env);
+        assert!(handle.is_on(), "a live handle over the file sink");
+
+        let recording = Recording(Arc::new(std::sync::Mutex::new(Vec::new())));
+        let built = slow(recording.clone(), true);
+        refresh_redaction(&handle, true);
+        say(
+            &built.provider,
+            true,
+            || tracing::info!(target: "dch::content", token = "sk-live-abcdef0123456789", "the turn sk-live-abcdef0123456789"),
+        );
+        let delivered = kept(&built.provider, &recording);
+        assert_eq!(delivered.len(), 1, "admitted: {delivered:?}");
+        assert_eq!(delivered[0].body, "the turn [REDACTED:api_key]");
+        assert_eq!(
+            delivered[0].attributes,
+            vec![("token".to_owned(), "[REDACTED:api_key]".to_owned())]
+        );
+
+        let recording = Recording(Arc::new(std::sync::Mutex::new(Vec::new())));
+        let built = slow(recording.clone(), true);
+        refresh_redaction(&handle, false);
+        say(
+            &built.provider,
+            true,
+            || tracing::info!(target: "dch::content", "the turn sk-live-abcdef0123456789"),
+        );
+        let delivered = kept(&built.provider, &recording);
+        assert_eq!(
+            delivered[0].body, "the turn sk-live-abcdef0123456789",
+            "a flip back: as recorded"
+        );
+        let _report = handle.shutdown(std::time::Duration::from_secs(5));
     }
 
     #[test]

@@ -267,12 +267,13 @@ pub(crate) struct ResumedFacts {
     /// on disk into a pair the loader refuses.
     pub(crate) coupling: dch_config::fields::RunnerCoupling,
 
-    /// Whether `security.redact_secrets` is on, as the launch's defaults
-    /// state it.
+    /// Whether `security.redact_secrets` is on, as the launch's effective
+    /// configuration states it.
     ///
-    /// The operator's setting, which no session layer carries and no flag
-    /// states: the saved recall is scrubbed under it at the write, as the
-    /// model's view and the display are.
+    /// The operator's setting as the flags leave it: no session layer
+    /// carries it, and `--no-redact` turns it off over the defaults. The
+    /// saver takes it as given, and the saved recall is scrubbed under it at
+    /// the write, as the model's view and the display are.
     pub(crate) redact: bool,
 
     /// The model a launch flag names, when one stands.
@@ -374,7 +375,7 @@ pub(crate) fn launch_identity(
                     .filter(|model| !model.trim().is_empty())
                     .map(str::to_string),
                 coupling: launch.coupling,
-                redact: launch.defaults.security.redact_secrets,
+                redact: launch.redacts_recall(),
             },
         ),
         session_id,
@@ -1997,7 +1998,7 @@ pub(crate) async fn resume_into_session(
     record_resumed_reads(&built, &outcome).await;
     *runner = built;
     adopt_live_runner(&context.state, runner);
-    super::rebuilds::commit_running_config(context, config);
+    super::rebuilds::commit_running_config(context, transcript, config);
     let defaults_moved = defaults_moved_notice(recorded_hash, context.defaults_hash);
     context.overlay = adopted_overlay.clone();
     context

@@ -148,14 +148,20 @@ pub struct SessionSaver {
     /// differently. `None` on sessions saved before the record existed.
     pub(crate) defaults_hash: Option<u64>,
 
-    /// The transcript's own redactor, when `security.redact_secrets` is on.
+    /// The line's redaction policy: the transcript's own redactor, while
+    /// `security.redact_secrets` is on.
     ///
-    /// Built once from the setting's pattern set, and applied to the saved
-    /// recall at the write: a prompt carrying a secret is scrubbed in the
-    /// file under the same rule the model's view and the display are, so
+    /// Shared by every copy this saver's line makes — the live saver, a
+    /// transcript still waiting, one the writer has taken, one owed a retry —
+    /// and read at each write ([`scrub_recall`](Self::scrub_recall)): the
+    /// redactor is built once from the setting's pattern set when the policy
+    /// moves, and a flip through [`set_redaction`](Self::set_redaction)
+    /// reaches a save already in flight, whose copy took the cell and not
+    /// the setting as it stood. A prompt carrying a secret is scrubbed in
+    /// the file under the same rule the model's view and the display are, so
     /// the recall is no durable copy outside the setting's reach. The
     /// composer's own memory stays verbatim. `None` with the setting off.
-    redactor: Option<Arc<dch_telemetry::redact::Redactor>>,
+    redaction: Arc<Mutex<Option<Arc<dch_telemetry::redact::Redactor>>>>,
 
     /// The configuration's pair of coupled runner limits, as the process
     /// launched under it.
@@ -1586,7 +1592,7 @@ impl SessionSaver {
             history: Vec::new(),
             submitted: std::collections::HashMap::new(),
             coupling: None,
-            redactor: None,
+            redaction: Arc::default(),
             dropped: Arc::default(),
             defaults_hash: None,
             base_dir: sessions_dir(),
@@ -1610,7 +1616,7 @@ impl SessionSaver {
             history: Vec::new(),
             submitted: std::collections::HashMap::new(),
             coupling: None,
-            redactor: None,
+            redaction: Arc::default(),
             dropped: Arc::default(),
             defaults_hash: None,
             base_dir,
@@ -1699,7 +1705,7 @@ impl SessionSaver {
             history,
             submitted,
             coupling: self.coupling,
-            redactor: self.redactor.clone(),
+            redaction: Arc::clone(&self.redaction),
             dropped: Arc::clone(&self.dropped),
             defaults_hash: self.defaults_hash,
             base_dir: self.base_dir.clone(),
@@ -1790,41 +1796,67 @@ impl SessionSaver {
         self.coupling
     }
 
-    /// Scrub the saved recall under `security.redact_secrets`.
+    /// Move the line's recall scrubbing to `security.redact_secrets` as `on`
+    /// states it.
     ///
     /// Set at the launch from the configuration's setting — the operator's,
     /// which no session layer carries — and moved by a defaults edit that
-    /// adopts a new one, through the handle's
-    /// `refresh_recall_redaction`, which swaps the live saver's.
-    /// The redactor is built once here, its patterns compiled; every copy
-    /// shares it.
+    /// adopts a new one, through the handle's `refresh_recall_redaction`.
+    /// The policy is the line's ([`redaction`](Self::redaction)): written
+    /// once here, it is every copy's from that moment, the ones made before
+    /// it included, and the redactor is built here, its patterns compiled.
     #[must_use]
-    pub(crate) fn with_redaction(mut self, on: bool) -> Self {
-        self.redactor = on.then(|| {
+    pub(crate) fn with_redaction(self, on: bool) -> Self {
+        self.set_redaction(on);
+        self
+    }
+
+    /// Move the line's recall scrubbing to `security.redact_secrets` as `on`
+    /// states it, in place.
+    ///
+    /// The builder's write without the rebuild: the cell is the line's, so
+    /// the handle moves the policy through the live saver and every copy
+    /// already made — a transcript the writer has taken, one owed a retry —
+    /// reads the new one at its write.
+    pub(crate) fn set_redaction(&self, on: bool) {
+        *self
+            .redaction
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = on.then(|| {
             Arc::new(dch_telemetry::redact::Redactor::new(
                 dch_telemetry::Redaction::Common,
                 usize::MAX,
             ))
         });
-        self
     }
 
-    /// Whether this saver's writes scrub the recall.
+    /// Whether the line's writes scrub the recall.
     ///
-    /// Read by the handle as a defaults edit moves the setting: a saver
-    /// already under it is left alone, and one not under it is rebuilt.
+    /// Read by the handle as a defaults edit moves the setting: a line
+    /// already under it is left alone.
     pub(crate) fn recalls_redacted(&self) -> bool {
-        self.redactor.is_some()
+        self.redaction
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
     }
 
-    /// Scrub each entry of `recall` under the setting, in place of the list.
+    /// Scrub each entry of `recall` under the line's policy as it stands now,
+    /// in place of the list.
     ///
     /// The write's one pass over the merged recall: the file's own entries
     /// and the additions alike, so a prompt saved before the setting was
     /// enabled is scrubbed by the next write under it, and a list is left
-    /// exactly as it was with the setting off.
+    /// exactly as it was with the setting off. The policy is read here, at
+    /// the write, and not where the saver was built: a flip between the two
+    /// is what this read honors.
     fn scrub_recall(&self, recall: &mut [String]) {
-        if let Some(redactor) = &self.redactor {
+        let redactor = self
+            .redaction
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(redactor) = redactor {
             for entry in recall.iter_mut() {
                 *entry = redactor.scrub_text(entry);
             }
@@ -1940,7 +1972,7 @@ impl SessionSaver {
             history: self.history.clone(),
             submitted: self.submitted.clone(),
             coupling: self.coupling,
-            redactor: self.redactor.clone(),
+            redaction: Arc::clone(&self.redaction),
             dropped: Arc::clone(&self.dropped),
             defaults_hash: self.defaults_hash,
             base_dir: self.base_dir.clone(),

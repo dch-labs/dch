@@ -67,22 +67,10 @@ async fn rebuild_engine_under_the_fresh_id(
                     steering: runner.steering(),
                 })),
             );
-            // The fresh session runs the model its runner was built on;
-            // the saver, rotated under the ended session's model, says so
-            // now, so a later resume resolves on the model that served.
             transcript.relabel_model(&context.config.api.model);
         }
         Err(err) => {
-            // The runner and its configuration travel together: the engine
-            // still in place runs what it was built on, so the context
-            // takes that configuration back — under the mode the gate
-            // enforces now, the fresh session's default — and the next
-            // value command rebuilds from what the loop actually runs.
-            // The configuration the engine still in place was built on,
-            // under the fresh session's settled mode — the one the
-            // rotation wrote to the cell, not the cell's current value,
-            // which a mode request in flight may have moved.
-            super::rebuilds::commit_running_config(context, running);
+            super::rebuilds::commit_running_config(context, transcript, running);
             super::rebuilds::publish_running_config(session_tx, context);
             post_session_notice(
                 session_tx,
@@ -440,6 +428,7 @@ async fn land_session_clear<E: std::fmt::Display>(
                 &context.lanes.telemetry,
                 fresh.security.redact_secrets,
             );
+            transcript.refresh_recall_redaction(fresh.security.redact_secrets);
         }
         context.config = fresh;
         let default = context.config.runner.permission_mode;

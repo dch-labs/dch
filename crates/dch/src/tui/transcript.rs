@@ -317,7 +317,7 @@ impl TranscriptHandle {
         tokens: Option<crate::session::SessionTokens>,
         machine: Option<MachineSnapshot>,
     ) -> Option<bool> {
-        let saver_cell = self
+        let mut saver_cell = self
             .saver
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -350,7 +350,13 @@ impl TranscriptHandle {
         if opened {
             self.metadata_unsaved.store(false, Ordering::SeqCst);
         }
-        let saver = self.with_history_from_cell(&pinned);
+        let saver = if let Some(retired) = retired.as_ref() {
+            self.with_history_from_cell(&retired.saver)
+        } else {
+            let copy = self.with_history_from_cell(&saver_cell);
+            *saver_cell = Arc::clone(&copy);
+            copy
+        };
         let tokens = if let Some(retired) = retired {
             tokens.unwrap_or(retired.tokens)
         } else {
@@ -420,11 +426,11 @@ impl TranscriptHandle {
     /// what retries it. A session whose file does not stand writes nothing
     /// when the writer arrives at it.
     pub(crate) fn persist_metadata(&self) -> bool {
-        let saver_cell = self
+        let mut saver_cell = self
             .saver
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.pin_metadata(&saver_cell)
+        self.pin_metadata(&mut saver_cell)
     }
 
     /// Queue one save of the saver's envelope alone, under the saver lock the caller holds.
@@ -442,8 +448,14 @@ impl TranscriptHandle {
     /// to land
     /// ([`PendingSaves::requeue_failed_of`]): the mark was cleared when
     /// that save was first queued, so nothing else would ever ask for it
-    /// again.
-    fn pin_metadata(&self, saver: &Arc<crate::session::SessionSaver>) -> bool {
+    /// again. The saver the save pins becomes the target
+    /// ([`with_history_from_cell`](Self::with_history_from_cell)): its
+    /// baseline is the list just read, so a later pin of an unchanged list
+    /// records no additions.
+    fn pin_metadata(
+        &self,
+        saver: &mut std::sync::MutexGuard<'_, Arc<crate::session::SessionSaver>>,
+    ) -> bool {
         if !self.metadata_unsaved.swap(false, Ordering::SeqCst) {
             let moved = {
                 let mut pending = self
@@ -457,7 +469,9 @@ impl TranscriptHandle {
             }
             return moved;
         }
-        let saver = self.with_history_from_cell(saver);
+        let pinned = self.with_history_from_cell(saver);
+        **saver = Arc::clone(&pinned);
+        let saver = pinned;
         let mut pending = self
             .pending
             .lock()
@@ -474,7 +488,15 @@ impl TranscriptHandle {
     /// they queue: the panel's cell answers while it is unclaimed or
     /// claimed for the saver's session, and otherwise the saver's own list
     /// stands — a cell a resume has not yet re-seeded is the ended
-    /// session's, and the target's own recall rides instead.
+    /// session's, and the target's own recall rides instead. The caller
+    /// that pins the live cell moves it onto the copy
+    /// ([`send_pair_as`](Self::send_pair_as), [`pin_metadata`](Self::pin_metadata)):
+    /// the copy's list is the baseline the next pin's additions are counted
+    /// from, so an unchanged list records none. Under a baseline left where
+    /// the launch or the resume set it, every later save recorded the same
+    /// submissions again, and a file written under redaction — whose entries
+    /// no longer match the raw text the additions carry — took each for a
+    /// new one and appended it once more.
     fn with_history_from_cell(
         &self,
         saver: &Arc<crate::session::SessionSaver>,
@@ -675,7 +697,7 @@ impl TranscriptHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.hold_history_to(saver.session_id());
-        self.pin_metadata(&saver);
+        self.pin_metadata(&mut saver);
         self.retire(Arc::clone(&saver), final_usage);
         let fresh = saver
             .with_identity(uuid::Uuid::new_v4(), model.to_string())
@@ -755,7 +777,7 @@ impl TranscriptHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.hold_history_to(saver.session_id());
-        self.pin_metadata(&saver);
+        self.pin_metadata(&mut saver);
         let last = *self
             .last_tokens
             .lock()
@@ -787,7 +809,7 @@ impl TranscriptHandle {
         let restamped = self.adopt_queued_of(id, &saver, adopted_at, standing.as_ref());
         if filtered || (standing.is_some() && !restamped) {
             self.metadata_unsaved.store(true, Ordering::SeqCst);
-            self.pin_metadata(&saver);
+            self.pin_metadata(&mut saver);
         }
         self.metadata_unsaved.store(false, Ordering::SeqCst);
         self.opened.store(true, Ordering::SeqCst);
@@ -1020,6 +1042,17 @@ impl TranscriptHandle {
     /// the session did not run. The identity and every recorded fact
     /// ride untouched — the hash belongs to whatever session the cell
     /// currently targets.
+    pub(crate) fn set_defaults_hash(&self, defaults_hash: Option<u64>) {
+        let mut saver = self
+            .saver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let moved = saver.defaults_hash != defaults_hash;
+        self.swap_saver(&mut saver, moved, |held| {
+            held.with_defaults_hash(defaults_hash)
+        });
+    }
+
     /// Judge this session's writes against the configuration's pair of
     /// coupled runner limits as the session now stands under it.
     ///
@@ -1040,31 +1073,21 @@ impl TranscriptHandle {
     /// Move the saved recall's scrubbing to `security.redact_secrets` as
     /// the session now stands under it.
     ///
-    /// The defaults commit's word for the saver when the setting moved
-    /// (`commit_running_config` moves the telemetry's with it): the live
-    /// saver is rebuilt with the redactor built or dropped, the record
-    /// shared through the swap, and a saver already under the setting is
-    /// left alone.
+    /// Every commit path's word for the saver when the setting moved
+    /// (`commit_running_config` moves the telemetry's with it): the policy
+    /// is the line's own cell, moved in place through the live saver, so
+    /// every copy already made — a transcript the writer has taken, one
+    /// still waiting, one owed a retry — reads the new one at its write, and
+    /// no saver is swapped. A line already under the setting is left alone.
     pub(crate) fn refresh_recall_redaction(&self, on: bool) {
-        let mut saver = self
+        let saver = self
             .saver
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if saver.recalls_redacted() == on {
             return;
         }
-        self.swap_saver(&mut saver, false, |held| held.with_redaction(on));
-    }
-
-    pub(crate) fn set_defaults_hash(&self, defaults_hash: Option<u64>) {
-        let mut saver = self
-            .saver
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let moved = saver.defaults_hash != defaults_hash;
-        self.swap_saver(&mut saver, moved, |held| {
-            held.with_defaults_hash(defaults_hash)
-        });
+        saver.set_redaction(on);
     }
 
     /// Apply a model switch's stamps and queue its metadata save under one hold of the saver lock.
@@ -1095,7 +1118,7 @@ impl TranscriptHandle {
         self.swap_saver(&mut saver, model_moved, |held| {
             held.with_identity(held.session_id(), model.to_string())
         });
-        self.pin_metadata(&saver)
+        self.pin_metadata(&mut saver)
     }
 
     /// Swap the save target to the saver `restamp` builds from it, noting whether the envelope moved.
@@ -5639,6 +5662,189 @@ mod tests {
             held.history,
             vec!["A".to_string()],
             "the cleared session's first A stands once in its own file"
+        );
+    }
+
+    #[test]
+    fn a_redaction_flip_reaches_a_save_the_writer_already_took() {
+        let (saver, dir, id) = worker_saver();
+        let saver = Arc::new(
+            Arc::try_unwrap(saver)
+                .unwrap_or_else(|_| panic!("the saver is held here alone"))
+                .with_redaction(false),
+        );
+        let handle = TranscriptHandle::handle_without_writer(saver);
+        let cell = dch_tui::ComposerHistory::new();
+        cell.push("the key sk-live-abcdef0123456789".to_string());
+        handle.set_history_cell(cell);
+        assert!(
+            handle.send(
+                vec![user("the key sk-live-abcdef0123456789")],
+                crate::session::SessionTokens::default(),
+            ),
+            "the publish is taken"
+        );
+        let attempted = take_as_the_writer(&handle);
+        assert!(
+            !attempted.saver().recalls_redacted(),
+            "the taken copy was pinned under redaction off"
+        );
+        // The second publish makes the live saver another saver than the taken copy.
+        assert!(
+            handle.send(
+                vec![user("the key sk-live-abcdef0123456789")],
+                crate::session::SessionTokens::default(),
+            ),
+            "the second publish is taken"
+        );
+        {
+            let live = handle
+                .saver
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                !std::sync::Arc::ptr_eq(attempted.saver(), &*live),
+                "the target moved on: the taken copy is another saver"
+            );
+        }
+        handle.refresh_recall_redaction(true);
+        assert!(
+            attempted.saver().recalls_redacted(),
+            "and the flip reached the taken copy all the same: the policy is the line's cell"
+        );
+        assert!(
+            settled_as_the_writer(&handle, &attempted).is_none(),
+            "the publish lands"
+        );
+        let held = crate::session::load_with_meta_in(id, dir.path()).expect("the file");
+        assert_eq!(
+            held.history,
+            vec!["the key [REDACTED:api_key]".to_string()],
+            "the write scrubbed under the policy as it stood at the write"
+        );
+    }
+
+    #[test]
+    fn an_unchanged_history_pinned_again_appends_nothing_under_redaction() {
+        let (saver, dir, id) = worker_saver();
+        let saver = Arc::new(
+            Arc::try_unwrap(saver)
+                .unwrap_or_else(|_| panic!("the saver is held here alone"))
+                .with_redaction(true),
+        );
+        let handle = TranscriptHandle::handle_without_writer(saver);
+        let cell = dch_tui::ComposerHistory::new();
+        cell.push("the key sk-live-abcdef0123456789".to_string());
+        cell.push("plain B".to_string());
+        handle.set_history_cell(cell);
+        assert!(handle.send(
+            vec![user("the key sk-live-abcdef0123456789")],
+            crate::session::SessionTokens::default(),
+        ));
+        let attempted = take_as_the_writer(&handle);
+        assert!(
+            settled_as_the_writer(&handle, &attempted).is_none(),
+            "the publish lands"
+        );
+        let held = crate::session::load_with_meta_in(id, dir.path()).expect("the file");
+        assert_eq!(
+            held.history,
+            vec![
+                "the key [REDACTED:api_key]".to_string(),
+                "plain B".to_string()
+            ],
+            "A scrubbed once, then B"
+        );
+        assert_eq!(
+            handle
+                .saver
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .history()
+                .to_vec(),
+            vec![
+                "the key sk-live-abcdef0123456789".to_string(),
+                "plain B".to_string()
+            ],
+            "and the target's baseline is the list just pinned"
+        );
+        handle.set_permission_mode(Some(dch_config::PermissionMode::Interactive));
+        assert!(handle.persist_metadata(), "the envelope's save is queued");
+        let attempted = take_as_the_writer(&handle);
+        assert!(
+            settled_as_the_writer(&handle, &attempted).is_none(),
+            "the metadata save lands"
+        );
+        let held = crate::session::load_with_meta_in(id, dir.path()).expect("the file");
+        assert_eq!(
+            held.history,
+            vec![
+                "the key [REDACTED:api_key]".to_string(),
+                "plain B".to_string()
+            ],
+            "an unchanged list records no additions: A once, B last"
+        );
+        handle.set_permission_mode(Some(dch_config::PermissionMode::ReadOnly));
+        assert!(
+            handle.persist_metadata(),
+            "the second envelope's save is queued"
+        );
+        let attempted = take_as_the_writer(&handle);
+        assert!(
+            settled_as_the_writer(&handle, &attempted).is_none(),
+            "the second metadata save lands"
+        );
+        let held = crate::session::load_with_meta_in(id, dir.path()).expect("the file");
+        assert_eq!(
+            held.history,
+            vec![
+                "the key [REDACTED:api_key]".to_string(),
+                "plain B".to_string()
+            ],
+            "still A once, B last: each pin advanced the baseline itself"
+        );
+    }
+    #[test]
+    fn metadata_saves_alone_advance_the_baseline_they_pin() {
+        let (saver, dir, id) = worker_saver();
+        let saver = Arc::new(
+            Arc::try_unwrap(saver)
+                .unwrap_or_else(|_| panic!("the saver is held here alone"))
+                .with_redaction(true),
+        );
+        saver
+            .save_at(
+                &[user("the seed")],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the seed write lands");
+        let handle = TranscriptHandle::handle_without_writer(Arc::clone(&saver));
+        handle.mark_opened();
+        let cell = dch_tui::ComposerHistory::new();
+        cell.push("the key sk-live-abcdef0123456789".to_string());
+        cell.push("plain B".to_string());
+        handle.set_history_cell(cell);
+        for mode in [
+            dch_config::PermissionMode::Interactive,
+            dch_config::PermissionMode::ReadOnly,
+        ] {
+            handle.set_permission_mode(Some(mode));
+            assert!(handle.persist_metadata(), "the envelope's save is queued");
+            let attempted = take_as_the_writer(&handle);
+            assert!(
+                settled_as_the_writer(&handle, &attempted).is_none(),
+                "the metadata save lands"
+            );
+        }
+        let held = crate::session::load_with_meta_in(id, dir.path()).expect("the file");
+        assert_eq!(
+            held.history,
+            vec![
+                "the key [REDACTED:api_key]".to_string(),
+                "plain B".to_string()
+            ],
+            "A once, B last: the second pin found the baseline the first left"
         );
     }
 

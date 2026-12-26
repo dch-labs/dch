@@ -14,9 +14,9 @@ autotests = false
 default = ["telemetry-http", "telemetry-otel", "telemetry-langfuse"]
 telemetry-http = ["dch-telemetry/http-sink"]
 telemetry-otel = ["dep:loopctl-otel", "dep:opentelemetry", "dep:opentelemetry-otlp"]
-telemetry-otel-logs = ["telemetry-otel", "dep:opentelemetry-sdk", "dep:opentelemetry-appender-tracing"]
+telemetry-otel-logs = ["telemetry-otel", "dep:opentelemetry-sdk"]
 telemetry-langfuse = ["dep:loopctl-langfuse"]
-telemetry-otel-grpc = ["telemetry-otel", "loopctl-otel/grpc"]
+telemetry-otel-grpc = ["telemetry-otel", "loopctl-otel/grpc", "dep:tonic"]
 
 [[bin]]
 name = "dch"
@@ -92,7 +92,7 @@ loopctl-langfuse = { workspace = true, optional = true, features = ["otel"] }
 opentelemetry     = { workspace = true, optional = true }
 opentelemetry-otlp = { workspace = true, optional = true }
 opentelemetry-sdk = { workspace = true, optional = true }
-opentelemetry-appender-tracing = { workspace = true, optional = true }
+tonic       = { workspace = true, optional = true }
 clap       = { workspace = true }
 tokio      = { workspace = true, features = ["signal", "net", "io-util"] }
 serde       = { workspace = true }

@@ -143,13 +143,23 @@ pub(crate) fn build(
         withheld_fields: vec![loopctl::tracing_spans::fields::QUERY.to_owned()],
     };
     let layer = loopctl_otel::otel_layer(&config).map_err(|error| error.to_string())?;
-    let content = [Capture::Prompts, Capture::Responses, Capture::ToolIo]
-        .into_iter()
-        .any(|class| policy.captures(class));
     Ok(SharedOtel {
         layer: Arc::new(layer),
-        admits: admission(content),
+        admits: admission(captures_content(policy)),
     })
+}
+
+/// Whether `policy` serves any content class, the one judgment both
+/// exporters' gates are built from.
+///
+/// A prompt, a reply or tool I/O captured under the policy — the trace
+/// exporter's own read, which the logs pipeline takes too, so the two gates
+/// admit the content target together or hold it together.
+#[cfg(feature = "telemetry-otel")]
+pub(crate) fn captures_content(policy: &ContentPolicy) -> bool {
+    [Capture::Prompts, Capture::Responses, Capture::ToolIo]
+        .into_iter()
+        .any(|class| policy.captures(class))
 }
 
 /// The transport refusal for `endpoint`, when a resolved header carries a credential to it.

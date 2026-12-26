@@ -482,12 +482,13 @@ struct RunFacts<'a> {
     /// on disk into a pair the loader refuses.
     coupling: dch_config::fields::RunnerCoupling,
 
-    /// Whether `security.redact_secrets` is on, as the launch's defaults
-    /// state it.
+    /// Whether `security.redact_secrets` is on, as the launch's effective
+    /// configuration states it.
     ///
-    /// The operator's setting, which no session layer carries and no flag
-    /// states: the saver takes it as given, and the saved recall is scrubbed
-    /// under it at the write, as the model's view and the display are.
+    /// The operator's setting as the flags leave it: no session layer
+    /// carries it, and `--no-redact` turns it off over the defaults. The
+    /// saver takes it as given, and the saved recall is scrubbed under it at
+    /// the write, as the model's view and the display are.
     redact: bool,
 }
 
@@ -1049,12 +1050,13 @@ struct ConstructedRun {
     /// saw can meet on disk into a pair the loader refuses.
     coupling: dch_config::fields::RunnerCoupling,
 
-    /// Whether `security.redact_secrets` is on, as the launch's defaults
-    /// state it.
+    /// Whether `security.redact_secrets` is on, as the launch's effective
+    /// configuration states it.
     ///
-    /// The operator's setting, which no session layer carries and no flag
-    /// states: the saver takes it as given, and the saved recall is scrubbed
-    /// under it at the write, as the model's view and the display are.
+    /// The operator's setting as the flags leave it: no session layer
+    /// carries it, and `--no-redact` turns it off over the defaults. The
+    /// saver takes it as given, and the saved recall is scrubbed under it at
+    /// the write, as the model's view and the display are.
     redact: bool,
 
     /// Whether the observer narrates the run while it happens.
@@ -1146,6 +1148,7 @@ async fn construct_run(
 
     let launch = resolve_launch(args, control)
         .map_err(|message| construction_failure(args, message, inherited_mode))?;
+    let redacts_recall = launch.redacts_recall();
     let config = launch.effective;
     let telemetry = crate::telemetry::Recorder::new(crate::telemetry::configure(
         install,
@@ -1254,7 +1257,7 @@ async fn construct_run(
         api: config.api.clone(),
         defaults_hash: launch.defaults_hash,
         coupling: launch.coupling,
-        redact: launch.defaults.security.redact_secrets,
+        redact: redacts_recall,
         resumed_overlay: launch.overlay.clone(),
         refused_overlay: launch.refused_overlay.clone(),
         dropped_overlay: launch.dropped_overlay.clone(),
@@ -1528,6 +1531,21 @@ pub(crate) struct LaunchConfig {
     ///
     /// A live resume adopts no saved mode over the flag's own.
     pub(crate) permission_named: bool,
+}
+
+impl LaunchConfig {
+    /// Whether the launch scrubs the saved recall: `security.redact_secrets`
+    /// as the effective configuration states it.
+    ///
+    /// The one read both run modes' savers take the fact from. The defaults
+    /// alone would miss `--no-redact`, which states the key as a flag: read
+    /// from them, a run under redacting defaults and the flag kept scrubbing
+    /// the recall from launch until its first commit. No session layer
+    /// carries the key, so the effective value is the operator's under the
+    /// flags and nothing else.
+    pub(crate) fn redacts_recall(&self) -> bool {
+        self.effective.security.redact_secrets
+    }
 }
 
 /// The launch flags' layer: the per-run statements, spelled as the file does.
@@ -3619,6 +3637,39 @@ mod tests {
             message.contains("glm-5.3") && !message.contains("qwen-local"),
             "the failure names what can actually be run — the entries alone, never a base \
              name no entry claims: {message}"
+        );
+    }
+
+    #[test]
+    fn a_launch_under_redacting_defaults_and_the_no_redact_flag_does_not_scrub_its_recall() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[api]\nmodel = \"test-model\"\n[security]\nredact_secrets = true\n",
+        )
+        .unwrap();
+        let flagged = resolve_launch(
+            &parse(&["--config", path.to_str().unwrap(), "--no-redact"]),
+            &fresh_control(),
+        )
+        .expect("the launch resolves");
+        assert!(
+            flagged.defaults.security.redact_secrets,
+            "the defaults still state it: the flag is what turned it off"
+        );
+        assert!(
+            !flagged.redacts_recall(),
+            "and the launch's fact is the effective value, the flag's"
+        );
+        let unflagged = resolve_launch(
+            &parse(&["--config", path.to_str().unwrap()]),
+            &fresh_control(),
+        )
+        .expect("the launch resolves");
+        assert!(
+            unflagged.redacts_recall(),
+            "without the flag the launch scrubs under the defaults"
         );
     }
 

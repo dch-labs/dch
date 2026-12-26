@@ -48,7 +48,7 @@ lru        = "0.18.2"
 opentelemetry = "0.33"
 opentelemetry-otlp = { version = "0.33", features = ["reqwest-rustls"] }
 opentelemetry-sdk = { version = "0.33", package = "opentelemetry_sdk", features = ["logs"] }
-opentelemetry-appender-tracing = "0.33"
+tonic = { version = "0.14", default-features = false }
 portable-pty = "0.9"
 
 dch-loop    = { path = "crates/dch-loop" }
