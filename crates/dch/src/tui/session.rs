@@ -181,6 +181,7 @@ pub(crate) fn launch_saver(
         flag_mode,
         flag_model,
         coupling,
+        redact,
     } = resumed;
     let built = crate::session::SessionSaver::with_model(
         session_id,
@@ -207,7 +208,8 @@ pub(crate) fn launch_saver(
     Arc::new(
         built
             .with_identity(session_id, model)
-            .with_coupling(coupling),
+            .with_coupling(coupling)
+            .with_redaction(redact),
     )
 }
 
@@ -264,6 +266,14 @@ pub(crate) struct ResumedFacts {
     /// edits each valid against the configuration their writer saw can meet
     /// on disk into a pair the loader refuses.
     pub(crate) coupling: dch_config::fields::RunnerCoupling,
+
+    /// Whether `security.redact_secrets` is on, as the launch's defaults
+    /// state it.
+    ///
+    /// The operator's setting, which no session layer carries and no flag
+    /// states: the saved recall is scrubbed under it at the write, as the
+    /// model's view and the display are.
+    pub(crate) redact: bool,
 
     /// The model a launch flag names, when one stands.
     ///
@@ -363,7 +373,8 @@ pub(crate) fn launch_identity(
                     .and_then(toml::Value::as_str)
                     .filter(|model| !model.trim().is_empty())
                     .map(str::to_string),
-                coupling: dch_config::fields::RunnerCoupling::of(&launch.effective),
+                coupling: launch.coupling,
+                redact: launch.defaults.security.redact_secrets,
             },
         ),
         session_id,
@@ -1656,10 +1667,11 @@ pub(crate) enum ResumedConfigError {
     Unresolvable(String),
 }
 
-/// What the live resume's read of the saved layer hands back: the resolved
-/// configuration, the adopted layer, the notice naming what was refused or
-/// dropped, and those entries by their keys and values for the saver's
-/// removal.
+/// What the live resume's read of the saved layer hands back.
+///
+/// The resolved configuration, the adopted layer, the notice naming what
+/// was refused or dropped, and those entries by their keys and values for
+/// the saver's removal.
 type AdoptedLayer = (
     dch_config::DchConfig,
     dch_config::SessionOverlay,
@@ -2212,6 +2224,7 @@ mod tests {
             dropped_overlay: Vec::new(),
             effective: crate::tui::test_support::unreachable_config(),
             permission_named: false,
+            coupling: dch_config::fields::RunnerCoupling::of(&dch_config::DchConfig::default()),
         };
         let (saver, launched, _machine) = launch_identity(
             (&mut app, &state),
@@ -2636,6 +2649,7 @@ mod tests {
             dropped_overlay: Vec::new(),
             effective: crate::tui::test_support::unreachable_config(),
             permission_named: false,
+            coupling: dch_config::fields::RunnerCoupling::of(&dch_config::DchConfig::default()),
         };
         let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (telemetry, _join) = recorder_over(&kept);
@@ -2669,6 +2683,121 @@ mod tests {
             written["workdir"],
             serde_json::json!("/repo/b"),
             "the run's working directory over the file's: marked after the settling"
+        );
+        let _report = telemetry.shutdown(std::time::Duration::from_secs(5));
+        drop(home_env);
+    }
+
+    #[tokio::test]
+    async fn a_launch_coupling_comes_from_below_the_session_overlay() {
+        // The defaults put the read limit at 40 000 and the cap at 70 000,
+        // and the resumed session's layer overrides the read limit to
+        // 65 000 — so the effective configuration carries 65 000. The saver's
+        // pair is the layer below the overlay: the user unsets the override
+        // and sets a cap of 50 000, valid over the configuration's own 40 000,
+        // and the launch's first publish writes it — where a pair read from
+        // the effective configuration would hold the unset 65 000 as the
+        // fallback and refuse the cap.
+        let runner = crate::tui::test_support::unreachable_runner().await;
+        let (_, state) = TuiObserverState::new().into_observer();
+        let mut app = TuiApp::from_observer_state(
+            crate::tui::test_support::unreachable_config(),
+            state.clone(),
+        );
+        let home = tempfile::tempdir().expect("a home");
+        let home_env = loopctl::testing::EnvGuard::acquire(&["HOME"]);
+        home_env.set("HOME", home.path().to_str().expect("a utf-8 home"));
+        let sessions = home.path().join(".dch").join("sessions");
+        let session_id = uuid::Uuid::new_v4();
+        let mut defaults = dch_config::DchConfig::default();
+        defaults.runner.read_max_bytes = 40_000;
+        defaults.runner.max_tool_output_chars = 70_000;
+        let mut stored = dch_config::SessionOverlay::new();
+        stored.set("runner.read_max_bytes", toml::Value::Integer(65_000));
+        let flags = dch_config::SessionOverlay::new();
+        let effective = dch_config::resolve(&defaults, &stored, &flags).expect("it resolves");
+        assert_eq!(
+            effective.runner.read_max_bytes, 65_000,
+            "the fixture: the effective configuration carries the override"
+        );
+        let outcome = crate::resume::ResumeOutcome {
+            session_id,
+            model: "m".to_string(),
+            messages: Vec::new(),
+            machine: None,
+            tokens: crate::session::SessionTokens::default(),
+            machine_compactions: 0,
+            title: None,
+            permission_mode: None,
+            overlay: stored,
+            history: Vec::new(),
+            defaults_hash: Some(7),
+            saved_at: chrono::Utc::now(),
+        };
+        let launch = LaunchConfig {
+            defaults,
+            defaults_source: None,
+            defaults_dir: std::path::PathBuf::from("."),
+            defaults_hash: 7,
+            flags,
+            overlay: dch_config::SessionOverlay::new(),
+            refused_overlay: Vec::new(),
+            dropped_overlay: Vec::new(),
+            effective,
+            coupling: dch_config::fields::RunnerCoupling::below_overlay(
+                &dch_config::DchConfig::default(),
+                &dch_config::SessionOverlay::new(),
+            ),
+            permission_named: false,
+        };
+        let launch = LaunchConfig {
+            coupling: dch_config::fields::RunnerCoupling::below_overlay(
+                &launch.defaults,
+                &launch.flags,
+            ),
+            ..launch
+        };
+        let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (telemetry, _join) = recorder_over(&kept);
+        let (saver, _, _) = launch_identity(
+            (&mut app, &state),
+            ResumeControl::Resumed(outcome),
+            (&runner, &telemetry),
+            &launch,
+            dch_config::PermissionMode::Interactive,
+            "m".to_string(),
+            std::path::Path::new("."),
+        );
+        let mut after_unset = dch_config::SessionOverlay::new();
+        after_unset.set("runner.max_tool_output_chars", toml::Value::Integer(50_000));
+        let saver = saver
+            .with_identity(session_id, "m".to_string())
+            .with_overlay(after_unset);
+        saver
+            .save_at(
+                &[dch_tui::TuiMessage::User {
+                    text: "the resumed turn".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    steered: false,
+                    unsent: false,
+                }],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the launch's first publish lands");
+        let written: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(sessions.join(session_id.to_string()).join("session.json"))
+                .expect("the file reads"),
+        )
+        .expect("the file parses");
+        assert_eq!(
+            written["config"]["runner"]["max_tool_output_chars"],
+            serde_json::json!(50_000),
+            "the cap lands over the configuration's own read limit: the override unset is not the fallback"
+        );
+        assert!(
+            written["config"]["runner"]["read_max_bytes"].is_null(),
+            "and the unset override stays unset"
         );
         let _report = telemetry.shutdown(std::time::Duration::from_secs(5));
         drop(home_env);
@@ -2741,6 +2870,7 @@ mod tests {
             dropped_overlay: Vec::new(),
             effective: crate::tui::test_support::unreachable_config(),
             permission_named: false,
+            coupling: dch_config::fields::RunnerCoupling::of(&dch_config::DchConfig::default()),
         };
         let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (telemetry, _join) = recorder_over(&kept);
@@ -2852,6 +2982,7 @@ mod tests {
             dropped_overlay: Vec::new(),
             effective: crate::tui::test_support::unreachable_config(),
             permission_named: true,
+            coupling: dch_config::fields::RunnerCoupling::of(&dch_config::DchConfig::default()),
         };
         let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (telemetry, _join) = recorder_over(&kept);
@@ -2958,6 +3089,7 @@ mod tests {
             )],
             effective: crate::tui::test_support::unreachable_config(),
             permission_named: false,
+            coupling: dch_config::fields::RunnerCoupling::of(&dch_config::DchConfig::default()),
         };
         let (saver, id, _machine) = launch_identity(
             (&mut app, &state),

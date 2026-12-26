@@ -489,9 +489,11 @@ pub(crate) struct OverlaySnapshot {
 }
 
 /// The defaults a landed `/setg` or `/unsetg` hands the driver, with the
-/// hash of the file that write produced. One value, not two: the driver
-/// adopts the config and the hash together or neither, so a session's
-/// next save never stamps a hash the running defaults did not come from.
+/// hash of the file that write produced.
+///
+/// One value, not two: the driver adopts the config and the hash together
+/// or neither, so a session's next save never stamps a hash the running
+/// defaults did not come from.
 pub(crate) struct AdoptedDefaults {
     /// The defaults file as the write left it.
     ///
@@ -614,8 +616,13 @@ pub(crate) async fn apply_reconfigure(
         context.overlay = overlay.clone();
         commit_running_config(context, config.clone());
         transcript.set_overlay(overlay.clone());
+        transcript.refresh_recall_redaction(config.security.redact_secrets);
         if adopted_new_defaults {
             transcript.set_defaults_hash(context.defaults_hash);
+            transcript.refresh_coupling(dch_config::fields::RunnerCoupling::below_overlay(
+                &context.defaults,
+                &context.flags,
+            ));
         }
     };
     if !rebuild && !dch_config::fields::runner_inputs_differ(&context.config, &effective) {
@@ -3214,6 +3221,74 @@ mod tests {
         assert_eq!(
             context.config.api.base_url, "http://127.0.0.1:1",
             "and a written file naming the running construction commits without a build"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_adopted_defaults_edit_refreshes_the_pair_the_saver_judges_by() {
+        // The saver launched judging the coupled limits against a cap of
+        // 70 000. A written defaults file moves the cap to 100 000 and the
+        // commit adopts it: the saver's pair is rebuilt from the layer below
+        // the session overlay — the adopted defaults under the flags — so an
+        // edit the driver accepted against the new cap is not judged against
+        // the launch's. A commit that adopts nothing leaves the pair alone.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let runner = unreachable_runner().await;
+        let mut runner = runner;
+        let mut defaults = dch_config::DchConfig::default();
+        defaults.runner.read_max_bytes = 40_000;
+        defaults.runner.max_tool_output_chars = 70_000;
+        let (mut context, transcript) =
+            parked_context(dir.path(), unreachable_config(), defaults.clone());
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        let coupling = |transcript: &TranscriptHandle| {
+            transcript
+                .saver
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .coupling()
+        };
+        assert_eq!(
+            coupling(&transcript),
+            None,
+            "the fixture: the parked saver judges by no pair until one is set"
+        );
+        transcript.refresh_coupling(dch_config::fields::RunnerCoupling::below_overlay(
+            &defaults,
+            &context.flags,
+        ));
+        let mut written = unreachable_config();
+        written.runner.read_max_bytes = 40_000;
+        written.runner.max_tool_output_chars = 100_000;
+        let live = context.state.overlay_generation.load(Ordering::SeqCst);
+        apply_reconfigure(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            &mut context,
+            OverlaySnapshot {
+                overlay: dch_config::SessionOverlay::new(),
+                generation: live,
+            },
+            Some(AdoptedDefaults {
+                config: Box::new(written.clone()),
+                hash: 0xBEEF,
+            }),
+            false,
+        )
+        .await;
+        assert_eq!(
+            coupling(&transcript),
+            Some(dch_config::fields::RunnerCoupling::below_overlay(
+                &written,
+                &context.flags
+            )),
+            "the commit that adopts the written defaults rebuilds the pair from the layer below the overlay"
+        );
+        assert_eq!(
+            coupling(&transcript).map(|pair| pair.max_tool_output_chars),
+            Some(100_000),
+            "the adopted cap, not the launch's"
         );
     }
 

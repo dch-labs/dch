@@ -1465,6 +1465,7 @@ mod tests {
                 dropped_overlay: Vec::new(),
                 effective: dch_config::DchConfig::default(),
                 permission_named: args.permission_mode.is_some(),
+                coupling: dch_config::fields::RunnerCoupling::of(&dch_config::DchConfig::default()),
             },
             std::path::PathBuf::from("."),
             TuiObserverState::new(),

@@ -1020,6 +1020,42 @@ impl TranscriptHandle {
     /// the session did not run. The identity and every recorded fact
     /// ride untouched — the hash belongs to whatever session the cell
     /// currently targets.
+    /// Judge this session's writes against the configuration's pair of
+    /// coupled runner limits as the session now stands under it.
+    ///
+    /// The defaults commit's last fact for the saver
+    /// ([`refresh_coupling`](Self::refresh_coupling)): the pair from the
+    /// layer below the session overlay as the adopted defaults state it, so
+    /// an edit the driver accepts against the new defaults is not judged
+    /// against the launch's. The record is shared through the swap; nothing
+    /// is marked moved, the pair being a rule and not a change.
+    pub(crate) fn refresh_coupling(&self, coupling: dch_config::fields::RunnerCoupling) {
+        let mut saver = self
+            .saver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.swap_saver(&mut saver, false, |held| held.with_coupling(coupling));
+    }
+
+    /// Move the saved recall's scrubbing to `security.redact_secrets` as
+    /// the session now stands under it.
+    ///
+    /// The defaults commit's word for the saver when the setting moved
+    /// (`commit_running_config` moves the telemetry's with it): the live
+    /// saver is rebuilt with the redactor built or dropped, the record
+    /// shared through the swap, and a saver already under the setting is
+    /// left alone.
+    pub(crate) fn refresh_recall_redaction(&self, on: bool) {
+        let mut saver = self
+            .saver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if saver.recalls_redacted() == on {
+            return;
+        }
+        self.swap_saver(&mut saver, false, |held| held.with_redaction(on));
+    }
+
     pub(crate) fn set_defaults_hash(&self, defaults_hash: Option<u64>) {
         let mut saver = self
             .saver
@@ -5603,6 +5639,129 @@ mod tests {
             held.history,
             vec!["A".to_string()],
             "the cleared session's first A stands once in its own file"
+        );
+    }
+
+    #[test]
+    fn a_refreshed_coupling_judges_the_next_edit_against_the_adopted_defaults() {
+        // The session launched under a cap of 70 000. A read limit of 75 000
+        // is dropped at the write — over the launch cap. The defaults are
+        // then edited to a cap of 100 000 and adopted: the handle refreshes
+        // the pair the live saver judges against, and a read limit of 80 000,
+        // set after, lands — a value the launch pair also refused.
+        let (saver, dir, id) = worker_saver();
+        crate::session::SessionSaver::with_base_dir(
+            id,
+            "worker-model".to_string(),
+            dir.path().to_path_buf(),
+        )
+        .settled()
+        .save_at(
+            &[user("the stored turn")],
+            crate::session::SessionTokens::default(),
+            chrono::Utc::now(),
+        )
+        .expect("the file stands with nothing pending");
+        let saver = Arc::new(
+            Arc::try_unwrap(saver)
+                .unwrap_or_else(|_| panic!("the saver is held here alone"))
+                .with_coupling(dch_config::fields::RunnerCoupling {
+                    read_max_bytes: 40_000,
+                    max_tool_output_chars: 70_000,
+                }),
+        );
+        let handle = TranscriptHandle::handle_without_writer(saver);
+        let key = "runner.read_max_bytes";
+        let set_and_land = |handle: &TranscriptHandle, limit: i64| {
+            let mut overlay = dch_config::SessionOverlay::new();
+            overlay.set(key, toml::Value::Integer(limit));
+            handle.set_overlay(overlay);
+            assert!(handle.persist_metadata(), "the edit queues its save");
+            let attempted = take_as_the_writer(handle);
+            assert!(
+                settled_as_the_writer(handle, &attempted).is_none(),
+                "the save lands"
+            );
+            crate::session::load_with_meta_in(id, dir.path())
+                .expect("the file")
+                .overlay
+                .get(key)
+                .cloned()
+        };
+        assert_eq!(
+            set_and_land(&handle, 75_000),
+            None,
+            "over the launch cap, the edit is dropped at the write"
+        );
+        handle.refresh_coupling(dch_config::fields::RunnerCoupling {
+            read_max_bytes: 40_000,
+            max_tool_output_chars: 100_000,
+        });
+        assert_eq!(
+            set_and_land(&handle, 80_000),
+            Some(toml::Value::Integer(80_000)),
+            "judged against the adopted cap, the edit lands"
+        );
+    }
+
+    #[test]
+    fn a_live_resume_seeds_the_resumed_recall_s_counts_whatever_the_outgoing_session_recalled() {
+        // Two sessions each recall `[A, B]`. The second is resumed live:
+        // its new saver drops the outgoing session's history with the counts,
+        // and the resumed list seeds the counts whole — `A` once, `B` once.
+        // The user sends `A`; it is the second submission of `A`, the file
+        // appends it, and Up after a restart recalls it.
+        let (saver, dir, _id) = worker_saver();
+        let saver = Arc::new(
+            Arc::try_unwrap(saver)
+                .unwrap_or_else(|_| panic!("the saver is held here alone"))
+                .with_history(vec!["A".to_string(), "B".to_string()])
+                .settled(),
+        );
+        let handle = TranscriptHandle::handle_without_writer(saver);
+        let target = uuid::Uuid::new_v4();
+        crate::session::SessionSaver::with_base_dir(
+            target,
+            "worker-model".to_string(),
+            dir.path().to_path_buf(),
+        )
+        .with_history(vec!["A".to_string(), "B".to_string()])
+        .save_at(
+            &[user("the earlier turn")],
+            crate::session::SessionTokens::default(),
+            chrono::Utc::now(),
+        )
+        .expect("the resumed file stands on its recall");
+        handle.retarget(
+            target,
+            "worker-model",
+            None,
+            None,
+            AdoptedState {
+                overlay: dch_config::SessionOverlay::new(),
+                history: vec!["A".to_string(), "B".to_string()],
+                adopted_at: chrono::Utc::now(),
+                tokens: crate::session::SessionTokens::default(),
+                refused: Vec::new(),
+                standing: None,
+            },
+        );
+        let cell = dch_tui::ComposerHistory::new();
+        cell.push("A".to_string());
+        cell.push("B".to_string());
+        cell.push("A".to_string());
+        handle.set_history_cell(cell);
+        assert!(handle.send(vec![user("A")], crate::session::SessionTokens::default(),));
+        let attempted = take_as_the_writer(&handle);
+        assert!(
+            settled_as_the_writer(&handle, &attempted).is_none(),
+            "the resumed session's publish lands"
+        );
+        let held = crate::session::load_with_meta_in(target, dir.path()).expect("the file");
+        assert_eq!(
+            held.history,
+            vec!["A".to_string(), "B".to_string(), "A".to_string()],
+            "the re-sent A is the resumed session's second: appended, not merged into the first"
         );
     }
 

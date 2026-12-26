@@ -77,11 +77,12 @@ impl SharedOtel {
     ///
     /// A copy of the layer still held elsewhere, or the provider's own
     /// flush or shutdown failing, in the SDK's words.
-    pub(crate) fn shut_down(self) -> Result<(), String> {
-        let Ok(layer) = Arc::try_unwrap(self.layer) else {
-            return Err("the exporter's layer is still in the subscriber".to_string());
-        };
-        layer.shutdown().map_err(|error| error.to_string())
+    pub(crate) fn shut_down(&self) -> Result<(), String> {
+        // The pinned loopctl takes the teardown by reference (idempotent):
+        // the slot, the install and this hook all hold clones of the layer,
+        // and a consuming call could not run through them — the meter's
+        // final flush would be lost on every exit.
+        self.layer.shutdown().map_err(|error| error.to_string())
     }
 }
 

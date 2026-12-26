@@ -500,6 +500,19 @@ pub(crate) fn configure_with(
     let langfuse_config = langfuse.map(|LangfuseOptions::Built(config)| *config);
     let mut registry: Option<Arc<MetricsRegistry>> = None;
     let mut extra_layers: ExportLayers = Vec::new();
+    // OTLP logs alongside the trace exporter: the host's `tracing` events
+    // become log records carrying the current span's ids, which is what
+    // Loki needs for the trace view's logs jump.
+    #[cfg(feature = "telemetry-otel-logs")]
+    if let Some(otlp) = exporter.as_ref() {
+        match crate::telemetry::otel_logs::layers(&otlp.endpoint, &otlp.service_name) {
+            Ok(mut log_layers) => extra_layers.append(&mut log_layers),
+            Err(text) => said.push((
+                "otlp",
+                format!("the otlp logs sink could not be built and is skipped: {text}"),
+            )),
+        }
+    }
     #[cfg(feature = "telemetry-langfuse")]
     let anything_to_build = exporter.is_some() || langfuse_config.is_some();
     #[cfg(not(feature = "telemetry-langfuse"))]
@@ -752,7 +765,7 @@ fn arm_exporter(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
-            taken.map_or(Ok(()), export::SharedOtel::shut_down)
+            taken.as_ref().map_or(Ok(()), export::SharedOtel::shut_down)
         },
         || {},
     );
@@ -3675,8 +3688,8 @@ mod tests {
         );
         assert_eq!(
             install.layer_count(),
-            3,
-            "the exporter, the relay and the metrics layer"
+            3 + usize::from(cfg!(feature = "telemetry-otel-logs")),
+            "the exporter, the relay, the metrics layer and the OTLP logs bridge beside them"
         );
         assert!(handle.export_flush().is_some(), "the exit's flush is armed");
         let _report = handle.shutdown(std::time::Duration::from_secs(5));
@@ -3685,8 +3698,8 @@ mod tests {
         let _ = flushed(std::time::Duration::from_secs(5));
         assert_eq!(
             install.layer_count(),
-            2,
-            "the flush took the exporter out of its slot"
+            2 + usize::from(cfg!(feature = "telemetry-otel-logs")),
+            "the flush took the exporter out of its slot; the relay, the metrics layer and the logs bridge stand"
         );
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
@@ -3729,8 +3742,8 @@ mod tests {
         );
         assert_eq!(
             install.layer_count(),
-            3,
-            "the exporter, the relay and the metrics layer"
+            3 + usize::from(cfg!(feature = "telemetry-otel-logs")),
+            "the exporter, the relay, the metrics layer and the OTLP logs bridge beside them"
         );
         let report = handle.shutdown(std::time::Duration::from_secs(5));
         assert_eq!(

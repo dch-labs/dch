@@ -296,8 +296,10 @@ fn say_refused_overlay(refused: &[(Vec<String>, toml::Value)]) {
 }
 
 /// Say, on the operator's terminal, which of a resumed session's own
-/// settings today's defaults refused: the run proceeds without them,
-/// and the names are the only record that they did not carry.
+/// settings today's defaults refused.
+///
+/// The run proceeds without them, and the names are the only record that
+/// they did not carry.
 fn say_dropped_overlay(dropped: &[(Vec<String>, toml::Value)]) {
     if dropped.is_empty() {
         return;
@@ -320,9 +322,10 @@ fn paths_of(entries: &[(Vec<String>, toml::Value)]) -> Vec<String> {
 }
 
 /// Say, on the operator's terminal, that the defaults file moved under
-/// a session being resumed: the display keys and limits the session
-/// never set follow the new defaults, and an override is how one value
-/// is pinned.
+/// a session being resumed.
+///
+/// The display keys and limits the session never set follow the new
+/// defaults, and an override is how one value is pinned.
 fn say_defaults_moved(control: &crate::resume::ResumeControl, defaults_hash: u64) {
     if let crate::resume::ResumeControl::Resumed(outcome) = control
         && outcome
@@ -405,6 +408,7 @@ fn headless_saver(
     saver
         .with_identity(session_id, facts.model.to_string())
         .with_coupling(facts.coupling)
+        .with_redaction(facts.redact)
 }
 
 /// The launch flags the headless saver records as the session's own.
@@ -477,6 +481,14 @@ struct RunFacts<'a> {
     /// edits each valid against the configuration their writer saw can meet
     /// on disk into a pair the loader refuses.
     coupling: dch_config::fields::RunnerCoupling,
+
+    /// Whether `security.redact_secrets` is on, as the launch's defaults
+    /// state it.
+    ///
+    /// The operator's setting, which no session layer carries and no flag
+    /// states: the saver takes it as given, and the saved recall is scrubbed
+    /// under it at the write, as the model's view and the display are.
+    redact: bool,
 }
 
 /// Run the headless pipeline and produce a structured outcome.
@@ -573,6 +585,7 @@ async fn run_headless_inner(
             refused: &built.refused_overlay,
             dropped: &built.dropped_overlay,
             coupling: built.coupling,
+            redact: built.redact,
         },
         session_id,
         saver_root.as_deref(),
@@ -1036,6 +1049,14 @@ struct ConstructedRun {
     /// saw can meet on disk into a pair the loader refuses.
     coupling: dch_config::fields::RunnerCoupling,
 
+    /// Whether `security.redact_secrets` is on, as the launch's defaults
+    /// state it.
+    ///
+    /// The operator's setting, which no session layer carries and no flag
+    /// states: the saver takes it as given, and the saved recall is scrubbed
+    /// under it at the write, as the model's view and the display are.
+    redact: bool,
+
     /// Whether the observer narrates the run while it happens.
     ///
     /// False at the quiet default, where the observer writes nothing to
@@ -1232,7 +1253,8 @@ async fn construct_run(
         model,
         api: config.api.clone(),
         defaults_hash: launch.defaults_hash,
-        coupling: dch_config::fields::RunnerCoupling::of(&config),
+        coupling: launch.coupling,
+        redact: launch.defaults.security.redact_secrets,
         resumed_overlay: launch.overlay.clone(),
         refused_overlay: launch.refused_overlay.clone(),
         dropped_overlay: launch.dropped_overlay.clone(),
@@ -1491,6 +1513,17 @@ pub(crate) struct LaunchConfig {
     /// never stored as a whole.
     pub(crate) effective: dch_config::DchConfig,
 
+    /// The configuration's pair of coupled runner limits from the layer
+    /// below the session overlay: the defaults under the flags, the overlay
+    /// left out.
+    ///
+    /// What the session's saver judges a merged layer's pair against at the
+    /// write, where the layer states one of the pair and leaves the other
+    /// to the configuration. The effective configuration would do for a
+    /// layer that never states them, but it carries the overlay's own
+    /// values, and one of those unset since must not stand as the fallback.
+    pub(crate) coupling: dch_config::fields::RunnerCoupling,
+
     /// Whether `--permission-mode` named the run's mode.
     ///
     /// A live resume adopts no saved mode over the flag's own.
@@ -1610,6 +1643,7 @@ pub(crate) fn resolve_launch(
     }
     let effective =
         dch_config::resolve(&loaded.config, &overlay, &flags).map_err(|err| err.to_string())?;
+    let coupling = dch_config::fields::RunnerCoupling::below_overlay(&loaded.config, &flags);
     Ok(LaunchConfig {
         defaults: loaded.config,
         defaults_source: loaded.source,
@@ -1625,6 +1659,7 @@ pub(crate) fn resolve_launch(
         refused_overlay,
         dropped_overlay,
         effective,
+        coupling,
         permission_named: args.permission_mode.is_some(),
     })
 }
@@ -2027,6 +2062,7 @@ mod tests {
                 read_max_bytes: 40_000,
                 max_tool_output_chars: 70_000,
             },
+            redact: false,
         };
         let control = crate::resume::ResumeControl::Resumed(crate::resume::ResumeOutcome {
             session_id: id,
@@ -2130,6 +2166,7 @@ mod tests {
                 read_max_bytes: 40_000,
                 max_tool_output_chars: 70_000,
             },
+            redact: false,
         };
         let control = crate::resume::ResumeControl::Resumed(crate::resume::ResumeOutcome {
             session_id: id,
@@ -2210,6 +2247,7 @@ mod tests {
                 read_max_bytes: 40_000,
                 max_tool_output_chars: 70_000,
             },
+            redact: false,
         };
         let control = crate::resume::ResumeControl::Resumed(crate::resume::ResumeOutcome {
             session_id: id,

@@ -543,16 +543,34 @@ pub struct RunnerCoupling {
 impl RunnerCoupling {
     /// The pair as `config` states it.
     ///
-    /// Read from the resolved configuration a saver's process launched
-    /// under: the baseline its writes judge a merged session layer against,
-    /// where the layer states one of the pair and leaves the other to the
-    /// configuration.
+    /// Read from a resolved configuration: the baseline a saver's writes
+    /// judge a merged session layer against, where the layer states one of
+    /// the pair and leaves the other to the configuration. Taken from the
+    /// layer below the session overlay
+    /// ([`below_overlay`](Self::below_overlay)), never from the effective
+    /// configuration: a value the overlay states is the layer's to judge,
+    /// and a launch-time override unset since must not linger as the
+    /// fallback.
     #[must_use]
     pub fn of(config: &DchConfig) -> Self {
         Self {
             read_max_bytes: config.runner.read_max_bytes,
             max_tool_output_chars: config.runner.max_tool_output_chars,
         }
+    }
+
+    /// The pair as the configuration below the session overlay states it:
+    /// the defaults under the flags, the overlay left out.
+    ///
+    /// The fallback a session layer's unset key stands at, as the loader
+    /// reads it at a resume — the layer's own value where it states one, and
+    /// this where it does not. Resolved without the overlay; a defaults and
+    /// flags that do not resolve alone answer the defaults' own pair, the
+    /// full resolution having been judged where it was built.
+    #[must_use]
+    pub fn below_overlay(defaults: &DchConfig, flags: &super::overlay::SessionOverlay) -> Self {
+        super::resolve::resolve(defaults, &super::overlay::SessionOverlay::new(), flags)
+            .map_or_else(|_| Self::of(defaults), |config| Self::of(&config))
     }
 }
 

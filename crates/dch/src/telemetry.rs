@@ -17,6 +17,8 @@ mod configure;
 pub(crate) use dch_test_support::event_capture;
 mod export;
 mod install;
+#[cfg(feature = "telemetry-otel-logs")]
+mod otel_logs;
 mod session;
 pub(crate) mod show;
 mod shutdown;

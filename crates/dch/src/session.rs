@@ -50,10 +50,11 @@ const MACHINE_FORMAT: &str = "dch.machine.v1";
 /// more rather than misread.
 const PERMISSIONS_FORMAT: &str = "dch.permissions.v1";
 
-/// The two pre-release aliases, still readable: a `v3` file carried
-/// both lists under the same shapes this version writes, and a `v2`
-/// file carried only allow rules (the deny list did not exist yet),
-/// loading wholesale into the allow list.
+/// The two pre-release aliases, still readable.
+///
+/// A `v3` file carried both lists under the same shapes this version
+/// writes, and a `v2` file carried only allow rules (the deny list did not
+/// exist yet), loading wholesale into the allow list.
 const PERMISSIONS_FORMAT_V3: &str = "dch.permissions.v3";
 const PERMISSIONS_FORMAT_V2: &str = "dch.permissions.v2";
 
@@ -147,6 +148,15 @@ pub struct SessionSaver {
     /// differently. `None` on sessions saved before the record existed.
     pub(crate) defaults_hash: Option<u64>,
 
+    /// The transcript's own redactor, when `security.redact_secrets` is on.
+    ///
+    /// Built once from the setting's pattern set, and applied to the saved
+    /// recall at the write: a prompt carrying a secret is scrubbed in the
+    /// file under the same rule the model's view and the display are, so
+    /// the recall is no durable copy outside the setting's reach. The
+    /// composer's own memory stays verbatim. `None` with the setting off.
+    redactor: Option<Arc<dch_telemetry::redact::Redactor>>,
+
     /// The configuration's pair of coupled runner limits, as the process
     /// launched under it.
     ///
@@ -159,12 +169,13 @@ pub struct SessionSaver {
     /// nothing.
     coupling: Option<dch_config::fields::RunnerCoupling>,
 
-    /// The edits this saver's line has dropped at a write, each with why.
+    /// The edits this saver's line has dropped at a write: the key, the
+    /// revision the write refused, and why.
     ///
     /// Shared across the copies like the record, so a publish's temporary
     /// reports where the live saver reads; the operator's log carries each
     /// as it happens.
-    dropped: Arc<Mutex<Vec<(String, String)>>>,
+    dropped: Arc<Mutex<Vec<(String, u64, String)>>>,
 
     /// The root sessions directory, injectable for tests.
     ///
@@ -1186,13 +1197,14 @@ impl Changes {
         }
     }
 
-    /// A setting marked moved takes the value it was marked with, and every other setting
-    /// stands as the file has it, whoever wrote it. The overlay key by
-    /// key: a moved key over the file's, a removal taking its key out, a
-    /// refused entry's removal only while the file still holds the refused
-    /// value. The recall is the file's list
-    /// under the entries added since; each addition lands to its occurrence
-    /// and never past it, so a prompt re-sent after another is kept and an
+    /// A setting marked moved takes the value it was marked with, and
+    /// every other setting stands as the file has it, whoever wrote it.
+    ///
+    /// The overlay key by key: a moved key over the file's, a removal
+    /// taking its key out, a refused entry's removal only while the file
+    /// still holds the refused value. The recall is the file's list under
+    /// the entries added since; each addition lands to its occurrence and
+    /// never past it, so a prompt re-sent after another is kept and an
     /// older envelope's replayed addition adds nothing.
     fn over(&self, mut file: Settings) -> Settings {
         if let Some((model, _)) = &self.model {
@@ -1232,8 +1244,10 @@ impl Changes {
     }
 
     /// Append `entry` to the recall unless it already holds `occurrence`
-    /// of it: the nth re-sending of a prompt is the nth entry of it in the
-    /// file, while an older envelope's addition, replayed over a file that
+    /// of it.
+    ///
+    /// The nth re-sending of a prompt is the nth entry of it in the file,
+    /// while an older envelope's addition, replayed over a file that
     /// already holds its occurrence, adds nothing.
     fn add_occurrence(recall: &mut Vec<String>, entry: &str, occurrence: usize) {
         let held = recall.iter().filter(|held| held.as_str() == entry).count();
@@ -1262,9 +1276,11 @@ enum OverlayMark {
     /// value another instance put there since is a reason to keep it.
     Remove,
 
-    /// The leaf leaves only while the file holds this value: a refused
-    /// entry's cleanup, which must not take a valid value another instance
-    /// put at the leaf since the resume read the refused one.
+    /// The leaf leaves only while the file holds this value.
+    ///
+    /// A refused entry's cleanup, which must not take a valid value
+    /// another instance put at the leaf since the resume read the refused
+    /// one.
     RemoveIf(toml::Value),
 }
 
@@ -1319,8 +1335,12 @@ struct Carried {
     bound: u64,
 }
 
-/// The setting a carried mark sits on: one of the five single-value slots,
-/// an overlay leaf by its keys, or a recall entry by its text and occurrence.
+/// The setting a carried mark sits on.
+///
+/// One of the five single-value slots, an overlay leaf by its keys, or a
+/// recall entry by its text and occurrence — what
+/// [`mark_revision`](Changes::mark_revision) reads and
+/// [`forget_mark`](Changes::forget_mark) reaches for a carried mark.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CarriedKey {
     /// The model the session runs.
@@ -1356,6 +1376,41 @@ enum CarriedKey {
     /// Found among the record's recall additions by the pair, as the
     /// additions are written to their occurrences.
     Recall(String, usize),
+}
+
+/// An edit a write refused on the snapshot it read: the coupled pair's key,
+/// as the snapshot carried it, with the revision it sat at and its value.
+///
+/// What [`settle_coupled`](SessionSaver::settle_coupled) hands the write and
+/// [`retire_refused`](SessionSaver::retire_refused) acts on once it lands:
+/// the revision names the exact mark refused, so a newer edit to the same
+/// key is left standing, and the value and spelling say which edit it was.
+#[derive(Debug, Clone)]
+struct Refused {
+    /// The overlay leaf refused.
+    ///
+    /// As the record's overlay map keys it, by the leaf's own keys: the
+    /// read limit or the cap, found again on the live record at the retire.
+    key: CarriedKey,
+
+    /// The revision the snapshot carried the mark at.
+    ///
+    /// What the live mark must still sit at when the write lands: a newer
+    /// edit to the same key, accepted while the write was out, sits above
+    /// it and stands.
+    revision: u64,
+
+    /// The key's dotted spelling, for the report.
+    ///
+    /// The layer's own spelling of the leaf, as the operator's log and the
+    /// dropped list name it.
+    spelled: String,
+
+    /// The value refused, as the layer stated it.
+    ///
+    /// The merged layer's value at the write — the edit's own, or the
+    /// companion's the file had moved under it.
+    value: String,
 }
 
 #[cfg(test)]
@@ -1445,11 +1500,12 @@ impl Staged {
     }
 }
 
-/// What the status bar's running total shows. The TUI persists and
-/// restores it, so a resumed session continues the count instead of
-/// restarting it at zero. A headless single-run has no live counter to
-/// carry, so it saves the spend halves as zeros — the context figure is
-/// the exception, read off the run that just finished.
+/// What the status bar's running total shows.
+///
+/// The TUI persists and restores it, so a resumed session continues the
+/// count instead of restarting it at zero. A headless single-run has no
+/// live counter to carry, so it saves the spend halves as zeros — the
+/// context figure is the exception, read off the run that just finished.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SessionTokens {
     /// Input tokens since the session began.
@@ -1530,6 +1586,7 @@ impl SessionSaver {
             history: Vec::new(),
             submitted: std::collections::HashMap::new(),
             coupling: None,
+            redactor: None,
             dropped: Arc::default(),
             defaults_hash: None,
             base_dir: sessions_dir(),
@@ -1553,6 +1610,7 @@ impl SessionSaver {
             history: Vec::new(),
             submitted: std::collections::HashMap::new(),
             coupling: None,
+            redactor: None,
             dropped: Arc::default(),
             defaults_hash: None,
             base_dir,
@@ -1608,9 +1666,12 @@ impl SessionSaver {
     /// its own: a `/clear`'s fresh saver records its resets there, and the
     /// ended session's pending save applies only its own changes. The
     /// submission counts ([`submitted`](Self::submitted)) go the same way:
-    /// a same-id copy keeps them, and a new identity starts them afresh —
-    /// the first `A` a `/clear`'d session sends is its first, not the next
-    /// of the session before it.
+    /// a same-id copy keeps them, and a new identity starts both the
+    /// history and the counts afresh — the first `A` a `/clear`'d session
+    /// sends is its first, not the next of the session before it, and a
+    /// resumed session's own list seeds its counts whole, whatever the
+    /// session before it recalled. The caller hands the new identity its
+    /// history next, as every path does.
     #[must_use]
     pub fn with_identity(&self, session_id: Uuid, model: String) -> Self {
         let changes = if session_id == self.session_id {
@@ -1621,10 +1682,11 @@ impl SessionSaver {
         } else {
             Arc::new(Mutex::new(Changes::default()))
         };
-        let submitted = if session_id == self.session_id {
-            self.submitted.clone()
+        let same = session_id == self.session_id;
+        let (history, submitted) = if same {
+            (self.history.clone(), self.submitted.clone())
         } else {
-            std::collections::HashMap::new()
+            (Vec::new(), std::collections::HashMap::new())
         };
         Self {
             changes,
@@ -1634,9 +1696,10 @@ impl SessionSaver {
             title: self.title.clone(),
             permission_mode: self.permission_mode,
             overlay: self.overlay.clone(),
-            history: self.history.clone(),
+            history,
             submitted,
             coupling: self.coupling,
+            redactor: self.redactor.clone(),
             dropped: Arc::clone(&self.dropped),
             defaults_hash: self.defaults_hash,
             base_dir: self.base_dir.clone(),
@@ -1718,14 +1781,64 @@ impl SessionSaver {
         self
     }
 
+    /// The pair this saver's writes judge the coupled limits against.
+    ///
+    /// A read-only view for the pins: `None` for a saver no launch or
+    /// refresh has given a pair, which judges nothing.
+    #[cfg(test)]
+    pub(crate) fn coupling(&self) -> Option<dch_config::fields::RunnerCoupling> {
+        self.coupling
+    }
+
+    /// Scrub the saved recall under `security.redact_secrets`.
+    ///
+    /// Set at the launch from the configuration's setting — the operator's,
+    /// which no session layer carries — and moved by a defaults edit that
+    /// adopts a new one, through the handle's
+    /// `refresh_recall_redaction`, which swaps the live saver's.
+    /// The redactor is built once here, its patterns compiled; every copy
+    /// shares it.
+    #[must_use]
+    pub(crate) fn with_redaction(mut self, on: bool) -> Self {
+        self.redactor = on.then(|| {
+            Arc::new(dch_telemetry::redact::Redactor::new(
+                dch_telemetry::Redaction::Common,
+                usize::MAX,
+            ))
+        });
+        self
+    }
+
+    /// Whether this saver's writes scrub the recall.
+    ///
+    /// Read by the handle as a defaults edit moves the setting: a saver
+    /// already under it is left alone, and one not under it is rebuilt.
+    pub(crate) fn recalls_redacted(&self) -> bool {
+        self.redactor.is_some()
+    }
+
+    /// Scrub each entry of `recall` under the setting, in place of the list.
+    ///
+    /// The write's one pass over the merged recall: the file's own entries
+    /// and the additions alike, so a prompt saved before the setting was
+    /// enabled is scrubbed by the next write under it, and a list is left
+    /// exactly as it was with the setting off.
+    fn scrub_recall(&self, recall: &mut [String]) {
+        if let Some(redactor) = &self.redactor {
+            for entry in recall.iter_mut() {
+                *entry = redactor.scrub_text(entry);
+            }
+        }
+    }
+
     /// The edits this saver's line has dropped at a write, each with why.
     ///
     /// A read-only view for the pins: the operator's log carries each drop
-    /// as it happens, and this is the same list, newest last, shared across
-    /// the copies so a publish's temporary reports where the live saver
-    /// reads.
+    /// as it happens, and this is the same list — the key, the revision the
+    /// write refused, and why — newest last, shared across the copies so a
+    /// publish's temporary reports where the live saver reads.
     #[cfg(test)]
-    pub(crate) fn dropped_edits(&self) -> Vec<(String, String)> {
+    pub(crate) fn dropped_edits(&self) -> Vec<(String, u64, String)> {
         self.dropped
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1827,6 +1940,7 @@ impl SessionSaver {
             history: self.history.clone(),
             submitted: self.submitted.clone(),
             coupling: self.coupling,
+            redactor: self.redactor.clone(),
             dropped: Arc::clone(&self.dropped),
             defaults_hash: self.defaults_hash,
             base_dir: self.base_dir.clone(),
@@ -2280,66 +2394,61 @@ impl SessionSaver {
         Ok(())
     }
 
-    /// Drop this record's marks of the coupled pair while the merged layer
-    /// breaks the pair's rule, until the layer stands as the loader accepts
-    /// it.
+    /// Decide, on the snapshot a write read, which of this record's marks
+    /// of the coupled pair the write refuses: the merged layer's pair is
+    /// judged as the loader judges it, and while it breaks, this record's
+    /// mark for the read limit first and then for the cap is dropped from
+    /// the written layer and named with the revision the snapshot carried.
     ///
     /// Two writers can each move one of the pair validly against the
     /// configuration they saw and meet on disk into a pair neither chose;
-    /// the write that meets it drops the edit invalid against the file's
-    /// newer companion — this record's mark for the read limit first, then
-    /// for the cap — and writes the rest, so the file keeps the other
-    /// writer's choice and the next resume adopts it whole. The runner's
-    /// own value is untouched: only the file forgoes the edit. A first
-    /// file's fallback carries this saver's block whatever the marks, so a
-    /// dropped key leaves the layer there too. The pair the file holds
+    /// the write that meets it forgoes the edit invalid against the file's
+    /// newer companion, and the file keeps the other writer's choice, so
+    /// the next resume adopts it whole. The runner's own value is untouched:
+    /// only the file forgoes the edit. A first file's fallback carries this
+    /// saver's block whatever the marks, so a dropped key leaves the layer
+    /// there too. The live record is not touched here — the refusal is
+    /// established by the write that carries it
+    /// ([`retire_refused`](Self::retire_refused)). The pair the file holds
     /// broken on its own, with nothing of this record's in it, is written as
     /// it stands and said in the log.
     fn settle_coupled(
-        &self,
         record: &mut Changes,
         settings: &mut Settings,
         base: &Settings,
         first_file: bool,
         coupling: dch_config::fields::RunnerCoupling,
-    ) {
-        let mut changed = false;
-        for keys in [
-            ["runner", "read_max_bytes"],
-            ["runner", "max_tool_output_chars"],
-        ] {
+    ) -> Vec<Refused> {
+        let mut refused = Vec::new();
+        loop {
             if !dch_config::fields::coupled_pair_broken(&settings.overlay, coupling) {
                 break;
             }
-            let key = CarriedKey::Overlay(keys.iter().map(ToString::to_string).collect());
-            if record.mark_revision(&key).is_none() {
-                continue;
-            }
-            let spelled = keys.join(".");
-            let value = settings
-                .overlay
-                .get(&spelled)
-                .map_or_else(|| "unset".to_string(), ToString::to_string);
-            let why = "the file's newer value for its coupled companion refuses it".to_string();
-            record.forget_mark(&key);
-            self.changes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .forget_mark(&key);
-            self.dropped
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push((spelled.clone(), why.clone()));
-            tracing::warn!(
-                target: "dch::session",
-                key = %spelled,
-                value = %value,
-                "a settings edit was dropped at the write: {why}"
-            );
-            changed = true;
-            break;
-        }
-        if changed {
+            let dropped = [
+                ["runner", "read_max_bytes"],
+                ["runner", "max_tool_output_chars"],
+            ]
+            .into_iter()
+            .find_map(|keys| {
+                let key = CarriedKey::Overlay(keys.iter().map(ToString::to_string).collect());
+                let revision = record.mark_revision(&key)?;
+                let spelled = keys.join(".");
+                let value = settings
+                    .overlay
+                    .get(&spelled)
+                    .map_or_else(|| "unset".to_string(), ToString::to_string);
+                record.forget_mark(&key);
+                Some(Refused {
+                    key,
+                    revision,
+                    spelled,
+                    value,
+                })
+            });
+            let Some(dropped) = dropped else {
+                break;
+            };
+            refused.push(dropped);
             *settings = record.over(base.clone());
             if first_file {
                 for spelled in dch_config::fields::COUPLED_KEYS {
@@ -2349,13 +2458,47 @@ impl SessionSaver {
                     }
                 }
             }
-            self.settle_coupled(record, settings, base, first_file, coupling);
-            return;
         }
         if dch_config::fields::coupled_pair_broken(&settings.overlay, coupling) {
             tracing::warn!(
                 target: "dch::session",
                 "the file's own read limit stands above its tool-output cap; written as it stands"
+            );
+        }
+        refused
+    }
+
+    /// Retire the edits a landed write refused, each by the revision the
+    /// write refused: the live mark goes only while it still sits at that
+    /// revision, and the drop is said.
+    ///
+    /// Called once the write that carried the refusal has landed, never
+    /// before: a write that fails leaves the live mark, so the retry
+    /// re-judges the edit against the file it then reads, and a newer edit
+    /// to the same key accepted while the write was out — a revision above
+    /// the refused one — stands for the next save, the refusal having been
+    /// of the earlier value alone.
+    fn retire_refused(&self, refused: &[Refused]) {
+        let mut live = self
+            .changes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut dropped = self
+            .dropped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for refused in refused {
+            if live.mark_revision(&refused.key) == Some(refused.revision) {
+                live.forget_mark(&refused.key);
+            }
+            let why = "the file's newer value for its coupled companion refuses it";
+            dropped.push((refused.spelled.clone(), refused.revision, why.to_string()));
+            tracing::warn!(
+                target: "dch::session",
+                key = %refused.spelled,
+                value = %refused.value,
+                revision = refused.revision,
+                "a settings edit was dropped at the write: {why}"
             );
         }
     }
@@ -2402,10 +2545,11 @@ impl SessionSaver {
             None => self.settings(),
         };
         let mut settings = record.over(base.clone());
-        if let Some(coupling) = self.coupling {
-            self.settle_coupled(&mut record, &mut settings, &base, first_file, coupling);
-        }
+        let refused = self.coupling.map_or_else(Vec::new, |coupling| {
+            Self::settle_coupled(&mut record, &mut settings, &base, first_file, coupling)
+        });
         settings.cap_the_recall();
+        self.scrub_recall(&mut settings.recall);
         let stored = StoredSession {
             format: FORMAT.to_string(),
             session_id: self.session_id,
@@ -2421,6 +2565,7 @@ impl SessionSaver {
             defaults_hash: settings.defaults_hash,
         };
         self.write_locked(&stored)?;
+        self.retire_refused(&refused);
         self.acknowledge(record.revision);
         Ok(())
     }
@@ -2651,17 +2796,18 @@ impl SessionSaver {
     /// totals and stamp as they were read, the coupled pair judged as a
     /// publish judges it ([`Self::settle_coupled`]); the revision is what
     /// the write of this envelope acknowledges once it lands.
-    fn envelope_over(&self, read: &StoredSession) -> (StoredSession, u64) {
+    fn envelope_over(&self, read: &StoredSession) -> (StoredSession, u64, Vec<Refused>) {
         let mut record = self.record();
         let mut envelope = read.clone();
         let base = Settings::of(read);
         let mut settings = record.over(base.clone());
-        if let Some(coupling) = self.coupling {
-            self.settle_coupled(&mut record, &mut settings, &base, false, coupling);
-        }
+        let refused = self.coupling.map_or_else(Vec::new, |coupling| {
+            Self::settle_coupled(&mut record, &mut settings, &base, false, coupling)
+        });
         settings.cap_the_recall();
+        self.scrub_recall(&mut settings.recall);
         settings.apply(&mut envelope);
-        (envelope, record.revision)
+        (envelope, record.revision, refused)
     }
 
     /// Land this saver's envelope over `read`, the document as it was read.
@@ -2685,15 +2831,19 @@ impl SessionSaver {
         read: &StoredSession,
         current: &dyn Fn() -> Result<StoredSession, SessionError>,
     ) -> Result<u64, SessionError> {
-        let (envelope, written) = self.envelope_over(read);
+        let (envelope, written, refused) = self.envelope_over(read);
         match self.write_stored_over(&envelope, envelope.saved_at, current) {
             Err(SessionError::Moved(_)) => {
                 let newer = current()?;
-                let (envelope, written) = self.envelope_over(&newer);
+                let (envelope, written, refused) = self.envelope_over(&newer);
                 self.write_stored_over(&envelope, envelope.saved_at, current)
+                    .map(|()| self.retire_refused(&refused))
                     .map(|()| written)
             }
-            landed => landed.map(|()| written),
+            landed => landed.map(|()| {
+                self.retire_refused(&refused);
+                written
+            }),
         }
     }
 
@@ -5269,7 +5419,7 @@ mod tests {
         assert_eq!(
             dropped
                 .iter()
-                .map(|(key, _)| key.as_str())
+                .map(|(key, _, _)| key.as_str())
                 .collect::<Vec<_>>(),
             vec!["runner.max_tool_output_chars"],
             "the dropped edit is reported at the write, with why"
@@ -5336,11 +5486,309 @@ mod tests {
             saver
                 .dropped_edits()
                 .iter()
-                .map(|(key, _)| key.as_str())
+                .map(|(key, _, _)| key.as_str())
                 .collect::<Vec<_>>(),
             vec!["runner.read_max_bytes"],
             "reported at the write"
         );
+    }
+
+    #[test]
+    fn a_newer_edit_to_the_key_a_write_refuses_stands_for_the_next_save() {
+        // Defaults put the read limit at 40 000 and the cap at 70 000. This
+        // saver marks a cap of 50 000, and another instance saves a read
+        // limit of 65 000. The write snapshots the 50 000; while it is out,
+        // the driver accepts a cap of 68 000 on the shared record. The
+        // snapshotted 50 000 is under the file's 65 000 and is refused —
+        // dropped from the written layer and reported by the revision the
+        // snapshot carried — while the live mark, sitting at a newer
+        // revision, stands: the next save writes 68 000.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        let mut raised = dch_config::SessionOverlay::new();
+        raised.set("runner.read_max_bytes", toml::Value::Integer(65_000));
+        write_envelope_with(dir.path(), id, stamp(10), &rows[..1], raised, None);
+        let path = dir.path().join(id.to_string()).join("session.json");
+        let coupling = dch_config::fields::RunnerCoupling {
+            read_max_bytes: 40_000,
+            max_tool_output_chars: 70_000,
+        };
+        let mut lowered = dch_config::SessionOverlay::new();
+        lowered.set("runner.max_tool_output_chars", toml::Value::Integer(50_000));
+        let saver = saver(dir.path(), id)
+            .with_coupling(coupling)
+            .with_overlay(lowered);
+        let for_hook = saver.with_identity(id, "test-model".to_string());
+        PUBLISH_SNAPSHOTTED.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let newer = dch_config::SessionOverlay::new();
+                let _ = newer;
+                for_hook.changed(|changes| {
+                    let at = changes.mark();
+                    changes.overlay.insert(
+                        vec!["runner".to_string(), "max_tool_output_chars".to_string()],
+                        (OverlayMark::Set(toml::Value::Integer(68_000)), at),
+                    );
+                });
+            }));
+        });
+        saver
+            .save_at(&rows, SessionTokens::default(), stamp(20))
+            .expect("the write lands");
+        let dropped = saver.dropped_edits();
+        assert_eq!(
+            dropped
+                .iter()
+                .map(|(key, _, _)| key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["runner.max_tool_output_chars"],
+            "the snapshotted cap is refused and reported"
+        );
+        let held = load_envelope(&path, id, dir.path()).expect("the file");
+        assert_eq!(
+            held.config.get("runner.max_tool_output_chars"),
+            None,
+            "the refused 50 000 is not written"
+        );
+        assert!(
+            saver.rewrite_metadata().expect("the next save lands"),
+            "the file stood"
+        );
+        let held = load_envelope(&path, id, dir.path()).expect("the file");
+        assert_eq!(
+            held.config.get("runner.max_tool_output_chars"),
+            Some(&toml::Value::Integer(68_000)),
+            "the newer accepted edit stands for the next save: the refusal was of the earlier revision alone"
+        );
+    }
+
+    #[test]
+    fn a_failed_write_leaves_the_refused_edit_for_the_retry_to_judge_again() {
+        // This saver's cap of 50 000 meets another instance's read limit of
+        // 65 000 on disk, and the write that would refuse it fails — the
+        // session directory will not take the staging. The live mark stays.
+        // Another instance then lowers the read limit to 40 000 on disk, and
+        // the retry lands the 50 000 over it: the retry judged the edit
+        // against the file it then read.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        let mut raised = dch_config::SessionOverlay::new();
+        raised.set("runner.read_max_bytes", toml::Value::Integer(65_000));
+        write_envelope_with(dir.path(), id, stamp(10), &rows[..1], raised, None);
+        let path = dir.path().join(id.to_string()).join("session.json");
+        let coupling = dch_config::fields::RunnerCoupling {
+            read_max_bytes: 40_000,
+            max_tool_output_chars: 70_000,
+        };
+        let mut lowered = dch_config::SessionOverlay::new();
+        lowered.set("runner.max_tool_output_chars", toml::Value::Integer(50_000));
+        let edit = saver(dir.path(), id)
+            .with_coupling(coupling)
+            .with_overlay(lowered);
+        let session_dir = dir.path().join(id.to_string());
+        saver(dir.path(), id)
+            .settled()
+            .rewrite_metadata()
+            .expect("a neutral save stands the lock file");
+        assert!(
+            session_dir.join("session.lock").exists(),
+            "the fixture: the lock exists, so the closed directory refuses the staging alone"
+        );
+        let opened = std::fs::metadata(&session_dir)
+            .expect("the directory")
+            .permissions();
+        let mut closed = opened.clone();
+        closed.set_readonly(true);
+        std::fs::set_permissions(&session_dir, closed).expect("the directory closes");
+        assert!(
+            edit.rewrite_metadata().is_err(),
+            "the write fails before it lands"
+        );
+        std::fs::set_permissions(&session_dir, opened).expect("the directory opens");
+        assert!(
+            edit.dropped_edits().is_empty(),
+            "a failed write refuses nothing: the edit is not reported dropped"
+        );
+        assert!(
+            edit.has_pending(),
+            "and the live mark stays with the record"
+        );
+        let mut lowered_read = dch_config::SessionOverlay::new();
+        lowered_read.set("runner.read_max_bytes", toml::Value::Integer(40_000));
+        let other = saver(dir.path(), id).with_overlay(lowered_read);
+        assert!(
+            other
+                .rewrite_metadata()
+                .expect("another instance's save lands"),
+            "the file stood"
+        );
+        assert!(
+            edit.rewrite_metadata().expect("the retry lands"),
+            "the file stood"
+        );
+        let held = load_envelope(&path, id, dir.path()).expect("the file");
+        assert_eq!(
+            held.config.get("runner.max_tool_output_chars"),
+            Some(&toml::Value::Integer(50_000)),
+            "the retry judged the edit against the file it then read, and it stands"
+        );
+        assert!(
+            edit.dropped_edits().is_empty(),
+            "nothing was refused on either write"
+        );
+    }
+
+    #[test]
+    fn a_landed_write_forgets_the_refused_mark_by_its_revision() {
+        // A first file's own pair is broken — a read limit of 65 000 over a
+        // cap of 50 000 — and the write refuses the read limit. Once the
+        // write lands, the live mark is gone by the revision the snapshot
+        // refused: nothing is left pending for a save that would write it.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        let coupling = dch_config::fields::RunnerCoupling {
+            read_max_bytes: 40_000,
+            max_tool_output_chars: 70_000,
+        };
+        let mut both = dch_config::SessionOverlay::new();
+        both.set("runner.read_max_bytes", toml::Value::Integer(65_000));
+        both.set("runner.max_tool_output_chars", toml::Value::Integer(50_000));
+        let saver = saver(dir.path(), id)
+            .with_coupling(coupling)
+            .with_overlay(both);
+        saver
+            .save_at(&rows, SessionTokens::default(), stamp(10))
+            .expect("the first file stands");
+        assert_eq!(
+            saver
+                .dropped_edits()
+                .iter()
+                .map(|(key, revision, _)| (key.as_str(), *revision))
+                .collect::<Vec<_>>(),
+            vec![("runner.read_max_bytes", 2)],
+            "the refusal is reported with the revision the snapshot carried: the read limit, marked after the cap"
+        );
+        let record = saver.record();
+        assert!(
+            !record
+                .overlay
+                .keys()
+                .any(|keys| keys.as_slice() == ["runner", "read_max_bytes"]),
+            "the live mark is gone after the write: by the refused revision"
+        );
+    }
+
+    #[test]
+    fn the_saved_recall_is_scrubbed_under_redact_secrets() {
+        // With `security.redact_secrets` on, a prompt carrying a provider
+        // key is scrubbed in the file's recall under the setting's own
+        // placeholder — the rule the model's view and the display are held
+        // to — while a prompt carrying no secret stands verbatim. With the
+        // setting off the key is written as it was typed, and a file saved
+        // before the setting was enabled is scrubbed by the next write under
+        // it, the file's own entries and the additions alike.
+        let secret = "rotate the key sk-live-0123456789abcdef now";
+        let plain = "a prompt with nothing to hide";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rows = sample_messages();
+        let redacting = |dir: &std::path::Path| {
+            saver(dir, Uuid::new_v4())
+                .with_redaction(true)
+                .with_history(vec![secret.to_string(), plain.to_string()])
+        };
+        let first = redacting(dir.path());
+        let first_id = first.session_id();
+        first
+            .save_at(&rows, SessionTokens::default(), stamp(10))
+            .expect("the first file stands");
+        let held = load_envelope(
+            &dir.path().join(first_id.to_string()).join("session.json"),
+            first_id,
+            dir.path(),
+        )
+        .expect("the file");
+        assert!(
+            held.history[0].contains("[REDACTED") && !held.history[0].contains("sk-live"),
+            "the key is scrubbed in the saved recall: {}",
+            held.history[0]
+        );
+        assert_eq!(
+            held.history[1], plain,
+            "and a prompt with no secret stands verbatim"
+        );
+
+        let plain_saver = saver(dir.path(), Uuid::new_v4()).with_history(vec![secret.to_string()]);
+        let plain_id = plain_saver.session_id();
+        plain_saver
+            .save_at(&rows, SessionTokens::default(), stamp(10))
+            .expect("the unredacted file stands");
+        let held = load_envelope(
+            &dir.path().join(plain_id.to_string()).join("session.json"),
+            plain_id,
+            dir.path(),
+        )
+        .expect("the file");
+        assert_eq!(
+            held.history,
+            vec![secret.to_string()],
+            "with the setting off the key is written as it was typed"
+        );
+
+        let later = saver(dir.path(), plain_id)
+            .with_redaction(true)
+            .with_title(Some("the titled session".to_string()));
+        later
+            .rewrite_metadata()
+            .expect("the next write under the setting lands");
+        let held = load_envelope(
+            &dir.path().join(plain_id.to_string()).join("session.json"),
+            plain_id,
+            dir.path(),
+        )
+        .expect("the file");
+        assert!(
+            held.history[0].contains("[REDACTED") && !held.history[0].contains("sk-live"),
+            "a file saved before the setting was enabled is scrubbed by the next write under it: {}",
+            held.history[0]
+        );
+    }
+
+    #[test]
+    fn a_file_round_trips_its_layer_recall_and_hash() {
+        // A file this version writes carries the session's own layer, its
+        // recall and its defaults hash under the one tag, `dch.v1`, and
+        // reads back whole.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut layer = dch_config::SessionOverlay::new();
+        layer.set("display.theme", toml::Value::String("nord".to_string()));
+        let fresh = Uuid::new_v4();
+        saver(dir.path(), fresh)
+            .with_overlay(layer)
+            .with_history(vec!["a prompt".to_string()])
+            .with_defaults_hash(Some(7))
+            .save_at(
+                &[sample_messages()[0].clone()],
+                SessionTokens::default(),
+                stamp(10),
+            )
+            .expect("the file stands");
+        let held = load_envelope(
+            &dir.path().join(fresh.to_string()).join("session.json"),
+            fresh,
+            dir.path(),
+        )
+        .expect("the file reads");
+        assert_eq!(held.format, "dch.v1", "tagged as this version writes it");
+        assert_eq!(
+            held.config.get("display.theme"),
+            Some(&toml::Value::String("nord".to_string())),
+            "with its layer"
+        );
+        assert_eq!(held.history, vec!["a prompt".to_string()], "its recall");
+        assert_eq!(held.defaults_hash, Some(7), "and its hash");
     }
 
     #[test]
