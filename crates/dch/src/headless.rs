@@ -773,15 +773,18 @@ fn session_notice(session_id: uuid::Uuid) -> String {
 /// Persist the run's transcript, the engine's history, and the context estimate.
 ///
 /// Both are written as the run left it, and a failed save never fails the
-/// run. The machine history lands first, so a crash between the two writes
-/// leaves the older display file beside it — the stale-pair rule then
-/// degrades a resume to the derive walk instead of trusting a
-/// snapshot that predates the transcript. The transcript is the
-/// artifact a user returns for, so both are written on every exit
-/// path the run resolves — success, failure, and cancel alike. A
-/// forced exit (the repeated interrupt) writes nothing: that run
-/// never resolved, so nothing is written for it. A save that itself
-/// fails only warns: the run's own outcome outranks the bookkeeping.
+/// run. The transcript lands first and the machine history under the
+/// publication it landed with, so the pair is tied by id and not by two
+/// clocks: a clock that stepped back cannot leave a fresh display beside the
+/// snapshot an earlier save wrote, since the resume rejects a machine file
+/// whose id is not the display's. A crash between the two writes leaves that
+/// mismatch, and the stale-pair rule degrades a resume to the derive walk
+/// instead of trusting a snapshot that predates the transcript. The
+/// transcript is the artifact a user returns for, so both are written on
+/// every exit path the run resolves — success, failure, and cancel alike. A
+/// forced exit (the repeated interrupt) writes nothing: that run never
+/// resolved, so nothing is written for it. A save that itself fails only
+/// warns: the run's own outcome outranks the bookkeeping.
 fn save_transcript(
     saver: &crate::session::SessionSaver,
     runner: &dch_loop::Runner,
@@ -791,15 +794,19 @@ fn save_transcript(
     let stamp = chrono::Utc::now();
     let history: Vec<loopctl::message::Message> =
         dch_loop::history_without_nudge(&runner.committed_history());
-    if let Err(err) = saver.save_machine(&history, stamp, compactions) {
-        tracing::warn!(error = %err, "machine history could not be saved");
-    }
     let tokens = crate::session::SessionTokens {
         context_tokens: runner.context_tokens(),
         ..crate::session::SessionTokens::default()
     };
-    if let Err(err) = saver.save_at(transcript, tokens, stamp) {
-        tracing::warn!(error = %err, "session transcript could not be saved");
+    let publication = match saver.save_at_typed(transcript, tokens, stamp, false) {
+        Ok(publication) => publication,
+        Err(err) => {
+            tracing::warn!(error = %err, "session transcript could not be saved");
+            return;
+        }
+    };
+    if let Err(err) = saver.save_machine(&history, stamp, compactions, Some(publication)) {
+        tracing::warn!(error = %err, "machine history could not be saved");
     }
 }
 
@@ -3670,6 +3677,61 @@ mod tests {
         assert!(
             unflagged.redacts_recall(),
             "without the flag the launch scrubs under the defaults"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_headless_save_pairs_the_machine_snapshot_with_the_transcript_it_wrote() {
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let id = uuid::Uuid::new_v4();
+        let saver = crate::session::SessionSaver::with_base_dir(
+            id,
+            "test-model".to_string(),
+            dir.path().to_path_buf(),
+        );
+        let now = chrono::Utc::now();
+        let row = |text: &str| dch_tui::TuiMessage::User {
+            text: text.to_string(),
+            timestamp: now,
+            steered: false,
+            unsent: false,
+        };
+        let first = saver
+            .save_at_typed(
+                &[row("turn A")],
+                crate::session::SessionTokens::default(),
+                now,
+                false,
+            )
+            .expect("the run's first save lands");
+        saver
+            .save_machine(
+                &[loopctl::message::Message::user("turn A's history")],
+                now,
+                0,
+                Some(first),
+            )
+            .expect("and its machine snapshot under it");
+        let runner = crate::tui::test_support::unreachable_runner().await;
+        save_transcript(&saver, &runner, &[row("turn A"), row("turn B")], 0);
+        let display = crate::session::load_with_meta_in(id, dir.path()).expect("the file");
+        assert_eq!(
+            display.publication, 2,
+            "the run's save is the session's second"
+        );
+        let (machine, _) = crate::session::load_machine_in(
+            id,
+            dir.path(),
+            display.saved_at,
+            display.publication,
+        )
+        .expect(
+            "the machine snapshot was written under the publication the transcript landed with",
+        );
+        assert_eq!(
+            machine.len(),
+            runner.committed_history().len(),
+            "the snapshot beside the transcript is the run's own, not the earlier save's"
         );
     }
 

@@ -736,11 +736,10 @@ mod tests {
             crate::session::SessionTokens::default(),
         );
         worker.join();
-        let session_at = crate::session::load_with_meta_in(id, &root)
-            .unwrap()
-            .saved_at;
+        let loaded = crate::session::load_with_meta_in(id, &root).unwrap();
+        let session_at = loaded.saved_at;
         assert!(
-            crate::session::load_machine_in(id, &root, session_at).is_none(),
+            crate::session::load_machine_in(id, &root, session_at, loaded.publication).is_none(),
             "a display-only save never adopts a machine half it did not write"
         );
 
@@ -754,11 +753,10 @@ mod tests {
             saver: None,
         });
         worker.join();
-        let session_at = crate::session::load_with_meta_in(id, &root)
-            .unwrap()
-            .saved_at;
+        let loaded = crate::session::load_with_meta_in(id, &root).unwrap();
+        let session_at = loaded.saved_at;
         assert!(
-            crate::session::load_machine_in(id, &root, session_at).is_some(),
+            crate::session::load_machine_in(id, &root, session_at, loaded.publication).is_some(),
             "the machine half landing after restores the pair"
         );
     }

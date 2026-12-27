@@ -2358,6 +2358,7 @@ mod tests {
                 &[loopctl::message::Message::user("M1's history")],
                 now + chrono::Duration::minutes(30),
                 0,
+                None,
             )
             .expect("the machine snapshot lands between the two");
         saver
@@ -2413,6 +2414,7 @@ mod tests {
                 &[loopctl::message::Message::user("M1's history")],
                 now + chrono::Duration::seconds(1),
                 0,
+                None,
             )
             .expect("the machine snapshot lands after the queued publish");
         let (tx, _rx) = mpsc::unbounded_channel();
@@ -3694,11 +3696,12 @@ mod tests {
             "A's reply rows reach A's file, filed under the saver kept for A"
         );
         let loaded = crate::session::load_with_meta_in(first, dir.path()).expect("A's file stands");
-        let (machine, _) = crate::session::load_machine_in(first, dir.path(), loaded.saved_at)
-            .expect(
-                "A's history is filed under A, stamped no earlier than the rows beside it: \
+        let (machine, _) =
+            crate::session::load_machine_in(first, dir.path(), loaded.saved_at, loaded.publication)
+                .expect(
+                    "A's history is filed under A, stamped no earlier than the rows beside it: \
                  the pair rule keeps it adoptable",
-            );
+                );
         assert!(
             format!("{machine:?}").contains("as the engine holds it"),
             "under A's saver, the engine history the hook published: {machine:?}"

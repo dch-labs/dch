@@ -19,7 +19,7 @@ mod permissions_bridge;
 mod rebuilds;
 mod session;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 mod transcript;
 
 /// Run the interactive session and return the process exit code.

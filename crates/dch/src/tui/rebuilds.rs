@@ -1598,11 +1598,10 @@ mod tests {
             text.contains("nothing to compact"),
             "the notice names the decline: {text}"
         );
-        let session_at = crate::session::load_with_meta_in(id, &root)
-            .unwrap()
-            .saved_at;
+        let loaded = crate::session::load_with_meta_in(id, &root).unwrap();
+        let session_at = loaded.saved_at;
         assert!(
-            crate::session::load_machine_in(id, &root, session_at).is_none(),
+            crate::session::load_machine_in(id, &root, session_at, loaded.publication).is_none(),
             "a declined pass republishes nothing"
         );
     }

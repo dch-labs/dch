@@ -1446,6 +1446,20 @@ fn rebound(
 }
 
 impl WaitingDisplay {
+    /// Whether `self` carries at least what `other` does, as a later save of
+    /// its session.
+    ///
+    /// The kind rule the queue's supersession reads: a transcript carries
+    /// rows and the envelope, so it supersedes a transcript or an envelope; an
+    /// envelope carries no rows, so it supersedes an envelope alone — an owed
+    /// transcript stays owed behind a newer envelope until a transcript save
+    /// lands, as [`retire_superseded_debt`](PendingSaves::retire_superseded_debt)
+    /// already read it. Another session's entry supersedes nothing here.
+    fn supersedes(&self, other: &WaitingDisplay) -> bool {
+        self.session_id() == other.session_id()
+            && (matches!(self, Self::Published(_)) || matches!(other, Self::Metadata { .. }))
+    }
+
     /// The session this save is destined for.
     ///
     /// Read off the pinned saver in both arms — the one identity the
@@ -1631,6 +1645,29 @@ struct PendingSaves {
 }
 
 impl PendingSaves {
+    /// The display entry the writer takes next, as a clone it can write.
+    ///
+    /// `None` when the writer holds none in flight.
+    fn display_front(&self) -> Option<WaitingDisplay> {
+        self.in_flight_display.first().cloned()
+    }
+
+    /// The machine snapshot the writer takes next, its parts read off the
+    /// queue's entry: the history shared, the stamp, the compaction count,
+    /// and the pinned saver.
+    ///
+    /// `None` when the writer holds none in flight.
+    fn machine_front(&self) -> Option<TakenMachine> {
+        self.in_flight_machine.first().map(|snapshot| {
+            (
+                Arc::clone(&snapshot.messages),
+                snapshot.saved_at,
+                snapshot.compactions,
+                snapshot.saver.clone(),
+            )
+        })
+    }
+
     /// The next place in the queue order.
     ///
     /// Counted up by one on every take; the places are only ever compared
@@ -1801,21 +1838,24 @@ impl PendingSaves {
     /// flight is newer than anything owed — it was pinned from a saver at
     /// least as stamped, and a publish after a stamp clones the stamped
     /// saver — and among the owed entries themselves only a session's
-    /// newest survives. Superseded entries are dropped, never written: an
-    /// older failure must not stand beside or behind a newer save, where a
-    /// later metadata save's newest-wins rule would take the newer entry
-    /// with it. Read against the pool and the queue as they stand when the
-    /// caller walks them, before any entry is put back.
+    /// newest survives. Newer is judged by kind as well as by place
+    /// ([`supersedes`](WaitingDisplay::supersedes)): a transcript gives way
+    /// only to a transcript, since only a transcript carries its rows, while
+    /// an envelope gives way to either. Superseded entries are dropped,
+    /// never written: an older failure must not stand beside or behind a
+    /// newer save, where a later metadata save's newest-wins rule would take
+    /// the newer entry with it. Read against the pool and the queue as they
+    /// stand when the caller walks them, before any entry is put back.
     fn owed_is_superseded(&self, owed: &[WaitingDisplay], index: usize) -> bool {
         owed.get(index).is_some_and(|entry| {
             owed.iter()
                 .skip(index.saturating_add(1))
-                .any(|later| later.session_id() == entry.session_id())
+                .any(|later| later.supersedes(entry))
                 || self
                     .display
                     .iter()
                     .chain(self.in_flight_display.iter())
-                    .any(|waiting| waiting.session_id() == entry.session_id())
+                    .any(|waiting| waiting.supersedes(entry))
         })
     }
 
@@ -1917,19 +1957,8 @@ impl PendingSaves {
     /// the file's content is still what stood before it, and its turns
     /// remain newer than the file's.
     fn retire_superseded_debt(&mut self, written: &WaitingDisplay) {
-        let (id, revision, envelopes_only) = match written {
-            WaitingDisplay::Published(snapshot) => {
-                (snapshot.saver.session_id(), snapshot.revision, false)
-            }
-            WaitingDisplay::Metadata {
-                saver, revision, ..
-            } => (saver.session_id(), *revision, true),
-        };
-        self.retry.retain(|owed| {
-            owed.session_id() != id
-                || owed.revision() > revision
-                || (envelopes_only && matches!(owed, WaitingDisplay::Published(_)))
-        });
+        self.retry
+            .retain(|owed| !written.supersedes(owed) || owed.revision() > written.revision());
     }
 
     /// Whether a save of `written`'s session stamped after it already stands in a queue half.
@@ -2292,6 +2321,18 @@ type WaitFn = std::sync::Arc<
         + Sync,
 >;
 
+/// A machine snapshot as the writer takes it.
+///
+/// The history shared behind its `Arc`, the stamp it was read at, the
+/// compaction count, and the saver it is pinned to — read off the queue's
+/// entry under the lock, so the write runs without one.
+type TakenMachine = (
+    Arc<Vec<loopctl::message::Message>>,
+    chrono::DateTime<chrono::Utc>,
+    u32,
+    Option<Arc<crate::session::SessionSaver>>,
+);
+
 impl TranscriptWorker {
     /// Spawn the writer for `saver` and return its publish handle.
     ///
@@ -2339,12 +2380,95 @@ impl TranscriptWorker {
         )
     }
 
+    /// One iteration of the writer's loop: the display entry at the front and
+    /// the machine snapshot at the front of its half, written and settled.
+    ///
+    /// The display's outcome reaches the machine half: a transcript that lands
+    /// hands the snapshot of its session the publication it landed under, so
+    /// the pair is tied by id; a transcript that gives way takes the snapshot
+    /// taken with it out of the way rather than write an engine history the
+    /// file has outgrown. A snapshot behind a metadata save, or of another
+    /// session, pairs with the display file as it stands.
+    fn write_taken(
+        pending: &Arc<std::sync::Mutex<PendingSaves>>,
+        display: Option<WaitingDisplay>,
+        machine: Option<TakenMachine>,
+    ) {
+        let mut landed: Option<(uuid::Uuid, u64)> = None;
+        let mut gave_way: Option<uuid::Uuid> = None;
+        if let Some(waiting) = display {
+            let written: Result<Option<u64>, crate::session::SessionError> = match &waiting {
+                WaitingDisplay::Published(snapshot) => snapshot
+                    .saver
+                    .save_at_typed(
+                        &snapshot.messages,
+                        snapshot.tokens,
+                        snapshot.saved_at,
+                        snapshot.retried,
+                    )
+                    .map(Some),
+                WaitingDisplay::Metadata { saver, .. } => saver.rewrite_metadata().map(|_| None),
+            };
+            let mut guard = pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match written {
+                Ok(publication) => {
+                    landed = publication.map(|at| (waiting.session_id(), at));
+                    guard.settle_display_write(&waiting, true);
+                }
+                Err(
+                    err @ (crate::session::SessionError::Moved(_)
+                    | crate::session::SessionError::Superseded(_)),
+                ) => {
+                    tracing::warn!(
+                        error = %err,
+                        "session transcript gave way to a newer save of the file"
+                    );
+                    if matches!(waiting, WaitingDisplay::Published(_)) {
+                        gave_way = Some(waiting.session_id());
+                    }
+                    guard.settle_display_given_way();
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "session transcript could not be saved");
+                    guard.settle_display_write(&waiting, false);
+                }
+            }
+        }
+        if let Some((messages, saved_at, compactions, saver)) = machine {
+            let pinned = saver.as_ref();
+            let session = pinned.map(|pinned| pinned.session_id());
+            let paired = landed
+                .as_ref()
+                .filter(|(at, _)| Some(*at) == session)
+                .map(|(_, publication)| *publication);
+            if gave_way.is_some() && gave_way == session {
+                tracing::debug!(
+                    "the machine snapshot taken with a transcript that gave way is not written"
+                );
+            } else {
+                let written = pinned
+                    .map(|pinned| pinned.save_machine(&messages, saved_at, compactions, paired));
+                if let Some(Err(err)) = written {
+                    tracing::warn!(error = %err, "machine history could not be saved");
+                }
+            }
+            let mut guard = pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.in_flight_machine.remove(0);
+        }
+    }
+
     /// The writer body every spawn variant shares.
     ///
     /// Runs the loop — wait through the injected `wait`, take the
     /// newest snapshot, save it — and returns the handle/worker pair
     /// wired to one slot, signal, and shutdown flag. The variants
-    /// differ only in the wait they inject.
+    /// differ only in the wait they inject. Each turn of the loop writes one
+    /// display entry and one machine snapshot
+    /// ([`write_taken`](Self::write_taken)).
     fn spawn_inner(
         saver: Arc<crate::session::SessionSaver>,
         signal: Arc<std::sync::Condvar>,
@@ -2374,66 +2498,12 @@ impl TranscriptWorker {
                         let guard = thread_pending
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        (
-                            guard.in_flight_display.first().cloned(),
-                            guard.in_flight_machine.first().map(|snapshot| {
-                                (
-                                    std::sync::Arc::clone(&snapshot.messages),
-                                    snapshot.saved_at,
-                                    snapshot.compactions,
-                                    snapshot.saver.clone(),
-                                )
-                            }),
-                        )
+                        (guard.display_front(), guard.machine_front())
                     };
                     if display.is_none() && machine.is_none() {
                         break;
                     }
-                    if let Some(waiting) = display {
-                        let written: Result<(), crate::session::SessionError> = match &waiting {
-                            WaitingDisplay::Published(snapshot) => snapshot.saver.save_at_typed(
-                                &snapshot.messages,
-                                snapshot.tokens,
-                                snapshot.saved_at,
-                                snapshot.retried,
-                            ),
-                            WaitingDisplay::Metadata { saver, .. } => {
-                                saver.rewrite_metadata().map(|_| ())
-                            }
-                        };
-                        let mut guard = thread_pending
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        match written {
-                            Ok(()) => guard.settle_display_write(&waiting, true),
-                            Err(
-                                err @ (crate::session::SessionError::Moved(_)
-                                | crate::session::SessionError::Superseded(_)),
-                            ) => {
-                                tracing::warn!(
-                                    error = %err,
-                                    "session transcript gave way to a newer save of the file"
-                                );
-                                guard.settle_display_given_way();
-                            }
-                            Err(err) => {
-                                tracing::warn!(error = %err, "session transcript could not be saved");
-                                guard.settle_display_write(&waiting, false);
-                            }
-                        }
-                    }
-                    if let Some((messages, saved_at, compactions, saver)) = machine {
-                        let written = saver
-                            .as_ref()
-                            .map(|pinned| pinned.save_machine(&messages, saved_at, compactions));
-                        if let Some(Err(err)) = written {
-                            tracing::warn!(error = %err, "machine history could not be saved");
-                        }
-                        let mut guard = thread_pending
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        guard.in_flight_machine.remove(0);
-                    }
+                    Self::write_taken(&thread_pending, display, machine);
                     let guard = thread_pending
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -7867,6 +7937,155 @@ mod tests {
         assert_eq!(worker.join(), 0);
     }
 
+    fn owed_kinds(handle: &TranscriptHandle) -> Vec<&'static str> {
+        let pending = handle
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pending
+            .retry
+            .iter()
+            .map(|waiting| match waiting {
+                WaitingDisplay::Published(_) => "transcript",
+                WaitingDisplay::Metadata { .. } => "envelope",
+            })
+            .collect()
+    }
+
+    fn waiting_kinds(handle: &TranscriptHandle) -> Vec<&'static str> {
+        let pending = handle
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pending
+            .display
+            .iter()
+            .map(|waiting| match waiting {
+                WaitingDisplay::Published(_) => "transcript",
+                WaitingDisplay::Metadata { .. } => "envelope",
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_owed_transcript_stays_owed_behind_a_newer_envelope() {
+        let (saver, _dir, _id) = worker_saver();
+        let handle = TranscriptHandle::handle_without_writer(Arc::clone(&saver));
+        handle.send(
+            vec![user("the completed turn")],
+            crate::session::SessionTokens::default(),
+        );
+        let transcript = take_as_the_writer(&handle);
+        handle.relabel_model("the committed model");
+        assert!(
+            handle.persist_metadata(),
+            "the commit queues its envelope behind the transcript in flight"
+        );
+        let envelope = take_as_the_writer(&handle);
+        {
+            let mut pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.settle_display_write(&transcript, false);
+            pending.settle_display_write(&envelope, false);
+        }
+        assert_eq!(
+            owed_kinds(&handle),
+            vec!["transcript", "envelope"],
+            "both writes failed: the transcript and the envelope are owed"
+        );
+        assert!(
+            handle.persist_metadata(),
+            "the commit moves the owed saves back"
+        );
+        assert_eq!(
+            waiting_kinds(&handle),
+            vec!["transcript", "envelope"],
+            "the transcript goes back first and the envelope behind it: an envelope carries no rows and retires none"
+        );
+    }
+
+    #[test]
+    fn an_owed_envelope_gives_way_to_a_waiting_transcript_but_not_vice_versa() {
+        let (saver, _dir, _id) = worker_saver();
+        let handle = TranscriptHandle::handle_without_writer(Arc::clone(&saver));
+        handle.send(
+            vec![user("the completed turn")],
+            crate::session::SessionTokens::default(),
+        );
+        let transcript = take_as_the_writer(&handle);
+        handle.relabel_model("the committed model");
+        assert!(
+            handle.persist_metadata(),
+            "the envelope waits behind the transcript"
+        );
+        {
+            let mut pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.settle_display_write(&transcript, false);
+        }
+        assert_eq!(
+            owed_kinds(&handle),
+            vec!["transcript"],
+            "the transcript alone is owed"
+        );
+        assert_eq!(
+            waiting_kinds(&handle),
+            vec!["envelope"],
+            "behind the envelope that waits"
+        );
+        assert!(
+            handle.persist_metadata(),
+            "the transcript moves back; the waiting envelope does not retire it"
+        );
+        assert_eq!(owed_kinds(&handle), Vec::<&str>::new());
+        assert_eq!(
+            waiting_kinds(&handle),
+            vec!["transcript", "envelope"],
+            "ahead of the envelope that waits"
+        );
+
+        let (saver, _dir, _id) = worker_saver();
+        let handle = TranscriptHandle::handle_without_writer(Arc::clone(&saver));
+        handle.send(
+            vec![user("the completed turn")],
+            crate::session::SessionTokens::default(),
+        );
+        let transcript = take_as_the_writer(&handle);
+        handle.relabel_model("the committed model");
+        assert!(
+            handle.persist_metadata(),
+            "the envelope waits behind the transcript"
+        );
+        {
+            let mut pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.settle_display_write(&transcript, true);
+            let envelope = pending.display.remove(0);
+            pending.in_flight_display.push(envelope.clone());
+            pending.settle_display_write(&envelope, false);
+        }
+        assert_eq!(owed_kinds(&handle), vec!["envelope"]);
+        handle.send(
+            vec![user("the completed turn"), user("the next turn")],
+            crate::session::SessionTokens::default(),
+        );
+        assert!(
+            owed_kinds(&handle).is_empty(),
+            "the owed envelope gives way"
+        );
+        assert_eq!(
+            waiting_kinds(&handle),
+            vec!["transcript"],
+            "to the waiting transcript, which carries its envelope"
+        );
+    }
+
     #[test]
     fn an_owed_transcript_moves_back_into_the_writer_s_way_as_a_retry() {
         let (saver, _dir, id) = worker_saver();
@@ -7927,58 +8146,50 @@ mod tests {
         assert_eq!(pending.machine.len(), 1, "the machine read waits behind it");
     }
 
+    #[cfg(unix)]
     #[test]
-    fn a_machine_read_older_than_another_instance_s_save_gives_way_with_the_display() {
-        let (saver, dir, id) = worker_saver();
-        let handle = TranscriptHandle::handle_without_writer(Arc::clone(&saver));
-        let opened = user("the opening turn");
+    fn a_machine_snapshot_taken_with_a_transcript_that_gave_way_is_not_written() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = tempfile::tempdir().expect("sessions tempdir");
+        let id = uuid::Uuid::new_v4();
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            id,
+            "the file's model".to_string(),
+            base.path().to_path_buf(),
+        ));
+        let (handle, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
+        let opening = user("the opening turn");
         handle.send(
-            vec![opened.clone()],
+            vec![opening.clone()],
             crate::session::SessionTokens::default(),
         );
-        let first = take_as_the_writer(&handle);
-        first
-            .saver()
-            .save_at_typed(
-                std::slice::from_ref(&opened),
-                crate::session::SessionTokens::default(),
-                first.stamped_at(),
-                false,
-            )
-            .expect("the opening turn lands");
-        {
-            let mut pending = handle
-                .pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            pending.settle_display_write(&first, true);
-        }
+        let dir = base.path().join(id.to_string());
+        wait_until("the opening turn reaches the file", || {
+            crate::session::load_with_meta_in(id, base.path()).is_ok()
+        });
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555))
+            .expect("the session directory goes read-only");
         handle.send(
-            vec![opened.clone(), user("A's unsaved turn")],
+            vec![opening.clone(), user("A's unsaved turn")],
             crate::session::SessionTokens::default(),
         );
-        let failed = take_as_the_writer(&handle);
-        {
-            let mut pending = handle
-                .pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            pending.settle_display_write(&failed, false);
-        }
-        handle.send_machine(machine(vec![loopctl::message::Message::user(
-            "A's machine read",
-        )]));
+        wait_until("A's publish is attempted and fails", || {
+            owed(&handle).len() == 1
+        });
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))
+            .expect("the directory is writable again");
         let other = crate::session::SessionSaver::with_base_dir(
             id,
-            "worker-model".to_string(),
-            dir.path().to_path_buf(),
+            "the file's model".to_string(),
+            base.path().to_path_buf(),
         )
         .settled();
-        other
-            .save_at(
-                &[opened, user("B's newer turn")],
+        let publication = other
+            .save_at_typed(
+                &[opening, user("B's newer turn")],
                 crate::session::SessionTokens::default(),
                 chrono::Utc::now(),
+                false,
             )
             .expect("the other instance's display lands");
         other
@@ -7986,73 +8197,29 @@ mod tests {
                 &[loopctl::message::Message::user("B's machine read")],
                 chrono::Utc::now(),
                 0,
+                Some(publication),
             )
-            .expect("and its machine snapshot");
-        let display_saved_at = crate::session::load_with_meta_in(id, dir.path())
-            .expect("the other instance's file")
-            .saved_at;
-        let (retried, machine_read) = {
-            let mut pending = handle
-                .pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let retried = pending.display.remove(0);
-            pending.in_flight_display.push(retried.clone());
-            let machine_read = pending.machine.remove(0);
-            let pinned = machine_read.saver.clone();
-            let (messages, saved_at, compactions) = (
-                std::sync::Arc::clone(&machine_read.messages),
-                machine_read.saved_at,
-                machine_read.compactions,
-            );
-            pending.in_flight_machine.push(machine_read);
-            (retried, (pinned, messages, saved_at, compactions))
-        };
-        let WaitingDisplay::Published(snapshot) = &retried else {
-            panic!("the owed entry is a transcript")
-        };
-        assert!(
-            snapshot.retried,
-            "spliced back by the machine publish's arrival"
-        );
-        let refused = retried
-            .saver()
-            .save_at_typed(
-                &snapshot.messages,
-                snapshot.tokens,
-                snapshot.saved_at,
-                snapshot.retried,
-            )
-            .expect_err("the retry gives way to the other instance's rows");
-        assert!(
-            matches!(
-                refused,
-                crate::session::SessionError::Superseded(moved) if moved == id
-            ),
-            "{refused:?}"
-        );
-        let (pinned, messages, saved_at, compactions) = machine_read;
-        let refused = pinned
-            .expect("the read is pinned")
-            .save_machine(&messages, saved_at, compactions)
-            .expect_err("the machine read, older than the other instance's display, gives way too");
-        assert!(
-            matches!(
-                refused.downcast_ref::<crate::session::SessionError>(),
-                Some(crate::session::SessionError::Superseded(moved)) if *moved == id
-            ),
-            "{refused}"
-        );
-        let (messages, _) = crate::session::load_machine_in(id, dir.path(), display_saved_at)
-            .expect("the other instance's machine snapshot stands beside its display file");
+            .expect("and its machine snapshot under it");
+        handle.send_machine(machine(vec![loopctl::message::Message::user(
+            "A's machine read",
+        )]));
+        wait_until("the retry is attempted and gives way", || drained(&handle));
+        assert!(owed(&handle).is_empty(), "not owed again");
+        let display =
+            crate::session::load_with_meta_in(id, base.path()).expect("the other instance's file");
+        let (messages, _) =
+            crate::session::load_machine_in(id, base.path(), display.saved_at, publication)
+                .expect("the other instance's pair still stands");
         assert_eq!(
             messages
                 .iter()
                 .map(loopctl::message::Message::text_content)
                 .collect::<Vec<_>>(),
             vec!["B's machine read".to_string()],
-            "not overwritten by the older read"
+            "the snapshot taken with the transcript that gave way never replaced it"
         );
+        drop(handle);
+        assert_eq!(worker.join(), 0);
     }
 
     #[cfg(unix)]

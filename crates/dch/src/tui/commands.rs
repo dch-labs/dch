@@ -2316,6 +2316,7 @@ mod tests {
                 &[loopctl::message::Message::user("the older machine turn")],
                 chrono::Utc::now(),
                 0,
+                None,
             )
             .expect("the disk machine lands");
         let queued_saver = Arc::new(
@@ -2434,6 +2435,7 @@ mod tests {
                 &[loopctl::message::Message::user("the older machine turn")],
                 chrono::Utc::now(),
                 0,
+                None,
             )
             .expect("the disk machine lands");
         let transcript = TranscriptHandle::handle_without_writer(Arc::clone(&disk_saver));

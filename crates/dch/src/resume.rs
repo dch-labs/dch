@@ -575,7 +575,7 @@ pub(crate) fn load_for_resume_in_with_floor(
         })
         .collect();
     let (machine, machine_compactions) =
-        match crate::session::load_machine_in(id, base, machine_floor) {
+        match crate::session::load_machine_in(id, base, machine_floor, loaded.publication) {
             Some((messages, compactions)) => (
                 Some(dch_loop::history_without_nudge(&messages)),
                 compactions,
@@ -1927,6 +1927,7 @@ mod tests {
                 ],
                 stamp,
                 0,
+                None,
             )
             .unwrap();
         let outcome = load_for_resume_in(id, &root).unwrap();
@@ -1986,6 +1987,7 @@ mod tests {
                 )],
                 stamp,
                 0,
+                None,
             )
             .unwrap();
         let outcome = load_for_resume_in(id, &root).unwrap();
@@ -2732,7 +2734,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(5));
         let stamp = chrono::Utc::now();
         saver
-            .save_machine(machine, stamp, 0)
+            .save_machine(machine, stamp, 0, None)
             .expect("save the engine half");
     }
 
@@ -2853,6 +2855,7 @@ mod tests {
             "saved_at": chrono::Utc::now(),
             "messages": compacted,
             "compactions": 2,
+            "publication": 1,
         });
         let machine_path = dir.path().join(id.to_string()).join("machine.json");
         std::fs::create_dir_all(machine_path.parent().expect("the session dir"))
