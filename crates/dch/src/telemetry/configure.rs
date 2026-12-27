@@ -23,7 +23,7 @@ use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 use dch_config::{
-    CaptureConfig, DchConfig, DetailConfig, LangfuseTracesConfig, MetricsModeConfig,
+    CaptureConfig, DchConfig, DetailConfig, LangfuseTracesConfig, LogsConfig, MetricsModeConfig,
     ProtocolConfig, SinkConfig,
 };
 #[cfg(feature = "telemetry-otel")]
@@ -278,15 +278,19 @@ fn sink_of(sink: &SinkConfig, instance: &Instance, lookup: EnvLookup<'_>) -> Sin
             protocol,
             metrics,
             service_name,
+            logs,
             headers_env,
             capture,
         } => SinkOptions::Otlp(otlp_options(
-            endpoint,
-            *protocol,
-            *metrics,
-            service_name,
-            headers_env,
-            capture,
+            &OtlpTable {
+                endpoint,
+                protocol: *protocol,
+                metrics: *metrics,
+                service_name,
+                logs: *logs == LogsConfig::On,
+                headers_env,
+                capture,
+            },
             lookup,
         )),
         SinkConfig::Langfuse { host, traces } => SinkOptions::Langfuse(LangfuseSinkOptions {
@@ -370,34 +374,72 @@ fn resolve_headers(
     (headers, unset)
 }
 
+/// An OTLP table's keys as the loader read them, for [`otlp_options`].
+///
+/// The borrow the mapping reads: nothing is cloned here that the options do
+/// not come to own, and the headers resolve through the lookup at the mapping.
+struct OtlpTable<'a> {
+    /// The collector's base URL.
+    ///
+    /// `http://localhost:4318` unless the table named one.
+    endpoint: &'a str,
+    /// The transport the exporter speaks.
+    ///
+    /// `http` or `grpc`, as the table spells it.
+    protocol: ProtocolConfig,
+    /// How run and subsystem metrics reach the collector.
+    ///
+    /// `pipeline` unless the table narrows it.
+    metrics: MetricsModeConfig,
+    /// The service name the resource carries.
+    ///
+    /// `dch` unless the table names the identity a collector groups under.
+    service_name: &'a str,
+    /// Whether the table also carries the host's log events.
+    ///
+    /// `false` unless the table asks; the binary builds the logs pipeline
+    /// only when it does, and only in a build that has one.
+    logs: bool,
+    /// A header name to the environment variable that holds its value.
+    ///
+    /// Resolved here and now, through the lookup.
+    headers_env: &'a std::collections::BTreeMap<String, String>,
+    /// The content classes the exporter may carry.
+    ///
+    /// Narrowing the global policy, class by class.
+    capture: &'a [CaptureConfig],
+}
+
 /// The OTLP exporter's options from its table, its headers resolved as the
 /// http sink's are.
 ///
 /// The protocol and the metrics mode map class by class; a `grpc` table
 /// is carried as asked, and the builder refuses it in a build without the
 /// feature that speaks it.
-fn otlp_options(
-    endpoint: &str,
-    protocol: ProtocolConfig,
-    metrics: MetricsModeConfig,
-    service_name: &str,
-    headers_env: &std::collections::BTreeMap<String, String>,
-    capture: &[CaptureConfig],
-    lookup: EnvLookup<'_>,
-) -> OtlpSinkOptions {
+fn otlp_options(table: &OtlpTable<'_>, lookup: EnvLookup<'_>) -> OtlpSinkOptions {
+    let OtlpTable {
+        endpoint,
+        protocol,
+        metrics,
+        service_name,
+        logs,
+        headers_env,
+        capture,
+    } = table;
     let (headers, unset_headers) = resolve_headers(headers_env, lookup);
     OtlpSinkOptions {
-        endpoint: endpoint.to_owned(),
-        protocol: match protocol {
+        endpoint: (*endpoint).to_owned(),
+        protocol: match *protocol {
             ProtocolConfig::Http => Protocol::Http,
             ProtocolConfig::Grpc => Protocol::Grpc,
         },
-        metrics: match metrics {
+        metrics: match *metrics {
             MetricsModeConfig::Off => MetricsMode::Off,
             MetricsModeConfig::SpanAttributes => MetricsMode::SpanAttributes,
             MetricsModeConfig::Pipeline => MetricsMode::Pipeline,
         },
-        service_name: service_name.to_owned(),
+        service_name: (*service_name).to_owned(),
+        logs: *logs,
         headers,
         unset_headers,
         capture: capture.iter().copied().map(capture_of).collect(),
@@ -628,11 +670,13 @@ type MetricsHooks = (Arc<MetricsObserver>, Arc<MetricsRegistry>);
 /// The companion's one place: built here and only here, where
 /// [`export::build`] answered `Ok`, so a table the exporter refuses — a
 /// credential over cleartext, an endpoint it cannot parse — ships no logs
-/// either. Its layer joins the extra layers and its provider is the
-/// caller's to shut down with the exporter; `None` when the exporter stood
-/// and the pipeline could not be built, which is said as its own skip —
-/// a credential the logs' own environment variable states over a cleartext
-/// endpoint among those refusals.
+/// either. Whether it ships any at all is the table's `logs` key
+/// ([`OtlpSinkOptions::logs`]): a plain table exports traces and metrics
+/// alone, whatever the build has, and nothing is said. The layer joins the
+/// extra layers and its provider is the caller's to shut down with the
+/// exporter; `None` when the pipeline could not be built, which is said as
+/// its own skip — a credential the logs' own environment variable states over
+/// a cleartext endpoint among those refusals.
 #[cfg(all(feature = "telemetry-otel", feature = "telemetry-otel-logs"))]
 fn logs_beside(
     otlp: &OtlpSinkOptions,
@@ -641,6 +685,9 @@ fn logs_beside(
     said: &mut Vec<(&'static str, String)>,
     lookup: EnvLookup<'_>,
 ) -> Option<SdkLoggerProvider> {
+    if !otlp.logs {
+        return None;
+    }
     match crate::telemetry::otel_logs::layers(otlp, policy, lookup) {
         Ok(built) => {
             layers.extend(built.layers);
@@ -658,16 +705,24 @@ fn logs_beside(
 
 /// [`logs_beside`] in a build without the logs pipeline.
 ///
-/// Nothing stands beside the exporter and nothing is said: the caller's one
-/// line reads the same in every build, and the logs are a feature away.
+/// Nothing stands beside the exporter, and a table that asked for the signal
+/// is told it is not built here: the key is read in every build, so the
+/// operator learns the feature is missing rather than wondering at a silent
+/// collector. A plain table is not mentioned.
 #[cfg(all(feature = "telemetry-otel", not(feature = "telemetry-otel-logs")))]
 fn logs_beside(
-    _otlp: &OtlpSinkOptions,
+    otlp: &OtlpSinkOptions,
     _policy: &ContentPolicy,
     _layers: &mut ExportLayers,
-    _said: &mut Vec<(&'static str, String)>,
+    said: &mut Vec<(&'static str, String)>,
     _lookup: EnvLookup<'_>,
 ) -> Option<()> {
+    if otlp.logs {
+        said.push((
+            "otlp",
+            "the otlp logs signal is skipped: not built in this build".to_string(),
+        ));
+    }
     None
 }
 
@@ -3812,7 +3867,7 @@ mod tests {
         let instance = instance_under(dir.path());
         let config = config_with(
             "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"file\"\n\
-             \n[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://127.0.0.1:1\"\n",
+             \n[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://127.0.0.1:1\"\nlogs = \"on\"\n",
         );
         let options = options_from(&config, &flags(&[]), &instance);
         let mut said = Vec::new();
@@ -3844,7 +3899,7 @@ mod tests {
         assert_eq!(
             install.layer_count(),
             3 + usize::from(cfg!(feature = "telemetry-otel-logs")),
-            "the exporter, the relay, the metrics layer and the OTLP logs bridge beside them"
+            "the exporter, the relay, the metrics layer and, the table having asked, the logs bridge beside them"
         );
         assert!(handle.export_flush().is_some(), "the exit's flush is armed");
         let _report = handle.shutdown(std::time::Duration::from_secs(5));
@@ -3876,7 +3931,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("a config dir");
         let instance = instance_under(dir.path());
         let config = config_with(
-            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://127.0.0.1:1\"\n",
+            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://127.0.0.1:1\"\nlogs = \"on\"\n",
         );
         let _environment = CAPTURE_LOCK
             .lock()
@@ -3898,7 +3953,7 @@ mod tests {
         assert_eq!(
             install.layer_count(),
             3 + usize::from(cfg!(feature = "telemetry-otel-logs")),
-            "the exporter, the relay, the metrics layer and the OTLP logs bridge beside them"
+            "the exporter, the relay, the metrics layer and, the table having asked, the logs bridge beside them"
         );
         let report = handle.shutdown(std::time::Duration::from_secs(5));
         assert_eq!(
@@ -4191,6 +4246,7 @@ mod tests {
         let config = config_with(concat!(
             "[telemetry]\ndetail = \"full\"\n",
             "[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://collector.example:4318\"\n",
+            "logs = \"on\"\n",
             "headers_env = { Authorization = \"DCH_TEST_OTLP_TOKEN\" }\n",
             "[[telemetry.sinks]]\ntype = \"file\"\n",
         ));
@@ -4637,7 +4693,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("a config dir");
         let instance = instance_under(dir.path());
         let config = config_with(
-            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://collector.example:4318\"\n",
+            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://collector.example:4318\"\nlogs = \"on\"\n",
         );
         let lookup = |variable: &str| {
             if variable == "OTEL_EXPORTER_OTLP_LOGS_HEADERS" {
@@ -4669,6 +4725,56 @@ mod tests {
         let _ = handle
             .export_flush()
             .map(|flush| flush(std::time::Duration::from_secs(5)));
+    }
+
+    #[cfg(all(feature = "telemetry-otel", feature = "telemetry-otel-logs"))]
+    #[test]
+    fn a_plain_otlp_table_carries_no_logs_signal_in_the_logs_enabled_build() {
+        let _environment = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _switch = crate::telemetry::test_support::lock_prompt_switch();
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = config_with(
+            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://127.0.0.1:1\"\n",
+        );
+        let (handle, install, text) = configured_with_warnings(&config, &instance, &no_env);
+        assert!(handle.is_on(), "the exporter stands");
+        assert_eq!(
+            install.layer_count(),
+            3,
+            "the exporter, the relay and the metrics layer: the logs signal is the table's to ask for"
+        );
+        assert!(
+            !text.contains("logs"),
+            "and nothing of logs is said: {text}"
+        );
+        let _report = handle.shutdown(std::time::Duration::from_secs(5));
+        let _ = handle
+            .export_flush()
+            .map(|flush| flush(std::time::Duration::from_secs(5)));
+    }
+
+    #[cfg(all(feature = "telemetry-otel", not(feature = "telemetry-otel-logs")))]
+    #[test]
+    fn a_table_asking_for_logs_is_told_the_signal_is_not_built_in_this_build() {
+        let _environment = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _switch = crate::telemetry::test_support::lock_prompt_switch();
+        let dir = tempfile::tempdir().expect("a config dir");
+        let instance = instance_under(dir.path());
+        let config = config_with(
+            "[telemetry]\ndetail = \"full\"\n[[telemetry.sinks]]\ntype = \"otlp\"\nendpoint = \"http://127.0.0.1:1\"\nlogs = \"on\"\n",
+        );
+        let (handle, _install, text) = configured_with_warnings(&config, &instance, &no_env);
+        assert!(handle.is_on(), "the exporter stands");
+        assert!(
+            text.contains("the otlp logs signal is skipped: not built in this build"),
+            "the table asked for a signal this build has not: {text}"
+        );
+        let _report = handle.shutdown(std::time::Duration::from_secs(5));
     }
 
     /// Events a recording layer saw, as target and level.

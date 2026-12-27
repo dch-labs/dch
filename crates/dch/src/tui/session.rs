@@ -111,6 +111,7 @@ fn machine_snapshot(
         saved_at: chrono::Utc::now(),
         compactions,
         saver: None,
+        paired: None,
     }
 }
 
@@ -1320,6 +1321,7 @@ fn install_turn_end_hook(
             saved_at: chrono::Utc::now(),
             compactions: recorded_compactions(conversation),
             saver: None,
+            paired: None,
         });
         let counters_own = *hook_state
             .token_session

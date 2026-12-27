@@ -13,7 +13,7 @@ use super::commands::post_session_notice;
 use super::driver::{DriverContext, yield_the_running_row};
 use super::permissions_bridge::LoopGuidance;
 use super::session::{assemble_runner_builder, filtered_machine_history};
-use super::transcript::{MachineSnapshot, TranscriptHandle};
+use super::transcript::TranscriptHandle;
 
 /// Refuse a mode move dated before a change the driver already made.
 ///
@@ -146,7 +146,9 @@ pub(crate) struct ModeMove {
     pub(crate) generation: u64,
     /// The defaults a `/setg` of the mode just wrote, when one did.
     ///
-    /// Adopted by the build that stands on them, and by nothing else.
+    /// Adopted by the build that stands on them, and by nothing else: the
+    /// context resolves from them, and the saver judges its next coupled edit
+    /// against their pair, as the ordinary commit's adoption does.
     pub(crate) defaults: Option<Box<dch_config::DchConfig>>,
     /// The written defaults file's hash, beside `defaults`.
     ///
@@ -260,6 +262,10 @@ pub(crate) async fn move_mode(
                 context.defaults = Arc::new(*written);
                 context.defaults_hash = defaults_hash;
                 transcript.set_defaults_hash(defaults_hash);
+                transcript.refresh_coupling(dch_config::fields::RunnerCoupling::below_overlay(
+                    &context.defaults,
+                    &context.flags,
+                ));
             }
             settle_mode_cell_if_still(&context.lanes.mode_cell, mode, mode);
             if config.api.model != context.config.api.model {
@@ -930,12 +936,7 @@ pub(crate) async fn apply_manual_compaction(
                         .load(std::sync::atomic::Ordering::SeqCst),
                     folded: Arc::clone(&folded),
                 });
-            transcript.send_machine(MachineSnapshot {
-                messages: folded,
-                saved_at: chrono::Utc::now(),
-                compactions: compactions.saturating_add(1),
-                saver: None,
-            });
+            transcript.publish_machine(folded, compactions.saturating_add(1));
             post_session_notice(session_tx, figures);
         }
         Ok((false, figures)) => {
@@ -2913,6 +2914,85 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_mode_move_adopting_defaults_moves_the_saver_s_coupled_pair_with_them() {
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let mut runner = unreachable_runner().await;
+        let (mut context, transcript) = parked_context(
+            dir.path(),
+            unreachable_config(),
+            dch_config::DchConfig::default(),
+        );
+        let launch = dch_config::fields::RunnerCoupling {
+            read_max_bytes: 40_000,
+            max_tool_output_chars: 70_000,
+        };
+        transcript.refresh_coupling(launch);
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        let live = context.state.overlay_generation.load(Ordering::SeqCst);
+        let mut written = dch_config::DchConfig::default();
+        written.api.fallback_model = Some(String::new());
+        written.runner.max_tool_output_chars = 100_000;
+        move_mode(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            &mut context,
+            ModeMove {
+                mode: dch_config::PermissionMode::ReadOnly,
+                stated: true,
+                generation: live,
+                defaults: Some(Box::new(written)),
+                defaults_hash: Some(0xBEEF),
+            },
+        )
+        .await;
+        let coupling = || {
+            transcript
+                .saver
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .coupling()
+        };
+        assert_eq!(
+            coupling().map(|pair| pair.max_tool_output_chars),
+            Some(launch.max_tool_output_chars),
+            "a build that could not stand on the written defaults adopts neither them nor their pair"
+        );
+        let mut written = dch_config::DchConfig::default();
+        written.runner.max_tool_output_chars = 100_000;
+        written.api.model = "written-model".to_string();
+        written.api.context_window = Some(128_000);
+        let live = context.state.overlay_generation.load(Ordering::SeqCst);
+        move_mode(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            &mut context,
+            ModeMove {
+                mode: dch_config::PermissionMode::Auto,
+                stated: true,
+                generation: live,
+                defaults: Some(Box::new(written)),
+                defaults_hash: Some(0xBEEF),
+            },
+        )
+        .await;
+        assert_eq!(context.defaults.runner.max_tool_output_chars, 100_000);
+        assert_eq!(
+            coupling(),
+            Some(dch_config::fields::RunnerCoupling::below_overlay(
+                &context.defaults,
+                &context.flags
+            )),
+            "the saver judges its next edit against the adopted defaults' pair"
+        );
+        assert_eq!(
+            coupling().map(|pair| pair.max_tool_output_chars),
+            Some(100_000)
+        );
+    }
+
     /// A context parked on a saver under `dir`, with the given defaults and config.
     fn parked_context(
         dir: &std::path::Path,
@@ -4826,6 +4906,7 @@ mod tests {
                     saved_at: chrono::Utc::now(),
                     compactions: 0,
                     saver: None,
+                    paired: None,
                 });
             }
         }));

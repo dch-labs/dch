@@ -675,6 +675,13 @@ pub struct OtlpSinkOptions {
     /// collector; `dch` unless the table names another.
     pub service_name: String,
 
+    /// Whether the table also carries the host's log events as a second
+    /// OTLP signal.
+    ///
+    /// The table's `logs` key, `false` by default: the binary builds the logs
+    /// pipeline only when it is set, and only in a build that has one.
+    pub logs: bool,
+
     /// The configured headers with their values, resolved by the binary
     /// from the environment.
     ///
@@ -722,6 +729,7 @@ impl std::fmt::Debug for OtlpSinkOptions {
             .field("protocol", &self.protocol)
             .field("metrics", &self.metrics)
             .field("service_name", &self.service_name)
+            .field("logs", &self.logs)
             .field("headers", &headers)
             .field("unset_headers", &self.unset_headers)
             .field("capture", &self.capture)

@@ -22,7 +22,7 @@ use super::corrections::{
 };
 use super::permissions_bridge::InteractiveLanes;
 use super::session::filtered_machine_history;
-use super::transcript::{MachineSnapshot, TranscriptHandle};
+use super::transcript::TranscriptHandle;
 
 /// Claim a prompt for the turn that asked for it, unless the session
 /// is leaving.
@@ -545,12 +545,7 @@ pub(crate) async fn run_driver_loop(
         let result = runner.run(&text).await;
         context.state.live_claim.store(u64::MAX, Ordering::SeqCst);
         let resolved = Arc::new(runner.committed_history());
-        transcript.send_machine(MachineSnapshot {
-            messages: filtered_machine_history(&resolved),
-            saved_at: chrono::Utc::now(),
-            compactions: 0,
-            saver: None,
-        });
+        transcript.publish_machine(filtered_machine_history(&resolved), 0);
         super::session::store_machine_history(
             &context.state,
             Some(transcript.session_id()),

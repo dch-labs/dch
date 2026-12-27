@@ -2341,6 +2341,7 @@ mod tests {
             saved_at: chrono::Utc::now(),
             compactions: 0,
             saver: None,
+            paired: None,
         });
         // The live saver moves on after the publishes are pinned — a
         // relabel and a mode change the queued snapshots carry as marks on

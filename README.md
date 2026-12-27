@@ -708,7 +708,10 @@ log when `RUST_LOG` names none (an `http` sink, an `otlp` sink and a
 `langfuse` sink are built in the default build: the first posts its
 records as NDJSON to its URL, stripped of every class its `capture` line
 does not list; the second exports the run's spans and metrics over OTLP —
-its `capture` list — narrowing the file's own `[telemetry] capture`, so a
+and, with `logs = "on"` on its table, the host's `tracing` events as a
+second OTLP signal to the same collector, in a build with
+`telemetry-otel-logs`; a plain table carries none — its
+`capture` list — narrowing the file's own `[telemetry] capture`, so a
 class the file does not list rides no sink — deciding what content rides
 the spans, at `detail = "full"` or `"trace"` alone (`prompts` and
 `responses` together the turn's input and reply as `input.value` and

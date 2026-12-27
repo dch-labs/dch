@@ -751,6 +751,7 @@ mod tests {
             saved_at: chrono::Utc::now(),
             compactions: 0,
             saver: None,
+            paired: None,
         });
         worker.join();
         let loaded = crate::session::load_with_meta_in(id, &root).unwrap();

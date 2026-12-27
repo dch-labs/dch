@@ -502,10 +502,13 @@ struct StoredSession {
     defaults_hash: Option<u64>,
     /// This save's place in the session's publication order.
     ///
-    /// The file's own value plus one at every write, under the writer lock,
-    /// so it rises by one per save whatever the clock does; `0` on files saved
-    /// before it existed. The machine-history sibling carries the id of the
-    /// display it was written for, and the resume pairs the two by it.
+    /// The greater of the file's own value and the machine-history sibling's,
+    /// plus one, at every write under the writer lock: it rises by one per
+    /// save whatever the clock does, and a display lost and republished while
+    /// its snapshot survives resumes ahead of that snapshot rather than
+    /// behind it, so the pair is never refused for lagging its own half.
+    /// `0` on files saved before it existed. The sibling carries the id of
+    /// the display it was written for, and the resume pairs the two by it.
     #[serde(default)]
     publication: u64,
 }
@@ -2776,6 +2779,7 @@ impl SessionSaver {
         let publication = file
             .as_ref()
             .map_or(0, |file| file.publication)
+            .max(self.machine_publication())
             .saturating_add(1);
         let read_at = file.as_ref().map(|file| file.saved_at);
         let mut record = self.record();
@@ -6193,6 +6197,56 @@ mod tests {
             machine(stamp(10), first),
             None,
             "the earlier save's snapshot is no longer eligible under the new display"
+        );
+    }
+
+    #[test]
+    fn a_republished_display_resumes_ahead_of_the_snapshot_that_survived_it() {
+        use loopctl::message::Message;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        let saver = saver(dir.path(), id);
+        let mut last = 0;
+        for at in 1..=7 {
+            last = saver
+                .save_at_typed(&rows, SessionTokens::default(), stamp(at), false)
+                .expect("the save lands");
+        }
+        assert_eq!(last, 7, "seven saves");
+        saver
+            .save_machine(
+                &[Message::user("the seventh read")],
+                stamp(7),
+                0,
+                Some(last),
+            )
+            .expect("the pair's snapshot under it");
+        std::fs::remove_file(file_of(dir.path(), id)).expect("the display is lost");
+        let republished = saver
+            .save_at_typed(&rows, SessionTokens::default(), stamp(8), false)
+            .expect("the display is republished");
+        assert_eq!(
+            republished, 8,
+            "ahead of the snapshot that survived, not back at one"
+        );
+        saver
+            .save_machine(
+                &[Message::user("the eighth read")],
+                stamp(8),
+                0,
+                Some(republished),
+            )
+            .expect("the snapshot for the republished display is not refused for lagging");
+        let (messages, _) = load_machine_in(id, dir.path(), stamp(8), republished)
+            .expect("the pair shares one publication");
+        assert_eq!(
+            messages
+                .iter()
+                .map(Message::text_content)
+                .collect::<Vec<_>>(),
+            vec!["the eighth read".to_string()],
+            "and the resume restores the history rather than rebuilding from the display"
         );
     }
 

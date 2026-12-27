@@ -429,6 +429,17 @@ pub enum SinkConfig {
         #[serde(default = "default_service_name")]
         service_name: String,
 
+        /// Whether the table also carries the host's log events, as a second
+        /// OTLP signal beside its traces.
+        ///
+        /// `off` by default: the table exports spans and metrics alone, and a
+        /// build with the `telemetry-otel-logs` feature adds nothing to it
+        /// unasked. `on` sends the admitted `tracing` events as OTLP logs to
+        /// the same collector, under the same endpoint, headers and transport
+        /// checks; a build without the feature skips the signal with a notice.
+        #[serde(default)]
+        logs: LogsConfig,
+
         /// A header name to the environment variable that holds its value.
         ///
         /// Checked at load as the HTTP sink's is, for an empty side.
@@ -530,6 +541,28 @@ pub enum ProtocolConfig {
     /// `telemetry-otel-grpc` feature, and refused with a notice in one
     /// without it.
     Grpc,
+}
+
+/// The `otlp` sink's `logs` knob: whether the table also carries the host's
+/// log events.
+///
+/// `off` is the default and `on` is accepted at load; the binary builds the
+/// logs pipeline only for `on`, and only in a build with the
+/// `telemetry-otel-logs` feature, refusing it with a notice in one without.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogsConfig {
+    /// Spans and metrics alone, the default.
+    ///
+    /// The spelling a table gets when it names no `logs`.
+    #[default]
+    Off,
+
+    /// The host's log events as a second OTLP signal.
+    ///
+    /// Admitted as the traces are, to the same collector and under the same
+    /// transport checks.
+    On,
 }
 
 /// How run and subsystem metrics reach the collector.
@@ -2035,6 +2068,30 @@ host = "https://us.cloud.langfuse.com"
                 "and names the empty side: {message}"
             );
         }
+    }
+
+    #[test]
+    fn the_otlp_table_s_logs_signal_is_opt_in() {
+        let plain =
+            load("[[telemetry.sinks]]\ntype = \"otlp\"\n").expect("a plain otlp table loads");
+        let SinkConfig::Otlp { logs, .. } = &plain.telemetry.sinks[0] else {
+            panic!("the sink is the otlp sink");
+        };
+        assert_eq!(
+            *logs,
+            LogsConfig::Off,
+            "a plain table carries no logs signal"
+        );
+        let asked = load("[[telemetry.sinks]]\ntype = \"otlp\"\nlogs = \"on\"\n")
+            .expect("a table asking for logs loads");
+        let SinkConfig::Otlp { logs, .. } = &asked.telemetry.sinks[0] else {
+            panic!("the sink is the otlp sink");
+        };
+        assert_eq!(*logs, LogsConfig::On, "the key reads as the file spells it");
+        assert!(
+            load("[[telemetry.sinks]]\ntype = \"otlp\"\nlogs = true\n").is_err(),
+            "a bool is not the spelling: the section holds its one"
+        );
     }
 
     #[test]

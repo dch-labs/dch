@@ -611,6 +611,7 @@ mod tests {
             protocol,
             metrics: MetricsMode::Off,
             service_name: "dch".to_owned(),
+            logs: true,
             headers: headers
                 .iter()
                 .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
