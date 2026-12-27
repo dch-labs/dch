@@ -2354,19 +2354,19 @@ mod tests {
             crate::session::SessionTokens::default(),
         );
         saver
-            .save_at(
-                &[user("T2's completed turn")],
-                crate::session::SessionTokens::default(),
-                now + chrono::Duration::hours(1),
-            )
-            .expect("the disk record is the newer");
-        saver
             .save_machine(
                 &[loopctl::message::Message::user("M1's history")],
                 now + chrono::Duration::minutes(30),
                 0,
             )
             .expect("the machine snapshot lands between the two");
+        saver
+            .save_at(
+                &[user("T2's completed turn")],
+                crate::session::SessionTokens::default(),
+                now + chrono::Duration::hours(1),
+            )
+            .expect("the disk record is the newer");
 
         let (tx, _rx) = mpsc::unbounded_channel();
         let (_, outcome) =

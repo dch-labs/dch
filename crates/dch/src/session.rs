@@ -369,12 +369,16 @@ pub enum SessionError {
     #[error("session {0} was written by another saver as this one wrote")]
     Moved(Uuid),
 
-    /// The file holds a newer transcript than the publish carries.
+    /// The file holds a save the write does not carry: rows a retried publish
+    /// lacks, or a display file newer than a machine snapshot.
     ///
-    /// Another saver saved the session after this snapshot was taken, so a
-    /// write of it would put older turns back over newer ones — the retry of
-    /// a failed save, after another instance advanced the file. The publish
-    /// gives way to the file; the rows are not merged.
+    /// A fresh publish is never judged this way — it is the newest save of
+    /// its session whatever the clock says — but the retry of a failed one
+    /// is: another saver may have advanced the session while this one was
+    /// owed, and a write of the older rows would put them back over the
+    /// newer ones. The rows are not merged; the publish gives way. A machine
+    /// snapshot older than the display file gives way the same way, so the
+    /// pair the resume reads is never split the wrong way round.
     #[error("session {0} holds a newer save than this one carries")]
     Superseded(Uuid),
 }
@@ -2296,10 +2300,18 @@ impl SessionSaver {
     /// display file's stamp judges the pair by when each half was
     /// true, never by how long the write queue was backed up.
     ///
+    /// The snapshot gives way to the display file when that is newer
+    /// ([`file_stamp`](Self::file_stamp)): a machine history older than the
+    /// transcript beside it would be refused at the next resume anyway, and
+    /// written over another saver's newer machine snapshot it splits the
+    /// pair — the display newer, the machine older. A write after a display
+    /// that gave way meets this here, and so does any other caller.
+    ///
     /// # Errors
     ///
-    /// Same conditions as [`SessionSaver::save_at`], against the sibling
-    /// path.
+    /// [`SessionError::Superseded`] when the display file holds a newer save
+    /// than the snapshot; otherwise the conditions of
+    /// [`SessionSaver::save_at`], against the sibling path.
     pub fn save_machine(
         &self,
         machine: &[loopctl::message::Message],
@@ -2307,6 +2319,11 @@ impl SessionSaver {
         compactions: u32,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let path = self.machine_path();
+        if let Some(display) = self.file_stamp()?
+            && saved_at < display
+        {
+            return Err(SessionError::Superseded(self.session_id).into());
+        }
         let dir = path.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir)?;
         let stored = StoredMachine {
@@ -2472,7 +2489,7 @@ impl SessionSaver {
         tokens: SessionTokens,
         saved_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        self.save_at_typed(messages, tokens, saved_at)?;
+        self.save_at_typed(messages, tokens, saved_at, false)?;
         Ok(())
     }
 
@@ -2483,25 +2500,33 @@ impl SessionSaver {
     /// write time — so the machine-history sibling's read-time stamp
     /// beside it compares content against content: a pair is fresh
     /// exactly when the engine half saw everything the display half
-    /// recorded. It is also what the publish is judged by against the file:
-    /// a file stamped after it holds a newer save — another instance's, or
-    /// another saver's — and this one gives way rather than putting older
-    /// turns back over it; so does one that moves under the write, read
-    /// again once the replacement is staged, as the settings save reads it.
+    /// recorded. It is never what the publish is judged by against the file:
+    /// a clock stepped back must not keep a later turn from its file.
+    ///
+    /// `retried` says whether this write retries a publish the writer
+    /// failed to land. A fresh publish lands as the newest save of the
+    /// session. A retried one is judged against the file's rows: the file
+    /// another saver advanced meanwhile holds turns the retry does not
+    /// carry, and the retry gives way rather than putting older rows back
+    /// over them; a file the retry's rows extend — this saver's own earlier
+    /// save — is replaced. Every write is judged against the file moving
+    /// under it, read again once the replacement is staged, as the settings
+    /// save reads it.
     ///
     /// # Errors
     ///
-    /// [`SessionError::Superseded`] when the file holds a newer transcript
-    /// than this one, [`SessionError::Moved`] when it moved under the write,
-    /// and a file that cannot be read, a lock that cannot be taken and a
-    /// write that cannot be landed — typed through a [`SessionError`].
+    /// [`SessionError::Superseded`] when a retried publish lacks rows the
+    /// file holds, [`SessionError::Moved`] when the file moved under the
+    /// write, and a file that cannot be read, a lock that cannot be taken
+    /// and a write that cannot be landed — typed through a [`SessionError`].
     pub(crate) fn save_at_typed(
         &self,
         messages: &[TuiMessage],
         tokens: SessionTokens,
         saved_at: chrono::DateTime<chrono::Utc>,
+        retried: bool,
     ) -> Result<(), SessionError> {
-        self.save_inner(messages, tokens, saved_at)
+        self.save_inner(messages, tokens, saved_at, retried)
     }
 
     /// Decide, on the snapshot a write read, which of this record's marks
@@ -2638,6 +2663,7 @@ impl SessionSaver {
         messages: &[TuiMessage],
         tokens: SessionTokens,
         saved_at: chrono::DateTime<chrono::Utc>,
+        retried: bool,
     ) -> Result<(), SessionError> {
         let _lock = self.writer_lock()?;
         let path = self.session_path();
@@ -2646,8 +2672,9 @@ impl SessionSaver {
             Err(SessionError::NotFound(_) | SessionError::Corrupt(_)) => None,
             Err(err) => return Err(err),
         };
-        if let Some(file) = &file
-            && file.saved_at > saved_at
+        if retried
+            && let Some(file) = &file
+            && !messages.starts_with(file.messages.as_slice())
         {
             return Err(SessionError::Superseded(self.session_id));
         }
@@ -3002,7 +3029,7 @@ impl SessionSaver {
     /// ([`write_stored_over`](Self::write_stored_over)): the file's stamp is
     /// read again once the replacement is staged, and a file that moved
     /// since the caller read it — `read_at`, `None` when none stood — is left
-    /// standing. A publish the file has outlived gives way at the read
+    /// standing. A retried publish the file outgrew gives way at the read
     /// already ([`Superseded`](SessionError::Superseded)); this is the move
     /// that lands inside the one write.
     ///
@@ -4049,6 +4076,15 @@ mod tests {
     /// real sessions root.
     fn load(dir: &std::path::Path, id: Uuid) -> Result<Vec<TuiMessage>, SessionError> {
         Ok(load_envelope(&dir.join(id.to_string()).join("session.json"), id, dir)?.messages)
+    }
+
+    fn user_row(text: &str) -> TuiMessage {
+        TuiMessage::User {
+            text: text.to_string(),
+            timestamp: chrono::Utc::now(),
+            steered: false,
+            unsent: false,
+        }
     }
 
     fn sample_messages() -> Vec<TuiMessage> {
@@ -5912,31 +5948,124 @@ mod tests {
         );
     }
     #[test]
-    fn a_publish_older_than_the_file_gives_way_to_it() {
+    fn a_fresh_publish_lands_whatever_the_clock_says_and_a_retry_is_judged_by_rows() {
         let dir = tempfile::tempdir().expect("tempdir");
         let id = Uuid::new_v4();
-        let rows = sample_messages();
-        let other = saver(dir.path(), id);
-        other
-            .save_at_typed(&rows, SessionTokens::default(), stamp(20))
-            .expect("the newer save stands");
+        let (first, second) = (user_row("the first turn"), user_row("the second turn"));
+        let (third, other) = (user_row("the third turn"), user_row("the other turn"));
+        saver(dir.path(), id)
+            .save_at_typed(
+                std::slice::from_ref(&first),
+                SessionTokens::default(),
+                stamp(20),
+                false,
+            )
+            .expect("the first save stands");
+        saver(dir.path(), id)
+            .save_at_typed(
+                &[first.clone(), second.clone()],
+                SessionTokens::default(),
+                stamp(10),
+                false,
+            )
+            .expect("a fresh publish is the newest save of the session whatever the clock says");
+        let held = load_with_meta_in(id, dir.path()).expect("the file");
+        assert_eq!(
+            held.messages,
+            vec![first.clone(), second.clone()],
+            "the later turn reached the file"
+        );
+        saver(dir.path(), id)
+            .save_at_typed(
+                &[first.clone(), second.clone(), third.clone()],
+                SessionTokens::default(),
+                stamp(10),
+                true,
+            )
+            .expect("a retry whose rows extend the file's replaces it");
+        let elsewhere = saver(dir.path(), id);
+        elsewhere
+            .save_at_typed(
+                &[first.clone(), second.clone(), other.clone()],
+                SessionTokens::default(),
+                stamp(15),
+                false,
+            )
+            .expect("the other saver's publish lands");
         let refused = saver(dir.path(), id)
-            .save_at_typed(&rows, SessionTokens::default(), stamp(10))
-            .expect_err("a transcript older than the file gives way");
+            .save_at_typed(
+                &[first.clone(), second.clone(), third.clone()],
+                SessionTokens::default(),
+                stamp(30),
+                true,
+            )
+            .expect_err("a retry the file outgrew gives way, whatever its stamp");
         assert!(
             matches!(refused, SessionError::Superseded(moved) if moved == id),
             "by name and kind: {refused:?}"
         );
         let held = load_with_meta_in(id, dir.path()).expect("the file");
-        assert_eq!(held.saved_at, stamp(20), "the newer save stands untouched");
+        assert_eq!(
+            held.messages,
+            vec![first.clone(), second.clone(), other],
+            "the file holds the rows the retry lacked"
+        );
         saver(dir.path(), id)
-            .save_at_typed(&rows, SessionTokens::default(), stamp(20))
-            .expect("a transcript stamped as the file is not older than it: it lands");
+            .save_at_typed(
+                &[first, second, third],
+                SessionTokens::default(),
+                stamp(30),
+                false,
+            )
+            .expect("a fresh publish lands over another saver's rows");
+    }
+
+    #[test]
+    fn a_machine_snapshot_older_than_the_display_file_gives_way_to_it() {
+        use loopctl::message::Message;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
         saver(dir.path(), id)
-            .save_at_typed(&rows, SessionTokens::default(), stamp(30))
-            .expect("and a newer one lands over it");
-        let held = load_with_meta_in(id, dir.path()).expect("the file");
-        assert_eq!(held.saved_at, stamp(30));
+            .save_at(&rows, SessionTokens::default(), stamp(20))
+            .expect("the display file stands");
+        let refused = saver(dir.path(), id)
+            .save_machine(&[Message::user("the older read")], stamp(10), 0)
+            .expect_err("a machine snapshot older than the display file gives way");
+        assert!(
+            matches!(
+                refused.downcast_ref::<SessionError>(),
+                Some(SessionError::Superseded(moved)) if *moved == id
+            ),
+            "by kind and name: {refused}"
+        );
+        assert!(
+            load_machine_in(id, dir.path(), stamp(20)).is_none(),
+            "no machine snapshot stands over the display file"
+        );
+        let machine = || {
+            load_machine_in(id, dir.path(), stamp(20)).map(|(messages, compactions)| {
+                (
+                    messages
+                        .iter()
+                        .map(Message::text_content)
+                        .collect::<Vec<_>>(),
+                    compactions,
+                )
+            })
+        };
+        saver(dir.path(), id)
+            .save_machine(&[Message::user("the paired read")], stamp(20), 0)
+            .expect("a snapshot stamped with the display file is the pair's: it lands");
+        assert_eq!(
+            machine(),
+            Some((vec!["the paired read".to_string()], 0)),
+            "and a later one lands over it"
+        );
+        saver(dir.path(), id)
+            .save_machine(&[Message::user("the later read")], stamp(30), 1)
+            .expect("a snapshot newer than the display file lands");
+        assert_eq!(machine(), Some((vec!["the later read".to_string()], 1)));
     }
 
     #[test]
@@ -5963,7 +6092,7 @@ mod tests {
             }));
         });
         let refused = writing
-            .save_at_typed(&rows, SessionTokens::default(), stamp(25))
+            .save_at_typed(&rows, SessionTokens::default(), stamp(25), false)
             .expect_err("a file that moved under the write is left standing");
         assert!(
             matches!(refused, SessionError::Moved(moved) if moved == id),
@@ -7429,10 +7558,10 @@ mod tests {
     fn a_stale_pair_degrades_to_derive() {
         let dir = tempfile::tempdir().expect("tempdir");
         let id = Uuid::new_v4();
-        write_envelope(dir.path(), id, stamp(20), &sample_messages());
         saver(dir.path(), id)
             .save_machine(&machine_history(), stamp(10), 0)
             .expect("machine saved");
+        write_envelope(dir.path(), id, stamp(20), &sample_messages());
         assert!(
             load_machine_in(id, dir.path(), stamp(20)).is_none(),
             "a snapshot older than the display file must not seed the resume"

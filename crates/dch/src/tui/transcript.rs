@@ -384,6 +384,7 @@ impl TranscriptHandle {
             tokens,
             saved_at,
             revision: 0,
+            retried: false,
             saver,
         });
         if let Some(machine) = machine {
@@ -1228,6 +1229,18 @@ struct TranscriptSnapshot {
     /// `None` for every publish the hook queues and every envelope the
     /// writer re-queues; [`restamp`](WaitingDisplay::restamp) alone sets it.
     settles: Option<StandingSettle>,
+
+    /// Whether this write retries a publish the writer failed to land.
+    ///
+    /// `false` at the publish; set when the queue moves an owed entry back
+    /// into the writer's way
+    /// ([`resettle_retry`](PendingSaves::resettle_retry),
+    /// [`requeue_failed_of`](PendingSaves::requeue_failed_of)). A fresh
+    /// publish lands as the newest save of the session whatever the clock
+    /// says; a retried one is judged against the file's rows
+    /// ([`save_at_typed`](crate::session::SessionSaver::save_at_typed)), since
+    /// another saver may have advanced the session while this one was owed.
+    retried: bool,
 }
 
 /// The session the target just left, with the accounting a late completion falls back to.
@@ -1490,6 +1503,17 @@ impl WaitingDisplay {
         match self {
             Self::Published(snapshot) => snapshot.settles.as_ref(),
             Self::Metadata { settles, .. } => settles.as_ref(),
+        }
+    }
+
+    /// Mark a published transcript as the retry of a write that failed.
+    ///
+    /// The queue's word when it moves an owed entry back into the writer's
+    /// way: the write that follows is judged against the file's rows, where
+    /// a fresh publish is not.
+    fn mark_retried(&mut self) {
+        if let Self::Published(snapshot) = self {
+            snapshot.retried = true;
         }
     }
 
@@ -1761,7 +1785,9 @@ impl PendingSaves {
         let mut front = Vec::new();
         for (index, entry) in owed.iter().enumerate() {
             if !self.owed_is_superseded(&owed, index) {
-                front.push(entry.clone());
+                let mut again = entry.clone();
+                again.mark_retried();
+                front.push(again);
             }
         }
         front.extend(std::mem::take(&mut self.display));
@@ -1983,6 +2009,7 @@ impl PendingSaves {
             && let Some(at) = self.retry.iter().position(is_adopted)
         {
             let mut adopted = self.retry.remove(at);
+            adopted.mark_retried();
             if !newer_waits {
                 adopted.restamp(saver, standing);
                 if let WaitingDisplay::Metadata { queued_at, .. } = &mut adopted {
@@ -2018,7 +2045,9 @@ impl PendingSaves {
         let mut front = Vec::new();
         for (index, entry) in owed.iter().enumerate() {
             if !self.owed_is_superseded(&owed, index) {
-                front.push(entry.clone());
+                let mut again = entry.clone();
+                again.mark_retried();
+                front.push(again);
             }
         }
         let moved = !front.is_empty();
@@ -2366,6 +2395,7 @@ impl TranscriptWorker {
                                 &snapshot.messages,
                                 snapshot.tokens,
                                 snapshot.saved_at,
+                                snapshot.retried,
                             ),
                             WaitingDisplay::Metadata { saver, .. } => {
                                 saver.rewrite_metadata().map(|_| ())
@@ -2759,6 +2789,7 @@ mod tests {
                     saver: Arc::clone(&owed),
                     saved_at: adopted_at,
                     revision: 1,
+                    retried: false,
                 }));
         }
         handle.retarget(
@@ -4386,6 +4417,7 @@ mod tests {
                     saver: Arc::clone(&owed),
                     saved_at: adopted_at,
                     revision: 1,
+                    retried: false,
                 }));
         }
         let mut flagged = nord;
@@ -7722,11 +7754,26 @@ mod tests {
     fn a_retry_gives_way_to_another_instance_s_newer_save_of_the_session() {
         use std::os::unix::fs::PermissionsExt as _;
         let base = tempfile::tempdir().expect("sessions tempdir");
-        let (id, handle, worker, dir) = written_session(base.path(), "the file's model");
+        let id = uuid::Uuid::new_v4();
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            id,
+            "the file's model".to_string(),
+            base.path().to_path_buf(),
+        ));
+        let (handle, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
+        let opening = user("the opening turn");
+        handle.send(
+            vec![opening.clone()],
+            crate::session::SessionTokens::default(),
+        );
+        let dir = base.path().join(id.to_string());
+        wait_until("the opening turn reaches the file", || {
+            crate::session::load_with_meta_in(id, base.path()).is_ok()
+        });
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555))
             .expect("the session directory goes read-only");
         handle.send(
-            vec![user("the opening turn"), user("A's unsaved turn")],
+            vec![opening.clone(), user("A's unsaved turn")],
             crate::session::SessionTokens::default(),
         );
         wait_until("A's publish is attempted and fails", || {
@@ -7734,6 +7781,7 @@ mod tests {
         });
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))
             .expect("the directory is writable again");
+        // B's rows share the opening turn's value: the give-way is about its own turn.
         let other = crate::session::SessionSaver::with_base_dir(
             id,
             "the file's model".to_string(),
@@ -7742,7 +7790,7 @@ mod tests {
         .settled();
         other
             .save_at(
-                &[user("the opening turn"), user("B's newer turn")],
+                &[opening.clone(), user("B's newer turn")],
                 crate::session::SessionTokens::default(),
                 chrono::Utc::now(),
             )
@@ -7763,11 +7811,7 @@ mod tests {
             "the file holds the other instance's newer rows"
         );
         handle.send(
-            vec![
-                user("the opening turn"),
-                user("A's unsaved turn"),
-                user("A's later turn"),
-            ],
+            vec![opening, user("A's unsaved turn"), user("A's later turn")],
             crate::session::SessionTokens::default(),
         );
         wait_until("A's next publish lands", || {
@@ -7783,11 +7827,27 @@ mod tests {
     fn a_retry_lands_when_nothing_moved_under_it() {
         use std::os::unix::fs::PermissionsExt as _;
         let base = tempfile::tempdir().expect("sessions tempdir");
-        let (id, handle, worker, dir) = written_session(base.path(), "the file's model");
+        let id = uuid::Uuid::new_v4();
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            id,
+            "the file's model".to_string(),
+            base.path().to_path_buf(),
+        ));
+        let (handle, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
+        let opening = user("the opening turn");
+        let later = user("the unsaved turn");
+        handle.send(
+            vec![opening.clone()],
+            crate::session::SessionTokens::default(),
+        );
+        let dir = base.path().join(id.to_string());
+        wait_until("the opening turn reaches the file", || {
+            crate::session::load_with_meta_in(id, base.path()).is_ok()
+        });
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555))
             .expect("the session directory goes read-only");
         handle.send(
-            vec![user("the opening turn"), user("the unsaved turn")],
+            vec![opening.clone(), later.clone()],
             crate::session::SessionTokens::default(),
         );
         wait_until("the publish is attempted and fails", || {
@@ -7799,15 +7859,200 @@ mod tests {
         wait_until("the retry lands", || drained(&handle));
         let held = crate::session::load_with_meta_in(id, base.path()).expect("the file");
         assert_eq!(
-            user_texts(&held),
-            vec![
-                "the opening turn".to_string(),
-                "the unsaved turn".to_string()
-            ],
-            "the file as it stood had not moved: the retry's rows land over it"
+            held.messages,
+            vec![opening, later],
+            "the file as it stood was the retry's own past: the retry's rows land over it"
         );
         drop(handle);
         assert_eq!(worker.join(), 0);
+    }
+
+    #[test]
+    fn an_owed_transcript_moves_back_into_the_writer_s_way_as_a_retry() {
+        let (saver, _dir, id) = worker_saver();
+        let handle = TranscriptHandle::handle_without_writer(Arc::clone(&saver));
+        let opened = user("the opening turn");
+        handle.send(vec![opened], crate::session::SessionTokens::default());
+        let attempted = take_as_the_writer(&handle);
+        let WaitingDisplay::Published(fresh) = &attempted else {
+            panic!("a publish is a transcript")
+        };
+        assert!(!fresh.retried, "a publish is fresh");
+        let retried_flags = |handle: &TranscriptHandle| {
+            handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .display
+                .iter()
+                .map(|waiting| match waiting {
+                    WaitingDisplay::Published(snapshot) => snapshot.retried,
+                    WaitingDisplay::Metadata { .. } => false,
+                })
+                .collect::<Vec<_>>()
+        };
+        let fail = |attempted: &WaitingDisplay| {
+            let mut pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.settle_display_write(attempted, false);
+        };
+        fail(&attempted);
+        assert_eq!(owed(&handle), vec![(id, "worker-model".to_string())]);
+        assert!(
+            handle.persist_metadata(),
+            "the commit moves the owed save back into the writer's way"
+        );
+        assert_eq!(
+            retried_flags(&handle),
+            vec![true],
+            "as the retry of a failed write"
+        );
+        let again = take_as_the_writer(&handle);
+        fail(&again);
+        handle.send_machine(machine(vec![loopctl::message::Message::user(
+            "a machine read",
+        )]));
+        assert_eq!(
+            retried_flags(&handle),
+            vec![true],
+            "and an arrival splices it back the same way, ahead of nothing newer"
+        );
+        let pending = handle
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(pending.retry.is_empty(), "nothing stays owed");
+        assert_eq!(pending.machine.len(), 1, "the machine read waits behind it");
+    }
+
+    #[test]
+    fn a_machine_read_older_than_another_instance_s_save_gives_way_with_the_display() {
+        let (saver, dir, id) = worker_saver();
+        let handle = TranscriptHandle::handle_without_writer(Arc::clone(&saver));
+        let opened = user("the opening turn");
+        handle.send(
+            vec![opened.clone()],
+            crate::session::SessionTokens::default(),
+        );
+        let first = take_as_the_writer(&handle);
+        first
+            .saver()
+            .save_at_typed(
+                std::slice::from_ref(&opened),
+                crate::session::SessionTokens::default(),
+                first.stamped_at(),
+                false,
+            )
+            .expect("the opening turn lands");
+        {
+            let mut pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.settle_display_write(&first, true);
+        }
+        handle.send(
+            vec![opened.clone(), user("A's unsaved turn")],
+            crate::session::SessionTokens::default(),
+        );
+        let failed = take_as_the_writer(&handle);
+        {
+            let mut pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.settle_display_write(&failed, false);
+        }
+        handle.send_machine(machine(vec![loopctl::message::Message::user(
+            "A's machine read",
+        )]));
+        let other = crate::session::SessionSaver::with_base_dir(
+            id,
+            "worker-model".to_string(),
+            dir.path().to_path_buf(),
+        )
+        .settled();
+        other
+            .save_at(
+                &[opened, user("B's newer turn")],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the other instance's display lands");
+        other
+            .save_machine(
+                &[loopctl::message::Message::user("B's machine read")],
+                chrono::Utc::now(),
+                0,
+            )
+            .expect("and its machine snapshot");
+        let display_saved_at = crate::session::load_with_meta_in(id, dir.path())
+            .expect("the other instance's file")
+            .saved_at;
+        let (retried, machine_read) = {
+            let mut pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let retried = pending.display.remove(0);
+            pending.in_flight_display.push(retried.clone());
+            let machine_read = pending.machine.remove(0);
+            let pinned = machine_read.saver.clone();
+            let (messages, saved_at, compactions) = (
+                std::sync::Arc::clone(&machine_read.messages),
+                machine_read.saved_at,
+                machine_read.compactions,
+            );
+            pending.in_flight_machine.push(machine_read);
+            (retried, (pinned, messages, saved_at, compactions))
+        };
+        let WaitingDisplay::Published(snapshot) = &retried else {
+            panic!("the owed entry is a transcript")
+        };
+        assert!(
+            snapshot.retried,
+            "spliced back by the machine publish's arrival"
+        );
+        let refused = retried
+            .saver()
+            .save_at_typed(
+                &snapshot.messages,
+                snapshot.tokens,
+                snapshot.saved_at,
+                snapshot.retried,
+            )
+            .expect_err("the retry gives way to the other instance's rows");
+        assert!(
+            matches!(
+                refused,
+                crate::session::SessionError::Superseded(moved) if moved == id
+            ),
+            "{refused:?}"
+        );
+        let (pinned, messages, saved_at, compactions) = machine_read;
+        let refused = pinned
+            .expect("the read is pinned")
+            .save_machine(&messages, saved_at, compactions)
+            .expect_err("the machine read, older than the other instance's display, gives way too");
+        assert!(
+            matches!(
+                refused.downcast_ref::<crate::session::SessionError>(),
+                Some(crate::session::SessionError::Superseded(moved)) if *moved == id
+            ),
+            "{refused}"
+        );
+        let (messages, _) = crate::session::load_machine_in(id, dir.path(), display_saved_at)
+            .expect("the other instance's machine snapshot stands beside its display file");
+        assert_eq!(
+            messages
+                .iter()
+                .map(loopctl::message::Message::text_content)
+                .collect::<Vec<_>>(),
+            vec!["B's machine read".to_string()],
+            "not overwritten by the older read"
+        );
     }
 
     #[cfg(unix)]
@@ -8177,6 +8422,7 @@ mod tests {
                     saver: Arc::clone(&saver),
                     saved_at: queued_at - chrono::Duration::seconds(2),
                     revision: 1,
+                    retried: false,
                 }));
             // The clock stepped back between M0 and M1: M1's stamp is the
             // earlier, its place the later.
@@ -8298,6 +8544,7 @@ mod tests {
                     ),
                     saved_at: read_at,
                     revision: 1,
+                    retried: false,
                 }));
             pending
                 .display
@@ -8317,6 +8564,7 @@ mod tests {
                     // publish: an earlier stamp, a later place.
                     saved_at: read_at - chrono::Duration::seconds(1),
                     revision: 2,
+                    retried: false,
                 }));
         }
         handle.retarget(
@@ -8458,6 +8706,7 @@ mod tests {
                     // The clock stepped back: an earlier stamp, a later place.
                     saved_at: first.stamped_at() - chrono::Duration::seconds(1),
                     revision: 2,
+                    retried: false,
                 }));
         }
         handle.relabel_model("the second envelope");
@@ -8696,6 +8945,7 @@ mod tests {
                     saver: Arc::clone(&failed),
                     saved_at: queued_at,
                     revision: 2,
+                    retried: false,
                 }));
         }
         let mut adopted_layer = dch_config::SessionOverlay::new();
@@ -8798,6 +9048,7 @@ mod tests {
                     saver: Arc::clone(&stale),
                     saved_at: queued_at,
                     revision: 2,
+                    retried: false,
                 }));
         }
         let adopted_layer = dch_config::SessionOverlay::new();
@@ -8869,6 +9120,7 @@ mod tests {
                     saver,
                     saved_at: queued_at,
                     revision: 2,
+                    retried: false,
                 }));
         }
 
