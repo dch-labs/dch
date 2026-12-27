@@ -81,18 +81,42 @@ pub(crate) fn seed_token_counters(
     session: Option<uuid::Uuid>,
     from: crate::session::SessionTokens,
 ) {
-    *state
-        .token_session
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = session;
+    // The ownership and the figures move under the counters' own lock, so a
+    // reader that takes both as one fact — the completion hook, through
+    // `token_snapshot_owned` — can never pair one session's name with
+    // another session's totals.
     let mut tokens = state
         .tokens
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *state
+        .token_session
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = session;
     tokens.cumulative_input = from.cumulative_input;
     tokens.cumulative_output = from.cumulative_output;
     tokens.input = from.last_input_tokens;
     tokens.context_tokens = from.context_tokens;
+}
+
+/// The shared counters and the session they belong to, read as one fact.
+///
+/// Both move together under the counters' lock
+/// ([`seed_token_counters`]), and this reads both under that same lock: a
+/// resume or a rotation re-seeding the counters between two loose reads
+/// would otherwise let the completion hook pass the ownership check on one
+/// session's name and publish another session's totals under it.
+fn token_snapshot_owned(
+    tokens: &Arc<std::sync::Mutex<dch_tui::TokenCounts>>,
+    token_session: &Arc<std::sync::Mutex<Option<uuid::Uuid>>>,
+) -> (Option<uuid::Uuid>, crate::session::SessionTokens) {
+    let counts = tokens
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let owned = *token_session
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    (owned, crate::tui::transcript::tokens_of(&counts))
 }
 
 /// The machine half of a save, stamped at the moment it publishes.
@@ -1323,16 +1347,14 @@ fn install_turn_end_hook(
             saver: None,
             paired: None,
         });
-        let counters_own = *hook_state
-            .token_session
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (counters_own, counters) =
+            token_snapshot_owned(&hook_tokens, &hook_state.token_session);
         let counters_are_the_panel_s =
             counters_own.is_none_or(|owned| panel_session.is_none_or(|panel| owned == panel));
         let Some(published) = transcript_handle.send_pair_as(
             panel_session,
             conversation.to_vec(),
-            counters_are_the_panel_s.then(|| snapshot_tokens(&hook_tokens)),
+            counters_are_the_panel_s.then_some(counters),
             machine,
         ) else {
             return;
@@ -4442,6 +4464,63 @@ mod tests {
             tokens.context_tokens, 9,
             "the context figure reads the file's figure"
         );
+    }
+
+    #[test]
+    fn the_counters_and_their_owner_are_read_as_one_fact() {
+        // A resume or a rotation re-seeds the counters on another thread
+        // while a completion hook reads them. The hook's ownership check and
+        // the totals it publishes must come from the same hold of the
+        // counters' lock: read loosely, a reseed landing between the two
+        // would pass one session's name with the other session's figures,
+        // and `send_pair_as` would save them under it.
+        let (_observer, state) = TuiObserverState::new().into_observer();
+        let first = uuid::Uuid::new_v4();
+        let second = uuid::Uuid::new_v4();
+        let theirs = crate::session::SessionTokens {
+            cumulative_input: 1,
+            cumulative_output: 2,
+            last_input_tokens: 3,
+            context_tokens: 4,
+        };
+        let mine = crate::session::SessionTokens {
+            cumulative_input: 10,
+            cumulative_output: 20,
+            last_input_tokens: 30,
+            context_tokens: 40,
+        };
+        let seeding = std::thread::spawn({
+            let state = state.clone();
+            move || {
+                for turn in 0..40_000_u32 {
+                    if turn % 2 == 0 {
+                        seed_token_counters(&state, Some(first), theirs);
+                    } else {
+                        seed_token_counters(&state, Some(second), mine);
+                    }
+                }
+            }
+        });
+        for _ in 0..40_000_u32 {
+            let (owned, tokens) = token_snapshot_owned(&state.tokens, &state.token_session);
+            match owned {
+                None => assert_eq!(
+                    tokens,
+                    crate::session::SessionTokens::default(),
+                    "no owner yet: the launch's zeroes"
+                ),
+                Some(named) if named == first => assert_eq!(
+                    tokens, theirs,
+                    "the first session's name carries the first session's figures"
+                ),
+                Some(named) if named == second => assert_eq!(
+                    tokens, mine,
+                    "the second session's name carries the second session's figures"
+                ),
+                Some(named) => panic!("an owner no seed gave: {named}"),
+            }
+        }
+        seeding.join().expect("the reseeding thread finishes");
     }
 
     #[test]

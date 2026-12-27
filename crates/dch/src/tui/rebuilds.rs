@@ -770,10 +770,19 @@ fn restore_after_a_failed_build(
     }
     publish_running_config(session_tx, context);
     announce_overlay_committed(session_tx, transcript, context);
-    post_session_notice(
-        session_tx,
-        format!("the loop kept its config — the rebuild failed ({err})"),
-    );
+    // A written default stays in the file whatever the build did, so the
+    // notice names both outcomes: the session keeps the configuration it
+    // ran, and a later launch reads the file as it stands.
+    let notice = if adopted_new_defaults {
+        format!(
+            "the loop kept its config — the rebuild failed ({err}) — the default was written \
+             to the defaults file, and this session keeps its values; a new launch reads the \
+             file as it stands"
+        )
+    } else {
+        format!("the loop kept its config — the rebuild failed ({err})")
+    };
+    post_session_notice(session_tx, notice);
 }
 
 /// Commit the configuration the engine runs on, and follow its redaction.
@@ -3896,6 +3905,63 @@ mod tests {
             overlay.get("display.theme").cloned(),
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_rebuild_with_written_defaults_names_the_file_and_the_kept_values() {
+        // The defaults file keeps the written default whatever the build did;
+        // the notice the driver posts says both — the loop kept its config,
+        // the default was written, and a new launch reads the file — so the
+        // session is never read as following an edit the loop refused.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            uuid::Uuid::new_v4(),
+            "m".to_string(),
+            dir.path().to_path_buf(),
+        ));
+        let transcript = TranscriptWorker::spawn(Arc::clone(&saver)).0;
+        let (session_tx, mut session_rx) = mpsc::unbounded_channel();
+        let mut context = DriverContext {
+            settled_mode: unreachable_config().runner.permission_mode,
+            config: unreachable_config(),
+            defaults: Arc::new(dch_config::DchConfig::default()),
+            defaults_hash: None,
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
+            workdir: std::path::PathBuf::from("."),
+            sessions_root: crate::session::sessions_dir(),
+            state: TuiObserverState::new().into_observer().1,
+            shutting_down: shutdown_flag(false),
+            lanes: InteractiveLanes::detached(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
+        };
+        restore_after_a_failed_build(
+            &transcript,
+            &session_tx,
+            &mut context,
+            RunningLayers {
+                defaults: Arc::new(dch_config::DchConfig::default()),
+                defaults_hash: Some(0xABCD),
+                overlay: dch_config::SessionOverlay::new(),
+            },
+            true,
+            "the build refused",
+        );
+        let mut notice = None;
+        while let Ok(update) = session_rx.try_recv() {
+            if let SessionUpdate::Notice { text } = update {
+                notice = Some(text);
+            }
+        }
+        let notice = notice.expect("the driver answers with a notice");
+        assert!(
+            notice.contains("the loop kept its config")
+                && notice.contains("written to the defaults file")
+                && notice.contains("this session keeps its values"),
+            "the notice names both outcomes: {notice:?}"
+        );
     }
 
     #[tokio::test]

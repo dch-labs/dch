@@ -871,15 +871,18 @@ impl TuiApp {
                 };
                 let kept = self.config_state.overlay.contains(path);
                 let flagged = self.config_state.flags.contains(path);
-                if let Err(why) = self.send_reconfigure(
+                let outcome = match self.send_reconfigure(
                     key,
                     self.config_state.overlay.clone(),
                     Some(written.config),
                     Some(written.defaults_hash),
                 ) {
-                    self.defaults_written_but_session_kept(&why);
-                    return;
-                }
+                    Ok(outcome) => outcome,
+                    Err(why) => {
+                        self.defaults_written_but_session_kept(&why);
+                        return;
+                    }
+                };
                 if flagged {
                     self.post_notice(format!(
                         "{key} = {echoed} — now your default; this session keeps the launch \
@@ -894,9 +897,18 @@ impl TuiApp {
                         "{key} = {echoed} — now your default; dch reads it at the next launch"
                     ));
                 } else {
-                    self.post_notice(format!(
-                        "{key} = {echoed} — now your default; this session follows it"
-                    ));
+                    // A key the loop must rebuild on is not followed until the
+                    // build stands: the driver's own notice says what a failed
+                    // rebuild left the session on.
+                    let follows = match outcome {
+                        ReconfigureOutcome::Sent { rebuild: true } => {
+                            "the loop rebuilds on it first — a rebuild that fails keeps this \
+                             session's values"
+                        }
+                        ReconfigureOutcome::Sent { rebuild: false }
+                        | ReconfigureOutcome::NotSent => "this session follows it",
+                    };
+                    self.post_notice(format!("{key} = {echoed} — now your default; {follows}"));
                 }
             }
             Err(why) => {
@@ -945,19 +957,22 @@ impl TuiApp {
                     return;
                 }
                 let before = (!removed).then(|| Self::shown_value(key, &self.config));
-                if let Err(why) = self.send_reconfigure(
+                let outcome = match self.send_reconfigure(
                     key,
                     self.config_state.overlay.clone(),
                     Some(written.config),
                     Some(written.defaults_hash),
                 ) {
-                    if removed {
-                        self.defaults_written_but_session_kept(&why);
-                    } else {
-                        self.defaults_unchanged_but_session_kept(key, &why);
+                    Ok(outcome) => outcome,
+                    Err(why) => {
+                        if removed {
+                            self.defaults_written_but_session_kept(&why);
+                        } else {
+                            self.defaults_unchanged_but_session_kept(key, &why);
+                        }
+                        return;
                     }
-                    return;
-                }
+                };
                 if !removed {
                     let prefix = format!(
                         "{key} has no default in your file to drop — nothing was written; the \
@@ -989,9 +1004,17 @@ impl TuiApp {
                             "{prefix}{moved_default}; the next launch reads the file as it stands"
                         ));
                     } else {
-                        self.post_notice(format!(
-                            "{prefix}{moved}; this session follows the file as it stands"
-                        ));
+                        let follows = match outcome {
+                            ReconfigureOutcome::Sent { rebuild: true } => {
+                                "this session follows the file once the loop rebuilds on it — \
+                                 a rebuild that fails keeps this session's values"
+                            }
+                            ReconfigureOutcome::Sent { rebuild: false }
+                            | ReconfigureOutcome::NotSent => {
+                                "this session follows the file as it stands"
+                            }
+                        };
+                        self.post_notice(format!("{prefix}{moved}; {follows}"));
                     }
                     return;
                 }
@@ -1012,9 +1035,18 @@ impl TuiApp {
                          (put it back with /setg {key} <value>)"
                     ));
                 } else {
+                    let in_effect = match outcome {
+                        ReconfigureOutcome::Sent { rebuild: true } => format!(
+                            "{shown} is the default in effect once the loop rebuilds on it — \
+                             a rebuild that fails keeps this session's values"
+                        ),
+                        ReconfigureOutcome::Sent { rebuild: false }
+                        | ReconfigureOutcome::NotSent => {
+                            format!("{shown} is the default in effect now")
+                        }
+                    };
                     self.post_notice(format!(
-                        "{key} dropped — {shown} is the default in effect now (put it \
-                         back with /setg {key} <value>)"
+                        "{key} dropped — {in_effect} (put it back with /setg {key} <value>)"
                     ));
                 }
             }
@@ -5035,6 +5067,39 @@ mod tests {
         assert!(
             app.config_state.defaults.display.mouse_capture,
             "and the session still adopts the file's defaults"
+        );
+    }
+
+    #[test]
+    fn a_rebuild_key_s_default_is_promised_only_once_the_loop_rebuilds_on_it() {
+        // A default the running loop must rebuild on: the file is written and
+        // the reconfigure sent, but the session does not follow it yet — a
+        // failed rebuild keeps this session's values, and the driver's own
+        // notice says what happened. A display key needs no build and is
+        // followed at once.
+        let (_dir, _file, target) = file_target("[display]\nverbosity = \"normal\"\n");
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_defaults_target(Some(target));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.host.submit_tx = Some(tx);
+        let out = command_output(&mut app, "/setg max_turns 50");
+        assert!(
+            out.contains("now your default")
+                && out.contains("the loop rebuilds on it first")
+                && !out.contains("this session follows it"),
+            "the notice does not promise a session the loop has not rebuilt on: {out:?}"
+        );
+        let crate::queue::Submission::Command {
+            command: SessionCommand::Reconfigure { rebuild, .. },
+        } = rx.try_recv().expect("the setg crosses to the driver")
+        else {
+            panic!("a value command travels as a reconfigure")
+        };
+        assert!(rebuild, "max_turns is a construction field");
+        let out = command_output(&mut app, "/setg verbosity quiet");
+        assert!(
+            out.contains("now your default") && out.contains("this session follows it"),
+            "a display key is followed at once: {out:?}"
         );
     }
 
