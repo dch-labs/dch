@@ -222,7 +222,10 @@ impl From<SessionError> for ResumeError {
             SessionError::Io(err) => ResumeError::Io(err),
             SessionError::Serde(err) => ResumeError::Corrupt(err.to_string()),
             SessionError::Moved(id) => ResumeError::Io(std::io::Error::other(format!(
-                "session {id} was written by another saver as its settings were saved"
+                "session {id} was written by another saver as this one wrote"
+            ))),
+            SessionError::Superseded(id) => ResumeError::Io(std::io::Error::other(format!(
+                "session {id} holds a newer save than this one carries"
             ))),
         }
     }

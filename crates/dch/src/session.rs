@@ -360,11 +360,23 @@ pub enum SessionError {
 
     /// A document another saver wrote first.
     ///
-    /// The settings save read one stamp under the rename and found another,
-    /// twice: the saver put its envelope over the first newer document, and
-    /// that one moved under it too.
-    #[error("session {0} was written by another saver as its settings were saved")]
+    /// The file moved under a write that had read it: another saver wrote
+    /// the session between the read and the landing.
+    ///
+    /// The settings save finds it under the rename and puts its envelope over
+    /// the newer document once; a second move is this error. A publish finds
+    /// it once and gives way: the next one carries the conversation.
+    #[error("session {0} was written by another saver as this one wrote")]
     Moved(Uuid),
+
+    /// The file holds a newer transcript than the publish carries.
+    ///
+    /// Another saver saved the session after this snapshot was taken, so a
+    /// write of it would put older turns back over newer ones — the retry of
+    /// a failed save, after another instance advanced the file. The publish
+    /// gives way to the file; the rows are not merged.
+    #[error("session {0} holds a newer save than this one carries")]
+    Superseded(Uuid),
 }
 
 /// The on-disk JSON shape; private — callers go through
@@ -2445,27 +2457,51 @@ impl SessionSaver {
         Ok(())
     }
 
-    /// The stamped core of [`SessionSaver::save_at`].
+    /// Publish the transcript stamped `saved_at`, its error boxed.
     ///
-    /// `saved_at` is the moment this snapshot's content was true —
-    /// the hook's fire time on the turn-end path, not the writer's
-    /// write time — so the machine-history sibling's read-time stamp
-    /// beside it compares content against content: a pair is fresh
-    /// exactly when the engine half saw everything the display half
-    /// recorded.
+    /// [`save_at_typed`](Self::save_at_typed) for a caller that handles the
+    /// refusals as what they are; the box is for the hosts that only report
+    /// a failure.
     ///
     /// # Errors
     ///
-    /// Same conditions as [`SessionSaver::save_at`], typed through a
-    /// boxed [`SessionError`].
+    /// As [`save_at_typed`](Self::save_at_typed), boxed.
     pub fn save_at(
         &self,
         messages: &[TuiMessage],
         tokens: SessionTokens,
         saved_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        self.save_inner(messages, tokens, saved_at)?;
+        self.save_at_typed(messages, tokens, saved_at)?;
         Ok(())
+    }
+
+    /// Publish `messages` as the session's transcript, stamped `saved_at`.
+    ///
+    /// `saved_at` is the moment this snapshot's content was true —
+    /// the hook's fire time on the turn-end path, not the writer's
+    /// write time — so the machine-history sibling's read-time stamp
+    /// beside it compares content against content: a pair is fresh
+    /// exactly when the engine half saw everything the display half
+    /// recorded. It is also what the publish is judged by against the file:
+    /// a file stamped after it holds a newer save — another instance's, or
+    /// another saver's — and this one gives way rather than putting older
+    /// turns back over it; so does one that moves under the write, read
+    /// again once the replacement is staged, as the settings save reads it.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Superseded`] when the file holds a newer transcript
+    /// than this one, [`SessionError::Moved`] when it moved under the write,
+    /// and a file that cannot be read, a lock that cannot be taken and a
+    /// write that cannot be landed — typed through a [`SessionError`].
+    pub(crate) fn save_at_typed(
+        &self,
+        messages: &[TuiMessage],
+        tokens: SessionTokens,
+        saved_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), SessionError> {
+        self.save_inner(messages, tokens, saved_at)
     }
 
     /// Decide, on the snapshot a write read, which of this record's marks
@@ -2610,6 +2646,12 @@ impl SessionSaver {
             Err(SessionError::NotFound(_) | SessionError::Corrupt(_)) => None,
             Err(err) => return Err(err),
         };
+        if let Some(file) = &file
+            && file.saved_at > saved_at
+        {
+            return Err(SessionError::Superseded(self.session_id));
+        }
+        let read_at = file.as_ref().map(|file| file.saved_at);
         let mut record = self.record();
         #[cfg(test)]
         publish_snapshotted();
@@ -2637,7 +2679,7 @@ impl SessionSaver {
             history: settings.recall,
             defaults_hash: settings.defaults_hash,
         };
-        self.write_locked(&mut stored)?;
+        self.write_locked(&mut stored, read_at)?;
         self.retire_refused(&refused);
         self.acknowledge(record.revision);
         Ok(())
@@ -2956,12 +2998,50 @@ impl SessionSaver {
     /// crash mid-write leaves the previous good file standing and no reader
     /// sees a half-written one.
     ///
+    /// The guard the settings save keeps under its rename
+    /// ([`write_stored_over`](Self::write_stored_over)): the file's stamp is
+    /// read again once the replacement is staged, and a file that moved
+    /// since the caller read it — `read_at`, `None` when none stood — is left
+    /// standing. A publish the file has outlived gives way at the read
+    /// already ([`Superseded`](SessionError::Superseded)); this is the move
+    /// that lands inside the one write.
+    ///
     /// # Errors
     ///
-    /// Fails when the directory or file cannot be created, written, synced
-    /// or renamed — typed through a [`SessionError`].
-    fn write_locked(&self, stored: &mut StoredSession) -> Result<(), SessionError> {
-        self.write_under_policy(stored, |stored| self.stage(stored)?.land())
+    /// [`SessionError::Moved`] when the file moved under the write, and the
+    /// directory or file failing to be created, written, synced or renamed —
+    /// typed through a [`SessionError`].
+    fn write_locked(
+        &self,
+        stored: &mut StoredSession,
+        read_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<(), SessionError> {
+        self.write_under_policy(stored, |stored| {
+            let staged = self.stage(stored)?;
+            if self.file_stamp()? != read_at {
+                return Err(SessionError::Moved(self.session_id));
+            }
+            staged.land()
+        })
+    }
+
+    /// The file's stamp as it stands now, or `None` when no file stands.
+    ///
+    /// Read the way a write's first read reads: a file that is not there or
+    /// cannot be parsed counts as none, so a corrupt file the write meant to
+    /// replace is replaced, and one that became corrupt under the write is a
+    /// move.
+    ///
+    /// # Errors
+    ///
+    /// A file that cannot be read for any other reason — typed through a
+    /// [`SessionError`].
+    fn file_stamp(&self) -> Result<Option<chrono::DateTime<chrono::Utc>>, SessionError> {
+        match load_envelope(&self.session_path(), self.session_id, &self.base_dir) {
+            Ok(file) => Ok(Some(file.saved_at)),
+            Err(SessionError::NotFound(_) | SessionError::Corrupt(_)) => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     /// The lock beside the transcript, taken exclusively and held by the
@@ -3574,6 +3654,10 @@ mod tests {
 
     fn saver(dir: &std::path::Path, id: Uuid) -> SessionSaver {
         SessionSaver::with_base_dir(id, "test-model".to_string(), dir.to_path_buf())
+    }
+
+    fn file_of(base: &std::path::Path, id: Uuid) -> std::path::PathBuf {
+        base.join(id.to_string()).join("session.json")
     }
 
     #[test]
@@ -5828,6 +5912,68 @@ mod tests {
         );
     }
     #[test]
+    fn a_publish_older_than_the_file_gives_way_to_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        let other = saver(dir.path(), id);
+        other
+            .save_at_typed(&rows, SessionTokens::default(), stamp(20))
+            .expect("the newer save stands");
+        let refused = saver(dir.path(), id)
+            .save_at_typed(&rows, SessionTokens::default(), stamp(10))
+            .expect_err("a transcript older than the file gives way");
+        assert!(
+            matches!(refused, SessionError::Superseded(moved) if moved == id),
+            "by name and kind: {refused:?}"
+        );
+        let held = load_with_meta_in(id, dir.path()).expect("the file");
+        assert_eq!(held.saved_at, stamp(20), "the newer save stands untouched");
+        saver(dir.path(), id)
+            .save_at_typed(&rows, SessionTokens::default(), stamp(20))
+            .expect("a transcript stamped as the file is not older than it: it lands");
+        saver(dir.path(), id)
+            .save_at_typed(&rows, SessionTokens::default(), stamp(30))
+            .expect("and a newer one lands over it");
+        let held = load_with_meta_in(id, dir.path()).expect("the file");
+        assert_eq!(held.saved_at, stamp(30));
+    }
+
+    #[test]
+    fn a_file_moved_under_a_publish_leaves_it_standing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        let writing = saver(dir.path(), id);
+        writing
+            .save_at(&rows, SessionTokens::default(), stamp(10))
+            .expect("the first file stands");
+        // Landed by hand: the write holds the writer lock, which a second
+        // saver in this process would wait on.
+        let scratch = tempfile::tempdir().expect("scratch");
+        let elsewhere = saver(scratch.path(), id);
+        elsewhere
+            .save_at(&rows, SessionTokens::default(), stamp(30))
+            .expect("the other document stands");
+        let moved = std::fs::read(file_of(scratch.path(), id)).expect("the other document's bytes");
+        let path = file_of(dir.path(), id);
+        WRITE_SCRUBBED.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::write(&path, &moved).expect("the file moves under the write");
+            }));
+        });
+        let refused = writing
+            .save_at_typed(&rows, SessionTokens::default(), stamp(25))
+            .expect_err("a file that moved under the write is left standing");
+        assert!(
+            matches!(refused, SessionError::Moved(moved) if moved == id),
+            "by name and kind: {refused:?}"
+        );
+        let held = load_with_meta_in(id, dir.path()).expect("the file");
+        assert_eq!(held.saved_at, stamp(30), "the move's document stands");
+    }
+
+    #[test]
     fn a_flip_asked_during_a_write_waits_for_the_write_to_land() {
         let secret = "rotate the key sk-live-0123456789abcdef now";
         let dir = tempfile::tempdir().expect("tempdir");
@@ -5837,6 +5983,7 @@ mod tests {
             .with_history(vec![secret.to_string()]);
         let flipping = writing.with_identity(id, "test-model".to_string());
         let after = writing.with_identity(id, "test-model".to_string());
+        let policy = std::sync::Arc::clone(&writing.redaction);
         let rows = sample_messages();
         let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
         let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
@@ -5855,6 +6002,10 @@ mod tests {
         paused_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("the write pauses between its scrub and its staging");
+        assert!(
+            policy.try_lock().is_err(),
+            "the paused write holds the policy's lock"
+        );
         let flip = std::thread::spawn(move || {
             flipping.set_redaction(true);
             let _ = flipped_tx.send(());

@@ -1853,6 +1853,32 @@ impl PendingSaves {
         }
     }
 
+    /// Settle the in-flight display write the file gave way to.
+    ///
+    /// Another saver wrote the session under the write, or the file already
+    /// held a transcript newer than the one it carried
+    /// ([`save_at_typed`](crate::session::SessionSaver::save_at_typed)): the
+    /// entry is neither written nor owed — a retry would put older turns
+    /// back over the file, and a later publish of the session carries the
+    /// conversation. The envelope it carried is not lost with it: a saver
+    /// whose record still holds marks queues them as the envelope alone,
+    /// reconciled over the file as it stands
+    /// ([`rewrite_metadata`](crate::session::SessionSaver::rewrite_metadata)),
+    /// unless a newer save of the session already stands in a queue half to
+    /// carry them. The older entries the session owes are left to their own
+    /// writes, which the file judges the same way.
+    fn settle_display_given_way(&mut self) {
+        let Some(current) = self.in_flight_display.first().cloned() else {
+            return;
+        };
+        self.in_flight_display.remove(0);
+        if current.saver().has_pending() && !self.newer_save_stands_for(&current) {
+            let saver = Arc::clone(current.saver());
+            let settles = current.settles().cloned();
+            self.push_metadata(saver, settles);
+        }
+    }
+
     /// Retire the owed entries of the written session that `written` supersedes.
     ///
     /// A transcript that reached disk retires everything older the writer
@@ -2335,24 +2361,36 @@ impl TranscriptWorker {
                         break;
                     }
                     if let Some(waiting) = display {
-                        let written: Result<(), Box<dyn std::error::Error>> = match &waiting {
-                            WaitingDisplay::Published(snapshot) => snapshot.saver.save_at(
+                        let written: Result<(), crate::session::SessionError> = match &waiting {
+                            WaitingDisplay::Published(snapshot) => snapshot.saver.save_at_typed(
                                 &snapshot.messages,
                                 snapshot.tokens,
                                 snapshot.saved_at,
                             ),
-                            WaitingDisplay::Metadata { saver, .. } => saver
-                                .rewrite_metadata()
-                                .map(|_| ())
-                                .map_err(std::convert::Into::into),
+                            WaitingDisplay::Metadata { saver, .. } => {
+                                saver.rewrite_metadata().map(|_| ())
+                            }
                         };
-                        if let Err(err) = &written {
-                            tracing::warn!(error = %err, "session transcript could not be saved");
-                        }
                         let mut guard = thread_pending
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        guard.settle_display_write(&waiting, written.is_ok());
+                        match written {
+                            Ok(()) => guard.settle_display_write(&waiting, true),
+                            Err(
+                                err @ (crate::session::SessionError::Moved(_)
+                                | crate::session::SessionError::Superseded(_)),
+                            ) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "session transcript gave way to a newer save of the file"
+                                );
+                                guard.settle_display_given_way();
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "session transcript could not be saved");
+                                guard.settle_display_write(&waiting, false);
+                            }
+                        }
                     }
                     if let Some((messages, saved_at, compactions, saver)) = machine {
                         let written = saver
@@ -7657,6 +7695,119 @@ mod tests {
             Some("the committed model"),
             "with no publication or commit after the failure: the join's own ask landed it"
         );
+    }
+
+    fn user_texts(held: &crate::session::LoadedSession) -> Vec<String> {
+        held.messages
+            .iter()
+            .filter_map(|message| match message {
+                TuiMessage::User { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn drained(handle: &TranscriptHandle) -> bool {
+        let pending = handle
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pending.display.is_empty()
+            && pending.in_flight_display.is_empty()
+            && pending.retry.is_empty()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_retry_gives_way_to_another_instance_s_newer_save_of_the_session() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = tempfile::tempdir().expect("sessions tempdir");
+        let (id, handle, worker, dir) = written_session(base.path(), "the file's model");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555))
+            .expect("the session directory goes read-only");
+        handle.send(
+            vec![user("the opening turn"), user("A's unsaved turn")],
+            crate::session::SessionTokens::default(),
+        );
+        wait_until("A's publish is attempted and fails", || {
+            owed(&handle).len() == 1
+        });
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))
+            .expect("the directory is writable again");
+        let other = crate::session::SessionSaver::with_base_dir(
+            id,
+            "the file's model".to_string(),
+            base.path().to_path_buf(),
+        )
+        .settled();
+        other
+            .save_at(
+                &[user("the opening turn"), user("B's newer turn")],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the other instance's save lands");
+        assert!(
+            handle.persist_metadata(),
+            "the commit asks for the owed save back, and the retry fires"
+        );
+        wait_until("the retry is attempted and gives way", || drained(&handle));
+        assert!(
+            owed(&handle).is_empty(),
+            "not owed again: a retry would write older turns over the newer file"
+        );
+        let held = crate::session::load_with_meta_in(id, base.path()).expect("the file");
+        assert_eq!(
+            user_texts(&held),
+            vec!["the opening turn".to_string(), "B's newer turn".to_string()],
+            "the file holds the other instance's newer rows"
+        );
+        handle.send(
+            vec![
+                user("the opening turn"),
+                user("A's unsaved turn"),
+                user("A's later turn"),
+            ],
+            crate::session::SessionTokens::default(),
+        );
+        wait_until("A's next publish lands", || {
+            crate::session::load_with_meta_in(id, base.path())
+                .is_ok_and(|held| user_texts(&held).contains(&"A's later turn".to_string()))
+        });
+        drop(handle);
+        assert_eq!(worker.join(), 0, "nothing stands owed at the quit");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_retry_lands_when_nothing_moved_under_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = tempfile::tempdir().expect("sessions tempdir");
+        let (id, handle, worker, dir) = written_session(base.path(), "the file's model");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555))
+            .expect("the session directory goes read-only");
+        handle.send(
+            vec![user("the opening turn"), user("the unsaved turn")],
+            crate::session::SessionTokens::default(),
+        );
+        wait_until("the publish is attempted and fails", || {
+            owed(&handle).len() == 1
+        });
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))
+            .expect("the directory is writable again");
+        assert!(handle.persist_metadata(), "the owed save is queued again");
+        wait_until("the retry lands", || drained(&handle));
+        let held = crate::session::load_with_meta_in(id, base.path()).expect("the file");
+        assert_eq!(
+            user_texts(&held),
+            vec![
+                "the opening turn".to_string(),
+                "the unsaved turn".to_string()
+            ],
+            "the file as it stood had not moved: the retry's rows land over it"
+        );
+        drop(handle);
+        assert_eq!(worker.join(), 0);
     }
 
     #[cfg(unix)]
