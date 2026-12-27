@@ -1082,14 +1082,19 @@ impl TranscriptHandle {
     /// ([`refresh_coupling`](Self::refresh_coupling)): the pair from the
     /// layer below the session overlay as the adopted defaults state it, so
     /// an edit the driver accepts against the new defaults is not judged
-    /// against the launch's. The record is shared through the swap; nothing
-    /// is marked moved, the pair being a rule and not a change.
+    /// against the launch's. The cell is the line's: no saver is swapped and
+    /// nothing is marked moved, the pair being a rule and not a change, so
+    /// every copy already made — one the writer has taken, one waiting, one
+    /// owed a retry — reads the new pair at its write.
     pub(crate) fn refresh_coupling(&self, coupling: dch_config::fields::RunnerCoupling) {
-        let mut saver = self
+        let saver = self
             .saver
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.swap_saver(&mut saver, false, |held| held.with_coupling(coupling));
+        if saver.coupling() == Some(coupling) {
+            return;
+        }
+        saver.set_coupling(coupling);
     }
 
     /// Move the saved recall's scrubbing to `security.redact_secrets` as

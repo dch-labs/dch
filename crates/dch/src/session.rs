@@ -164,8 +164,8 @@ pub struct SessionSaver {
     /// composer's own memory stays verbatim. `None` with the setting off.
     redaction: Arc<Mutex<Option<Arc<dch_telemetry::redact::Redactor>>>>,
 
-    /// The configuration's pair of coupled runner limits, as the process
-    /// launched under it.
+    /// The configuration's pair of coupled runner limits, as the adopted
+    /// defaults state it.
     ///
     /// What a write judges the merged layer's pair against
     /// ([`dch_config::fields::coupled_pair_broken`]): two edits each valid
@@ -173,8 +173,12 @@ pub struct SessionSaver {
     /// pair the loader refuses, and the write drops the one invalid against
     /// the file's newer companion rather than leaving it for a later resume
     /// to refuse. `None` for a saver built outside a launch, which judges
-    /// nothing.
-    coupling: Option<dch_config::fields::RunnerCoupling>,
+    /// nothing. The cell is the line's, as the redaction's is: a refresh
+    /// through the live saver reaches every copy already made — a
+    /// transcript the writer has taken, one waiting, one owed a retry — so
+    /// a write never judges the layer against a pair a later defaults
+    /// adoption has already replaced.
+    coupling: Arc<Mutex<Option<dch_config::fields::RunnerCoupling>>>,
 
     /// The edits this saver's line has dropped at a write: the key, the
     /// revision the write refused, and why.
@@ -1689,7 +1693,7 @@ impl SessionSaver {
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
             submitted: std::collections::HashMap::new(),
-            coupling: None,
+            coupling: Arc::default(),
             redaction: Arc::default(),
             dropped: Arc::default(),
             defaults_hash: None,
@@ -1713,7 +1717,7 @@ impl SessionSaver {
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
             submitted: std::collections::HashMap::new(),
-            coupling: None,
+            coupling: Arc::default(),
             redaction: Arc::default(),
             dropped: Arc::default(),
             defaults_hash: None,
@@ -1802,7 +1806,7 @@ impl SessionSaver {
             overlay: self.overlay.clone(),
             history,
             submitted,
-            coupling: self.coupling,
+            coupling: Arc::clone(&self.coupling),
             redaction: Arc::clone(&self.redaction),
             dropped: Arc::clone(&self.dropped),
             defaults_hash: self.defaults_hash,
@@ -1874,24 +1878,42 @@ impl SessionSaver {
     /// Judge this saver's writes against the configuration's pair of
     /// coupled runner limits.
     ///
-    /// Set once at the launch that builds the saver, from the configuration
-    /// the run resolves under; every copy carries it, a `/clear`'s fresh
-    /// identity and a live resume's among them. A key the configuration
-    /// moves at runtime rides the layer or is not judged: the pair is the
-    /// launch's.
+    /// Set at the launch that builds the saver, from the configuration the
+    /// run resolves under, and moved in place by a defaults adoption
+    /// ([`set_coupling`](Self::set_coupling)); the cell is the line's, so
+    /// every copy — a `/clear`'s fresh identity and a live resume's among
+    /// them — shares it and reads the pair as it stands at its write.
     #[must_use]
-    pub(crate) fn with_coupling(mut self, coupling: dch_config::fields::RunnerCoupling) -> Self {
-        self.coupling = Some(coupling);
+    pub(crate) fn with_coupling(self, coupling: dch_config::fields::RunnerCoupling) -> Self {
+        self.set_coupling(coupling);
         self
+    }
+
+    /// Move the line's coupled pair as the adopted defaults state it, in place.
+    ///
+    /// The builder's write without the rebuild: the cell is the line's, as
+    /// the redaction's is, so the handle moves the pair through the live
+    /// saver and every copy already made — a transcript the writer has
+    /// taken, one waiting, one owed a retry — reads the new pair at its
+    /// write, and no saver is swapped. A save taken under the launch pair
+    /// can then never drop an edit the driver accepted under a newer one,
+    /// nor retire its revision.
+    pub(crate) fn set_coupling(&self, coupling: dch_config::fields::RunnerCoupling) {
+        *self
+            .coupling
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(coupling);
     }
 
     /// The pair this saver's writes judge the coupled limits against.
     ///
     /// A read-only view for the pins: `None` for a saver no launch or
     /// refresh has given a pair, which judges nothing.
-    #[cfg(test)]
     pub(crate) fn coupling(&self) -> Option<dch_config::fields::RunnerCoupling> {
-        self.coupling
+        *self
+            .coupling
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Move the line's recall scrubbing to `security.redact_secrets` as `on`
@@ -2086,7 +2108,7 @@ impl SessionSaver {
             overlay: self.overlay.clone(),
             history: self.history.clone(),
             submitted: self.submitted.clone(),
-            coupling: self.coupling,
+            coupling: Arc::clone(&self.coupling),
             redaction: Arc::clone(&self.redaction),
             dropped: Arc::clone(&self.dropped),
             defaults_hash: self.defaults_hash,
@@ -2791,7 +2813,7 @@ impl SessionSaver {
             None => self.settings(),
         };
         let mut settings = record.over(base.clone());
-        let refused = self.coupling.map_or_else(Vec::new, |coupling| {
+        let refused = self.coupling().map_or_else(Vec::new, |coupling| {
             Self::settle_coupled(&mut record, &mut settings, &base, first_file, coupling)
         });
         settings.cap_the_recall();
@@ -3047,7 +3069,7 @@ impl SessionSaver {
         let mut envelope = read.clone();
         let base = Settings::of(read);
         let mut settings = record.over(base.clone());
-        let refused = self.coupling.map_or_else(Vec::new, |coupling| {
+        let refused = self.coupling().map_or_else(Vec::new, |coupling| {
             Self::settle_coupled(&mut record, &mut settings, &base, false, coupling)
         });
         settings.cap_the_recall();
@@ -5756,6 +5778,75 @@ mod tests {
         assert!(
             refused.is_empty() && dropped.is_empty(),
             "whole, with nothing refused: {refused:?} {dropped:?}"
+        );
+    }
+
+    #[test]
+    fn an_edit_accepted_under_the_refreshed_pair_survives_a_save_already_taken() {
+        // The worker holds a save taken before the defaults adopted a raised
+        // tool-output cap: its copy carries the launch pair (cap 70 000) and
+        // shares the line's settings record. A `/set read_max_bytes 90000`
+        // accepted under the new defaults is marked on that record while the
+        // save is still in flight. The in-flight write judges the edit
+        // against the pair the line now runs (cap 100 000) — not the one its
+        // copy was made under — or it drops the accepted setting and retires
+        // the revision, and the save that follows has nothing left to write.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        write_envelope_with(
+            dir.path(),
+            id,
+            stamp(10),
+            &rows[..1],
+            dch_config::SessionOverlay::new(),
+            None,
+        );
+        let path = dir.path().join(id.to_string()).join("session.json");
+        let launch = dch_config::fields::RunnerCoupling {
+            read_max_bytes: 40_000,
+            max_tool_output_chars: 70_000,
+        };
+        let raised = dch_config::fields::RunnerCoupling {
+            read_max_bytes: 40_000,
+            max_tool_output_chars: 100_000,
+        };
+        let first = saver(dir.path(), id).with_coupling(launch);
+        // The save the worker already holds: same session, same record, the
+        // pair its copy was made under.
+        let in_flight = first.with_identity(id, "test-model".to_string());
+        // The live saver after the defaults adoption: the pair moves through
+        // the line's cell, which the copy already holds.
+        let live = first
+            .with_identity(id, "test-model".to_string())
+            .with_coupling(raised);
+        let mut edit = dch_config::SessionOverlay::new();
+        edit.set("runner.read_max_bytes", toml::Value::Integer(90_000));
+        let live = live.with_overlay(edit);
+        assert!(
+            in_flight
+                .rewrite_metadata()
+                .expect("the in-flight save lands"),
+            "the file stood"
+        );
+        assert!(
+            live.rewrite_metadata().expect("the live save lands"),
+            "the file stood"
+        );
+        let held = load_envelope(&path, id, dir.path()).expect("the file");
+        assert_eq!(
+            held.config.get("runner.read_max_bytes"),
+            Some(&toml::Value::Integer(90_000)),
+            "the edit accepted under the adopted defaults is written, not refused against the launch pair"
+        );
+        assert!(
+            in_flight.dropped_edits().is_empty(),
+            "and nothing was dropped at the write: {:?}",
+            in_flight.dropped_edits()
+        );
+        assert!(
+            !live.has_pending(),
+            "nothing is left pending: the write acknowledged the edit it carried"
         );
     }
 

@@ -621,7 +621,6 @@ pub(crate) async fn apply_reconfigure(
         }
         context.overlay = overlay.clone();
         commit_running_config(context, transcript, config.clone());
-        transcript.set_overlay(overlay.clone());
         if adopted_new_defaults {
             transcript.set_defaults_hash(context.defaults_hash);
             transcript.refresh_coupling(dch_config::fields::RunnerCoupling::below_overlay(
@@ -629,6 +628,7 @@ pub(crate) async fn apply_reconfigure(
                 &context.flags,
             ));
         }
+        transcript.set_overlay(overlay.clone());
     };
     if !rebuild && !dch_config::fields::runner_inputs_differ(&context.config, &effective) {
         commit(context, &overlay, &effective);
