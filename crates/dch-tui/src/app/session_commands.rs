@@ -8694,6 +8694,8 @@ mod tests {
         let cell: dch_config::SharedPermissionMode =
             std::sync::Arc::new(std::sync::Mutex::new(running));
         app.set_permission_mode_cell(Some(std::sync::Arc::clone(&cell)));
+        let requests = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        app.set_permission_mode_requests(Some(std::sync::Arc::clone(&requests)));
 
         app.run_command(Command::SetGlobal {
             key: "theme".to_string(),
@@ -8722,12 +8724,7 @@ mod tests {
             value: "read_only".to_string(),
         });
         let crate::queue::Submission::Command {
-            command:
-                SessionCommand::Mode {
-                    mode,
-                    deferred_from,
-                    ..
-                },
+            command: SessionCommand::Mode { mode, deferred, .. },
         } = rx.try_recv().expect("the moved mode crosses to the driver")
         else {
             panic!("a moved mode is a mode command")
@@ -8738,9 +8735,13 @@ mod tests {
             "the driver is asked for the mode the file now defaults to"
         );
         assert_eq!(
-            deferred_from,
-            Some(running),
-            "and told the mode the cell held, to commit under once the rebuild stands"
+            deferred,
+            Some(crate::queue::DeferredMode {
+                replaced: running,
+                requests: 0,
+            }),
+            "and told the mode the cell held and the request count it read, to commit under once \
+             the rebuild stands"
         );
         assert_eq!(
             *cell
@@ -8753,12 +8754,7 @@ mod tests {
             name: Some("interactive".to_string()),
         });
         let crate::queue::Submission::Command {
-            command:
-                SessionCommand::Mode {
-                    mode,
-                    deferred_from,
-                    ..
-                },
+            command: SessionCommand::Mode { mode, deferred, .. },
         } = rx
             .try_recv()
             .expect("the operator's mode crosses to the driver")
@@ -8767,8 +8763,14 @@ mod tests {
         };
         assert_eq!(mode, dch_config::PermissionMode::Interactive);
         assert_eq!(
-            deferred_from, None,
+            deferred, None,
             "the operator's move flipped the cell itself: nothing is left for the driver to commit"
+        );
+        assert_eq!(
+            requests.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "and raised the request count under the cell's lock, so a reload keyed before it \
+             commits over no flip of the operator's"
         );
         assert_eq!(
             *cell

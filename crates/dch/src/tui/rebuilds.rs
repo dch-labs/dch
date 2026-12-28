@@ -29,12 +29,12 @@ use super::transcript::TranscriptHandle;
 fn refuse_stale_mode_move(
     session_tx: &mpsc::UnboundedSender<SessionUpdate>,
     context: &DriverContext,
-    requested: dch_config::PermissionMode,
+    was: dch_config::PermissionMode,
     running: dch_config::PermissionMode,
     live: u64,
     carried_defaults: bool,
 ) {
-    settle_mode_cell_if_still(&context.lanes.mode_cell, requested, running);
+    settle_mode_cell_if_still(&context.lanes.mode_cell, was, running);
     let kept_defaults = carried_defaults
         .then(|| restored_defaults_document(&context.defaults))
         .flatten();
@@ -75,9 +75,10 @@ fn refuse_stale_mode_move(
 /// the display no longer shows.
 ///
 /// A deferred move — a reload of the defaults, which writes no cell —
-/// names the mode it replaced as `was` instead: the panel left the cell
-/// there, so the standing rebuild is what installs the reloaded mode,
-/// and still only while no newer `/mode` has moved the cell since.
+/// names the mode it replaced as `was` for its rollback and its stale
+/// refusal; its commit goes by the request count instead
+/// ([`commit_mode_cell_unless_requested_since`]), since an older reload's
+/// commit moves the cell's value too.
 fn settle_mode_cell_if_still(
     cell: &dch_config::SharedPermissionMode,
     was: dch_config::PermissionMode,
@@ -87,6 +88,32 @@ fn settle_mode_cell_if_still(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if *guard == was {
+        *guard = to;
+    }
+}
+
+/// Write `to` into the shared mode cell unless the display keyed an
+/// explicit mode request after `keyed`.
+///
+/// A deferred move's commit. The panel wrote nothing when the reload was
+/// keyed, so the cell's value says nothing about who last moved it — an
+/// older reload's commit moves it too — while the display's count of
+/// explicit `/mode` requests moves for nothing else. Successive reloads
+/// therefore commit in turn under one count, and a `/mode` keyed after a
+/// reload is never overwritten by its commit: the flip raised the count
+/// under the cell's lock, and the request's own command settles the cell.
+/// The count is read under the cell's lock, so a flip raising it cannot
+/// land between the read and the write.
+fn commit_mode_cell_unless_requested_since(
+    cell: &dch_config::SharedPermissionMode,
+    requests: &std::sync::atomic::AtomicU64,
+    keyed: u64,
+    to: dch_config::PermissionMode,
+) {
+    let mut guard = cell
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if requests.load(Ordering::SeqCst) == keyed {
         *guard = to;
     }
 }
@@ -169,17 +196,37 @@ pub(crate) struct ModeMove {
     /// `false` for a reload of a file the command left as it stood.
     pub(crate) written: bool,
 
-    /// The mode the shared cell held when the command was keyed, when the
-    /// display left the flip to the driver.
+    /// The deferred capture, when the display left the cell's flip to the driver.
     ///
     /// `None` for an operator's `/mode` or `/unset permission_mode`: the
     /// panel flipped the cell on the spot, so the cell already carries
-    /// `mode`. `Some(was)` for a reload of the defaults, which writes no
-    /// cell: the move commits `mode` into the cell once the rebuild stands,
-    /// writing only while the cell still holds `was`, so a newer explicit
-    /// `/mode` keyed meanwhile is never overwritten — and leaves the cell at
-    /// `was` when the rebuild fails.
-    pub(crate) deferred_from: Option<dch_config::PermissionMode>,
+    /// `mode`. `Some` for a reload of the defaults, which writes no cell:
+    /// the move commits `mode` into the cell once the rebuild stands, while
+    /// the display keyed no explicit request after it, and leaves the cell
+    /// at the captured mode when the rebuild fails.
+    pub(crate) deferred: Option<dch_tui::DeferredMode>,
+}
+
+/// The notice a landed mode move posts.
+///
+/// The mode the gate enforces next; under a damage enforcement the reloaded
+/// classification is named as waiting, so the operator reads why the mode
+/// they reloaded is not the one standing.
+fn mode_moved_notice(
+    mode: dch_config::PermissionMode,
+    requested: dch_config::PermissionMode,
+    enforced: bool,
+) -> String {
+    if enforced {
+        format!(
+            "mode is {} — the saved permissions are damaged, so it stays until /permissions \
+             repair; the reloaded {} waits for that",
+            mode.as_str(),
+            requested.as_str()
+        )
+    } else {
+        format!("mode is {} — the next turn runs under it", mode.as_str())
+    }
 }
 
 /// `/mode`'s driver half: the running gate re-reads the shared mode
@@ -207,13 +254,20 @@ pub(crate) struct ModeMove {
 /// still holds this command's mode, so a newer `/mode` keyed during the
 /// rebuild is never dragged back by the older one.
 ///
-/// A deferred move ([`ModeMove::deferred_from`]) — a reload of the
-/// defaults, which must not flip the cell the operator did not move — is
-/// committed by the standing rebuild alone: it writes the reloaded mode
-/// into the cell while the cell still holds the mode the reload replaced,
-/// so the gate enforces what the loop was rebuilt on; a newer `/mode`
-/// keyed meanwhile is left for its own command, and a failed rebuild
-/// leaves the cell where the reload found it.
+/// A deferred move ([`ModeMove::deferred`]) — a reload of the defaults,
+/// which must not flip the cell the operator did not move — is committed by
+/// the standing rebuild alone: it writes the reloaded mode into the cell
+/// while the display keyed no explicit request after the reload, so the
+/// gate enforces what the loop was rebuilt on, successive reloads each
+/// commit in turn, a `/mode` keyed meanwhile is left for its own command,
+/// and a failed rebuild leaves the cell where the reload found it.
+///
+/// Under a damage enforcement
+/// ([`adopt_resumed_permissions`](super::commands::adopt_resumed_permissions))
+/// the reloaded mode is a classification the enforced mode stands over: the
+/// loop is rebuilt and the cell kept on the enforced mode, the layer and the
+/// save target still record the reloaded classification, and the notice
+/// says so.
 pub(crate) async fn move_mode(
     runner: &mut dch_loop::Runner,
     transcript: &TranscriptHandle,
@@ -222,34 +276,37 @@ pub(crate) async fn move_mode(
     mode_move: ModeMove,
 ) {
     let ModeMove {
-        mode,
+        mode: requested,
         stated,
         generation,
         defaults,
         defaults_hash,
         written,
-        deferred_from,
+        deferred,
     } = mode_move;
     let defaults_supplied = defaults.as_ref().map(|_| written);
     let previous = context.settled_mode;
     let live = context.state.overlay_generation.load(Ordering::SeqCst);
-    let was = deferred_from.unwrap_or(mode);
+    let was = deferred.map_or(requested, |deferred| deferred.replaced);
     if generation < live {
-        refuse_stale_mode_move(
-            session_tx,
-            context,
-            mode,
-            previous,
-            live,
-            defaults.is_some(),
-        );
+        refuse_stale_mode_move(session_tx, context, was, previous, live, defaults.is_some());
         return;
     }
+    let enforced = deferred.is_some() && context.lanes.memory.damage_standing();
+    let mode = if enforced {
+        *context
+            .lanes
+            .mode_cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    } else {
+        requested
+    };
     let mut overlay = context.overlay.clone();
     if stated {
         overlay.set(
             "runner.permission_mode",
-            toml::Value::String(mode.as_str().to_string()),
+            toml::Value::String(requested.as_str().to_string()),
         );
     } else {
         overlay.remove("runner.permission_mode");
@@ -301,7 +358,15 @@ pub(crate) async fn move_mode(
                     &context.flags,
                 ));
             }
-            settle_mode_cell_if_still(&context.lanes.mode_cell, was, mode);
+            match deferred {
+                Some(deferred) => commit_mode_cell_unless_requested_since(
+                    &context.lanes.mode_cell,
+                    &context.lanes.mode_requests,
+                    deferred.requests,
+                    mode,
+                ),
+                None => settle_mode_cell_if_still(&context.lanes.mode_cell, was, mode),
+            }
             if config.api.model != context.config.api.model {
                 transcript.relabel_model(&config.api.model);
             }
@@ -319,14 +384,11 @@ pub(crate) async fn move_mode(
             let stated = context
                 .overlay
                 .contains("runner.permission_mode")
-                .then_some(mode);
+                .then_some(requested);
             transcript.set_permission_mode(stated);
             commit_running_config(context, transcript, config);
             announce_overlay_committed(session_tx, transcript, context);
-            post_session_notice(
-                session_tx,
-                format!("mode is {} — the next turn runs under it", mode.as_str()),
-            );
+            post_session_notice(session_tx, mode_moved_notice(mode, requested, enforced));
         }
         Err(err) => {
             settle_mode_cell_if_still(&context.lanes.mode_cell, was, context.settled_mode);
@@ -354,20 +416,28 @@ pub(crate) async fn move_mode(
             {
                 tracing::warn!("mode restore landed but the display is gone");
             }
-            let notice = match defaults_supplied {
-                Some(true) => format!(
-                    "the loop kept its mode: the rebuild failed ({err}) — the default was \
-                     written to the defaults file, and the session keeps the defaults it ran"
-                ),
-                Some(false) => format!(
-                    "the loop kept its mode: the rebuild failed ({err}) — the defaults file was \
-                     reloaded and the session keeps the defaults it ran; a new launch reads the \
-                     file as it stands"
-                ),
-                None => format!("the loop kept its mode: the rebuild failed ({err})"),
-            };
-            post_session_notice(session_tx, notice);
+            post_session_notice(session_tx, mode_kept_notice(defaults_supplied, &err));
         }
+    }
+}
+
+/// The notice a failed mode rebuild posts.
+///
+/// The loop kept its mode; beside the failure, what became of the defaults
+/// the command carried — written, reloaded, or none — since the display
+/// adopted them on its side and a new launch reads the file as it stands.
+fn mode_kept_notice(defaults_supplied: Option<bool>, err: &str) -> String {
+    match defaults_supplied {
+        Some(true) => format!(
+            "the loop kept its mode: the rebuild failed ({err}) — the default was \
+             written to the defaults file, and the session keeps the defaults it ran"
+        ),
+        Some(false) => format!(
+            "the loop kept its mode: the rebuild failed ({err}) — the defaults file was \
+             reloaded and the session keeps the defaults it ran; a new launch reads the \
+             file as it stands"
+        ),
+        None => format!("the loop kept its mode: the rebuild failed ({err})"),
     }
 }
 
@@ -1283,7 +1353,7 @@ mod tests {
                 defaults: None,
                 defaults_hash: None,
                 defaults_written: true,
-                deferred_from: None,
+                deferred: None,
             },
             &mut context,
         )
@@ -1407,7 +1477,10 @@ mod tests {
                 defaults: None,
                 defaults_hash: None,
                 defaults_written: false,
-                deferred_from: Some(running),
+                deferred: Some(dch_tui::DeferredMode {
+                    replaced: running,
+                    requests: 0,
+                }),
             },
             &mut context,
         )
@@ -1442,10 +1515,98 @@ mod tests {
     #[tokio::test]
     async fn a_deferred_mode_move_leaves_a_newer_explicit_flip_alone() {
         // The reload's rebuild stands, but a `/mode` was keyed while it
-        // stood: the cell holds that newer flip. The deferred commit writes
-        // only while the cell still holds the mode the reload replaced, so
-        // the newer request's mode is what the gate reads — its own command
-        // settles the cell after this.
+        // stood: the panel raised the request count under the cell's lock
+        // and flipped the cell to that newer mode. The deferred commit
+        // writes only while the count still reads what the reload captured,
+        // so the newer request's mode is what the gate reads — its own
+        // command settles the cell after this.
+        let dir = tempfile::tempdir().expect("session tempdir");
+        let root = dir.keep();
+        let id = uuid::Uuid::new_v4();
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            id,
+            "m".to_string(),
+            root.clone(),
+        ));
+        let (transcript, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
+        let workdir = tempfile::tempdir().expect("temp workdir");
+        let server =
+            SseServer::start_with_delay(vec![sse_text_turn("grown")], std::time::Duration::ZERO)
+                .await;
+        let mut config = sse_config(server.port);
+        config.api.context_window = Some(1_000_000);
+        let running = config.runner.permission_mode;
+        let mut runner = dch_loop::Runner::builder(&config, workdir.path())
+            .with_history(vec![
+                loopctl::message::Message::user("hi"),
+                loopctl::message::Message::assistant("hello"),
+            ])
+            .build()
+            .await
+            .expect("runner over a tiny history");
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        let lanes = InteractiveLanes::detached();
+        let mode_cell = Arc::clone(&lanes.mode_cell);
+        let mode_requests = Arc::clone(&lanes.mode_requests);
+        *mode_cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            dch_config::PermissionMode::Interactive;
+        mode_requests.fetch_add(1, Ordering::SeqCst);
+        let mut context = DriverContext {
+            settled_mode: running,
+            config: config.clone(),
+            defaults: Arc::new(config),
+            defaults_hash: None,
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
+            workdir: workdir.path().to_path_buf(),
+            sessions_root: root.clone(),
+            state: state.clone(),
+            shutting_down: shutdown_flag(false),
+            lanes,
+            overrides: RunOverrides {
+                permission_named: false,
+            },
+        };
+        apply_session_command(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            SessionCommand::Mode {
+                mode: dch_config::PermissionMode::ReadOnly,
+                stated: false,
+                generation: 0,
+                defaults: None,
+                defaults_hash: None,
+                defaults_written: false,
+                deferred: Some(dch_tui::DeferredMode {
+                    replaced: running,
+                    requests: 0,
+                }),
+            },
+            &mut context,
+        )
+        .await;
+        worker.join();
+        assert_eq!(
+            *mode_cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            dch_config::PermissionMode::Interactive,
+            "the newer flip survives the deferred commit — the cell belongs to the newest request"
+        );
+    }
+
+    #[tokio::test]
+    async fn successive_deferred_moves_each_commit_their_mode_in_turn() {
+        // Two reloads are keyed before either rebuild commits, so both
+        // capture the cell still holding the mode they replace. Judged by
+        // that value the second commit would find the cell moved by the
+        // first and skip it, leaving the gate on the first reload's mode
+        // while the loop ran the second's; judged by the request count —
+        // which only an explicit `/mode` raises — each commits in turn.
         let dir = tempfile::tempdir().expect("session tempdir");
         let root = dir.keep();
         let id = uuid::Uuid::new_v4();
@@ -1476,10 +1637,103 @@ mod tests {
         let mode_cell = Arc::clone(&lanes.mode_cell);
         *mode_cell
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            dch_config::PermissionMode::Interactive;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = running;
         let mut context = DriverContext {
             settled_mode: running,
+            config: config.clone(),
+            defaults: Arc::new(config),
+            defaults_hash: None,
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
+            workdir: workdir.path().to_path_buf(),
+            sessions_root: root.clone(),
+            state: state.clone(),
+            shutting_down: shutdown_flag(false),
+            lanes,
+            overrides: RunOverrides {
+                permission_named: false,
+            },
+        };
+        let capture = dch_tui::DeferredMode {
+            replaced: running,
+            requests: 0,
+        };
+        for mode in [
+            dch_config::PermissionMode::Auto,
+            dch_config::PermissionMode::Interactive,
+        ] {
+            apply_session_command(
+                &mut runner,
+                &transcript,
+                &session_tx,
+                SessionCommand::Mode {
+                    mode,
+                    stated: false,
+                    generation: 0,
+                    defaults: None,
+                    defaults_hash: None,
+                    defaults_written: false,
+                    deferred: Some(capture),
+                },
+                &mut context,
+            )
+            .await;
+            assert_eq!(
+                *mode_cell
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                mode,
+                "each reload's commit lands on the gate's cell in turn"
+            );
+            assert_eq!(context.settled_mode, mode);
+        }
+        worker.join();
+    }
+
+    #[tokio::test]
+    async fn a_deferred_move_under_a_damage_enforcement_keeps_the_enforced_mode() {
+        // The session resumed with damaged permissions: the gate enforces
+        // Interactive while the layers say Auto. An unrelated `/setg`
+        // reloads the defaults, which classifies Auto and moves the mode as
+        // a deferred command. The enforced mode stands: the loop is rebuilt
+        // and the cell kept on Interactive, the notice says why, and the
+        // layer's own classification is what the save target records.
+        let dir = tempfile::tempdir().expect("session tempdir");
+        let root = dir.keep();
+        let id = uuid::Uuid::new_v4();
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            id,
+            "m".to_string(),
+            root.clone(),
+        ));
+        let (transcript, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
+        let workdir = tempfile::tempdir().expect("temp workdir");
+        let server =
+            SseServer::start_with_delay(vec![sse_text_turn("grown")], std::time::Duration::ZERO)
+                .await;
+        let mut config = sse_config(server.port);
+        config.api.context_window = Some(1_000_000);
+        let layered = config.runner.permission_mode;
+        let mut runner = dch_loop::Runner::builder(&config, workdir.path())
+            .with_history(vec![
+                loopctl::message::Message::user("hi"),
+                loopctl::message::Message::assistant("hello"),
+            ])
+            .build()
+            .await
+            .expect("runner over a tiny history");
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (session_tx, mut session_rx) = mpsc::unbounded_channel();
+        let lanes = InteractiveLanes::detached();
+        let mode_cell = Arc::clone(&lanes.mode_cell);
+        let enforced = dch_config::PermissionMode::Interactive;
+        *mode_cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = enforced;
+        lanes.memory.adopt(Vec::new(), Vec::new(), true);
+        config.runner.permission_mode = enforced;
+        let mut context = DriverContext {
+            settled_mode: enforced,
             config: config.clone(),
             defaults: Arc::new(config),
             defaults_hash: None,
@@ -1499,13 +1753,16 @@ mod tests {
             &transcript,
             &session_tx,
             SessionCommand::Mode {
-                mode: dch_config::PermissionMode::ReadOnly,
-                stated: false,
+                mode: layered,
+                stated: true,
                 generation: 0,
                 defaults: None,
                 defaults_hash: None,
                 defaults_written: false,
-                deferred_from: Some(running),
+                deferred: Some(dch_tui::DeferredMode {
+                    replaced: enforced,
+                    requests: 0,
+                }),
             },
             &mut context,
         )
@@ -1515,8 +1772,38 @@ mod tests {
             *mode_cell
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
-            dch_config::PermissionMode::Interactive,
-            "the newer flip survives the deferred commit — the cell belongs to the newest request"
+            enforced,
+            "the enforced mode stands on the gate's cell across the reload"
+        );
+        assert_eq!(context.settled_mode, enforced);
+        assert_eq!(
+            context.config.runner.permission_mode, enforced,
+            "and the loop was rebuilt under it"
+        );
+        assert_eq!(
+            transcript
+                .saver
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .permission_mode(),
+            Some(layered),
+            "while the save target records the layer's classification, the choice the session made"
+        );
+        let mut notice = None;
+        for _ in 0..4 {
+            let update = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
+                .await
+                .expect("the move reports")
+                .expect("the session channel is open");
+            if let SessionUpdate::Notice { text } = update {
+                notice = Some(text);
+                break;
+            }
+        }
+        let notice = notice.expect("the move posts a notice");
+        assert!(
+            notice.contains("mode is interactive") && notice.contains("damaged"),
+            "the notice names the standing mode and the damage that keeps it: {notice}"
         );
     }
 
@@ -2033,7 +2320,7 @@ mod tests {
                     defaults: None,
                     defaults_hash: None,
                     defaults_written: true,
-                    deferred_from: None,
+                    deferred: None,
                 },
             })
             .expect("driver channel open");
@@ -2107,7 +2394,7 @@ mod tests {
                     defaults: None,
                     defaults_hash: None,
                     defaults_written: true,
-                    deferred_from: None,
+                    deferred: None,
                 },
             })
             .expect("driver channel open");
@@ -2337,7 +2624,7 @@ mod tests {
                 defaults: None,
                 defaults_hash: None,
                 written: true,
-                deferred_from: None,
+                deferred: None,
             },
         )
         .await;
@@ -2432,7 +2719,7 @@ mod tests {
                 defaults: None,
                 defaults_hash: None,
                 written: true,
-                deferred_from: None,
+                deferred: None,
             },
         )
         .await;
@@ -2674,7 +2961,7 @@ mod tests {
                     defaults: None,
                     defaults_hash: None,
                     defaults_written: true,
-                    deferred_from: None,
+                    deferred: None,
                 },
             })
             .expect("driver channel open");
@@ -2828,7 +3115,7 @@ mod tests {
                     defaults: None,
                     defaults_hash: None,
                     defaults_written: true,
-                    deferred_from: None,
+                    deferred: None,
                 },
             })
             .expect("driver channel open");
@@ -3010,7 +3297,7 @@ mod tests {
                 defaults: Some(Box::new(written)),
                 defaults_hash: Some(0xBEEF),
                 written: true,
-                deferred_from: None,
+                deferred: None,
             },
         )
         .await;
@@ -3078,7 +3365,7 @@ mod tests {
                 defaults: Some(Box::new(written)),
                 defaults_hash: Some(0xBEEF),
                 written: true,
-                deferred_from: None,
+                deferred: None,
             },
         )
         .await;
@@ -3168,7 +3455,7 @@ mod tests {
                 defaults: Some(Box::new(written)),
                 defaults_hash: Some(0xBEEF),
                 written: true,
-                deferred_from: None,
+                deferred: None,
             },
         )
         .await;
@@ -3217,7 +3504,7 @@ mod tests {
                 defaults: Some(Box::new(written)),
                 defaults_hash: Some(0xBEEF),
                 written: true,
-                deferred_from: None,
+                deferred: None,
             },
         )
         .await;
@@ -3250,7 +3537,7 @@ mod tests {
                 defaults: Some(Box::new(written)),
                 defaults_hash: Some(0xBEEF),
                 written: true,
-                deferred_from: None,
+                deferred: None,
             },
         )
         .await;
@@ -3436,7 +3723,7 @@ mod tests {
                 defaults: None,
                 defaults_hash: None,
                 written: true,
-                deferred_from: None,
+                deferred: None,
             },
         )
         .await;
@@ -3855,7 +4142,7 @@ mod tests {
                 defaults: None,
                 defaults_hash: None,
                 written: true,
-                deferred_from: None,
+                deferred: None,
             },
         )
         .await;
@@ -5844,7 +6131,7 @@ mod tests {
             defaults: None,
             defaults_hash: None,
             defaults_written: true,
-            deferred_from: None,
+            deferred: None,
         })
         .await;
         let moves: Vec<_> = events

@@ -61,8 +61,8 @@ pub use observer::{
 pub use permission::PermissionRequest;
 pub use question::{QuestionChoice, QuestionPrompt};
 pub use queue::{
-    PermissionMemory, PermissionRule, PromptQueue, QueuedPrompt, ResumedTokens, SessionCommand,
-    SessionUpdate, Submission,
+    DeferredMode, PermissionMemory, PermissionRule, PromptQueue, QueuedPrompt, ResumedTokens,
+    SessionCommand, SessionUpdate, Submission,
 };
 pub use terminal::{
     SessionTerminal, TerminalGuard, arm_fatal_signal_restore, enter_signal_deaf_window,

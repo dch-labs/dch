@@ -433,6 +433,17 @@ pub(crate) struct InteractiveLanes {
     /// resurrecting the boot config's.
     pub(crate) mode_cell: dch_config::SharedPermissionMode,
 
+    /// The display's count of explicit mode requests — `/mode` and
+    /// `/unset permission_mode` — raised under the cell's lock with each flip.
+    ///
+    /// A deferred move's ownership token
+    /// ([`DeferredMode`](dch_tui::DeferredMode)): a reload writes no cell, so
+    /// the cell's value cannot say who last moved it, while this count moves
+    /// for nothing but an operator's request. Successive reloads commit in
+    /// turn under one count, and a `/mode` keyed after a reload is never
+    /// overwritten by its commit.
+    pub(crate) mode_requests: std::sync::Arc<std::sync::atomic::AtomicU64>,
+
     /// The session's remembered approvals: the memory the sheet's
     /// "allow always" records into, the resumed file adopts, and the
     /// gate's snapshot consults per dispatch.
@@ -504,6 +515,7 @@ impl InteractiveLanes {
                 mode_cell: std::sync::Arc::new(std::sync::Mutex::new(
                     config.runner.permission_mode,
                 )),
+                mode_requests: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 memory: memory.clone(),
                 config_rules_cell,
                 preset_cell,
@@ -594,6 +606,7 @@ impl InteractiveLanes {
             mode_cell: std::sync::Arc::new(std::sync::Mutex::new(
                 dch_config::PermissionMode::default(),
             )),
+            mode_requests: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             memory: PermissionMemory::default(),
             config_rules_cell: std::sync::Arc::new(std::sync::Mutex::new(dch_loop::config_rules(
                 &dch_config::DchConfig::default(),
@@ -1075,6 +1088,7 @@ mod tests {
             mode_cell: std::sync::Arc::new(std::sync::Mutex::new(
                 dch_config::PermissionMode::default(),
             )),
+            mode_requests: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             memory: PermissionMemory::default(),
             config_rules_cell: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             preset_cell: std::sync::Arc::new(std::sync::Mutex::new(None)),

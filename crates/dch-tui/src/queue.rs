@@ -311,6 +311,29 @@ pub enum Submission {
     },
 }
 
+/// What a deferred mode command captured when the display keyed it.
+///
+/// The ownership token of a reload's mode move
+/// ([`SessionCommand::Mode`]): the display wrote no cell, so the driver
+/// commits the reloaded mode only while nothing newer has asked for the
+/// cell — judged by the display's count of explicit requests, never by the
+/// cell's value, which an older reload's commit moves too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeferredMode {
+    /// The mode the shared cell held when the command was keyed.
+    ///
+    /// The mode the commit replaces, and the one the failure rollback and
+    /// the stale refusal find the cell holding when nothing newer moved it.
+    pub replaced: dch_config::PermissionMode,
+
+    /// The display's count of explicit mode requests when the command was keyed.
+    ///
+    /// Raised by every `/mode` and `/unset permission_mode` under the cell's
+    /// lock; the commit writes the cell only while the count still reads
+    /// this, so a `/mode` keyed after the reload is left for its own command.
+    pub requests: u64,
+}
+
 /// A composer command that needs the loop the driver owns.
 ///
 /// Only the commands whose effect is on the agent loop appear here. The
@@ -411,16 +434,14 @@ pub enum SessionCommand {
         /// `false` for a reload of a file the command left as it stood.
         defaults_written: bool,
 
-        /// The mode the shared cell held when the command was keyed, when
-        /// the display left the flip to the driver.
+        /// The deferred capture, when the display left the cell's flip to the driver.
         ///
-        /// `None` for an operator's `/mode` or `/unset permission_mode`:
-        /// the display flipped the cell on the spot, so it already carries
-        /// `mode`. `Some(was)` for a reload of the defaults, which writes
-        /// no cell: the driver commits `mode` once the rebuild stands,
-        /// writing the cell only while it still holds `was`, so a newer
-        /// explicit `/mode` keyed meanwhile is never overwritten.
-        deferred_from: Option<dch_config::PermissionMode>,
+        /// `None` for an operator's `/mode` or `/unset permission_mode`: the
+        /// display flipped the cell on the spot, so it already carries
+        /// `mode`. `Some` for a reload of the defaults, which writes no
+        /// cell: the driver commits `mode` once the rebuild stands, while no
+        /// explicit request was keyed after this command.
+        deferred: Option<DeferredMode>,
     },
 
     /// Rebuild the runner on a different provider, carrying the

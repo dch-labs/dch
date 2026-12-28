@@ -379,20 +379,20 @@ impl TuiApp {
     ///
     /// `live` says whether the cell flips on the spot. An operator's `/mode`
     /// or `/unset permission_mode` names the mode, and the flip is the
-    /// mid-run liveness; a reload of the defaults does not, and must not move
-    /// the live dispatch mode the operator did not select — a reloaded
-    /// `permission_mode` that differs from the panel's previous config is a
-    /// classification, not a choice, and can be a damaged restore's settled
-    /// mode catching up with its layers. A reload's mode therefore reaches
-    /// the gate only through the driver's committed verdict: the command
-    /// carries the mode the cell held when it was keyed
-    /// ([`SessionCommand::Mode::deferred_from`]), and the driver writes the
-    /// reloaded mode into the cell once the rebuild stands — only while the
-    /// cell still holds that mode, so a newer `/mode` keyed meanwhile is the
-    /// one that stands — or leaves the cell where it was when the rebuild
-    /// fails, with the generation check and the settled-mode restore a
-    /// failed rebuild already makes. Answers whether the command crossed to
-    /// a loop.
+    /// mid-run liveness, raised onto the request count under the same lock;
+    /// a reload of the defaults does not, and must not move the live dispatch
+    /// mode the operator did not select — a reloaded `permission_mode` that
+    /// differs from the panel's previous config is a classification, not a
+    /// choice, and can be a damaged restore's settled mode catching up with
+    /// its layers. A reload's mode therefore reaches the gate only through
+    /// the driver's committed verdict: the command carries what the cell
+    /// held and what the request count read when it was keyed
+    /// ([`DeferredMode`](crate::queue::DeferredMode)), and the driver writes
+    /// the reloaded mode into the cell once the rebuild stands — only while
+    /// no explicit request was keyed after it — or leaves the cell where it
+    /// was when the rebuild fails, with the generation check and the
+    /// settled-mode restore a failed rebuild already makes. Answers whether
+    /// the command crossed to a loop.
     pub(crate) fn move_permission_mode_live(
         &mut self,
         defaults: Option<Box<dch_config::DchConfig>>,
@@ -400,16 +400,24 @@ impl TuiApp {
         defaults_written: bool,
         live: bool,
     ) -> bool {
-        let cell = self.permission.permission_mode_cell.as_ref();
-        let mut deferred_from = None;
-        if let Some(cell) = cell {
+        let requests = self.permission.permission_mode_requests.as_ref();
+        let mut deferred = None;
+        if let Some(cell) = self.permission.permission_mode_cell.as_ref() {
             let mut cell = cell
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if live {
                 *cell = self.config.runner.permission_mode;
+                if let Some(requests) = requests {
+                    requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
             } else {
-                deferred_from = Some(*cell);
+                deferred = Some(crate::queue::DeferredMode {
+                    replaced: *cell,
+                    requests: requests.map_or(0, |requests| {
+                        requests.load(std::sync::atomic::Ordering::SeqCst)
+                    }),
+                });
             }
         }
         self.send_command(SessionCommand::Mode {
@@ -419,7 +427,7 @@ impl TuiApp {
             defaults,
             defaults_hash,
             defaults_written,
-            deferred_from,
+            deferred,
         })
     }
 
@@ -439,6 +447,17 @@ impl TuiApp {
     /// the spot — mid-run included.
     pub fn set_permission_mode_cell(&mut self, mode: Option<dch_config::SharedPermissionMode>) {
         self.permission.permission_mode_cell = mode;
+    }
+
+    /// Install the display's count of explicit mode requests, beside the cell.
+    ///
+    /// The host's wiring: the same count the driver judges a deferred
+    /// commit by, raised under the cell's lock with every `/mode` flip.
+    pub fn set_permission_mode_requests(
+        &mut self,
+        requests: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    ) {
+        self.permission.permission_mode_requests = requests;
     }
 
     /// Install the live config-rules cell the loop's policy re-reads
@@ -652,6 +671,7 @@ pub(crate) struct PermissionState {
     /// headless constructors — the loop command still carries the
     /// move between turns.
     pub(crate) permission_mode_cell: Option<dch_config::SharedPermissionMode>,
+    pub(crate) permission_mode_requests: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 
     /// The live config-rules cell the loop's policy re-reads per
     /// dispatch, mirroring

@@ -528,16 +528,6 @@ pub(crate) struct QueuedProvenance<'a> {
     /// as last writer, so the resume adopts what the file is about to hold.
     pub(crate) retried: bool,
 
-    /// The newest queued saver's own recall, for the queue's envelope alone.
-    ///
-    /// With no transcript waiting, the disk record supersedes the envelope
-    /// when its recall carries this one whole and holds prompts beyond it
-    /// ([`recall_outgrows`](crate::session::recall_outgrows)): a publish
-    /// landed after the commit's saver was cloned and carried the envelope
-    /// with it. The envelope rides the adoption otherwise — its own write
-    /// lands over whatever record stands, and so does the adoption.
-    pub(crate) own_history: &'a [String],
-
     /// The publish moment of the queued transcript, when one stands.
     ///
     /// The machine floor whenever the queue is the newer record; `None` when
@@ -545,25 +535,26 @@ pub(crate) struct QueuedProvenance<'a> {
     pub(crate) transcript_saved_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-/// Whether the disk record supersedes the queue, by provenance.
+/// Whether the disk record supersedes the queue's transcript, by provenance.
 ///
-/// The one judgment the live resume's selection and its machine floor share,
-/// made on content rather than on the stamps the clocks wrote. A transcript
-/// in the queue is judged by its rows: the queue is the newer record while
-/// its rows extend the disk's, the disk is while its rows extend the
-/// queued transcript's, and a transcript of another lineage altogether is
-/// judged as its own write would be — a retry gives way, a first publish
-/// lands. An envelope alone is judged by the disk's recall outgrowing the
-/// queued saver's own or not. A clock corrected backwards dates a
-/// completed turn's failed save before the record it grew from; by rows the
-/// queue is still the newer record, and the resume adopts the turn.
+/// The one judgment the live resume's transcript selection and its machine
+/// floor share, made on content rather than on the stamps the clocks wrote.
+/// A transcript in the queue is judged by its rows: the queue is the newer
+/// record while its rows extend the disk's, the disk is while its rows
+/// extend the queued transcript's, and a transcript of another lineage
+/// altogether is judged as its own write would be — a retry gives way, a
+/// first publish lands. A clock corrected backwards dates a completed
+/// turn's failed save before the record it grew from; by rows the queue is
+/// still the newer record, and the resume adopts the turn. An envelope
+/// alone is never superseded: settings are reconciled over the disk record
+/// by the adoption itself, and no row or recall says whether the file
+/// already carries them.
 pub(crate) fn disk_supersedes_queued(
     disk_rows: &[TuiMessage],
-    disk_history: &[String],
     queued: &QueuedProvenance<'_>,
 ) -> bool {
     let Some(rows) = queued.rows else {
-        return crate::session::recall_outgrows(queued.own_history, disk_history);
+        return false;
     };
     if crate::session::rows_extend(disk_rows, rows) {
         return false;
@@ -584,8 +575,11 @@ pub(crate) fn disk_supersedes_queued(
 /// extend already carries the envelope and the newer content, so the disk
 /// stands whole and the floor is the disk transcript's stamp; a queued state
 /// the disk does not supersede adopts the queued transcript, and the floor
-/// is its publish moment, or the disk's own when the queue holds the
-/// envelope alone. A machine snapshot that predates the floor reads as
+/// is the later of its publish moment and the disk record's own stamp, or
+/// the disk's own when the queue holds the envelope alone: a clock
+/// corrected backwards can date the disk record after the publish that
+/// outgrew it, and the snapshot paired with that record predates the kept
+/// rows all the same. A machine snapshot that predates the floor reads as
 /// absent — the derive walk over the adopted transcript covers the
 /// difference — so the runner never continues a history older than the
 /// transcript the panel shows. Answers the outcome beside whether the disk
@@ -603,10 +597,11 @@ pub(crate) fn load_for_resume_in_with_floor(
     queued: Option<&QueuedProvenance<'_>>,
 ) -> Result<(ResumeOutcome, bool), ResumeError> {
     let loaded = crate::session::load_with_meta_in(id, base)?;
-    let superseded = queued
-        .is_some_and(|queued| disk_supersedes_queued(&loaded.messages, &loaded.history, queued));
+    let superseded = queued.is_some_and(|queued| disk_supersedes_queued(&loaded.messages, queued));
     let machine_floor = match queued {
-        Some(queued) if !superseded => queued.transcript_saved_at.unwrap_or(loaded.saved_at),
+        Some(queued) if !superseded => queued
+            .transcript_saved_at
+            .map_or(loaded.saved_at, |published| published.max(loaded.saved_at)),
         _ => loaded.saved_at,
     };
     let messages: Vec<TuiMessage> = loaded

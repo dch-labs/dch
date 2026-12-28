@@ -248,6 +248,18 @@ pub(crate) struct AdoptedState {
     /// as this resume's own change, so the first save writes them and the
     /// next resume without a flag finds them on disk.
     pub(crate) standing: Option<dch_config::PermissionMode>,
+
+    /// Whether the record the resume kept supersedes the queue's transcript.
+    ///
+    /// The resume's selection
+    /// ([`disk_supersedes_queued`](crate::resume::disk_supersedes_queued)):
+    /// the file's rows already carry what the queue's transcript holds, or
+    /// another lineage's record stands. Settlement then retires the
+    /// session's transcript entries rather than restamping them
+    /// ([`PendingSaves::retire_superseded_rows_of`]), so a later drain cannot
+    /// replace the record the resume selected; the envelope's own entry is
+    /// reborn as the adoption's save as ever.
+    pub(crate) superseded: bool,
 }
 
 impl TranscriptHandle {
@@ -635,10 +647,6 @@ impl TranscriptHandle {
             }
             WaitingDisplay::Metadata { saver, .. } => saver.settings_over_the_file().into_parts(),
         };
-        let own_history = match envelope {
-            WaitingDisplay::Published(snapshot) => snapshot.saver.history().to_vec(),
-            WaitingDisplay::Metadata { saver, .. } => saver.history().to_vec(),
-        };
         let transcript = newest_published(&pending, id).map(|display| QueuedTranscript {
             messages: display.messages.clone(),
             tokens: display.tokens,
@@ -670,7 +678,6 @@ impl TranscriptHandle {
             model,
             overlay,
             history,
-            own_history,
             defaults_hash,
             permission_mode,
             title,
@@ -824,6 +831,7 @@ impl TranscriptHandle {
             tokens,
             refused,
             standing,
+            superseded,
         } = adopted;
         let mut saver = self
             .saver
@@ -859,7 +867,7 @@ impl TranscriptHandle {
             None => resumed,
         });
         let standing = standing.map(|mode| (mode, overlay.clone()));
-        let restamped = self.adopt_queued_of(id, &saver, adopted_at, standing.as_ref());
+        let restamped = self.adopt_queued_of(id, &saver, adopted_at, standing.as_ref(), superseded);
         if filtered || (standing.is_some() && !restamped) {
             self.metadata_unsaved.store(true, Ordering::SeqCst);
             self.pin_metadata(&mut saver);
@@ -885,11 +893,12 @@ impl TranscriptHandle {
         saver: &Arc<crate::session::SessionSaver>,
         adopted_at: chrono::DateTime<chrono::Utc>,
         standing: Option<&Standing>,
+        superseded: bool,
     ) -> bool {
         self.pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .adopt_queued_of(session, saver, adopted_at, standing)
+            .adopt_queued_of(session, saver, adopted_at, standing, superseded)
     }
 
     /// Whether the session's name has landed on the save target.
@@ -2324,6 +2333,7 @@ impl PendingSaves {
         saver: &Arc<crate::session::SessionSaver>,
         adopted_at: chrono::DateTime<chrono::Utc>,
         standing: Option<&Standing>,
+        superseded: bool,
     ) -> bool {
         let is_adopted = |waiting: &WaitingDisplay| {
             waiting.session_id() == session && waiting.stamped_at() == adopted_at
@@ -2354,6 +2364,22 @@ impl PendingSaves {
             .chain(self.in_flight_display.iter_mut())
             .find(|waiting| is_adopted(waiting))
             .map(|waiting| waiting.restamp(saver, standing));
+        if superseded {
+            if restamped.is_none()
+                && let Some(at) = self.retry.iter().position(is_adopted)
+                && matches!(self.retry.get(at), Some(WaitingDisplay::Metadata { .. }))
+            {
+                let mut adopted = self.retry.remove(at);
+                adopted.restamp(saver, standing);
+                if let WaitingDisplay::Metadata { queued_at, .. } = &mut adopted {
+                    *queued_at = adopted_at;
+                }
+                self.display.push(adopted);
+                restamped = Some(());
+            }
+            self.retire_superseded_rows_of(session, saver);
+            return restamped.is_some();
+        }
         if restamped.is_none()
             && let Some(at) = self.retry.iter().position(is_adopted)
         {
@@ -2379,6 +2405,48 @@ impl PendingSaves {
         self.retry
             .retain(|entry| entry.session_id() != session || newer(entry));
         restamped.is_some()
+    }
+
+    /// Retire the session's transcript entries that a superseding record leaves behind.
+    ///
+    /// The resume kept a disk record the queue's transcript does not extend:
+    /// the file already carries its rows, or another lineage's record stands.
+    /// A waiting or owed transcript is dropped — its write would land over
+    /// the record the resume selected — and one the writer holds in flight is
+    /// marked as a retry, so its write is judged against the file's rows and
+    /// gives way. Every mark a set-aside entry's saver still carries — a
+    /// commit that restamped it, an envelope riding on it — is carried into
+    /// the adopted saver first
+    /// ([`carry_pending_of`](crate::session::SessionSaver::carry_pending_of)),
+    /// so the next publish lands it. A metadata save is left to the
+    /// adoption's own restamp: it carries the envelope and no rows.
+    fn retire_superseded_rows_of(
+        &mut self,
+        session: uuid::Uuid,
+        saver: &Arc<crate::session::SessionSaver>,
+    ) {
+        for waiting in self
+            .in_flight_display
+            .iter_mut()
+            .filter(|waiting| waiting.session_id() == session)
+        {
+            saver.carry_pending_of(waiting.saver());
+            waiting.mark_retried();
+        }
+        for waiting in self
+            .display
+            .iter()
+            .chain(self.retry.iter())
+            .filter(|waiting| waiting.session_id() == session)
+        {
+            saver.carry_pending_of(waiting.saver());
+        }
+        self.display.retain(|waiting| {
+            waiting.session_id() != session || matches!(waiting, WaitingDisplay::Metadata { .. })
+        });
+        self.retry.retain(|waiting| {
+            waiting.session_id() != session || matches!(waiting, WaitingDisplay::Metadata { .. })
+        });
     }
 
     /// Move the owed entries of `session` back to the front of the queue, the newer ones alone.
@@ -2571,15 +2639,6 @@ pub(crate) struct QueuedForResume {
     /// than the file's whenever the writer stalled, for the same
     /// reason the layer is.
     pub(crate) history: Vec<String>,
-
-    /// The newest saver's own recall, before the file's is merged into it.
-    ///
-    /// The provenance the resume judges an envelope alone by
-    /// ([`disk_supersedes_queued`](crate::resume::disk_supersedes_queued)):
-    /// a disk record whose recall carries these prompts whole and holds
-    /// more beyond them was written by a publish that landed after this
-    /// saver was cloned, and already carries the envelope.
-    pub(crate) own_history: Vec<String>,
 
     /// The defaults hash the queued state carried.
     ///
@@ -3438,6 +3497,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         {
@@ -3534,6 +3594,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         {
@@ -3596,6 +3657,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: Some(dch_config::PermissionMode::ReadOnly),
+                superseded: false,
             },
         );
         let live = handle
@@ -3762,6 +3824,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: Some(dch_config::PermissionMode::ReadOnly),
+                superseded: false,
             },
         );
         let pending = handle
@@ -3905,6 +3968,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: Some(dch_config::PermissionMode::Interactive),
+                superseded: false,
             },
         );
         let queued = handle.latest_queued_for(id).expect("the publish waits");
@@ -3963,6 +4027,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         let queued = handle.latest_queued_for(id).expect("the publish waits");
@@ -4043,6 +4108,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         let restamped = {
@@ -4136,6 +4202,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: Some(dch_config::PermissionMode::ReadOnly),
+                superseded: false,
             },
         );
         let queued = {
@@ -4192,6 +4259,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         let pending = handle
@@ -4361,6 +4429,7 @@ mod tests {
                     toml::Value::String("not-a-number".to_string()),
                 )],
                 standing: None,
+                superseded: false,
             },
         );
         let cleanup = {
@@ -4502,6 +4571,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: Some(dch_config::PermissionMode::ReadOnly),
+                superseded: false,
             },
         );
         let copy = {
@@ -4608,6 +4678,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: Some(dch_config::PermissionMode::ReadOnly),
+                superseded: false,
             },
         );
         let moved = attempted
@@ -4725,6 +4796,7 @@ mod tests {
                     tokens: crate::session::SessionTokens::default(),
                     refused: Vec::new(),
                     standing: Some(dch_config::PermissionMode::ReadOnly),
+                    superseded: false,
                 },
             );
             let attempted = take_as_the_writer(&handle);
@@ -4871,6 +4943,7 @@ mod tests {
                         toml::Value::String("not-a-number".to_string()),
                     )],
                     standing: Some(dch_config::PermissionMode::ReadOnly),
+                    superseded: false,
                 },
             );
             {
@@ -5025,6 +5098,7 @@ mod tests {
                     tokens: crate::session::SessionTokens::default(),
                     refused: Vec::new(),
                     standing: Some(dch_config::PermissionMode::ReadOnly),
+                    superseded: false,
                 },
             );
             {
@@ -5168,6 +5242,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: Some(dch_config::PermissionMode::ReadOnly),
+                superseded: false,
             },
         );
         {
@@ -5275,6 +5350,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         let attempted = take_as_the_writer(&handle);
@@ -5394,6 +5470,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         assert!(
@@ -5486,6 +5563,7 @@ mod tests {
                     toml::Value::String("not-a-number".to_string()),
                 )],
                 standing: Some(dch_config::PermissionMode::ReadOnly),
+                superseded: false,
             },
         );
         let envelope = {
@@ -5610,6 +5688,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: Some(dch_config::PermissionMode::ReadOnly),
+                superseded: false,
             },
         );
         let follow_up = settled_as_the_writer(&handle, &attempted);
@@ -5698,6 +5777,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         assert!(handle.send(
@@ -5769,6 +5849,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         assert!(handle.send(
@@ -5866,6 +5947,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         assert!(handle.send(
@@ -5977,6 +6059,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         assert!(handle.send(
@@ -6047,6 +6130,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         let mut committed = work;
@@ -6145,6 +6229,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         assert!(handle.send(
@@ -6252,6 +6337,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         layer.set("display.border", toml::Value::String("thin".to_string()));
@@ -6273,6 +6359,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         layer.set("display.margin", toml::Value::String("none".to_string()));
@@ -6356,6 +6443,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         {
@@ -6393,6 +6481,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         {
@@ -6751,6 +6840,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         let cell = dch_tui::ComposerHistory::new();
@@ -6905,6 +6995,7 @@ mod tests {
                     tokens: crate::session::SessionTokens::default(),
                     refused: Vec::new(),
                     standing: Some(dch_config::PermissionMode::ReadOnly),
+                    superseded: false,
                 },
             );
             {
@@ -7036,6 +7127,7 @@ mod tests {
                     tokens: crate::session::SessionTokens::default(),
                     refused: Vec::new(),
                     standing: Some(dch_config::PermissionMode::ReadOnly),
+                    superseded: false,
                 },
             );
             let mut committed = flagged;
@@ -7149,6 +7241,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         let mut light = dch_config::SessionOverlay::new();
@@ -7235,6 +7328,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         let rebound = {
@@ -7299,6 +7393,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         let pending = handle
@@ -7458,6 +7553,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         assert!(handle.is_opened(), "a retarget opens the resumed session");
@@ -7514,6 +7610,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         handle.send_machine(machine(vec![loopctl::message::Message::user(
@@ -8883,6 +8980,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         let transcript = {
@@ -8939,6 +9037,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         assert!(owed_kinds(&handle).is_empty(), "nothing stays owed");
@@ -9011,6 +9110,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         let again = take_as_the_writer(&handle);
@@ -9048,6 +9148,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: Some(dch_config::PermissionMode::ReadOnly),
+                superseded: false,
             },
         );
         assert!(
@@ -9073,6 +9174,84 @@ mod tests {
             held.overlay.get("display.theme"),
             Some(&toml::Value::String("nord".to_string())),
             "over the commit's theme"
+        );
+    }
+
+    #[test]
+    fn a_superseded_in_flight_transcript_gives_way_at_its_write() {
+        // The writer has taken T1 ([A, B]) when another instance lands
+        // [A, B, C] and the resume keeps that record. The retarget marks the
+        // in-flight T1 as a retry, so its write is judged against the file's
+        // rows and gives way; a fresh publish lands over the record the
+        // resume selected, rows unchecked.
+        let (saver, dir, id) = worker_saver();
+        let handle = TranscriptHandle::handle_without_writer(Arc::clone(&saver));
+        let a = user("turn A");
+        let b = user("turn B");
+        handle.send(
+            vec![a.clone(), b.clone()],
+            crate::session::SessionTokens::default(),
+        );
+        let taken = take_as_the_writer(&handle);
+        crate::session::SessionSaver::with_base_dir(
+            id,
+            "worker-model".to_string(),
+            dir.path().to_path_buf(),
+        )
+        .save_at_typed(
+            &[a, b, user("turn C")],
+            crate::session::SessionTokens::default(),
+            chrono::Utc::now(),
+            false,
+        )
+        .expect("the other instance's record lands");
+        handle.retarget(
+            id,
+            "worker-model",
+            None,
+            None,
+            AdoptedState {
+                overlay: dch_config::SessionOverlay::new(),
+                history: Vec::new(),
+                adopted_at: taken.stamped_at(),
+                tokens: crate::session::SessionTokens::default(),
+                refused: Vec::new(),
+                standing: None,
+                superseded: true,
+            },
+        );
+        {
+            let pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(WaitingDisplay::Published(snapshot)) = pending.in_flight_display.first()
+            else {
+                panic!("the writer still holds T1")
+            };
+            assert!(
+                snapshot.retried,
+                "marked as a retry, so its write is judged against the file"
+            );
+        }
+        let pending = Arc::clone(&handle.pending);
+        let front = {
+            let guard = pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.display_front()
+        };
+        TranscriptWorker::write_taken(&pending, front, None, false);
+        let held = crate::session::load_with_meta_in(id, dir.path()).expect("the file stands");
+        assert!(
+            held.messages
+                .iter()
+                .any(|message| matches!(message, dch_tui::TuiMessage::User { text, .. } if text == "turn C")),
+            "the kept record stands: T1's write gave way to the file's rows"
+        );
+        assert!(
+            owed_kinds(&handle).is_empty(),
+            "and nothing lies owed: a write that gave way is settled, not owed"
         );
     }
 
@@ -10753,6 +10932,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         let pending = handle
@@ -11044,6 +11224,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         assert_eq!(
@@ -11138,6 +11319,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         let pending = handle
@@ -11241,6 +11423,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         let pending = handle
@@ -11829,6 +12012,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         let user = |text: &str| TuiMessage::User {

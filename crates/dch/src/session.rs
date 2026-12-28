@@ -1689,18 +1689,6 @@ pub(crate) fn rows_extend(earlier: &[TuiMessage], later: &[TuiMessage]) -> bool 
             .all(|(before, now)| row_identity(before) == row_identity(now))
 }
 
-/// Whether `later`'s recall carries `earlier`'s whole and holds prompts
-/// beyond them.
-///
-/// The recall's one extension rule, as [`rows_extend`] is the rows': a
-/// record whose recall holds every prompt another saver's did, in order,
-/// and more, was written after that saver's recall was taken — the
-/// provenance a resume judges a queued envelope by, where a shorter or a
-/// divergent recall says nothing.
-pub(crate) fn recall_outgrows(earlier: &[String], later: &[String]) -> bool {
-    later.len() > earlier.len() && earlier.iter().zip(later).all(|(kept, new)| kept == new)
-}
-
 fn appended_since(from: &[String], to: &[String]) -> Vec<String> {
     let begins = |dropped: usize| {
         from.len().saturating_sub(dropped) <= to.len()

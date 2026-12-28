@@ -584,6 +584,7 @@ fn wire_display_app(
     app.set_permission_requests(permission_rx);
     app.set_permission_memory(lanes.memory.clone());
     app.set_permission_mode_cell(Some(Arc::clone(&lanes.mode_cell)));
+    app.set_permission_mode_requests(Some(Arc::clone(&lanes.mode_requests)));
     app.set_permission_config_rules_cell(Some(Arc::clone(&lanes.config_rules_cell)));
     app.set_permission_preset_cell(Some(Arc::clone(&lanes.preset_cell)));
     app.set_permission_adoption_guard(Some(Arc::clone(&lanes.adoption_guard)));
@@ -1524,37 +1525,34 @@ fn git_branch(workdir: &Path) -> Option<String> {
 ///
 /// The envelope — model, permission mode, recorded name, layer, recall,
 /// defaults hash — rides the adoption whenever the save lane holds any
-/// queued state of the session: each is newer than the file's record, and
-/// a commit whose transcript the writer already drained reaches the resume
-/// through the metadata save it queued. A transcript still waiting on the
-/// writer is newer than the file it will become too, and the adopted
-/// outcome then reads the queued display, totals, and machine history —
-/// compaction count included — instead of the stale file contents, so the
-/// resumed runner cannot step back over a publish the stalled writer has
-/// not flushed yet; with none waiting, the file's content stands under the
-/// queued envelope. A launch-flag-named mode still outranks the queued one.
+/// queued state of the session, and over whatever record stands: it is the
+/// newest saver's settings reconciled over the disk
+/// ([`settings_over_the_file`](crate::session::SessionSaver::settings_over_the_file)),
+/// exactly what the pending save would land, so a longer disk recall or a
+/// newer disk row says nothing about whether the edit reached the file — a
+/// theme accepted after another instance's publish, a stricter mode the
+/// session recorded, each is applied here as its own write would apply it.
+/// The recall is the reconciled one for the same reason: the file's prompts
+/// with the saver's own added, never a shorter list over a longer.
 ///
-/// None of this lands over a record the queue does not extend: a disk
-/// record whose rows already carry the queued transcript's, or whose recall
-/// holds prompts beyond the queued envelope's, already carries the envelope
-/// — a publish clones the saver as it stands — and its content is the
-/// fresher, so folding the older queue over it would trade a finished
-/// prompt's rows and recall for the queue's. That judgment is made on
-/// content, by provenance
+/// The transcript is selected apart, by provenance
 /// ([`disk_supersedes_queued`](crate::resume::disk_supersedes_queued)),
-/// before the machine file is read, and handed in as `superseded`: the same
-/// decision picks the machine floor, so the record the resume keeps and the
-/// history it is judged against are one choice. The record stands whole in
-/// that case.
+/// decided before the machine file is read and handed in as `superseded`:
+/// a transcript still waiting on the writer is newer than the file it will
+/// become, and the adopted outcome then reads the queued display, totals,
+/// and machine history — compaction count included — under the queued
+/// stamp, so the resumed runner cannot step back over a publish the stalled
+/// writer has not flushed yet; a disk record the queue does not extend
+/// keeps its own rows, accounting, history and stamp, since folding the
+/// older queue over it would trade a finished turn for the queue's. The
+/// same decision picks the machine floor, so the record the resume keeps
+/// and the history it is judged against are one choice. A launch-flag-named
+/// mode still outranks the queued one.
 fn adopt_queued_snapshots(
     outcome: &mut crate::resume::ResumeOutcome,
     queued: crate::tui::transcript::QueuedForResume,
     superseded: bool,
 ) {
-    if superseded {
-        return;
-    }
-    outcome.saved_at = queued.saved_at;
     outcome.model = queued.model;
     outcome.permission_mode = queued.permission_mode;
     let (owned, refused) = queued.overlay.session_owned();
@@ -1570,8 +1568,13 @@ fn adopt_queued_snapshots(
         outcome.title = queued.title;
     }
     let Some(transcript) = queued.transcript else {
+        outcome.saved_at = queued.saved_at;
         return;
     };
+    if superseded {
+        return;
+    }
+    outcome.saved_at = queued.saved_at;
     outcome.messages = transcript.messages;
     outcome.tokens = transcript.tokens;
     if let Some((machine, compactions)) = transcript.machine {
@@ -1637,24 +1640,29 @@ fn adopt_resumed_permission_mode(
 ///
 /// The reading half of the mid-session resume: an id that is not one,
 /// a file that will not load — each posts its notice and comes back
-/// `None`, leaving the loop's decision to the caller. The session's
-/// newest queued state is folded over the file's: a transcript still
-/// waiting on the writer is adopted in place of the stale file, and the
-/// envelope of any queued save — a commit the writer has not landed —
-/// over the file's own, whatever the writer's timing. Which of the two is
-/// the newer record is judged by provenance, never by the stamps the clocks
-/// wrote ([`disk_supersedes_queued`](crate::resume::disk_supersedes_queued)):
-/// the queue while its rows extend the disk's, the disk once they do not.
+/// `None`, leaving the loop's decision to the caller. Answers the record
+/// kept beside whether it supersedes the queue's transcript, for the
+/// retarget to settle the queue by
+/// ([`AdoptedState::superseded`](crate::tui::transcript::AdoptedState::superseded)).
+/// The session's newest queued state is folded over the file's: a transcript
+/// still waiting on the writer is adopted in place of the stale file, and
+/// the envelope of any queued save — a commit the writer has not landed —
+/// over the file's own, whatever the writer's timing and whatever the file
+/// holds. Which transcript is the newer record is judged by provenance,
+/// never by the stamps the clocks wrote
+/// ([`disk_supersedes_queued`](crate::resume::disk_supersedes_queued)): the
+/// queue's while its rows extend the disk's, the disk's once they do not.
 /// The disk machine snapshot is judged against the transcript the resume
 /// keeps, chosen by that one decision before the machine file is read: the
-/// queued transcript's stamp when the queue is the newer record, the disk's
-/// own when the disk supersedes the queue.
+/// later of the queued transcript's stamp and the disk record's when the
+/// queue is the newer record, the disk's own when the disk supersedes the
+/// queue.
 fn load_resumable_session(
     id: &str,
     transcript: &TranscriptHandle,
     sessions_root: &Path,
     session_tx: &mpsc::UnboundedSender<SessionUpdate>,
-) -> Option<(uuid::Uuid, crate::resume::ResumeOutcome)> {
+) -> Option<(uuid::Uuid, crate::resume::ResumeOutcome, bool)> {
     let Ok(target) = uuid::Uuid::parse_str(id) else {
         post_session_notice(
             session_tx,
@@ -1674,7 +1682,6 @@ fn load_resumable_session(
                 .transcript
                 .as_ref()
                 .is_some_and(|transcript| transcript.retried),
-            own_history: queued.own_history.as_slice(),
             transcript_saved_at: queued
                 .transcript
                 .as_ref()
@@ -1692,7 +1699,7 @@ fn load_resumable_session(
     if let Some(queued) = queued {
         adopt_queued_snapshots(&mut outcome, queued, superseded);
     }
-    Some((target, outcome))
+    Some((target, outcome, superseded))
 }
 
 /// The error a live resume answers when the adopted session's own layer
@@ -1981,7 +1988,7 @@ pub(crate) async fn resume_into_session(
     context: &mut DriverContext,
     id: String,
 ) -> bool {
-    let Some((target, outcome)) =
+    let Some((target, outcome, superseded)) =
         load_resumable_session(&id, transcript, &context.sessions_root, session_tx)
     else {
         refuse_resume(session_tx);
@@ -2073,6 +2080,7 @@ pub(crate) async fn resume_into_session(
             tokens: outcome.tokens,
             standing: context.overrides.permission_named.then_some(standing_mode),
             refused,
+            superseded,
         },
     );
     context.state.note_adoption(target);
@@ -2221,7 +2229,6 @@ mod tests {
             overlay: queued_overlay,
             saved_at: chrono::Utc::now(),
             history: vec!["the queued prompt".to_string()],
-            own_history: vec!["the queued prompt".to_string()],
             defaults_hash: Some(2),
         };
         adopt_queued_snapshots(&mut outcome, queued, false);
@@ -2418,7 +2425,7 @@ mod tests {
             .expect("the disk record carries the queued turn and more: the newer record");
 
         let (tx, _rx) = mpsc::unbounded_channel();
-        let (_, outcome) =
+        let (_, outcome, _) =
             load_resumable_session(&id.to_string(), &handle, base.path(), &tx).expect("it loads");
         assert!(
             outcome
@@ -2466,7 +2473,7 @@ mod tests {
             )
             .expect("the machine snapshot lands after the queued publish");
         let (tx, _rx) = mpsc::unbounded_channel();
-        let (_, outcome) = load_resumable_session(
+        let (_, outcome, _) = load_resumable_session(
             &queued_id.to_string(),
             &queued_handle,
             queued_base.path(),
@@ -2523,7 +2530,7 @@ mod tests {
             crate::session::SessionTokens::default(),
         );
         let (tx, _rx) = mpsc::unbounded_channel();
-        let (_, outcome) =
+        let (_, outcome, _) =
             load_resumable_session(&stale_id.to_string(), &stale_handle, stale_base.path(), &tx)
                 .expect("it loads");
         assert!(
@@ -2570,7 +2577,7 @@ mod tests {
         );
 
         let (tx, _rx) = mpsc::unbounded_channel();
-        let (_, outcome) = load_resumable_session(&id.to_string(), &handle, dir.path(), &tx)
+        let (_, outcome, _) = load_resumable_session(&id.to_string(), &handle, dir.path(), &tx)
             .expect("the file loads");
         assert_eq!(
             outcome.model, "the committed model",
@@ -2594,7 +2601,13 @@ mod tests {
     }
 
     #[test]
-    fn a_resume_keeps_the_newer_disk_recall_over_an_older_queued_envelope() {
+    fn a_resume_applies_the_queued_envelope_over_a_disk_record_whose_recall_grew() {
+        // The session holds recall [earlier]; another writer lands a record
+        // with [earlier, finished]; the session then accepts a theme and
+        // queues its envelope. A longer disk recall says nothing about
+        // whether the file carries that theme — it does not — so the
+        // adoption applies the queued settings over the disk record as
+        // their own write would, and keeps the disk's recall and rows.
         let dir = tempfile::tempdir().expect("sessions tempdir");
         let id = uuid::Uuid::new_v4();
         let first = chrono::Utc::now();
@@ -2636,7 +2649,6 @@ mod tests {
             "the model".to_string(),
             dir.path().to_path_buf(),
         )
-        .with_overlay(committed)
         .with_history(vec![
             "the earlier prompt".to_string(),
             "the finished turn".to_string(),
@@ -2663,7 +2675,7 @@ mod tests {
             .expect("the writer lands the newer record");
 
         let (tx, _rx) = mpsc::unbounded_channel();
-        let (_, outcome) = load_resumable_session(&id.to_string(), &handle, dir.path(), &tx)
+        let (_, outcome, _) = load_resumable_session(&id.to_string(), &handle, dir.path(), &tx)
             .expect("the file loads");
         assert_eq!(
             outcome.history,
@@ -2671,18 +2683,19 @@ mod tests {
                 "the earlier prompt".to_string(),
                 "the finished turn".to_string()
             ],
-            "the newer disk recall stands over the older queued envelope's"
-        );
-        assert_eq!(
-            outcome.saved_at,
-            first + chrono::Duration::seconds(1),
-            "and the record stands whole: its stamp is the one the machine floor and the next \
-             save read, not the envelope's queue moment"
+            "the disk recall stands: the queued saver's, reconciled over the file"
         );
         assert_eq!(
             outcome.overlay.get("display.theme"),
             Some(&toml::Value::String("nord".to_string())),
-            "and the record's own layer, which the publish's cloned saver already carried"
+            "and the queued envelope rides over the record, though its recall had outgrown the \
+             saver's own"
+        );
+        assert_ne!(
+            outcome.saved_at,
+            first + chrono::Duration::seconds(1),
+            "under the envelope's queue moment, not the disk record's stamp: the stamp the \
+             adoption hands the retarget"
         );
         assert!(
             outcome
@@ -2690,6 +2703,174 @@ mod tests {
                 .iter()
                 .any(|message| matches!(message, dch_tui::TuiMessage::User { text, .. } if text == "the finished turn")),
             "with the finished prompt's row beside its recall"
+        );
+    }
+
+    #[test]
+    fn a_kept_queued_transcript_judges_the_disk_machine_against_the_later_stamp() {
+        // The disk record A is stamped after a backward clock correction;
+        // its paired machine snapshot carries a stamp between that record
+        // and the queued publish of A+B, which carries no snapshot of its
+        // own. The rows A+B are kept, and the floor is the later of the two
+        // stamps — the disk record's — so A's snapshot predates the record
+        // the kept rows grew from and reads as absent: the resume derives
+        // A+B rather than continuing A's history under B's rows.
+        let base = tempfile::tempdir().expect("sessions tempdir");
+        let id = uuid::Uuid::new_v4();
+        let saver = crate::session::SessionSaver::with_base_dir(
+            id,
+            "the model".to_string(),
+            base.path().to_path_buf(),
+        );
+        let ahead = chrono::Utc::now() + chrono::Duration::hours(1);
+        let a = user("turn A");
+        let b = user("turn B");
+        let first = saver
+            .save_at_typed(
+                std::slice::from_ref(&a),
+                crate::session::SessionTokens::default(),
+                ahead,
+                false,
+            )
+            .expect("turn A stands, stamped ahead of the correction");
+        saver
+            .save_machine(
+                &[loopctl::message::Message::user("A's history")],
+                chrono::Utc::now() + chrono::Duration::minutes(30),
+                0,
+                crate::session::MachinePairing::Under(first),
+            )
+            .expect("A's snapshot lands under A's publication, stamped between the two");
+        let handle = TranscriptHandle::handle_without_writer(Arc::new(
+            crate::session::SessionSaver::with_base_dir(
+                id,
+                "the model".to_string(),
+                base.path().to_path_buf(),
+            )
+            .with_history(vec!["turn A".to_string(), "turn B".to_string()]),
+        ));
+        handle.send(vec![a, b], crate::session::SessionTokens::default());
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_, outcome, superseded) =
+            load_resumable_session(&id.to_string(), &handle, base.path(), &tx)
+                .expect("the file loads");
+        assert!(!superseded, "the queued rows extend the disk's");
+        assert!(
+            outcome
+                .messages
+                .iter()
+                .any(|message| matches!(message, dch_tui::TuiMessage::User { text, .. } if text == "turn B")),
+            "the queued rows are kept"
+        );
+        assert!(
+            outcome.machine.is_none(),
+            "and A's snapshot, older than the disk record the kept rows grew from, is not the \
+             history the resume continues"
+        );
+    }
+
+    #[test]
+    fn a_resume_that_keeps_the_disk_record_retires_the_queued_transcript_at_the_retarget() {
+        // T1 waits on a stalled writer, carrying a theme commit restamped
+        // onto it; after a backward clock correction another writer lands
+        // T1's rows and a turn beyond them, stamped earlier. The resume
+        // keeps the disk record and applies the theme; the retarget then
+        // retires T1 — its pending marks carried into the adopted saver — so
+        // a later drain has nothing to replace the kept record with.
+        let base = tempfile::tempdir().expect("sessions tempdir");
+        let id = uuid::Uuid::new_v4();
+        let a = user("turn A");
+        let b = user("turn B");
+        let handle = TranscriptHandle::handle_without_writer(Arc::new(
+            crate::session::SessionSaver::with_base_dir(
+                id,
+                "the model".to_string(),
+                base.path().to_path_buf(),
+            )
+            .with_history(vec!["turn A".to_string(), "turn B".to_string()]),
+        ));
+        handle.send(
+            vec![a.clone(), b.clone()],
+            crate::session::SessionTokens::default(),
+        );
+        let mut nord = dch_config::SessionOverlay::new();
+        nord.set("display.theme", toml::Value::String("nord".to_string()));
+        handle.set_overlay(nord.clone());
+        assert!(
+            handle.persist_metadata(),
+            "the theme commit restamps the waiting transcript in place"
+        );
+        let other = crate::session::SessionSaver::with_base_dir(
+            id,
+            "the model".to_string(),
+            base.path().to_path_buf(),
+        )
+        .with_history(vec![
+            "turn A".to_string(),
+            "turn B".to_string(),
+            "turn C".to_string(),
+        ]);
+        other
+            .save_at(
+                &[a, b, user("turn C")],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now() - chrono::Duration::minutes(10),
+            )
+            .expect("the other writer's record lands, stamped before the waiting publish");
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_, outcome, superseded) =
+            load_resumable_session(&id.to_string(), &handle, base.path(), &tx)
+                .expect("the file loads");
+        assert!(
+            superseded,
+            "the disk record carries the queued rows and more"
+        );
+        assert!(
+            outcome
+                .messages
+                .iter()
+                .any(|message| matches!(message, dch_tui::TuiMessage::User { text, .. } if text == "turn C")),
+            "the disk record is the one kept"
+        );
+        assert_eq!(
+            outcome.overlay.get("display.theme"),
+            Some(&toml::Value::String("nord".to_string())),
+            "with the queued envelope applied over it"
+        );
+        handle.retarget(
+            id,
+            "the model",
+            outcome.title.clone(),
+            None,
+            crate::tui::transcript::AdoptedState {
+                overlay: outcome.overlay.clone(),
+                history: outcome.history.clone(),
+                adopted_at: outcome.saved_at,
+                tokens: outcome.tokens,
+                standing: None,
+                refused: Vec::new(),
+                superseded,
+            },
+        );
+        assert!(
+            handle.latest_queued_for(id).is_none(),
+            "nothing of the session waits for a writer: a later drain cannot replace the kept \
+             record"
+        );
+        assert_eq!(
+            handle
+                .saver
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .settings_over_the_file()
+                .into_parts()
+                .3
+                .get("display.theme"),
+            Some(&toml::Value::String("nord".to_string())),
+            "and the adopted saver carries the theme, from the envelope and the retired entry's \
+             marks alike"
         );
     }
 
@@ -2750,7 +2931,7 @@ mod tests {
             .expect("the session directory is writable again");
 
         let (tx, _rx) = mpsc::unbounded_channel();
-        let (_, outcome) = load_resumable_session(&id.to_string(), &handle, base.path(), &tx)
+        let (_, outcome, _) = load_resumable_session(&id.to_string(), &handle, base.path(), &tx)
             .expect("the file loads");
         worker.join();
         assert!(
@@ -2807,7 +2988,7 @@ mod tests {
             .expect("the other writer's record lands, stamped after the waiting publish");
 
         let (tx, _rx) = mpsc::unbounded_channel();
-        let (_, outcome) = load_resumable_session(&id.to_string(), &handle, base.path(), &tx)
+        let (_, outcome, _) = load_resumable_session(&id.to_string(), &handle, base.path(), &tx)
             .expect("the file loads");
         assert!(
             outcome.messages.iter().any(|message| matches!(message,
@@ -2876,7 +3057,7 @@ mod tests {
             .expect("the other lineage's record lands");
 
         let (tx, _rx) = mpsc::unbounded_channel();
-        let (_, outcome) = load_resumable_session(&id.to_string(), &handle, base.path(), &tx)
+        let (_, outcome, _) = load_resumable_session(&id.to_string(), &handle, base.path(), &tx)
             .expect("the file loads");
         worker.join();
         assert!(
@@ -3936,6 +4117,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         app.push_message(dch_tui::TuiMessage::Assistant {
@@ -4431,6 +4613,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         seed_token_counters(
@@ -4563,6 +4746,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         seed_token_counters(
@@ -4743,6 +4927,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 refused: Vec::new(),
                 standing: None,
+                superseded: false,
             },
         );
         assert_eq!(
