@@ -432,7 +432,7 @@ pub enum SessionError {
 /// order is fixed for diff-stability across saves; the `format` tag
 /// versions the shape so a reader can refuse what it does not know.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-struct StoredSession {
+pub(crate) struct StoredSession {
     /// The format tag; [`FORMAT`] for everything this version writes.
     ///
     /// Checked on every read — an unknown tag is refused as
@@ -2106,9 +2106,23 @@ impl SessionSaver {
         };
         let path = self.session_path();
         match load_envelope(&path, self.session_id, &self.base_dir) {
-            Ok(file) => self.record().over(Settings::of(&file)),
+            Ok(file) => self.settings_over(&file),
             Err(_) => self.settings(),
         }
+    }
+
+    /// The settings a save from this saver would land over `read`: the
+    /// record's marks over the envelope as given, nothing read.
+    ///
+    /// The live resume's reconciliation of a queued saver's pending marks
+    /// onto the envelope the resume decided from
+    /// ([`load_for_resume_in_with_floor`](crate::resume::load_for_resume_in_with_floor)):
+    /// one read serves the rows, the machine floor and the settings alike,
+    /// where a second read of the file for the settings could carry another
+    /// writer's newer mode away for an earlier reconciliation of it.
+    #[must_use]
+    pub(crate) fn settings_over(&self, read: &StoredSession) -> Settings {
+        self.record().over(Settings::of(read))
     }
 
     /// A copy of this saver carrying `queued`'s pending changes as its own.
@@ -3433,29 +3447,49 @@ pub(crate) struct LoadedSession {
 /// Load a session's messages together with the facts its envelope
 /// records, rooted at `base`.
 ///
-/// The resume path's read: one parse yields both the display model
-/// and the model the session ran, so a resumed session can keep its
-/// original model without a second read. Rooted at `base` so test
-/// paths never touch the real sessions directory.
+/// The tests' read of a session the resume path loads through
+/// [`load_with_envelope_in`]: one parse yields the display model and the
+/// model the session ran. Rooted at `base` so test paths never touch the
+/// real sessions directory.
 ///
 /// # Errors
 ///
 /// Same conditions as [`load_envelope`], with the envelope's model
 /// carried out alongside the messages.
+#[cfg(test)]
 pub(crate) fn load_with_meta_in(id: Uuid, base: &Path) -> Result<LoadedSession, SessionError> {
+    load_with_envelope_in(id, base).map(|(loaded, _)| loaded)
+}
+
+/// `load_with_meta_in`, answering the stored envelope beside the loaded view.
+///
+/// The live resume's read: the envelope as stored is what a queued saver's
+/// pending marks are reconciled over
+/// ([`SessionSaver::settings_over`]), so the settings the resume adopts come
+/// from the same parse as the rows and the publication, never from a second
+/// read another writer could land between.
+///
+/// # Errors
+///
+/// As `load_with_meta_in`.
+pub(crate) fn load_with_envelope_in(
+    id: Uuid,
+    base: &Path,
+) -> Result<(LoadedSession, StoredSession), SessionError> {
     let stored = load_envelope(&base.join(id.to_string()).join("session.json"), id, base)?;
-    Ok(LoadedSession {
-        messages: stored.messages,
-        model: stored.model,
+    let loaded = LoadedSession {
+        messages: stored.messages.clone(),
+        model: stored.model.clone(),
         tokens: stored.tokens,
         saved_at: stored.saved_at,
-        title: stored.title,
+        title: stored.title.clone(),
         permission_mode: stored.permission_mode,
-        overlay: stored.config,
-        history: stored.history,
+        overlay: stored.config.clone(),
+        history: stored.history.clone(),
         defaults_hash: stored.defaults_hash,
         publication: stored.publication,
-    })
+    };
+    Ok((loaded, stored))
 }
 
 /// The remembered-permissions sibling's on-disk shape; private like

@@ -508,7 +508,7 @@ fn scrub_json_strings(
 /// same conditions the session loader reports, mapped once for the
 /// resume flow.
 pub(crate) fn load_for_resume_in(id: Uuid, base: &Path) -> Result<ResumeOutcome, ResumeError> {
-    load_for_resume_in_with_floor(id, base, None).map(|(outcome, _)| outcome)
+    load_for_resume_in_with_floor(id, base, None).map(|(outcome, _, _)| outcome)
 }
 
 pub(crate) struct QueuedProvenance<'a> {
@@ -533,6 +533,14 @@ pub(crate) struct QueuedProvenance<'a> {
     /// The machine floor whenever the queue is the newer record; `None` when
     /// the queue holds the envelope alone and the disk keeps the content.
     pub(crate) transcript_saved_at: Option<chrono::DateTime<chrono::Utc>>,
+
+    /// The newest queued entry's saver, whose pending marks ride the adoption.
+    ///
+    /// Reconciled over the envelope this load reads
+    /// ([`settings_over`](crate::session::SessionSaver::settings_over)) and
+    /// answered beside the outcome, so the settings the resume adopts come
+    /// from the one read the rows and the machine floor came from.
+    pub(crate) saver: &'a crate::session::SessionSaver,
 }
 
 /// Whether the disk record supersedes the queue's transcript, by provenance.
@@ -582,8 +590,10 @@ pub(crate) fn disk_supersedes_queued(
 /// rows all the same. A machine snapshot that predates the floor reads as
 /// absent — the derive walk over the adopted transcript covers the
 /// difference — so the runner never continues a history older than the
-/// transcript the panel shows. Answers the outcome beside whether the disk
-/// superseded the queue, for the adoption to honor.
+/// transcript the panel shows. Answers the outcome beside the queued
+/// saver's settings reconciled over the envelope read here, when a queue
+/// was given, and whether the disk superseded the queue, for the adoption
+/// to honor.
 ///
 /// # Errors
 ///
@@ -595,8 +605,8 @@ pub(crate) fn load_for_resume_in_with_floor(
     id: Uuid,
     base: &Path,
     queued: Option<&QueuedProvenance<'_>>,
-) -> Result<(ResumeOutcome, bool), ResumeError> {
-    let loaded = crate::session::load_with_meta_in(id, base)?;
+) -> Result<(ResumeOutcome, Option<crate::session::Settings>, bool), ResumeError> {
+    let (loaded, stored) = crate::session::load_with_envelope_in(id, base)?;
     let superseded = queued.is_some_and(|queued| disk_supersedes_queued(&loaded.messages, queued));
     let machine_floor = match queued {
         Some(queued) if !superseded => queued
@@ -604,6 +614,7 @@ pub(crate) fn load_for_resume_in_with_floor(
             .map_or(loaded.saved_at, |published| published.max(loaded.saved_at)),
         _ => loaded.saved_at,
     };
+    let settings = queued.map(|queued| queued.saver.settings_over(&stored));
     let messages: Vec<TuiMessage> = loaded
         .messages
         .into_iter()
@@ -637,6 +648,7 @@ pub(crate) fn load_for_resume_in_with_floor(
             defaults_hash: loaded.defaults_hash,
             saved_at: loaded.saved_at,
         },
+        settings,
         superseded,
     ))
 }

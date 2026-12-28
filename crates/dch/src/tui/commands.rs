@@ -4768,6 +4768,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_live_resume_under_a_model_flag_marks_it_on_the_adopted_layer() {
+        // A session was saved under saved-model; the process runs under
+        // `--model flag-model` and resumes it live. The runner keeps the
+        // flag's model, and the adopted layer is marked to it as a launch
+        // would mark it: the save that follows names flag-model in the file,
+        // and an unflagged relaunch of the session selects it.
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let root = dir.path().to_path_buf();
+        let b = uuid::Uuid::new_v4();
+        crate::session::SessionSaver::with_base_dir(b, "saved-model".to_string(), root.clone())
+            .save_at(
+                &[dch_tui::TuiMessage::User {
+                    text: "the resumed turn".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    steered: false,
+                    unsent: false,
+                }],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the resumed session lands under the saved model");
+        let workdir = tempfile::tempdir().expect("temp workdir");
+        let server =
+            SseServer::start_with_delay(vec![sse_text_turn("grown")], std::time::Duration::ZERO)
+                .await;
+        let mut config = sse_config(server.port);
+        config.api.context_window = Some(1_000_000);
+        config.api.model = "flag-model".to_string();
+        let mut runner = dch_loop::Runner::builder(&config, workdir.path())
+            .with_history(vec![
+                loopctl::message::Message::user("hi"),
+                loopctl::message::Message::assistant("hello"),
+            ])
+            .build()
+            .await
+            .expect("runner over a tiny history");
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        let parked_saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            uuid::Uuid::new_v4(),
+            "m".to_string(),
+            root.clone(),
+        ));
+        let (transcript, worker) = TranscriptWorker::spawn(parked_saver);
+        let mut flags = dch_config::SessionOverlay::new();
+        flags.set("api.model", toml::Value::String("flag-model".to_string()));
+        let mut context = DriverContext {
+            settled_mode: config.runner.permission_mode,
+            config: config.clone(),
+            defaults: Arc::new(config),
+            defaults_hash: None,
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(flags),
+            workdir: workdir.path().to_path_buf(),
+            sessions_root: root.clone(),
+            state,
+            shutting_down: shutdown_flag(false),
+            lanes: InteractiveLanes::detached(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
+        };
+        let adopted = apply_session_command(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            SessionCommand::Resume { id: b.to_string() },
+            &mut context,
+        )
+        .await;
+        assert!(adopted, "the session adopts under the flag");
+        assert_eq!(
+            context.config.api.model, "flag-model",
+            "the runner keeps the flag's model"
+        );
+        transcript.send(
+            vec![dch_tui::TuiMessage::User {
+                text: "the next turn".to_string(),
+                timestamp: chrono::Utc::now(),
+                steered: false,
+                unsent: false,
+            }],
+            crate::session::SessionTokens::default(),
+        );
+        worker.join();
+        let written =
+            crate::session::load_with_meta_in(b, &root).expect("the file the writer left");
+        assert_eq!(
+            written
+                .overlay
+                .get("api.model")
+                .and_then(toml::Value::as_str),
+            Some("flag-model"),
+            "the adopted layer names the flag's model, marked as a launch marks it: {:?}",
+            written.overlay.entries()
+        );
+        let relaunched = crate::resume::load_for_resume_in(b, &root).expect("the relaunch loads");
+        let mut overlay = relaunched.overlay.clone();
+        if overlay.get("api.model").is_none() && !relaunched.model.trim().is_empty() {
+            overlay.set("api.model", toml::Value::String(relaunched.model));
+        }
+        let picked = crate::headless::resolve(
+            &sse_config(server.port),
+            &overlay,
+            &dch_config::SessionOverlay::new(),
+        )
+        .expect("the unflagged relaunch resolves");
+        assert_eq!(
+            picked.api.model, "flag-model",
+            "an unflagged relaunch selects the overridden model"
+        );
+    }
+
+    #[tokio::test]
     async fn a_model_switch_then_clear_files_the_fresh_session_under_the_live_model() {
         // Two commands in sequence: the rename the loop accepts updates the
         // driver's live configuration; the clear rotates the saver under it

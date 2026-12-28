@@ -260,6 +260,16 @@ pub(crate) struct AdoptedState {
     /// replace the record the resume selected; the envelope's own entry is
     /// reborn as the adoption's save as ever.
     pub(crate) superseded: bool,
+
+    /// The queue's watermark when the resume read it.
+    ///
+    /// The first revision count a publish after that read could carry: a
+    /// transcript numbered from it is set aside with the session's
+    /// superseded rows — its lineage predates the record the resume kept —
+    /// and reported back from the retarget
+    /// ([`LatePublish`]) rather than
+    /// dropped in silence. `0` when no queue was read.
+    pub(crate) read_through: u64,
 }
 
 impl TranscriptHandle {
@@ -641,6 +651,8 @@ impl TranscriptHandle {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let envelope = newest_for(&pending, id)?;
         let saved_at = envelope.stamped_at();
+        let saver = Arc::clone(envelope.saver());
+        let read_through = pending.read_through();
         let (model, permission_mode, title, overlay, history, defaults_hash) = match envelope {
             WaitingDisplay::Published(snapshot) => {
                 snapshot.saver.settings_over_the_file().into_parts()
@@ -673,6 +685,8 @@ impl TranscriptHandle {
             retried: display.retried,
         });
         Some(QueuedForResume {
+            saver,
+            read_through,
             transcript,
             saved_at,
             model,
@@ -682,6 +696,19 @@ impl TranscriptHandle {
             permission_mode,
             title,
         })
+    }
+
+    /// The queue's watermark for `id`'s next publish, read for a resume.
+    ///
+    /// [`QueuedForResume::read_through`](QueuedForResume) for a session
+    /// whose queue read answered nothing: the retarget takes the watermark
+    /// either way, so a publish that lands between the read and the adoption
+    /// is reported whatever the queue held.
+    pub(crate) fn read_through(&self) -> u64 {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .read_through()
     }
 
     /// A handle with no writer behind it, for resume-flow tests.
@@ -725,6 +752,30 @@ impl TranscriptHandle {
         self.swap_saver(&mut saver, moved, |held| {
             held.with_identity(id, model.to_string())
         });
+    }
+
+    /// Record a launch flag's model as the adopted layer's own, as a launch does.
+    ///
+    /// A live resume under `--model` runs the flag's model while the adopted
+    /// layer still names the saved session's; the retarget settles that layer
+    /// without marking the difference, so the next saves keep the file's old
+    /// model and an unflagged restart selects it rather than the model that
+    /// ran. The layer's `api.model` entry is marked to the flag's name
+    /// ([`with_named_model`](crate::session::SessionSaver::with_named_model)),
+    /// and the unsaved mark rises when it moved, so the next save lands it.
+    pub(crate) fn name_model(&self, model: &str) {
+        let mut saver = self
+            .saver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let moved = saver
+            .settings()
+            .into_parts()
+            .3
+            .get("api.model")
+            .and_then(toml::Value::as_str)
+            != Some(model);
+        self.swap_saver(&mut saver, moved, |held| held.with_named_model(model));
     }
 
     /// Move the writer's save target to a brand-new session, returning its id.
@@ -823,7 +874,7 @@ impl TranscriptHandle {
         title: Option<String>,
         permission_mode: Option<dch_config::PermissionMode>,
         adopted: AdoptedState,
-    ) -> String {
+    ) -> Vec<LatePublish> {
         let AdoptedState {
             overlay,
             history,
@@ -832,6 +883,7 @@ impl TranscriptHandle {
             refused,
             standing,
             superseded,
+            read_through,
         } = adopted;
         let mut saver = self
             .saver
@@ -867,14 +919,21 @@ impl TranscriptHandle {
             None => resumed,
         });
         let standing = standing.map(|mode| (mode, overlay.clone()));
-        let restamped = self.adopt_queued_of(id, &saver, adopted_at, standing.as_ref(), superseded);
+        let (restamped, set_aside) = self.adopt_queued_of(
+            id,
+            &saver,
+            adopted_at,
+            standing.as_ref(),
+            superseded,
+            read_through,
+        );
         if filtered || (standing.is_some() && !restamped) {
             self.metadata_unsaved.store(true, Ordering::SeqCst);
             self.pin_metadata(&mut saver);
         }
         self.metadata_unsaved.store(false, Ordering::SeqCst);
         self.opened.store(true, Ordering::SeqCst);
-        id.to_string()
+        set_aside
     }
 
     /// Settle what the writer holds for `session` against `saver`, under the saver lock the caller holds.
@@ -894,11 +953,19 @@ impl TranscriptHandle {
         adopted_at: chrono::DateTime<chrono::Utc>,
         standing: Option<&Standing>,
         superseded: bool,
-    ) -> bool {
+        read_through: u64,
+    ) -> (bool, Vec<LatePublish>) {
         self.pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .adopt_queued_of(session, saver, adopted_at, standing, superseded)
+            .adopt_queued_of(
+                session,
+                saver,
+                adopted_at,
+                standing,
+                superseded,
+                read_through,
+            )
     }
 
     /// Whether the session's name has landed on the save target.
@@ -1961,6 +2028,16 @@ impl PendingSaves {
         self.next_revision
     }
 
+    /// The first count an entry published from now on could carry.
+    ///
+    /// The resume's watermark over the queue
+    /// ([`QueuedForResume::read_through`]): an entry numbered from it was
+    /// published after the resume read the queue, and whatever the resume
+    /// does with the session's older entries, that one is reported.
+    fn read_through(&self) -> u64 {
+        self.next_revision.wrapping_add(1)
+    }
+
     /// Whether the writer has nothing it can write now.
     ///
     /// [`is_empty`](Self::is_empty), or only machine snapshots it cannot
@@ -2334,7 +2411,8 @@ impl PendingSaves {
         adopted_at: chrono::DateTime<chrono::Utc>,
         standing: Option<&Standing>,
         superseded: bool,
-    ) -> bool {
+        read_through: u64,
+    ) -> (bool, Vec<LatePublish>) {
         let is_adopted = |waiting: &WaitingDisplay| {
             waiting.session_id() == session && waiting.stamped_at() == adopted_at
         };
@@ -2377,8 +2455,8 @@ impl PendingSaves {
                 self.display.push(adopted);
                 restamped = Some(());
             }
-            self.retire_superseded_rows_of(session, saver);
-            return restamped.is_some();
+            let set_aside = self.retire_superseded_rows_of(session, saver, read_through);
+            return (restamped.is_some(), set_aside);
         }
         if restamped.is_none()
             && let Some(at) = self.retry.iter().position(is_adopted)
@@ -2404,7 +2482,7 @@ impl PendingSaves {
         }
         self.retry
             .retain(|entry| entry.session_id() != session || newer(entry));
-        restamped.is_some()
+        (restamped.is_some(), Vec::new())
     }
 
     /// Retire the session's transcript entries that a superseding record leaves behind.
@@ -2418,21 +2496,25 @@ impl PendingSaves {
     /// commit that restamped it, an envelope riding on it — is carried into
     /// the adopted saver first
     /// ([`carry_pending_of`](crate::session::SessionSaver::carry_pending_of)),
-    /// so the next publish lands it. A metadata save is left to the
-    /// adoption's own restamp: it carries the envelope and no rows.
+    /// the waiting and owed ones before the in-flight ones as
+    /// [`push_metadata`](Self::push_metadata) reads them, so a newer
+    /// waiting mark claims its key before an older in-flight one can. A
+    /// metadata save of the adopted saver is queued for what was carried,
+    /// since the retarget pins nothing for a resume without refused settings
+    /// or a standing override and an idle exit would otherwise take the
+    /// marks with it; the transcript rows stay excluded. Answers the
+    /// publishes numbered from `read_through`
+    /// ([`LatePublish`]): published after the resume read the queue, set
+    /// aside with the rest because their lineage predates the kept record,
+    /// and the caller's to report. A metadata save is left to the adoption's
+    /// own restamp: it carries the envelope and no rows.
     fn retire_superseded_rows_of(
         &mut self,
         session: uuid::Uuid,
         saver: &Arc<crate::session::SessionSaver>,
-    ) {
-        for waiting in self
-            .in_flight_display
-            .iter_mut()
-            .filter(|waiting| waiting.session_id() == session)
-        {
-            saver.carry_pending_of(waiting.saver());
-            waiting.mark_retried();
-        }
+        read_through: u64,
+    ) -> Vec<LatePublish> {
+        let mut set_aside = Vec::new();
         for waiting in self
             .display
             .iter()
@@ -2440,13 +2522,41 @@ impl PendingSaves {
             .filter(|waiting| waiting.session_id() == session)
         {
             saver.carry_pending_of(waiting.saver());
+            if let WaitingDisplay::Published(snapshot) = waiting
+                && snapshot.revision >= read_through
+            {
+                set_aside.push(LatePublish::of(snapshot));
+            }
         }
+        for waiting in self
+            .in_flight_display
+            .iter_mut()
+            .filter(|waiting| waiting.session_id() == session)
+        {
+            saver.carry_pending_of(waiting.saver());
+            waiting.mark_retried();
+            if let WaitingDisplay::Published(snapshot) = &*waiting
+                && snapshot.revision >= read_through
+            {
+                set_aside.push(LatePublish::of(snapshot));
+            }
+        }
+        let retired = self.display.iter().chain(self.retry.iter()).any(|waiting| {
+            waiting.session_id() == session && matches!(waiting, WaitingDisplay::Published(_))
+        }) || self
+            .in_flight_display
+            .iter()
+            .any(|waiting| waiting.session_id() == session);
         self.display.retain(|waiting| {
             waiting.session_id() != session || matches!(waiting, WaitingDisplay::Metadata { .. })
         });
         self.retry.retain(|waiting| {
             waiting.session_id() != session || matches!(waiting, WaitingDisplay::Metadata { .. })
         });
+        if retired {
+            self.push_metadata(Arc::clone(saver), None);
+        }
+        set_aside
     }
 
     /// Move the owed entries of `session` back to the front of the queue, the newer ones alone.
@@ -2606,6 +2716,25 @@ fn newest_published(pending: &PendingSaves, id: uuid::Uuid) -> Option<&Transcrip
 /// over already carries that save's envelope, since a publish clones the
 /// saver as it stands, and its recall is the fresher.
 pub(crate) struct QueuedForResume {
+    /// The newest queued entry's saver, carried for the live resume.
+    ///
+    /// The one whose pending marks the resume reconciles over the envelope
+    /// it decided from ([`settings_over`](crate::session::SessionSaver::settings_over)),
+    /// rather than over a read of its own: the fields below are this saver's
+    /// settings as the file stood when the queue was read, for the callers
+    /// that read the queue alone.
+    pub(crate) saver: Arc<crate::session::SessionSaver>,
+
+    /// The first revision count an entry published after this read could carry.
+    ///
+    /// The watermark the retarget judges lateness by
+    /// ([`retire_superseded_rows_of`](PendingSaves::retire_superseded_rows_of)):
+    /// a completion that published between this read and the adoption is
+    /// set aside with the session's superseded rows, since preserving it
+    /// would let its older lineage overwrite the record the resume kept,
+    /// but is reported rather than silently dropped.
+    pub(crate) read_through: u64,
+
     /// The published transcript of the newest waiting publish, when one stands.
     ///
     /// `None` once the writer has drained every transcript of the session:
@@ -2708,6 +2837,44 @@ pub(crate) struct QueuedTranscript {
     /// are extended by them: a retry's write gives way to such a file and
     /// the disk supersedes it, while a first publish lands over it.
     pub(crate) retried: bool,
+}
+
+/// A transcript published after the resume read the queue, set aside by it.
+///
+/// The one thing a superseded retirement does in silence's stead
+/// ([`PendingSaves::retire_superseded_rows_of`]): the publish's lineage
+/// predates the disk record the resume kept, so its write is not let
+/// through, but a reply that completed during the resume is the operator's
+/// to know about. Named by the prompt it answered and sized by its rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LatePublish {
+    /// The text of the publish's last user row, when it holds one.
+    ///
+    /// The prompt the reply answered, as the display showed it: what the
+    /// notice names so the operator knows which turn to ask for again.
+    /// `None` for a publish with no user row, named by its size instead.
+    pub(crate) prompt: Option<String>,
+
+    /// How many rows the publish carried.
+    ///
+    /// The size of what was set aside, for a publish named by nothing else.
+    pub(crate) rows: usize,
+}
+
+impl LatePublish {
+    fn of(snapshot: &TranscriptSnapshot) -> Self {
+        Self {
+            prompt: snapshot
+                .messages
+                .iter()
+                .rev()
+                .find_map(|message| match message {
+                    TuiMessage::User { text, .. } => Some(text.clone()),
+                    _ => None,
+                }),
+            rows: snapshot.messages.len(),
+        }
+    }
 }
 
 /// The single writer thread that persists turn-end snapshots.
@@ -3498,6 +3665,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: None,
                 superseded: false,
+                read_through: 0,
             },
         );
         {
@@ -3595,6 +3763,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: None,
                 superseded: false,
+                read_through: 0,
             },
         );
         {
@@ -3658,6 +3827,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: Some(dch_config::PermissionMode::ReadOnly),
                 superseded: false,
+                read_through: 0,
             },
         );
         let live = handle
@@ -3825,6 +3995,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: Some(dch_config::PermissionMode::ReadOnly),
                 superseded: false,
+                read_through: 0,
             },
         );
         let pending = handle
@@ -3969,6 +4140,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: Some(dch_config::PermissionMode::Interactive),
                 superseded: false,
+                read_through: 0,
             },
         );
         let queued = handle.latest_queued_for(id).expect("the publish waits");
@@ -4028,6 +4200,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: None,
                 superseded: false,
+                read_through: 0,
             },
         );
         let queued = handle.latest_queued_for(id).expect("the publish waits");
@@ -4109,6 +4282,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: None,
                 superseded: false,
+                read_through: 0,
             },
         );
         let restamped = {
@@ -4203,6 +4377,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: Some(dch_config::PermissionMode::ReadOnly),
                 superseded: false,
+                read_through: 0,
             },
         );
         let queued = {
@@ -4260,6 +4435,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: None,
                 superseded: false,
+                read_through: 0,
             },
         );
         let pending = handle
@@ -4430,6 +4606,7 @@ mod tests {
                 )],
                 standing: None,
                 superseded: false,
+                read_through: 0,
             },
         );
         let cleanup = {
@@ -4572,6 +4749,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: Some(dch_config::PermissionMode::ReadOnly),
                 superseded: false,
+                read_through: 0,
             },
         );
         let copy = {
@@ -4679,6 +4857,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: Some(dch_config::PermissionMode::ReadOnly),
                 superseded: false,
+                read_through: 0,
             },
         );
         let moved = attempted
@@ -4797,6 +4976,7 @@ mod tests {
                     refused: Vec::new(),
                     standing: Some(dch_config::PermissionMode::ReadOnly),
                     superseded: false,
+                    read_through: 0,
                 },
             );
             let attempted = take_as_the_writer(&handle);
@@ -4944,6 +5124,7 @@ mod tests {
                     )],
                     standing: Some(dch_config::PermissionMode::ReadOnly),
                     superseded: false,
+                    read_through: 0,
                 },
             );
             {
@@ -5099,6 +5280,7 @@ mod tests {
                     refused: Vec::new(),
                     standing: Some(dch_config::PermissionMode::ReadOnly),
                     superseded: false,
+                    read_through: 0,
                 },
             );
             {
@@ -5243,6 +5425,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: Some(dch_config::PermissionMode::ReadOnly),
                 superseded: false,
+                read_through: 0,
             },
         );
         {
@@ -5351,6 +5534,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: None,
                 superseded: false,
+                read_through: 0,
             },
         );
         let attempted = take_as_the_writer(&handle);
@@ -5471,6 +5655,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: None,
                 superseded: false,
+                read_through: 0,
             },
         );
         assert!(
@@ -5564,6 +5749,7 @@ mod tests {
                 )],
                 standing: Some(dch_config::PermissionMode::ReadOnly),
                 superseded: false,
+                read_through: 0,
             },
         );
         let envelope = {
@@ -5689,6 +5875,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: Some(dch_config::PermissionMode::ReadOnly),
                 superseded: false,
+                read_through: 0,
             },
         );
         let follow_up = settled_as_the_writer(&handle, &attempted);
@@ -5778,6 +5965,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: None,
                 superseded: false,
+                read_through: 0,
             },
         );
         assert!(handle.send(
@@ -5850,6 +6038,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: None,
                 superseded: false,
+                read_through: 0,
             },
         );
         assert!(handle.send(
@@ -5948,6 +6137,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: None,
                 superseded: false,
+                read_through: 0,
             },
         );
         assert!(handle.send(
@@ -6060,6 +6250,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: None,
                 superseded: false,
+                read_through: 0,
             },
         );
         assert!(handle.send(
@@ -6131,6 +6322,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: None,
                 superseded: false,
+                read_through: 0,
             },
         );
         let mut committed = work;
@@ -6230,6 +6422,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: None,
                 superseded: false,
+                read_through: 0,
             },
         );
         assert!(handle.send(
@@ -6338,6 +6531,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: None,
                 superseded: false,
+                read_through: 0,
             },
         );
         layer.set("display.border", toml::Value::String("thin".to_string()));
@@ -6360,6 +6554,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: None,
                 superseded: false,
+                read_through: 0,
             },
         );
         layer.set("display.margin", toml::Value::String("none".to_string()));
@@ -6444,6 +6639,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: None,
                 superseded: false,
+                read_through: 0,
             },
         );
         {
@@ -6482,6 +6678,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: None,
                 superseded: false,
+                read_through: 0,
             },
         );
         {
@@ -6841,6 +7038,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: None,
                 superseded: false,
+                read_through: 0,
             },
         );
         let cell = dch_tui::ComposerHistory::new();
@@ -6996,6 +7194,7 @@ mod tests {
                     refused: Vec::new(),
                     standing: Some(dch_config::PermissionMode::ReadOnly),
                     superseded: false,
+                    read_through: 0,
                 },
             );
             {
@@ -7128,6 +7327,7 @@ mod tests {
                     refused: Vec::new(),
                     standing: Some(dch_config::PermissionMode::ReadOnly),
                     superseded: false,
+                    read_through: 0,
                 },
             );
             let mut committed = flagged;
@@ -7242,6 +7442,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: None,
                 superseded: false,
+                read_through: 0,
             },
         );
         let mut light = dch_config::SessionOverlay::new();
@@ -7329,6 +7530,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: None,
                 superseded: false,
+                read_through: 0,
             },
         );
         let rebound = {
@@ -7394,6 +7596,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: None,
                 superseded: false,
+                read_through: 0,
             },
         );
         let pending = handle
@@ -7554,6 +7757,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: None,
                 superseded: false,
+                read_through: 0,
             },
         );
         assert!(handle.is_opened(), "a retarget opens the resumed session");
@@ -7611,6 +7815,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: None,
                 superseded: false,
+                read_through: 0,
             },
         );
         handle.send_machine(machine(vec![loopctl::message::Message::user(
@@ -8981,6 +9186,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: None,
                 superseded: false,
+                read_through: 0,
             },
         );
         let transcript = {
@@ -9038,6 +9244,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: None,
                 superseded: false,
+                read_through: 0,
             },
         );
         assert!(owed_kinds(&handle).is_empty(), "nothing stays owed");
@@ -9111,6 +9318,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: None,
                 superseded: false,
+                read_through: 0,
             },
         );
         let again = take_as_the_writer(&handle);
@@ -9149,6 +9357,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: Some(dch_config::PermissionMode::ReadOnly),
                 superseded: false,
+                read_through: 0,
             },
         );
         assert!(
@@ -9174,6 +9383,235 @@ mod tests {
             held.overlay.get("display.theme"),
             Some(&toml::Value::String("nord".to_string())),
             "over the commit's theme"
+        );
+    }
+
+    #[test]
+    fn a_superseded_retirement_carries_the_waiting_marks_before_the_in_flight_ones() {
+        // A commit restamps nord onto the waiting T0, and an adoption
+        // restamps it again onto a record of its own that carries nord; the
+        // writer takes it. T1 then waits and a later commit restamps light
+        // onto it. A superseded retarget carries the waiting T1's marks
+        // before the in-flight T0's, as push_metadata reads them: light
+        // claims the theme, and the save that lands the carried marks
+        // writes light.
+        let (saver, dir, id) = worker_saver();
+        saver
+            .save_at_typed(
+                &[user("the opening turn")],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+                false,
+            )
+            .expect("the file stands");
+        let handle = TranscriptHandle::handle_without_writer(Arc::clone(&saver));
+        handle.send(
+            vec![user("T0's turn")],
+            crate::session::SessionTokens::default(),
+        );
+        let mut nord = dch_config::SessionOverlay::new();
+        nord.set("display.theme", toml::Value::String("nord".to_string()));
+        handle.set_overlay(nord.clone());
+        assert!(
+            handle.persist_metadata(),
+            "the commit restamps nord onto the waiting T0"
+        );
+        let adopted_at = handle.latest_queued_for(id).expect("T0 waits").saved_at;
+        handle.retarget(
+            id,
+            "worker-model",
+            None,
+            None,
+            AdoptedState {
+                overlay: nord.clone(),
+                history: Vec::new(),
+                adopted_at,
+                tokens: crate::session::SessionTokens::default(),
+                refused: Vec::new(),
+                standing: None,
+                superseded: false,
+                read_through: 0,
+            },
+        );
+        let t0 = take_as_the_writer(&handle);
+        assert!(
+            t0.saver().detached_from(&saver),
+            "the fixture: the adoption restamped T0 onto a record of its own"
+        );
+        handle.send(
+            vec![user("T1's turn")],
+            crate::session::SessionTokens::default(),
+        );
+        let mut light = dch_config::SessionOverlay::new();
+        light.set("display.theme", toml::Value::String("light".to_string()));
+        handle.set_overlay(light.clone());
+        assert!(
+            handle.persist_metadata(),
+            "the later commit restamps light onto the waiting T1"
+        );
+        {
+            let pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let [waiting] = &pending.display[..] else {
+                panic!("the fixture: T1 alone waits: {}", pending.display.len())
+            };
+            let WaitingDisplay::Published(snapshot) = waiting else {
+                panic!("T1 is a transcript")
+            };
+            assert_eq!(
+                snapshot
+                    .saver
+                    .settings_over_the_file()
+                    .into_parts()
+                    .3
+                    .get("display.theme"),
+                Some(&toml::Value::String("light".to_string())),
+                "the fixture: the waiting entry carries light"
+            );
+            assert_eq!(
+                t0.saver()
+                    .settings_over_the_file()
+                    .into_parts()
+                    .3
+                    .get("display.theme"),
+                Some(&toml::Value::String("nord".to_string())),
+                "the fixture: the in-flight entry carries nord"
+            );
+        }
+        handle.retarget(
+            id,
+            "worker-model",
+            None,
+            None,
+            AdoptedState {
+                overlay: dch_config::SessionOverlay::new(),
+                history: Vec::new(),
+                adopted_at: chrono::Utc::now(),
+                tokens: crate::session::SessionTokens::default(),
+                refused: Vec::new(),
+                standing: None,
+                superseded: true,
+                read_through: 0,
+            },
+        );
+        let adopted = handle
+            .saver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            adopted
+                .settings_over_the_file()
+                .into_parts()
+                .3
+                .get("display.theme"),
+            Some(&toml::Value::String("light".to_string())),
+            "the newer waiting mark claims the theme before the older in-flight one"
+        );
+        assert!(
+            adopted.rewrite_metadata().expect("the save lands"),
+            "the file stood"
+        );
+        assert_eq!(
+            crate::session::load_with_meta_in(id, dir.path())
+                .expect("the file")
+                .overlay
+                .get("display.theme"),
+            Some(&toml::Value::String("light".to_string())),
+            "and the persisted theme is light"
+        );
+    }
+
+    #[test]
+    fn a_superseded_retirement_reports_only_the_publishes_after_the_read() {
+        // The writer holds T0 in flight and T1 waits when the resume reads
+        // the queue. Both are set aside with the superseded rows, and
+        // neither is reported: the resume read them, and what it read was
+        // the operator's to see adopted.
+        let (saver, _dir, id) = worker_saver();
+        let handle = TranscriptHandle::handle_without_writer(Arc::clone(&saver));
+        handle.send(
+            vec![user("turn A")],
+            crate::session::SessionTokens::default(),
+        );
+        let held = take_as_the_writer(&handle);
+        handle.send(
+            vec![user("turn A"), user("turn B")],
+            crate::session::SessionTokens::default(),
+        );
+        let read_through = handle.read_through();
+        let set_aside = handle.retarget(
+            id,
+            "worker-model",
+            None,
+            None,
+            AdoptedState {
+                overlay: dch_config::SessionOverlay::new(),
+                history: Vec::new(),
+                adopted_at: held.stamped_at(),
+                tokens: crate::session::SessionTokens::default(),
+                refused: Vec::new(),
+                standing: None,
+                superseded: true,
+                read_through,
+            },
+        );
+        assert!(
+            set_aside.is_empty(),
+            "nothing the resume read is reported, in flight or waiting: {set_aside:?}"
+        );
+
+        // A reply publishes after the read instead, replacing the waiting
+        // entry as the newest of its session. It is set aside with the
+        // superseded rows all the same — its lineage predates the kept
+        // record — and it is the one the operator would miss, so it alone
+        // is reported, by the prompt it answered.
+        let (saver, _dir, id) = worker_saver();
+        let handle = TranscriptHandle::handle_without_writer(Arc::clone(&saver));
+        handle.send(
+            vec![user("turn A"), user("turn B")],
+            crate::session::SessionTokens::default(),
+        );
+        let held = take_as_the_writer(&handle);
+        handle.send(
+            vec![user("turn A"), user("turn B")],
+            crate::session::SessionTokens::default(),
+        );
+        let read_through = handle.read_through();
+        handle.send(
+            vec![
+                user("turn A"),
+                user("turn B"),
+                user("turn C"),
+                user("turn D's reply"),
+            ],
+            crate::session::SessionTokens::default(),
+        );
+        let set_aside = handle.retarget(
+            id,
+            "worker-model",
+            None,
+            None,
+            AdoptedState {
+                overlay: dch_config::SessionOverlay::new(),
+                history: Vec::new(),
+                adopted_at: held.stamped_at(),
+                tokens: crate::session::SessionTokens::default(),
+                refused: Vec::new(),
+                standing: None,
+                superseded: true,
+                read_through,
+            },
+        );
+        assert_eq!(
+            set_aside,
+            vec![LatePublish {
+                prompt: Some("turn D's reply".to_string()),
+                rows: 4,
+            }],
+            "the publish after the read alone is reported"
         );
     }
 
@@ -9218,6 +9656,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: None,
                 superseded: true,
+                read_through: 0,
             },
         );
         {
@@ -10933,6 +11372,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: None,
                 superseded: false,
+                read_through: 0,
             },
         );
         let pending = handle
@@ -11225,6 +11665,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: None,
                 superseded: false,
+                read_through: 0,
             },
         );
         assert_eq!(
@@ -11320,6 +11761,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: None,
                 superseded: false,
+                read_through: 0,
             },
         );
         let pending = handle
@@ -11424,6 +11866,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: None,
                 superseded: false,
+                read_through: 0,
             },
         );
         let pending = handle
@@ -12013,6 +12456,7 @@ mod tests {
                 refused: Vec::new(),
                 standing: None,
                 superseded: false,
+                read_through: 0,
             },
         );
         let user = |text: &str| TuiMessage::User {

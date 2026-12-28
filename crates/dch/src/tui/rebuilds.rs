@@ -20,12 +20,15 @@ use super::transcript::TranscriptHandle;
 /// The stale move's whole undo: the cell the display flipped on dispatch
 /// returns to the settled mode — the one the loop runs, which a switch's
 /// carry may have parted from the configuration's own spelling — only while
-/// it still holds the requested one, the display's layers are handed back
-/// with the driver's count — and
-/// the running defaults beside them when the move carried written ones,
-/// since the display adopted those on its side — the configuration the
-/// retained runner was built on is published behind them, the running mode
-/// is told, and the notice says to run the command again.
+/// it still holds the requested one, and a deferred move, which flipped
+/// nothing, writes the settled mode only while the display keyed no explicit
+/// request after it was captured: a `/mode` keyed since owns the cell, and
+/// a cell reading the captured value says nothing about who put it there.
+/// The display's layers are handed back with the driver's count — and the
+/// running defaults beside them when the move carried written ones, since
+/// the display adopted those on its side — the configuration the retained
+/// runner was built on is published behind them, the running mode is told,
+/// and the notice says to run the command again.
 fn refuse_stale_mode_move(
     session_tx: &mpsc::UnboundedSender<SessionUpdate>,
     context: &DriverContext,
@@ -33,8 +36,17 @@ fn refuse_stale_mode_move(
     running: dch_config::PermissionMode,
     live: u64,
     carried_defaults: bool,
+    deferred: Option<dch_tui::DeferredMode>,
 ) {
-    settle_mode_cell_if_still(&context.lanes.mode_cell, was, running);
+    match deferred {
+        Some(deferred) => commit_mode_cell_unless_requested_since(
+            &context.lanes.mode_cell,
+            &context.lanes.mode_requests,
+            deferred.requests,
+            running,
+        ),
+        None => settle_mode_cell_if_still(&context.lanes.mode_cell, was, running),
+    }
     let kept_defaults = carried_defaults
         .then(|| restored_defaults_document(&context.defaults))
         .flatten();
@@ -209,9 +221,11 @@ pub(crate) struct ModeMove {
 
 /// The notice a landed mode move posts.
 ///
-/// The mode the gate enforces next; under a damage enforcement the reloaded
-/// classification is named as waiting, so the operator reads why the mode
-/// they reloaded is not the one standing.
+/// The mode the gate enforces next; under a damage enforcement the notice
+/// says what `/permissions repair` does — clears the marker and restores the
+/// configured rules — and that the mode itself still takes `/mode`, so the
+/// operator reads why the mode they reloaded is not the one standing and
+/// what moves it.
 fn mode_moved_notice(
     mode: dch_config::PermissionMode,
     requested: dch_config::PermissionMode,
@@ -219,8 +233,9 @@ fn mode_moved_notice(
 ) -> String {
     if enforced {
         format!(
-            "mode is {} — the saved permissions are damaged, so it stays until /permissions \
-             repair; the reloaded {} waits for that",
+            "mode is {} — the saved permissions are damaged: /permissions repair clears the \
+             damage marker and restores the configured rules, and the mode itself still takes \
+             /mode; the reloaded {} is not applied",
             mode.as_str(),
             requested.as_str()
         )
@@ -265,9 +280,10 @@ fn mode_moved_notice(
 /// Under a damage enforcement
 /// ([`adopt_resumed_permissions`](super::commands::adopt_resumed_permissions))
 /// the reloaded mode is a classification the enforced mode stands over: the
-/// loop is rebuilt and the cell kept on the enforced mode, the layer and the
-/// save target still record the reloaded classification, and the notice
-/// says so.
+/// loop is rebuilt and the cell kept on the enforced mode — the settled
+/// one, never the cell's own reading, which a newer request may already
+/// hold — the layer and the save target still record the reloaded
+/// classification, and the notice says so.
 pub(crate) async fn move_mode(
     runner: &mut dch_loop::Runner,
     transcript: &TranscriptHandle,
@@ -289,16 +305,20 @@ pub(crate) async fn move_mode(
     let live = context.state.overlay_generation.load(Ordering::SeqCst);
     let was = deferred.map_or(requested, |deferred| deferred.replaced);
     if generation < live {
-        refuse_stale_mode_move(session_tx, context, was, previous, live, defaults.is_some());
+        refuse_stale_mode_move(
+            session_tx,
+            context,
+            was,
+            previous,
+            live,
+            defaults.is_some(),
+            deferred,
+        );
         return;
     }
     let enforced = deferred.is_some() && context.lanes.memory.damage_standing();
     let mode = if enforced {
-        *context
-            .lanes
-            .mode_cell
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        context.settled_mode
     } else {
         requested
     };
@@ -1622,6 +1642,7 @@ mod tests {
                 .await;
         let mut config = sse_config(server.port);
         config.api.context_window = Some(1_000_000);
+        config.runner.permission_mode = dch_config::PermissionMode::ReadOnly;
         let running = config.runner.permission_mode;
         let mut runner = dch_loop::Runner::builder(&config, workdir.path())
             .with_history(vec![
@@ -1802,8 +1823,195 @@ mod tests {
         }
         let notice = notice.expect("the move posts a notice");
         assert!(
-            notice.contains("mode is interactive") && notice.contains("damaged"),
-            "the notice names the standing mode and the damage that keeps it: {notice}"
+            notice.contains("mode is interactive")
+                && notice.contains("damaged")
+                && notice.contains("still takes /mode"),
+            "the notice names the standing mode, the damage that keeps it, and that the mode \
+             itself still takes /mode: {notice}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stale_deferred_move_never_rolls_the_cell_back_over_a_newer_explicit_request() {
+        // A reload captured the cell at ReadOnly; an earlier reload committed
+        // Auto; the operator then keyed `/mode read_only`, which flipped the
+        // cell back to the captured value and raised the request count; a
+        // model switch dated the queued reload stale. Its refusal finds the
+        // cell reading its capture, but the count moved: the operator's
+        // request owns the cell, and the refusal leaves it there.
+        let dir = tempfile::tempdir().expect("session tempdir");
+        let root = dir.keep();
+        let id = uuid::Uuid::new_v4();
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            id,
+            "m".to_string(),
+            root.clone(),
+        ));
+        let (transcript, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
+        let workdir = tempfile::tempdir().expect("temp workdir");
+        let server =
+            SseServer::start_with_delay(vec![sse_text_turn("grown")], std::time::Duration::ZERO)
+                .await;
+        let mut config = sse_config(server.port);
+        config.api.context_window = Some(1_000_000);
+        let mut runner = dch_loop::Runner::builder(&config, workdir.path())
+            .with_history(vec![
+                loopctl::message::Message::user("hi"),
+                loopctl::message::Message::assistant("hello"),
+            ])
+            .build()
+            .await
+            .expect("runner over a tiny history");
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        let lanes = InteractiveLanes::detached();
+        let mode_cell = Arc::clone(&lanes.mode_cell);
+        let mode_requests = Arc::clone(&lanes.mode_requests);
+        let mut context = DriverContext {
+            settled_mode: dch_config::PermissionMode::Auto,
+            config: config.clone(),
+            defaults: Arc::new(config),
+            defaults_hash: None,
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
+            workdir: workdir.path().to_path_buf(),
+            sessions_root: root.clone(),
+            state: state.clone(),
+            shutting_down: shutdown_flag(false),
+            lanes,
+            overrides: RunOverrides {
+                permission_named: false,
+            },
+        };
+        *mode_cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            dch_config::PermissionMode::ReadOnly;
+        mode_requests.fetch_add(1, Ordering::SeqCst);
+        state.overlay_generation.store(1, Ordering::SeqCst);
+        apply_session_command(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            SessionCommand::Mode {
+                mode: dch_config::PermissionMode::Interactive,
+                stated: false,
+                generation: 0,
+                defaults: None,
+                defaults_hash: None,
+                defaults_written: false,
+                deferred: Some(dch_tui::DeferredMode {
+                    replaced: dch_config::PermissionMode::ReadOnly,
+                    requests: 0,
+                }),
+            },
+            &mut context,
+        )
+        .await;
+        worker.join();
+        assert_eq!(
+            *mode_cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            dch_config::PermissionMode::ReadOnly,
+            "the stale refusal writes nothing over the operator's newer request"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_damage_held_reload_takes_the_settled_mode_not_a_newer_request_s_cell() {
+        // The session runs Interactive under a damage enforcement; a reload
+        // is queued, and `/mode auto` is keyed while it waits — the cell
+        // reads Auto before the driver drains the reload. The enforced
+        // branch keeps the settled Interactive rather than the cell's newer
+        // reading, so the settled mode never records a request the driver
+        // has not accepted; the cell is left to that request's own command.
+        let dir = tempfile::tempdir().expect("session tempdir");
+        let root = dir.keep();
+        let id = uuid::Uuid::new_v4();
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            id,
+            "m".to_string(),
+            root.clone(),
+        ));
+        let (transcript, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
+        let workdir = tempfile::tempdir().expect("temp workdir");
+        let server =
+            SseServer::start_with_delay(vec![sse_text_turn("grown")], std::time::Duration::ZERO)
+                .await;
+        let mut config = sse_config(server.port);
+        config.api.context_window = Some(1_000_000);
+        let mut runner = dch_loop::Runner::builder(&config, workdir.path())
+            .with_history(vec![
+                loopctl::message::Message::user("hi"),
+                loopctl::message::Message::assistant("hello"),
+            ])
+            .build()
+            .await
+            .expect("runner over a tiny history");
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        let lanes = InteractiveLanes::detached();
+        let mode_cell = Arc::clone(&lanes.mode_cell);
+        let mode_requests = Arc::clone(&lanes.mode_requests);
+        lanes.memory.adopt(Vec::new(), Vec::new(), true);
+        let mut context = DriverContext {
+            settled_mode: dch_config::PermissionMode::Auto,
+            config: config.clone(),
+            defaults: Arc::new(config),
+            defaults_hash: None,
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
+            workdir: workdir.path().to_path_buf(),
+            sessions_root: root.clone(),
+            state: state.clone(),
+            shutting_down: shutdown_flag(false),
+            lanes,
+            overrides: RunOverrides {
+                permission_named: false,
+            },
+        };
+        context.settled_mode = dch_config::PermissionMode::Interactive;
+        context.config.runner.permission_mode = dch_config::PermissionMode::Interactive;
+        *mode_cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = dch_config::PermissionMode::Auto;
+        mode_requests.fetch_add(1, Ordering::SeqCst);
+        apply_session_command(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            SessionCommand::Mode {
+                mode: dch_config::PermissionMode::Auto,
+                stated: false,
+                generation: 0,
+                defaults: None,
+                defaults_hash: None,
+                defaults_written: false,
+                deferred: Some(dch_tui::DeferredMode {
+                    replaced: dch_config::PermissionMode::Interactive,
+                    requests: 0,
+                }),
+            },
+            &mut context,
+        )
+        .await;
+        worker.join();
+        assert_eq!(
+            context.settled_mode,
+            dch_config::PermissionMode::Interactive,
+            "the settled mode is the enforced one, never a request the driver has not accepted"
+        );
+        assert_eq!(
+            context.config.runner.permission_mode,
+            dch_config::PermissionMode::Interactive
+        );
+        assert_eq!(
+            *mode_cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            dch_config::PermissionMode::Auto,
+            "and the cell is left to the newer request's own command"
         );
     }
 
