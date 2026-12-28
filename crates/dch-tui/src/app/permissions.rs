@@ -381,6 +381,7 @@ impl TuiApp {
         &mut self,
         defaults: Option<Box<dch_config::DchConfig>>,
         defaults_hash: Option<u64>,
+        defaults_written: bool,
     ) -> bool {
         if let Some(cell) = self.permission.permission_mode_cell.as_ref() {
             *cell
@@ -394,6 +395,7 @@ impl TuiApp {
             generation: self.config_state.overlay_generation,
             defaults,
             defaults_hash,
+            defaults_written,
         })
     }
 

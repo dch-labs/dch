@@ -158,6 +158,11 @@ pub(crate) struct ModeMove {
     /// of calling this session's own write an outside change. `None`
     /// beside `None` defaults: a plain `/mode` writes nothing.
     pub(crate) defaults_hash: Option<u64>,
+
+    /// Whether the command wrote the defaults file.
+    ///
+    /// `false` for a reload of a file the command left as it stood.
+    pub(crate) written: bool,
 }
 
 /// `/mode`'s driver half: the running gate re-reads the shared mode
@@ -197,7 +202,9 @@ pub(crate) async fn move_mode(
         generation,
         defaults,
         defaults_hash,
+        written,
     } = mode_move;
+    let defaults_supplied = defaults.as_ref().map(|_| written);
     let previous = context.settled_mode;
     let live = context.state.overlay_generation.load(Ordering::SeqCst);
     if generation < live {
@@ -320,13 +327,17 @@ pub(crate) async fn move_mode(
             {
                 tracing::warn!("mode restore landed but the display is gone");
             }
-            let notice = if defaults.is_some() {
-                format!(
+            let notice = match defaults_supplied {
+                Some(true) => format!(
                     "the loop kept its mode: the rebuild failed ({err}) — the default was \
                      written to the defaults file, and the session keeps the defaults it ran"
-                )
-            } else {
-                format!("the loop kept its mode: the rebuild failed ({err})")
+                ),
+                Some(false) => format!(
+                    "the loop kept its mode: the rebuild failed ({err}) — the defaults file was \
+                     reloaded and the session keeps the defaults it ran; a new launch reads the \
+                     file as it stands"
+                ),
+                None => format!("the loop kept its mode: the rebuild failed ({err})"),
             };
             post_session_notice(session_tx, notice);
         }
@@ -514,6 +525,13 @@ pub(crate) struct AdoptedDefaults {
     /// only by the commit that adopts them: a candidate hash stays off the
     /// session's record while the runner is still being built on it.
     pub(crate) hash: u64,
+
+    /// Whether the command wrote the defaults file.
+    ///
+    /// `false` for a reload of a file the command left as it stood, which
+    /// carries defaults but wrote nothing: a notice may then never say a
+    /// default was written.
+    pub(crate) written: bool,
 }
 
 /// The value commands' driver half: adopt the session's layers, and
@@ -557,6 +575,7 @@ pub(crate) async fn apply_reconfigure(
     let previous_defaults = std::sync::Arc::clone(&context.defaults);
     let previous_hash = context.defaults_hash;
     let adopted_new_defaults = adopted.is_some();
+    let defaults_written = adopted.as_ref().is_some_and(|adopted| adopted.written);
     let live = context.state.overlay_generation.load(Ordering::SeqCst);
     if generation < live {
         let kept_defaults = adopted_new_defaults
@@ -686,6 +705,7 @@ pub(crate) async fn apply_reconfigure(
                 overlay: previous_overlay,
             },
             adopted_new_defaults,
+            defaults_written,
             err,
         ),
     }
@@ -744,6 +764,7 @@ fn restore_after_a_failed_build(
     context: &mut DriverContext,
     running: RunningLayers,
     adopted_new_defaults: bool,
+    defaults_written: bool,
     err: impl std::fmt::Display,
 ) {
     let RunningLayers {
@@ -772,12 +793,20 @@ fn restore_after_a_failed_build(
     announce_overlay_committed(session_tx, transcript, context);
     // A written default stays in the file whatever the build did, so the
     // notice names both outcomes: the session keeps the configuration it
-    // ran, and a later launch reads the file as it stands.
-    let notice = if adopted_new_defaults {
+    // ran, and a later launch reads the file as it stands. A command that
+    // only reloaded the file — a `/unsetg` of a default the file never
+    // carried — wrote nothing, and the notice says that instead.
+    let notice = if adopted_new_defaults && defaults_written {
         format!(
             "the loop kept its config — the rebuild failed ({err}) — the default was written \
              to the defaults file, and this session keeps its values; a new launch reads the \
              file as it stands"
+        )
+    } else if adopted_new_defaults {
+        format!(
+            "the loop kept its config — the rebuild failed ({err}) — the defaults file was \
+             reloaded and this session keeps its values; a new launch reads the file as it \
+             stands"
         )
     } else {
         format!("the loop kept its config — the rebuild failed ({err})")
@@ -1226,6 +1255,7 @@ mod tests {
                 generation: 0,
                 defaults: None,
                 defaults_hash: None,
+                defaults_written: true,
             },
             &mut context,
         )
@@ -1790,6 +1820,7 @@ mod tests {
                     generation: 0,
                     defaults: None,
                     defaults_hash: None,
+                    defaults_written: true,
                 },
             })
             .expect("driver channel open");
@@ -1862,6 +1893,7 @@ mod tests {
                     generation: generation.load(Ordering::SeqCst),
                     defaults: None,
                     defaults_hash: None,
+                    defaults_written: true,
                 },
             })
             .expect("driver channel open");
@@ -1911,6 +1943,7 @@ mod tests {
                     defaults_hash: None,
                     rebuild: false,
                     generation: generation.saturating_sub(1),
+                    defaults_written: true,
                 },
             })
             .expect("driver channel open");
@@ -2089,6 +2122,7 @@ mod tests {
                 generation: 0,
                 defaults: None,
                 defaults_hash: None,
+                written: true,
             },
         )
         .await;
@@ -2182,6 +2216,7 @@ mod tests {
                 generation: 0,
                 defaults: None,
                 defaults_hash: None,
+                written: true,
             },
         )
         .await;
@@ -2270,6 +2305,7 @@ mod tests {
                     defaults_hash: None,
                     rebuild: false,
                     generation: 0,
+                    defaults_written: true,
                 },
             })
             .expect("driver channel open");
@@ -2421,6 +2457,7 @@ mod tests {
                     generation: 0,
                     defaults: None,
                     defaults_hash: None,
+                    defaults_written: true,
                 },
             })
             .expect("driver channel open");
@@ -2573,6 +2610,7 @@ mod tests {
                     generation: 0,
                     defaults: None,
                     defaults_hash: None,
+                    defaults_written: true,
                 },
             })
             .expect("driver channel open");
@@ -2703,6 +2741,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn written_defaults_ride_the_mode_move_and_are_adopted_only_by_a_standing_build() {
         // A `/setg permission_mode` hands the written defaults to the mode
         // command. A build that cannot stand on them — a blank fallback in
@@ -2752,6 +2791,7 @@ mod tests {
                 generation: 0,
                 defaults: Some(Box::new(written)),
                 defaults_hash: Some(0xBEEF),
+                written: true,
             },
         )
         .await;
@@ -2818,6 +2858,7 @@ mod tests {
                 generation: live,
                 defaults: Some(Box::new(written)),
                 defaults_hash: Some(0xBEEF),
+                written: true,
             },
         )
         .await;
@@ -2906,6 +2947,7 @@ mod tests {
                 generation: live,
                 defaults: Some(Box::new(written)),
                 defaults_hash: Some(0xBEEF),
+                written: true,
             },
         )
         .await;
@@ -2953,6 +2995,7 @@ mod tests {
                 generation: live,
                 defaults: Some(Box::new(written)),
                 defaults_hash: Some(0xBEEF),
+                written: true,
             },
         )
         .await;
@@ -2984,6 +3027,7 @@ mod tests {
                 generation: live,
                 defaults: Some(Box::new(written)),
                 defaults_hash: Some(0xBEEF),
+                written: true,
             },
         )
         .await;
@@ -3070,6 +3114,7 @@ mod tests {
             Some(AdoptedDefaults {
                 config: Box::new(written),
                 hash: 0xBEEF,
+                written: true,
             }),
             false,
         )
@@ -3167,6 +3212,7 @@ mod tests {
                 generation: 0,
                 defaults: None,
                 defaults_hash: None,
+                written: true,
             },
         )
         .await;
@@ -3304,6 +3350,7 @@ mod tests {
             Some(AdoptedDefaults {
                 config: Box::new(refused),
                 hash: 0xBEEF,
+                written: true,
             }),
             false,
         )
@@ -3336,6 +3383,7 @@ mod tests {
             Some(AdoptedDefaults {
                 config: Box::new(unbuilt),
                 hash: 0xBEEF,
+                written: true,
             }),
             true,
         )
@@ -3364,6 +3412,7 @@ mod tests {
             Some(AdoptedDefaults {
                 config: Box::new(written),
                 hash: 0xBEEF,
+                written: true,
             }),
             false,
         )
@@ -3428,6 +3477,7 @@ mod tests {
             Some(AdoptedDefaults {
                 config: Box::new(written.clone()),
                 hash: 0xBEEF,
+                written: true,
             }),
             false,
         )
@@ -3476,6 +3526,7 @@ mod tests {
             Some(AdoptedDefaults {
                 config: Box::new(written),
                 hash: 0xBEEF,
+                written: true,
             }),
             false,
         )
@@ -3504,6 +3555,7 @@ mod tests {
             Some(AdoptedDefaults {
                 config: Box::new(unbuildable),
                 hash: 0xCAFE,
+                written: true,
             }),
             false,
         )
@@ -3578,6 +3630,7 @@ mod tests {
                 generation: 0,
                 defaults: None,
                 defaults_hash: None,
+                written: true,
             },
         )
         .await;
@@ -3622,6 +3675,7 @@ mod tests {
             Some(AdoptedDefaults {
                 config: Box::new(defaults),
                 hash: 0xBEEF,
+                written: true,
             }),
             true,
         )
@@ -3664,6 +3718,7 @@ mod tests {
             Some(AdoptedDefaults {
                 config: Box::new(with_allow),
                 hash: 0xCAFE,
+                written: true,
             }),
             true,
         )
@@ -3838,6 +3893,7 @@ mod tests {
             Some(AdoptedDefaults {
                 config: Box::new(defaults),
                 hash: 0xBEEF,
+                written: true,
             }),
             true,
         )
@@ -3947,6 +4003,7 @@ mod tests {
                 overlay: dch_config::SessionOverlay::new(),
             },
             true,
+            true,
             "the build refused",
         );
         let mut notice = None;
@@ -3961,6 +4018,35 @@ mod tests {
                 && notice.contains("written to the defaults file")
                 && notice.contains("this session keeps its values"),
             "the notice names both outcomes: {notice:?}"
+        );
+
+        // The same failed build for a command that only reloaded the file —
+        // a `/unsetg` of a default the file never carried — wrote nothing,
+        // and the notice never says a default was written.
+        restore_after_a_failed_build(
+            &transcript,
+            &session_tx,
+            &mut context,
+            RunningLayers {
+                defaults: Arc::new(dch_config::DchConfig::default()),
+                defaults_hash: Some(0xABCD),
+                overlay: dch_config::SessionOverlay::new(),
+            },
+            true,
+            false,
+            "the build refused",
+        );
+        let mut notice = None;
+        while let Ok(update) = session_rx.try_recv() {
+            if let SessionUpdate::Notice { text } = update {
+                notice = Some(text);
+            }
+        }
+        let notice = notice.expect("the driver answers with a notice");
+        assert!(
+            notice.contains("the defaults file was reloaded")
+                && !notice.contains("written to the defaults file"),
+            "a reload-only command claims no write: {notice:?}"
         );
     }
 
@@ -4010,6 +4096,7 @@ mod tests {
             Some(AdoptedDefaults {
                 config: Box::new(written),
                 hash: 0x1234,
+                written: true,
             }),
             false,
         )
@@ -4093,6 +4180,7 @@ mod tests {
             Some(AdoptedDefaults {
                 config: Box::new(adopted_defaults),
                 hash: 0xBEEF,
+                written: true,
             }),
             false,
         )
@@ -4206,6 +4294,7 @@ mod tests {
                 defaults_hash: None,
                 rebuild: false,
                 generation: 0,
+                defaults_written: true,
             },
             &mut context,
         )
@@ -5529,6 +5618,7 @@ mod tests {
             generation: 0,
             defaults: None,
             defaults_hash: None,
+            defaults_written: true,
         })
         .await;
         let moves: Vec<_> = events

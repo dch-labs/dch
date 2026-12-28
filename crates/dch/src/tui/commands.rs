@@ -119,6 +119,7 @@ pub(crate) async fn apply_session_command(
             generation,
             defaults,
             defaults_hash,
+            defaults_written,
         } => {
             Box::pin(move_mode(
                 runner,
@@ -131,6 +132,7 @@ pub(crate) async fn apply_session_command(
                     generation,
                     defaults,
                     defaults_hash,
+                    written: defaults_written,
                 },
             ))
             .await;
@@ -196,6 +198,7 @@ pub(crate) async fn apply_session_command(
             overlay,
             defaults,
             defaults_hash,
+            defaults_written,
             rebuild,
             generation,
         } => {
@@ -210,7 +213,11 @@ pub(crate) async fn apply_session_command(
                 },
                 defaults
                     .zip(defaults_hash)
-                    .map(|(config, hash)| AdoptedDefaults { config, hash }),
+                    .map(|(config, hash)| AdoptedDefaults {
+                        config,
+                        hash,
+                        written: defaults_written,
+                    }),
                 rebuild,
             ))
             .await;
@@ -841,6 +848,7 @@ mod tests {
                 generation: 0,
                 defaults: None,
                 defaults_hash: None,
+                defaults_written: true,
             },
             &mut context,
         )
@@ -915,6 +923,7 @@ mod tests {
                 generation: 0,
                 defaults: None,
                 defaults_hash: None,
+                defaults_written: true,
             },
             &mut context,
         )
@@ -939,6 +948,7 @@ mod tests {
                 generation: 0,
                 defaults: None,
                 defaults_hash: None,
+                defaults_written: true,
             },
             &mut context,
         )
@@ -1333,6 +1343,7 @@ mod tests {
                 defaults_hash: None,
                 rebuild: false,
                 generation: 0,
+                defaults_written: true,
             },
             &mut context,
         )
@@ -2177,6 +2188,7 @@ mod tests {
                 defaults_hash: None,
                 rebuild: false,
                 generation: 0,
+                defaults_written: true,
             },
             &mut context,
         )
@@ -2200,6 +2212,7 @@ mod tests {
                 defaults_hash: None,
                 rebuild: true,
                 generation: 1,
+                defaults_written: true,
             },
             &mut context,
         )
@@ -2964,6 +2977,7 @@ mod tests {
                 generation,
                 defaults: None,
                 defaults_hash: None,
+                written: true,
             },
         )
         .await;

@@ -353,7 +353,7 @@ impl TuiApp {
         };
         let mut candidate = self.config_state.overlay.clone();
         candidate.set(path, parsed);
-        let outcome = match self.send_reconfigure(key, candidate, None, None) {
+        let outcome = match self.send_reconfigure(key, candidate, None, None, false) {
             Err(why) => {
                 self.post_notice(format!(
                     "could not set {key}: {why} — the session keeps its value"
@@ -544,7 +544,7 @@ impl TuiApp {
         }
         let previous_overlay = self.config_state.overlay.clone();
         let previous_config = self.config.clone();
-        let outcome = match self.send_reconfigure("preset", candidate, None, None) {
+        let outcome = match self.send_reconfigure("preset", candidate, None, None, false) {
             Ok(outcome) => outcome,
             Err(why) => {
                 self.post_notice(format!(
@@ -694,6 +694,7 @@ impl TuiApp {
         overlay: dch_config::SessionOverlay,
         defaults: Option<DchConfig>,
         defaults_hash: Option<u64>,
+        written: bool,
     ) -> Result<ReconfigureOutcome, dch_config::DchConfigError> {
         let reload = defaults.is_some();
         let layer_defaults = defaults.as_ref().unwrap_or(&self.config_state.defaults);
@@ -725,7 +726,8 @@ impl TuiApp {
         }) || (reload
             && config_fields::runner_inputs_differ(&previous, &self.config));
         if moved.contains(&"permission_mode") {
-            let sent = self.move_permission_mode_live(defaults.map(Box::new), defaults_hash);
+            let sent =
+                self.move_permission_mode_live(defaults.map(Box::new), defaults_hash, written);
             return Ok(if sent {
                 ReconfigureOutcome::Sent { rebuild: true }
             } else {
@@ -736,6 +738,7 @@ impl TuiApp {
             overlay: self.config_state.overlay.clone(),
             defaults: defaults.map(Box::new),
             defaults_hash,
+            defaults_written: written,
             rebuild,
             generation: self.config_state.overlay_generation,
         });
@@ -790,7 +793,7 @@ impl TuiApp {
         }
         let mut candidate = self.config_state.overlay.clone();
         candidate.remove(path);
-        if let Err(why) = self.send_reconfigure(key, candidate, None, None) {
+        if let Err(why) = self.send_reconfigure(key, candidate, None, None, false) {
             self.post_notice(format!(
                 "could not unset {key}: {why} — the override stands"
             ));
@@ -876,6 +879,7 @@ impl TuiApp {
                     self.config_state.overlay.clone(),
                     Some(written.config),
                     Some(written.defaults_hash),
+                    true,
                 ) {
                     Ok(outcome) => outcome,
                     Err(why) => {
@@ -962,6 +966,7 @@ impl TuiApp {
                     self.config_state.overlay.clone(),
                     Some(written.config),
                     Some(written.defaults_hash),
+                    removed,
                 ) {
                     Ok(outcome) => outcome,
                     Err(why) => {
@@ -1516,7 +1521,7 @@ impl TuiApp {
                 let mut candidate = self.config_state.overlay.clone();
                 candidate.set("display.theme", toml::Value::String(key.clone()));
                 let flagged = self.config_state.flags.contains("display.theme");
-                if let Err(why) = self.send_reconfigure("theme", candidate, None, None) {
+                if let Err(why) = self.send_reconfigure("theme", candidate, None, None, false) {
                     self.post_notice(format!("could not set the theme: {why}"));
                     return;
                 }
@@ -5101,6 +5106,47 @@ mod tests {
             out.contains("now your default") && out.contains("this session follows it"),
             "a display key is followed at once: {out:?}"
         );
+    }
+
+    #[test]
+    fn a_reload_only_command_carries_no_written_defaults_flag() {
+        // A `/unsetg` of a key the file never carried only reloads the file
+        // (the hand edit since the launch is what moved it): the command says
+        // nothing was written, so a failed rebuild's notice cannot claim a
+        // default was written. A `/setg` write and a successful removal say
+        // they wrote.
+        let (_dir, file, target) = file_target("[display]\nverbosity = \"normal\"\n");
+        let mut app = TuiApp::new(dch_config::DchConfig::default());
+        app.set_defaults_target(Some(target));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.host.submit_tx = Some(tx);
+        std::fs::write(&file, "[display]\nverbosity = \"quiet\"\n")
+            .expect("a hand edit since the launch");
+        let _ = command_output(&mut app, "/unsetg max_turns");
+        let crate::queue::Submission::Command {
+            command:
+                SessionCommand::Reconfigure {
+                    defaults_written, ..
+                },
+        } = rx.try_recv().expect("the reload crosses to the driver")
+        else {
+            panic!("a value command travels as a reconfigure")
+        };
+        assert!(
+            !defaults_written,
+            "a command that wrote nothing does not say it wrote"
+        );
+        let _ = command_output(&mut app, "/setg max_turns 50");
+        let crate::queue::Submission::Command {
+            command:
+                SessionCommand::Reconfigure {
+                    defaults_written, ..
+                },
+        } = rx.try_recv().expect("the setg crosses to the driver")
+        else {
+            panic!("a value command travels as a reconfigure")
+        };
+        assert!(defaults_written, "a /setg wrote the file");
     }
 
     #[test]

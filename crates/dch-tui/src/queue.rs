@@ -404,6 +404,12 @@ pub enum SessionCommand {
         /// Adopted with the defaults on a standing build, so the session's
         /// file never names defaults the loop did not run.
         defaults_hash: Option<u64>,
+
+        /// Whether this command wrote the defaults file.
+        ///
+        /// `true` for a `/setg` write and a `/unsetg` that removed a default;
+        /// `false` for a reload of a file the command left as it stood.
+        defaults_written: bool,
     },
 
     /// Rebuild the runner on a different provider, carrying the
@@ -511,6 +517,13 @@ pub enum SessionCommand {
         /// the hash only with the defaults, so the next save stamps the
         /// written file's hash rather than the launch one.
         defaults_hash: Option<u64>,
+
+        /// Whether this command wrote the defaults file.
+        ///
+        /// `true` for a `/setg` write and a `/unsetg` that removed a default;
+        /// `false` for a reload of a file the command left as it stood — a
+        /// notice may then never say a default was written.
+        defaults_written: bool,
 
         /// Whether the resolved config needs a runner rebuild.
         ///

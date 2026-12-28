@@ -2034,6 +2034,9 @@ pub(crate) async fn resume_into_session(
         .mode_cell
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = standing_mode;
+    // The outgoing session's final totals are what its retired saver files a
+    // late completion under: captured before the resumed figures replace them.
+    transcript.note_outgoing_totals(snapshot_tokens(&context.state.tokens));
     seed_token_counters(&context.state, Some(target), outcome.tokens);
     let adopted = filtered_machine_history(&Arc::new(machine));
     store_machine_history(&context.state, Some(target), &adopted);
@@ -4223,6 +4226,109 @@ mod tests {
             "and B's own publish carries B's totals"
         );
         assert_eq!(b.messages.len(), 1, "B's prompt alone: {:?}", b.messages);
+    }
+
+    #[test]
+    fn a_retired_completion_carries_the_final_totals_not_the_last_published_ones() {
+        // A's counters moved past the figures its last publish carried (a
+        // turn's accounting that no save had taken yet) when the resume noted
+        // them and reseeded with B's. A completion draining after the move is
+        // filed under A's retired saver with A's final totals, never with the
+        // older published ones and never with B's.
+        let (saver, dir, first) = crate::tui::test_support::worker_saver();
+        let (handle, worker) = TranscriptWorker::spawn(saver);
+        let memory = dch_tui::PermissionMemory::default();
+        let state = TuiObserverState::new();
+        state.note_panel_session(Some(first));
+        let mut app = TuiApp::from_observer_state(
+            crate::tui::test_support::unreachable_config(),
+            state.clone(),
+        );
+        install_turn_end_hook(&mut app, &state, handle.clone(), &memory);
+        {
+            let mut counts = state
+                .tokens
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            counts.cumulative_input = 7;
+            counts.cumulative_output = 3;
+            counts.input = 5;
+            counts.context_tokens = 11;
+        }
+        app.seed_messages(vec![dch_tui::TuiMessage::User {
+            text: "A's first question".to_string(),
+            timestamp: chrono::Utc::now(),
+            steered: false,
+            unsent: false,
+        }]);
+        app.flush_turn_end();
+        let file = dir.path().join(first.to_string()).join("session.json");
+        for _ in 0..2000 {
+            if file.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // A's counters advance to its final figures; nothing has published them.
+        {
+            let mut counts = state
+                .tokens
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            counts.cumulative_input = 12;
+            counts.cumulative_output = 5;
+            counts.input = 4;
+            counts.context_tokens = 13;
+        }
+        let second = uuid::Uuid::new_v4();
+        // The resume's own order: note the outgoing totals, move the target,
+        // reseed the counters.
+        handle.note_outgoing_totals(snapshot_tokens(&state.tokens));
+        handle.retarget(
+            second,
+            "m",
+            None,
+            None,
+            AdoptedState {
+                overlay: dch_config::SessionOverlay::new(),
+                history: Vec::new(),
+                adopted_at: chrono::Utc::now(),
+                tokens: crate::session::SessionTokens::default(),
+                refused: Vec::new(),
+                standing: None,
+            },
+        );
+        seed_token_counters(
+            &state,
+            Some(second),
+            crate::session::SessionTokens {
+                cumulative_input: 90,
+                cumulative_output: 80,
+                last_input_tokens: 70,
+                context_tokens: 60,
+            },
+        );
+        app.push_message(dch_tui::TuiMessage::Assistant {
+            blocks: vec![dch_tui::message::ContentBlock::Text {
+                text: "A's reply, drained after the saver moved".to_string(),
+            }],
+            timestamp: chrono::Utc::now(),
+            duration_ms: None,
+        });
+        app.flush_turn_end();
+        assert_eq!(worker.join(), 0, "every save lands");
+        let a = crate::session::load_with_meta_in(first, dir.path()).expect("A's file stands");
+        assert_eq!(
+            (a.tokens.cumulative_input, a.tokens.cumulative_output),
+            (12, 5),
+            "A's late completion carries A's final totals, not the ones its last publish did"
+        );
+        assert_eq!(
+            a.messages.len(),
+            2,
+            "A's prompt and its late reply: {:?}",
+            a.messages
+        );
     }
 
     #[test]
