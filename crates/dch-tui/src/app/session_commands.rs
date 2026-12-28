@@ -726,8 +726,12 @@ impl TuiApp {
         }) || (reload
             && config_fields::runner_inputs_differ(&previous, &self.config));
         if moved.contains(&"permission_mode") {
-            let sent =
-                self.move_permission_mode_live(defaults.map(Box::new), defaults_hash, written);
+            let sent = self.move_permission_mode_live(
+                defaults.map(Box::new),
+                defaults_hash,
+                written,
+                !reload,
+            );
             return Ok(if sent {
                 ReconfigureOutcome::Sent { rebuild: true }
             } else {
@@ -8668,12 +8672,16 @@ mod tests {
     }
 
     #[test]
-    fn a_reload_that_does_not_move_the_mode_touches_neither_the_cell_nor_the_mode_command() {
-        // The gate's cell moves in one step with the mode command that asks
-        // the driver to accept the move, and only when a value command moved
-        // the mode. A defaults reload that leaves the mode where it stands
-        // writes no cell and sends no mode command, so no path moves the
-        // gate's mode without a value command behind it.
+    fn a_reload_never_moves_the_live_mode_and_the_operator_s_move_still_does() {
+        // The gate's cell moves in one step with the mode command only when
+        // the operator named the mode — `/mode`, `/unset permission_mode`. A
+        // defaults reload never writes it: a reload that leaves the mode
+        // where it stands sends no command at all, and one whose reloaded
+        // value differs from the panel's previous config — a `/setg` of the
+        // key, or an unrelated edit classifying a damaged restore's settled
+        // mode as moved — sends the mode command and leaves the cell for the
+        // driver's committed verdict, so no dispatch between the two reads a
+        // mode the operator did not select.
         let dir = tempfile::tempdir().expect("tempdir");
         let mut app = TuiApp::new(dch_config::DchConfig::default());
         app.set_defaults_target(Some(DefaultsTarget {
@@ -8728,8 +8736,27 @@ mod tests {
             *cell
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
-            dch_config::PermissionMode::ReadOnly,
-            "and the cell moved in the same step as the command that asks for it"
+            running,
+            "and the cell waits for the driver's verdict: a reload never moves the live mode itself"
+        );
+        app.run_command(Command::Mode {
+            name: Some("interactive".to_string()),
+        });
+        let crate::queue::Submission::Command {
+            command: SessionCommand::Mode { mode, .. },
+        } = rx
+            .try_recv()
+            .expect("the operator's mode crosses to the driver")
+        else {
+            panic!("a /mode is a mode command")
+        };
+        assert_eq!(mode, dch_config::PermissionMode::Interactive);
+        assert_eq!(
+            *cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            dch_config::PermissionMode::Interactive,
+            "while the operator's own move flips the cell in the same step, as before"
         );
     }
 

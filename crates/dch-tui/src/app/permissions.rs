@@ -375,15 +375,26 @@ impl TuiApp {
     /// for an ended session carries none of that session into the fresh
     /// one. A `/setg` of the mode hands the written defaults over with the
     /// move: the build under the new mode adopts them, and a build that
-    /// cannot stand leaves them unadopted. Answers whether the command
-    /// crossed to a loop.
+    /// cannot stand leaves them unadopted.
+    ///
+    /// `live` says whether the cell flips on the spot. An operator's `/mode`
+    /// or `/unset permission_mode` names the mode, and the flip is the
+    /// mid-run liveness; a reload of the defaults does not, and must not move
+    /// the live dispatch mode the operator did not select — a reloaded
+    /// `permission_mode` that differs from the panel's previous config is a
+    /// classification, not a choice, and can be a damaged restore's settled
+    /// mode catching up with its layers. A reload's mode therefore reaches
+    /// the gate only through the driver's committed verdict, with the
+    /// generation check and the settled-mode restore a failed rebuild
+    /// already makes. Answers whether the command crossed to a loop.
     pub(crate) fn move_permission_mode_live(
         &mut self,
         defaults: Option<Box<dch_config::DchConfig>>,
         defaults_hash: Option<u64>,
         defaults_written: bool,
+        live: bool,
     ) -> bool {
-        if let Some(cell) = self.permission.permission_mode_cell.as_ref() {
+        if live && let Some(cell) = self.permission.permission_mode_cell.as_ref() {
             *cell
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =

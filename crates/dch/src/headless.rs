@@ -36,6 +36,7 @@ use loopctl::error::LoopError;
 
 use crate::args::Args;
 use crate::done::{DoneStatus, overwrite_done_file, write_done_file};
+use crate::session::MachinePairing;
 
 /// The done-file message the force path writes.
 ///
@@ -805,7 +806,12 @@ fn save_transcript(
             return;
         }
     };
-    if let Err(err) = saver.save_machine(&history, stamp, compactions, Some(publication)) {
+    if let Err(err) = saver.save_machine(
+        &history,
+        stamp,
+        compactions,
+        MachinePairing::Under(publication),
+    ) {
         tracing::warn!(error = %err, "machine history could not be saved");
     }
 }
@@ -3709,7 +3715,7 @@ mod tests {
                 &[loopctl::message::Message::user("turn A's history")],
                 now,
                 0,
-                Some(first),
+                MachinePairing::Under(first),
             )
             .expect("and its machine snapshot under it");
         let runner = crate::tui::test_support::unreachable_runner().await;

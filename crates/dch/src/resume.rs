@@ -25,6 +25,8 @@ use loopctl::message::{Message, MessagePart, Role};
 use uuid::Uuid;
 
 use crate::args::Args;
+#[cfg(test)]
+use crate::session::MachinePairing;
 use crate::session::SessionError;
 use crate::session::SessionSummary;
 
@@ -1927,7 +1929,7 @@ mod tests {
                 ],
                 stamp,
                 0,
-                None,
+                MachinePairing::Display,
             )
             .unwrap();
         let outcome = load_for_resume_in(id, &root).unwrap();
@@ -1987,7 +1989,7 @@ mod tests {
                 )],
                 stamp,
                 0,
-                None,
+                MachinePairing::Display,
             )
             .unwrap();
         let outcome = load_for_resume_in(id, &root).unwrap();
@@ -2734,7 +2736,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(5));
         let stamp = chrono::Utc::now();
         saver
-            .save_machine(machine, stamp, 0, None)
+            .save_machine(machine, stamp, 0, MachinePairing::Display)
             .expect("save the engine half");
     }
 

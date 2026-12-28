@@ -58,6 +58,36 @@ const PERMISSIONS_FORMAT: &str = "dch.permissions.v1";
 const PERMISSIONS_FORMAT_V3: &str = "dch.permissions.v3";
 const PERMISSIONS_FORMAT_V2: &str = "dch.permissions.v2";
 
+/// How a machine-history snapshot is paired with the display file it is
+/// written beside.
+///
+/// The resume pairs the two files by publication
+/// ([`load_machine_in`]), so a snapshot carries the id of
+/// the display it was written for. Which id that is depends on how the
+/// snapshot reached its write, and the pairing names the case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MachinePairing {
+    /// The publication the transcript it was taken with landed under.
+    ///
+    /// The pair's own case, known to the writer that wrote the transcript.
+    Under(u64),
+
+    /// The display file's publication as it stands, under the writer lock.
+    ///
+    /// A snapshot published on its own, with no transcript beside it.
+    Display,
+
+    /// The display file's publication, only while the file is still the one
+    /// the failed transcript's write read.
+    ///
+    /// A transcript that failed left its display publication read and
+    /// unanswered; the snapshot is written under that same id if the display
+    /// has not moved since, so another instance's newer pair is never
+    /// overwritten by an older history carrying its number, and refused
+    /// otherwise.
+    AfterFailure(u64),
+}
+
 /// Persists and restores conversation sessions under
 /// `~/.dch/sessions/<uuid>/session.json`.
 ///
@@ -2370,38 +2400,49 @@ impl SessionSaver {
     }
 
     /// Serialize the engine's working set into the machine-history
-    /// file, atomically, under the display publication `publication`.
+    /// file, atomically, under the publication `pairing` names.
     ///
     /// The snapshot is the loop's committed history — exactly what the
     /// model would have carried had the process never exited — and
     /// `saved_at` is the moment the caller read it from the runner, not the
     /// moment of this write, so a resume comparing it against the
     /// display file's stamp judges the pair by when each half was
-    /// true, never by how long the write queue was backed up. The id is the
-    /// display's: the publication the transcript it was taken with landed
-    /// under, handed in by a caller that wrote that transcript, or read off
-    /// the display file for a snapshot published on its own. The whole write
-    /// runs under the writer lock, the display's own, and a machine snapshot
-    /// that already stands under a newer id is left standing: admission and
-    /// replacement are one step against every other writer, so a slower
-    /// writer with an older snapshot never lands over a newer one.
+    /// true, never by how long the write queue was backed up. The id comes
+    /// from the pairing: the publication the transcript it was taken with
+    /// landed under, the display file's own for a snapshot published on its
+    /// own, or — for a snapshot whose transcript failed — the display
+    /// file's own only while that file is still the one the failed write
+    /// read. The whole write runs under the writer lock, the display's own,
+    /// and a machine snapshot that already stands under a newer id is left
+    /// standing: admission and replacement are one step against every other
+    /// writer, so a slower writer with an older snapshot never lands over a
+    /// newer one.
     ///
     /// # Errors
     ///
     /// [`SessionError::Superseded`] when `machine.json` holds a snapshot
-    /// written for a newer display; otherwise the conditions of
-    /// [`SessionSaver::save_at_typed`], against the sibling path.
+    /// written for a newer display, or the display file moved past the one a
+    /// failed transcript's snapshot was read against; otherwise the
+    /// conditions of [`SessionSaver::save_at_typed`], against the sibling
+    /// path.
     pub fn save_machine(
         &self,
         machine: &[loopctl::message::Message],
         saved_at: chrono::DateTime<chrono::Utc>,
         compactions: u32,
-        publication: Option<u64>,
+        pairing: MachinePairing,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let _lock = self.writer_lock()?;
-        let publication = match publication {
-            Some(publication) => publication,
-            None => self.display_publication()?,
+        let publication = match pairing {
+            MachinePairing::Under(publication) => publication,
+            MachinePairing::Display => self.display_publication()?,
+            MachinePairing::AfterFailure(read) => {
+                let standing = self.display_publication()?;
+                if standing != read {
+                    return Err(SessionError::Superseded(self.session_id).into());
+                }
+                standing
+            }
         };
         if self.machine_publication() > publication {
             return Err(SessionError::Superseded(self.session_id).into());
@@ -2647,7 +2688,30 @@ impl SessionSaver {
         saved_at: chrono::DateTime<chrono::Utc>,
         retried: bool,
     ) -> Result<u64, SessionError> {
-        self.save_inner(messages, tokens, saved_at, retried)
+        self.save_inner(messages, tokens, saved_at, retried, None)
+    }
+
+    /// [`save_at_typed`](Self::save_at_typed), reporting the display
+    /// publication the attempt read, whatever its outcome.
+    ///
+    /// For the writer beside a paired machine snapshot: a transcript that
+    /// fails leaves the snapshot to be written under the id the display file
+    /// carried when the attempt read it
+    /// ([`MachinePairing::AfterFailure`]), and the attempt is the one place
+    /// that id is read under the writer lock.
+    ///
+    /// # Errors
+    ///
+    /// As [`save_at_typed`](Self::save_at_typed).
+    pub(crate) fn save_at_read(
+        &self,
+        messages: &[TuiMessage],
+        tokens: SessionTokens,
+        saved_at: chrono::DateTime<chrono::Utc>,
+        retried: bool,
+        read: &mut Option<u64>,
+    ) -> Result<u64, SessionError> {
+        self.save_inner(messages, tokens, saved_at, retried, Some(read))
     }
 
     /// Decide, on the snapshot a write read, which of this record's marks
@@ -2784,6 +2848,7 @@ impl SessionSaver {
         tokens: SessionTokens,
         saved_at: chrono::DateTime<chrono::Utc>,
         retried: bool,
+        read: Option<&mut Option<u64>>,
     ) -> Result<u64, SessionError> {
         let _lock = self.writer_lock()?;
         let path = self.session_path();
@@ -2792,6 +2857,9 @@ impl SessionSaver {
             Err(SessionError::NotFound(_) | SessionError::Corrupt(_)) => None,
             Err(err) => return Err(err),
         };
+        if let Some(read) = read {
+            *read = Some(file.as_ref().map_or(0, |file| file.publication));
+        }
         if retried
             && let Some(file) = &file
             && !rows_extend(&file.messages, messages)
@@ -6248,7 +6316,7 @@ mod tests {
                 &[Message::user("the paired read")],
                 stamp(20),
                 0,
-                Some(first),
+                MachinePairing::Under(first),
             )
             .expect("the snapshot written under the display's publication lands");
         let machine = |saved_at, publication: u64| {
@@ -6276,7 +6344,7 @@ mod tests {
                 &[Message::user("the later read")],
                 stamp(10),
                 1,
-                Some(second),
+                MachinePairing::Under(second),
             )
             .expect("the snapshot for the display that just landed is admitted");
         assert_eq!(
@@ -6288,6 +6356,133 @@ mod tests {
             machine(stamp(10), first),
             None,
             "the earlier save's snapshot is no longer eligible under the new display"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_transcript_s_snapshot_is_written_under_the_id_its_attempt_read_while_the_display_keeps_it()
+     {
+        use loopctl::message::Message;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        let saver = saver(dir.path(), id);
+        let first = saver
+            .save_at_typed(&rows, SessionTokens::default(), stamp(10), false)
+            .expect("the display stands at publication one");
+        let session_dir = dir.path().join(id.to_string());
+        std::fs::set_permissions(&session_dir, std::fs::Permissions::from_mode(0o555))
+            .expect("the session directory goes read-only");
+        let mut read = None;
+        let refused = saver.save_at_read(
+            &[user_row("the unsaved turn")],
+            SessionTokens::default(),
+            stamp(20),
+            true,
+            &mut read,
+        );
+        assert!(
+            refused.is_err(),
+            "the write fails against the read-only directory"
+        );
+        assert_eq!(
+            read,
+            Some(first),
+            "and the attempt reports the publication it read before failing"
+        );
+        std::fs::set_permissions(&session_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("the directory is writable again");
+        saver
+            .save_machine(
+                &[Message::user("the unsaved history")],
+                stamp(20),
+                0,
+                MachinePairing::AfterFailure(first),
+            )
+            .expect(
+                "the display still carries the id the attempt read: the snapshot lands under it",
+            );
+        let (history, _) = load_machine_in(id, dir.path(), stamp(10), first)
+            .expect("the pair shares the display's publication");
+        assert_eq!(
+            history
+                .iter()
+                .map(Message::text_content)
+                .collect::<Vec<_>>(),
+            vec!["the unsaved history".to_string()]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_transcript_s_snapshot_never_replaces_a_pair_another_instance_landed_after_it() {
+        use loopctl::message::Message;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let rows = sample_messages();
+        let saver = saver(dir.path(), id);
+        let first = saver
+            .save_at_typed(&rows, SessionTokens::default(), stamp(10), false)
+            .expect("the display stands at publication one");
+        let session_dir = dir.path().join(id.to_string());
+        std::fs::set_permissions(&session_dir, std::fs::Permissions::from_mode(0o555))
+            .expect("the session directory goes read-only");
+        let mut read = None;
+        let _ = saver.save_at_read(
+            &[user_row("the unsaved turn")],
+            SessionTokens::default(),
+            stamp(20),
+            true,
+            &mut read,
+        );
+        assert_eq!(read, Some(first), "the attempt read publication one");
+        std::fs::set_permissions(&session_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("the directory is writable again");
+        // Another instance lands a newer pair under the same session before the
+        // failed transcript's snapshot is written.
+        let other = crate::session::SessionSaver::with_base_dir(
+            id,
+            "test-model".to_string(),
+            dir.path().to_path_buf(),
+        );
+        let second = other
+            .save_at_typed(&rows, SessionTokens::default(), stamp(30), false)
+            .expect("the other instance's display lands at publication two");
+        other
+            .save_machine(
+                &[Message::user("the other instance's history")],
+                stamp(30),
+                0,
+                MachinePairing::Under(second),
+            )
+            .expect("and its snapshot under it");
+        let refused = saver
+            .save_machine(
+                &[Message::user("the unsaved history")],
+                stamp(20),
+                0,
+                MachinePairing::AfterFailure(first),
+            )
+            .expect_err("the display moved past the id the attempt read: the snapshot gives way");
+        assert!(
+            matches!(
+                refused.downcast_ref::<SessionError>(),
+                Some(SessionError::Superseded(moved)) if *moved == id
+            ),
+            "by kind and name: {refused}"
+        );
+        let (history, _) = load_machine_in(id, dir.path(), stamp(30), second)
+            .expect("the other instance's pair still stands");
+        assert_eq!(
+            history
+                .iter()
+                .map(Message::text_content)
+                .collect::<Vec<_>>(),
+            vec!["the other instance's history".to_string()],
+            "its exact history was not overwritten by the older one"
         );
     }
 
@@ -6310,7 +6505,7 @@ mod tests {
                 &[Message::user("the seventh read")],
                 stamp(7),
                 0,
-                Some(last),
+                MachinePairing::Under(last),
             )
             .expect("the pair's snapshot under it");
         std::fs::remove_file(file_of(dir.path(), id)).expect("the display is lost");
@@ -6326,7 +6521,7 @@ mod tests {
                 &[Message::user("the eighth read")],
                 stamp(8),
                 0,
-                Some(republished),
+                MachinePairing::Under(republished),
             )
             .expect("the snapshot for the republished display is not refused for lagging");
         let (messages, _) = load_machine_in(id, dir.path(), stamp(8), republished)
@@ -6359,7 +6554,7 @@ mod tests {
                 &[Message::user("the newer read")],
                 stamp(20),
                 0,
-                Some(second),
+                MachinePairing::Under(second),
             )
             .expect("the snapshot for the newer display lands");
         let refused = saver(dir.path(), id)
@@ -6367,7 +6562,7 @@ mod tests {
                 &[Message::user("the older read")],
                 stamp(20),
                 0,
-                Some(first),
+                MachinePairing::Under(first),
             )
             .expect_err("a snapshot under an older publication never lands over a newer one");
         assert!(
@@ -6387,7 +6582,12 @@ mod tests {
             vec!["the newer read".to_string()]
         );
         saver(dir.path(), id)
-            .save_machine(&[Message::user("the read on its own")], stamp(20), 0, None)
+            .save_machine(
+                &[Message::user("the read on its own")],
+                stamp(20),
+                0,
+                MachinePairing::Display,
+            )
             .expect("a snapshot published on its own pairs with the display as it stands");
         let (messages, _) = load_machine_in(id, dir.path(), stamp(20), second).expect("paired");
         assert_eq!(
@@ -6410,7 +6610,7 @@ mod tests {
                 &[Message::user("the legacy pair's read")],
                 stamp(10),
                 0,
-                None,
+                MachinePairing::Display,
             )
             .expect("pairs with the legacy display's zero");
         assert!(
@@ -7931,7 +8131,7 @@ mod tests {
         let id = Uuid::new_v4();
         write_envelope(dir.path(), id, stamp(10), &sample_messages());
         saver(dir.path(), id)
-            .save_machine(&machine_history(), stamp(10), 3, None)
+            .save_machine(&machine_history(), stamp(10), 3, MachinePairing::Display)
             .expect("machine saved");
         let restored = load_machine_in(id, dir.path(), stamp(10), 0).expect("a fresh pair loads");
         assert_eq!(restored.1, 3, "the count survives the round trip");
@@ -7948,7 +8148,7 @@ mod tests {
         let id = Uuid::new_v4();
         write_envelope(dir.path(), id, stamp(10), &sample_messages());
         saver(dir.path(), id)
-            .save_machine(&machine_history(), stamp(10), 0, None)
+            .save_machine(&machine_history(), stamp(10), 0, MachinePairing::Display)
             .expect("machine saved");
         let restored = load_machine_in(id, dir.path(), stamp(10), 0).expect("a fresh pair loads");
         assert_eq!(rendered(&restored.0), rendered(&machine_history()));
@@ -7967,7 +8167,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let id = Uuid::new_v4();
         saver(dir.path(), id)
-            .save_machine(&machine_history(), stamp(10), 0, None)
+            .save_machine(&machine_history(), stamp(10), 0, MachinePairing::Display)
             .expect("machine saved");
         write_envelope(dir.path(), id, stamp(20), &sample_messages());
         assert!(
@@ -7982,12 +8182,12 @@ mod tests {
         let id = Uuid::new_v4();
         let keeper = saver(dir.path(), id);
         keeper
-            .save_machine(&machine_history(), stamp(10), 0, None)
+            .save_machine(&machine_history(), stamp(10), 0, MachinePairing::Display)
             .expect("first machine save");
         write_envelope(dir.path(), id, stamp(10), &sample_messages());
         let first = load_machine_in(id, dir.path(), stamp(10), 0).expect("first cycle loads");
         keeper
-            .save_machine(&first.0, stamp(30), first.1, None)
+            .save_machine(&first.0, stamp(30), first.1, MachinePairing::Display)
             .expect("second machine save");
         write_envelope(dir.path(), id, stamp(30), &sample_messages());
         let second = load_machine_in(id, dir.path(), stamp(30), 0).expect("second cycle loads");

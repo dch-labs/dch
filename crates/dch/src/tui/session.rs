@@ -2385,7 +2385,7 @@ mod tests {
                 &[loopctl::message::Message::user("M1's history")],
                 now + chrono::Duration::minutes(30),
                 0,
-                None,
+                crate::session::MachinePairing::Display,
             )
             .expect("the machine snapshot lands between the two");
         saver
@@ -2441,7 +2441,7 @@ mod tests {
                 &[loopctl::message::Message::user("M1's history")],
                 now + chrono::Duration::seconds(1),
                 0,
-                None,
+                crate::session::MachinePairing::Display,
             )
             .expect("the machine snapshot lands after the queued publish");
         let (tx, _rx) = mpsc::unbounded_channel();
