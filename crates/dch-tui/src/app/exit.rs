@@ -299,7 +299,7 @@ impl TuiApp {
                 .errors
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            errors.retain(|text| text != "Agent cancelled");
+            errors.retain(|failure| failure.text != "Agent cancelled");
         }
         if let Some(retained) = self.exit.kept_reasoning.as_deref() {
             let mut graduations = self
@@ -311,6 +311,7 @@ impl TuiApp {
                 if let Graduation::Reply {
                     text,
                     thinking: Some(block),
+                    ..
                 } = graduation
                     && text.is_empty()
                     && let ContentBlock::Thinking {
@@ -329,7 +330,8 @@ impl TuiApp {
                     graduation,
                     Graduation::Reply {
                         text,
-                        thinking: Some(ContentBlock::Thinking { text: reasoning, .. })
+                        thinking: Some(ContentBlock::Thinking { text: reasoning, .. }),
+                        ..
                     } if text.is_empty() && reasoning.is_empty()
                 )
             });
@@ -824,8 +826,14 @@ mod tests {
                 .errors
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            errors.push(loopctl::error::LoopError::Cancelled.to_string());
-            errors.push("a late unrelated failure".to_string());
+            errors.push(crate::observer::RunFailure {
+                boundary: 0,
+                text: loopctl::error::LoopError::Cancelled.to_string(),
+            });
+            errors.push(crate::observer::RunFailure {
+                boundary: 0,
+                text: "a late unrelated failure".to_string(),
+            });
         }
         app.drain_late_graduations_at_exit();
         let records = app
@@ -861,16 +869,19 @@ mod tests {
             .graduations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(Graduation::Tool(ToolResultDisplay {
-                name: "Edit".to_string(),
-                call_id: "call_exit".to_string(),
-                is_error: false,
-                duration: std::time::Duration::ZERO,
-                input_summary: "src/lib.rs".to_string(),
-                output_preview: "done".to_string(),
-                full_input: "{\"k\":1}".to_string(),
-                full_output: "done".to_string(),
-            }));
+            .push(Graduation::Tool {
+                boundary: 0,
+                result: ToolResultDisplay {
+                    name: "Edit".to_string(),
+                    call_id: "call_exit".to_string(),
+                    is_error: false,
+                    duration: std::time::Duration::ZERO,
+                    input_summary: "src/lib.rs".to_string(),
+                    output_preview: "done".to_string(),
+                    full_input: "{\"k\":1}".to_string(),
+                    full_output: "done".to_string(),
+                },
+            });
         let mut terminal = test_terminal();
         app.settle_exit_stop(&mut terminal);
         assert_eq!(
@@ -1016,16 +1027,19 @@ mod tests {
             .graduations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(Graduation::Tool(ToolResultDisplay {
-                name: "Bash".to_string(),
-                call_id: "call_late".to_string(),
-                is_error: false,
-                duration: std::time::Duration::ZERO,
-                input_summary: "cargo test".to_string(),
-                output_preview: "done".to_string(),
-                full_input: "{}".to_string(),
-                full_output: "done".to_string(),
-            }));
+            .push(Graduation::Tool {
+                boundary: 0,
+                result: ToolResultDisplay {
+                    name: "Bash".to_string(),
+                    call_id: "call_late".to_string(),
+                    is_error: false,
+                    duration: std::time::Duration::ZERO,
+                    input_summary: "cargo test".to_string(),
+                    output_preview: "done".to_string(),
+                    full_input: "{}".to_string(),
+                    full_output: "done".to_string(),
+                },
+            });
         app.drain_late_graduations_at_exit();
         assert!(
             app.conversation.iter().any(|message| {
@@ -1060,6 +1074,7 @@ mod tests {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             late.push(Graduation::Reply {
+                boundary: 0,
                 text: String::new(),
                 thinking: Some(ContentBlock::Thinking {
                     text: "thought first".to_string(),
@@ -1067,16 +1082,19 @@ mod tests {
                     duration_ms: 0,
                 }),
             });
-            late.push(Graduation::Tool(ToolResultDisplay {
-                name: "Bash".to_string(),
-                call_id: "call_late".to_string(),
-                is_error: false,
-                duration: std::time::Duration::ZERO,
-                input_summary: "cargo test".to_string(),
-                output_preview: "done".to_string(),
-                full_input: "{}".to_string(),
-                full_output: "done".to_string(),
-            }));
+            late.push(Graduation::Tool {
+                boundary: 0,
+                result: ToolResultDisplay {
+                    name: "Bash".to_string(),
+                    call_id: "call_late".to_string(),
+                    is_error: false,
+                    duration: std::time::Duration::ZERO,
+                    input_summary: "cargo test".to_string(),
+                    output_preview: "done".to_string(),
+                    full_input: "{}".to_string(),
+                    full_output: "done".to_string(),
+                },
+            });
         }
         app.drain_late_graduations_at_exit();
         let thinkings = app
@@ -1130,6 +1148,7 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(Graduation::Reply {
+                boundary: 0,
                 text: String::new(),
                 thinking: Some(ContentBlock::Thinking {
                     text: "thought first, then further".to_string(),

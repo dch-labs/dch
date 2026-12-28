@@ -179,6 +179,30 @@ pub(crate) fn reseed_config_rules_cell(
         .clone_from(&dch_loop::config_rules_at(config, preset));
 }
 
+/// Re-seed the config-rules cell from the configuration's join at `preset`, keeps its denies alone.
+///
+/// A damaged restore's re-seed: the target's own preset is the selection
+/// from the adoption on, and a deny that preset defines must reach the
+/// gate even while the verdict stands — so the cell takes the preset's
+/// rules with every allow dropped, the fail-closed posture the damage
+/// requires and the target's denies both. Tightening the outgoing cell
+/// alone would carry none of the target's denies, and the gate would read
+/// the previous session's rules under a config naming the target's.
+pub(crate) fn reseed_config_rules_cell_tightened(
+    cell: &std::sync::Arc<std::sync::Mutex<Vec<dch_permissions::Rule>>>,
+    config: &dch_config::DchConfig,
+    preset: Option<&str>,
+) {
+    cell.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone_from(
+            &dch_loop::config_rules_at(config, preset)
+                .into_iter()
+                .filter(|rule| rule.outcome != dch_permissions::PermissionOutcome::Allow)
+                .collect::<Vec<_>>(),
+        );
+}
+
 /// Fail a damaged permissions restore closed at startup, on every
 /// lever the session owns.
 ///
@@ -409,6 +433,17 @@ pub(crate) struct InteractiveLanes {
     /// resurrecting the boot config's.
     pub(crate) mode_cell: dch_config::SharedPermissionMode,
 
+    /// The display's count of explicit mode requests — `/mode` and
+    /// `/unset permission_mode` — raised under the cell's lock with each flip.
+    ///
+    /// A deferred move's ownership token
+    /// ([`DeferredMode`](dch_tui::DeferredMode)): a reload writes no cell, so
+    /// the cell's value cannot say who last moved it, while this count moves
+    /// for nothing but an operator's request. Successive reloads commit in
+    /// turn under one count, and a `/mode` keyed after a reload is never
+    /// overwritten by its commit.
+    pub(crate) mode_requests: std::sync::Arc<std::sync::atomic::AtomicU64>,
+
     /// The session's remembered approvals: the memory the sheet's
     /// "allow always" records into, the resumed file adopts, and the
     /// gate's snapshot consults per dispatch.
@@ -480,6 +515,7 @@ impl InteractiveLanes {
                 mode_cell: std::sync::Arc::new(std::sync::Mutex::new(
                     config.runner.permission_mode,
                 )),
+                mode_requests: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 memory: memory.clone(),
                 config_rules_cell,
                 preset_cell,
@@ -570,6 +606,7 @@ impl InteractiveLanes {
             mode_cell: std::sync::Arc::new(std::sync::Mutex::new(
                 dch_config::PermissionMode::default(),
             )),
+            mode_requests: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             memory: PermissionMemory::default(),
             config_rules_cell: std::sync::Arc::new(std::sync::Mutex::new(dch_loop::config_rules(
                 &dch_config::DchConfig::default(),
@@ -617,7 +654,7 @@ fn overlay_prompt(prompted: dch_loop::PromptedQuestion) -> QuestionPrompt {
 mod tests {
     use super::*;
     use crate::args::Args;
-    use crate::headless::resolve_session_config_pair;
+    use crate::headless::resolve_launch;
     use crate::tui::test_support::*;
     use crate::tui::transcript::MachineSnapshot;
     use crate::tui::transcript::TranscriptWorker;
@@ -666,8 +703,9 @@ mod tests {
             session_id: None,
             warn: None,
         };
-        let (config, _base, _file) =
-            resolve_session_config_pair(&args, &control).expect("the selection resolves");
+        let config = resolve_launch(&args, &control)
+            .expect("the selection resolves")
+            .effective;
         assert_eq!(
             config.permissions.preset.as_deref(),
             Some("rust-dev"),
@@ -711,11 +749,10 @@ mod tests {
             crate::session::SessionTokens::default(),
         );
         worker.join();
-        let session_at = crate::session::load_with_meta_in(id, &root)
-            .unwrap()
-            .saved_at;
+        let loaded = crate::session::load_with_meta_in(id, &root).unwrap();
+        let session_at = loaded.saved_at;
         assert!(
-            crate::session::load_machine_in(id, &root, session_at).is_none(),
+            crate::session::load_machine_in(id, &root, session_at, loaded.publication).is_none(),
             "a display-only save never adopts a machine half it did not write"
         );
 
@@ -727,13 +764,13 @@ mod tests {
             saved_at: chrono::Utc::now(),
             compactions: 0,
             saver: None,
+            paired: None,
         });
         worker.join();
-        let session_at = crate::session::load_with_meta_in(id, &root)
-            .unwrap()
-            .saved_at;
+        let loaded = crate::session::load_with_meta_in(id, &root).unwrap();
+        let session_at = loaded.saved_at;
         assert!(
-            crate::session::load_machine_in(id, &root, session_at).is_some(),
+            crate::session::load_machine_in(id, &root, session_at, loaded.publication).is_some(),
             "the machine half landing after restores the pair"
         );
     }
@@ -1051,6 +1088,7 @@ mod tests {
             mode_cell: std::sync::Arc::new(std::sync::Mutex::new(
                 dch_config::PermissionMode::default(),
             )),
+            mode_requests: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             memory: PermissionMemory::default(),
             config_rules_cell: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             preset_cell: std::sync::Arc::new(std::sync::Mutex::new(None)),

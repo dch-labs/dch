@@ -32,11 +32,15 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::Layer as _;
 use tracing_subscriber::filter::EnvFilter;
-use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::fmt::format::{FormatEvent, FormatFields, Writer};
+use tracing_subscriber::fmt::time::{FormatTime as _, SystemTime};
+use tracing_subscriber::fmt::{FmtContext, MakeWriter};
 use tracing_subscriber::layer::Layered;
 use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::{Registry, fmt, reload};
 
 use super::Mode;
@@ -629,6 +633,10 @@ impl TracingInstall {
     }
 
     /// How many times an exit flushed the log.
+    ///
+    /// The tests' handle on the exit's one promise for the log: that its
+    /// hook makes the call, which is a count of one here after an exit and
+    /// of zero before — the figure `swaps` is for the layers.
     #[cfg(test)]
     pub(crate) fn log_flushes(&self) -> usize {
         self.log_flushes.load(Ordering::Relaxed)
@@ -1296,11 +1304,74 @@ fn log_sink_for(
     (sink, ansi)
 }
 
+/// The text shape's line: the stock one's, without the spans around the event.
+///
+/// The stock text formatter writes every span the event sits in, fields
+/// included, before the event — and a span's fields are the content path,
+/// where the engine's `query`, `input.value` and a tool call's arguments
+/// ride for the exporter under the host's switches — so a log that admits
+/// the engine at `DEBUG` would print what only a destination built to serve
+/// it was given. This one writes the stock line's rest and nothing of the
+/// scope: the timestamp dimmed and the level coloured as the stock line
+/// has them under ANSI, then the event's own fields through the layer's
+/// field formatter, and the newline. The directive keeps judging an event
+/// by the spans it is in, and a scoped one still finds them.
+struct EventLine;
+
+impl<S, N> FormatEvent<S, N> for EventLine
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+    N: for<'a> FormatFields<'a> + 'static,
+{
+    fn format_event(
+        &self,
+        ctx: &FmtContext<'_, S, N>,
+        mut writer: Writer<'_>,
+        event: &Event<'_>,
+    ) -> std::fmt::Result {
+        let mut timestamp = String::new();
+        SystemTime.format_time(&mut Writer::new(&mut timestamp))?;
+        let level = format!("{:>5}", event.metadata().level().as_str());
+        if writer.has_ansi_escapes() {
+            let colour = match *event.metadata().level() {
+                Level::TRACE => "35",
+                Level::DEBUG => "34",
+                Level::INFO => "32",
+                Level::WARN => "33",
+                Level::ERROR => "31",
+            };
+            write!(
+                writer,
+                "{} {} ",
+                styled(&timestamp, "2"),
+                styled(&level, colour)
+            )?;
+        } else {
+            write!(writer, "{timestamp} {level} ")?;
+        }
+        ctx.format_fields(writer.by_ref(), event)?;
+        writeln!(writer)
+    }
+}
+
+/// `text` under one SGR code, reset after it.
+///
+/// The escape the stock line gives its dimmed timestamp (`2`) and its
+/// coloured level (`31` to `35`), written directly: the stock styling is
+/// the formatter's private `Style`, and no crate here carries another.
+fn styled(text: &str, code: &str) -> String {
+    format!("\x1b[{code}m{text}\x1b[0m")
+}
+
 /// The log layer over `writer`: JSON lines or text, coloured only as `ansi` says.
 ///
 /// The one place the two shapes are built, so the install and a rebuild
 /// build them alike; the target is left off the line in both, since the
-/// directive already names it.
+/// directive already names it. No span reaches a line in either: a span's
+/// fields are the content path — the engine's `query`, `input.value` and a
+/// tool call's arguments ride them for the exporter under the host's
+/// switches — so the JSON formatter is built with its defaults' current
+/// span and span list off, and the text shape is [`EventLine`]'s.
 fn shaped<W>(writer: W, ansi: bool, json: bool) -> BoxedLayer
 where
     W: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,
@@ -1308,13 +1379,15 @@ where
     if json {
         fmt::Layer::<Layered<OtelSlot, Registry>>::default()
             .json()
+            .with_current_span(false)
+            .with_span_list(false)
             .with_target(false)
             .with_ansi(ansi)
             .with_writer(writer)
             .boxed()
     } else {
         fmt::Layer::<Layered<OtelSlot, Registry>>::default()
-            .with_target(false)
+            .event_format(EventLine)
             .with_ansi(ansi)
             .with_writer(writer)
             .boxed()
@@ -1904,6 +1977,75 @@ mod tests {
             lines[1]["fields"]["count"],
             serde_json::json!(2),
             "the second event's field"
+        );
+    }
+
+    #[test]
+    fn the_log_layers_print_no_span_fields_in_either_shape() {
+        // A span's fields are the content path: the engine's `query` and
+        // `input.value` ride the turn span for the exporter under the host's
+        // switches, and a subscriber that lists a span's context reads them
+        // wherever it admits the span. The JSON formatter's defaults put the
+        // current span and the whole span list, fields included, on every
+        // line; dch's log layers are built to print neither, and the text
+        // shape prints the event alone — so a `DEBUG` log of the engine
+        // carries the event's fields and none of the spans around it.
+        let _capture = CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure_benign_global();
+        let words = "the operator's words";
+        let turn = || {
+            let span = tracing::info_span!(
+                target: "loopctl::engine",
+                "agent.turn",
+                query = words,
+                input = words
+            );
+            let _entered = span.enter();
+            tracing::info!(target: "loopctl::engine", phase = "start", "a turn event");
+        };
+        let buffer = Buffer::default();
+        let layer = shaped(buffer.clone(), false, true);
+        tracing::subscriber::with_default(bare_registry().with(layer), turn);
+        let text = buffer.text();
+        let line: serde_json::Value =
+            serde_json::from_str(text.trim()).expect("a JSON object a line: {text}");
+        assert_eq!(
+            line["fields"]["phase"],
+            serde_json::json!("start"),
+            "{line}"
+        );
+        assert!(line["fields"]["message"].is_string(), "{line}");
+        assert!(
+            line.get("span").is_none() && line.get("spans").is_none(),
+            "no span context on the line: {line}"
+        );
+        assert!(!text.contains(words), "and no span field on it: {text}");
+
+        let buffer = Buffer::default();
+        let layer = shaped(buffer.clone(), false, false);
+        tracing::subscriber::with_default(bare_registry().with(layer), turn);
+        let text = buffer.text();
+        assert!(text.contains("a turn event"), "the event prints: {text}");
+        assert!(
+            text.contains(" INFO a turn event"),
+            "the stock line's shape, span for span: {text}"
+        );
+        assert!(!text.contains(words), "and no span field with it: {text}");
+        assert!(!text.contains("agent.turn"), "nor a span's name: {text}");
+
+        let buffer = Buffer::default();
+        let layer = shaped(buffer.clone(), true, false);
+        tracing::subscriber::with_default(bare_registry().with(layer), turn);
+        let text = buffer.text();
+        assert!(
+            text.contains("a turn event"),
+            "coloured, the event still prints: {text:?}"
+        );
+        assert!(
+            !text.contains(words),
+            "and still no span field with it: {text:?}"
         );
     }
 

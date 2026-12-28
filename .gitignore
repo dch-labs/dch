@@ -6,4 +6,4 @@
 run.err
 run.out
 
-.cargo/config.toml
+.cargo/config.toml*

@@ -12,10 +12,11 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Verbosity {
-    /// Errors only.
+    /// The terse level.
     ///
-    /// Suppresses informational output so the console shows failures and nothing
-    /// else.
+    /// On the console, suppresses informational output so it shows failures and
+    /// nothing else. In the TUI, each tool call is one dim line without its
+    /// elapsed time and thinking sections do not render.
     Quiet,
 
     /// Default informational output.

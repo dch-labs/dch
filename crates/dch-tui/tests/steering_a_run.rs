@@ -328,7 +328,8 @@ fn a_refused_offer_takes_the_ordinary_path_instead() {
 
 #[test]
 fn a_steered_prompt_is_recallable_like_any_submission() {
-    let (mut app, kept, _rx, guidance) = app_steerable();
+    let (mut app, kept, _rx, guidance, observer) = app_steerable_with_observer();
+    app.set_composer_history(dch_tui::input::ComposerHistory::new());
     running(&kept, true);
     guidance.live.store(true, Ordering::SeqCst);
 
@@ -340,11 +341,27 @@ fn a_steered_prompt_is_recallable_like_any_submission() {
         "use the staging branch",
         "recall lists the prompts actually sent, however they were sent"
     );
+    assert_eq!(
+        app.session_history(),
+        Some(vec![]),
+        "and the shared cell waits: the words are the run's to read before the \
+         saver's list takes them"
+    );
+
+    boundary(&observer);
+    rows(&mut app, 80, 12);
+    assert_eq!(
+        app.session_history(),
+        Some(vec!["use the staging branch".to_string()]),
+        "the boundary that reads the words records them for the saver — a resume \
+         recalls them too"
+    );
 }
 
 #[test]
 fn steering_a_prompt_out_for_editing_retires_its_slot() {
-    let (mut app, kept, _rx, guidance) = app_steerable();
+    let (mut app, kept, _rx, guidance, observer) = app_steerable_with_observer();
+    app.set_composer_history(dch_tui::input::ComposerHistory::new());
     running(&kept, true);
     guidance.live.store(true, Ordering::SeqCst);
     submit(&mut app, "first waiting");
@@ -364,12 +381,25 @@ fn steering_a_prompt_out_for_editing_retires_its_slot() {
         "and the waiting slot is retired with them, or the same words would \
          run again later"
     );
+    assert_eq!(
+        app.session_history(),
+        Some(vec![]),
+        "the shared cell waits for the run to read the words — acceptance is \
+         not reading"
+    );
     rows(&mut app, 80, 12);
     assert_eq!(
         pinned(&kept),
         ["first waiting"],
         "the steered words wait at the edge like any steer — the \
          transcript row comes when the turn reads them"
+    );
+    boundary(&observer);
+    rows(&mut app, 80, 12);
+    assert_eq!(
+        app.session_history(),
+        Some(vec!["first waiting".to_string()]),
+        "recorded once — when the run read it — and never twice"
     );
 }
 
@@ -570,12 +600,18 @@ fn a_blank_draft_from_an_edit_leaves_the_waiting_prompt_waiting() {
 
 #[test]
 fn s_guides_a_prompt_that_is_already_waiting() {
-    let (mut app, kept, mut rx, guidance) = app_steerable();
+    let (mut app, kept, mut rx, guidance, observer) = app_steerable_with_observer();
+    app.set_composer_history(dch_tui::input::ComposerHistory::new());
     running(&kept, true);
     guidance.live.store(true, Ordering::SeqCst);
     // Both prompts went the patient way: Enter, queued, waiting their turn.
     submit(&mut app, "check the tests");
     submit(&mut app, "then the docs");
+    assert_eq!(
+        app.session_history(),
+        Some(vec![]),
+        "a waiting prompt is not yet one the session sent: the saver's list waits"
+    );
 
     press(&mut app, &ctrl(KeyCode::Char('w')));
     press(&mut app, &plain(KeyCode::Char('s')));
@@ -606,6 +642,178 @@ fn s_guides_a_prompt_that_is_already_waiting() {
     assert!(
         rx.try_recv().is_err(),
         "exactly two submissions are in flight: guiding does not add a third"
+    );
+    assert_eq!(
+        app.session_history(),
+        Some(vec![]),
+        "and the saver's list still waits: the run took the words, the turn \
+         has not read them"
+    );
+    boundary(&observer);
+    rows(&mut app, 80, 12);
+    assert_eq!(
+        app.session_history(),
+        Some(vec!["check the tests".to_string()]),
+        "the boundary that read them records them once — the one still \
+         waiting left no trace on it"
+    );
+}
+
+#[test]
+fn two_steers_accepted_in_one_turn_are_recorded_once_each_when_it_reads_them() {
+    // Two distinct drafts steered into the same turn before its boundary.
+    // The saver's list takes each when the boundary reads them, once: an
+    // acceptance-time record beside the boundary's own would stand them
+    // beside themselves, and the consecutive-duplicate rule has nothing to
+    // collapse in `G, H, G, H`.
+    let (mut app, kept, _rx, guidance, observer) = app_steerable_with_observer();
+    app.set_composer_history(dch_tui::input::ComposerHistory::new());
+    running(&kept, true);
+    guidance.live.store(true, Ordering::SeqCst);
+
+    steer(&mut app, "guide the first way");
+    steer(&mut app, "guide the second way");
+
+    assert_eq!(
+        *guidance.offered.lock().unwrap(),
+        ["guide the first way", "guide the second way"],
+        "the run took both"
+    );
+    assert_eq!(
+        app.session_history(),
+        Some(vec![]),
+        "and the saver's list holds neither until the turn reads them"
+    );
+    boundary(&observer);
+    rows(&mut app, 80, 12);
+    assert_eq!(
+        app.session_history(),
+        Some(vec![
+            "guide the first way".to_string(),
+            "guide the second way".to_string()
+        ]),
+        "read together, recorded together — once each"
+    );
+}
+
+#[test]
+fn guidance_accepted_behind_a_pending_resume_stays_in_the_editor_s_recall() {
+    let (mut app, _kept, mut rx, guidance, observer) = app_steerable_with_observer();
+    app.set_composer_history(dch_tui::input::ComposerHistory::new());
+    guidance.live.store(true, Ordering::SeqCst);
+    submit(&mut app, "/resume 11111111-1111-1111-1111-111111111111");
+    assert!(
+        matches!(
+            rx.try_recv(),
+            Ok(dch_tui::Submission::Command {
+                command: dch_tui::SessionCommand::Resume { .. }
+            })
+        ),
+        "the resume is keyed while no run is in flight"
+    );
+
+    steer(&mut app, "steer behind the resume");
+
+    assert_eq!(
+        *guidance.offered.lock().unwrap(),
+        ["steer behind the resume"],
+        "the slot takes the words while the verdict is still out"
+    );
+    app.apply_session_update(dch_tui::SessionUpdate::Resumed {
+        id: "11111111-1111-1111-1111-111111111111".to_string(),
+        transcript: Vec::new(),
+        tokens: dch_tui::ResumedTokens {
+            cumulative_input: 0,
+            cumulative_output: 0,
+            last_input: 0,
+            context_tokens: 0,
+        },
+        permission_mode: dch_config::PermissionMode::default(),
+        overlay: dch_config::SessionOverlay::new(),
+        history: vec!["B's earlier prompt".to_string()],
+        generation: 0,
+    });
+    press(&mut app, &plain(KeyCode::Up));
+    assert_eq!(
+        app.input(),
+        "steer behind the resume",
+        "the verdict's re-seed keeps the guidance in the editor's recall"
+    );
+    press(&mut app, &plain(KeyCode::Up));
+    assert_eq!(
+        app.input(),
+        "B's earlier prompt",
+        "over the resumed session's own history"
+    );
+    assert_eq!(
+        app.session_history(),
+        Some(vec!["B's earlier prompt".to_string()]),
+        "and the shared cell carries B's history alone: the words are the boundary's to record"
+    );
+    boundary(&observer);
+    rows(&mut app, 80, 12);
+    assert_eq!(
+        app.session_history(),
+        Some(vec![
+            "B's earlier prompt".to_string(),
+            "steer behind the resume".to_string()
+        ]),
+        "the boundary that reads them records them once, after the history"
+    );
+}
+
+#[test]
+fn guidance_and_prompts_behind_a_pending_resume_recall_in_the_order_they_were_accepted() {
+    let (mut app, _kept, mut rx, guidance, _observer) = app_steerable_with_observer();
+    app.set_composer_history(dch_tui::input::ComposerHistory::new());
+    guidance.live.store(true, Ordering::SeqCst);
+    submit(&mut app, "/resume 11111111-1111-1111-1111-111111111111");
+    assert!(
+        matches!(
+            rx.try_recv(),
+            Ok(dch_tui::Submission::Command {
+                command: dch_tui::SessionCommand::Resume { .. }
+            })
+        ),
+        "the resume is keyed"
+    );
+    steer(&mut app, "steer behind the resume");
+    submit(&mut app, "prompt keyed after the steer");
+    assert!(
+        matches!(rx.try_recv(), Ok(dch_tui::Submission::Run { .. })),
+        "the prompt crosses behind the resume"
+    );
+    app.apply_session_update(dch_tui::SessionUpdate::Resumed {
+        id: "11111111-1111-1111-1111-111111111111".to_string(),
+        transcript: Vec::new(),
+        tokens: dch_tui::ResumedTokens {
+            cumulative_input: 0,
+            cumulative_output: 0,
+            last_input: 0,
+            context_tokens: 0,
+        },
+        permission_mode: dch_config::PermissionMode::default(),
+        overlay: dch_config::SessionOverlay::new(),
+        history: vec!["B's earlier prompt".to_string()],
+        generation: 0,
+    });
+    press(&mut app, &plain(KeyCode::Up));
+    assert_eq!(
+        app.input(),
+        "prompt keyed after the steer",
+        "the newest entry first"
+    );
+    press(&mut app, &plain(KeyCode::Up));
+    assert_eq!(
+        app.input(),
+        "steer behind the resume",
+        "the steer under the prompt keyed after it — not above it"
+    );
+    press(&mut app, &plain(KeyCode::Up));
+    assert_eq!(
+        app.input(),
+        "B's earlier prompt",
+        "and the history below both"
     );
 }
 
@@ -897,6 +1105,7 @@ fn a_steered_row_lands_below_a_reply_that_came_first() {
         .lock()
         .unwrap()
         .push(dch_tui::Graduation::Reply {
+            boundary: 0,
             text: "an answer finished before the key press".to_string(),
             thinking: None,
         });
@@ -953,6 +1162,7 @@ fn a_waiting_steer_carries_its_chrome_at_the_edge_and_keeps_it_when_it_lands() {
         .lock()
         .unwrap()
         .push(dch_tui::Graduation::Reply {
+            boundary: 0,
             text: "an earlier answer bakes below before the steer                    lands, so the guided row is not the only content \
                    the pane holds"
                 .to_string(),
@@ -999,6 +1209,7 @@ fn a_waiting_steer_carries_its_chrome_at_the_edge_and_keeps_it_when_it_lands() {
         .lock()
         .unwrap()
         .push(dch_tui::Graduation::Reply {
+            boundary: 0,
             text: "the answer that followed".to_string(),
             thinking: None,
         });
@@ -1074,9 +1285,11 @@ fn the_waiting_steer_pins_just_above_the_running_turns_timer() {
 fn an_unread_steer_returns_to_the_waiting_section_and_leaves_the_pin() {
     // The run ended before any boundary read the words: the pin held
     // them at the edge, and the return hands them to the waiting
-    // section — the pin empties with the return, and the transcript
-    // never held a row for words the model never met.
+    // section — the pin empties with the return, the transcript
+    // never held a row for words the model never met, and the saver's
+    // list never held an entry.
     let (mut app, kept, mut rx, guidance) = app_steerable();
+    app.set_composer_history(dch_tui::input::ComposerHistory::new());
     running(&kept, true);
     guidance.live.store(true, Ordering::SeqCst);
     steer(&mut app, "wrong direction entirely");
@@ -1105,6 +1318,12 @@ fn an_unread_steer_returns_to_the_waiting_section_and_leaves_the_pin() {
     assert!(
         user_rows(&app).is_empty(),
         "the transcript never held the row: the model never read the words"
+    );
+    assert_eq!(
+        app.session_history(),
+        Some(vec![]),
+        "and the saver's list never held the entry: unsent words are no \
+         session's recall"
     );
     assert!(
         frame.iter().any(|row| row.contains("never read")),

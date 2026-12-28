@@ -53,7 +53,7 @@ pub use metrics::{MetricDescriptor, MetricKind, MetricsSnapshot, MetricsStore, S
 pub use observer::TelemetryObserver;
 pub use record::{Kind, Parts, Record, Recorded};
 pub use recorder::{Hooks, Recorder, ShutdownReport, SinkReporter};
-pub use relay::RelayLayer;
+pub use relay::{RelayLayer, hold_request_prompt};
 pub use sink::file::FileSink;
 #[cfg(feature = "http-sink")]
 pub use sink::http::HttpSink;

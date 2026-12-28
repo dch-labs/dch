@@ -386,8 +386,9 @@ pub enum SinkOptions {
     /// with a notice in a build without: nothing of it reaches a `Sink`.
     Otlp(OtlpSinkOptions),
 
-    /// The Langfuse export: LLM-native traces through Langfuse's
-    /// batch-ingest API.
+    /// The Langfuse export: the run's scores in Langfuse's own model, over
+    /// the batch-ingest API or — with the `otlp` sink carrying the trace —
+    /// the scores API.
     ///
     /// A table of type `langfuse` resolves to this, and the binary builds
     /// the exporter from it under the `telemetry-langfuse` feature with both
@@ -674,6 +675,13 @@ pub struct OtlpSinkOptions {
     /// collector; `dch` unless the table names another.
     pub service_name: String,
 
+    /// Whether the table also carries the host's log events as a second
+    /// OTLP signal.
+    ///
+    /// The table's `logs` key, `false` by default: the binary builds the logs
+    /// pipeline only when it is set, and only in a build that has one.
+    pub logs: bool,
+
     /// The configured headers with their values, resolved by the binary
     /// from the environment.
     ///
@@ -704,6 +712,7 @@ impl std::fmt::Debug for LangfuseSinkOptions {
                 "host",
                 &self.host.as_deref().map_or(String::new(), masked_endpoint),
             )
+            .field("traces", &self.traces)
             .finish()
     }
 }
@@ -720,6 +729,7 @@ impl std::fmt::Debug for OtlpSinkOptions {
             .field("protocol", &self.protocol)
             .field("metrics", &self.metrics)
             .field("service_name", &self.service_name)
+            .field("logs", &self.logs)
             .field("headers", &headers)
             .field("unset_headers", &self.unset_headers)
             .field("capture", &self.capture)
@@ -774,10 +784,37 @@ pub enum MetricsMode {
     Pipeline,
 }
 
+/// Which route carries a run's trace to Langfuse.
+///
+/// The `langfuse` sink's `traces` knob, resolved: the batch-ingest API
+/// through this build's own envelopes, or the `otlp` sink pointed at the
+/// instance's OTLP endpoint, with this sink sending the scores alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LangfuseTraces {
+    /// This build's own trace and observation envelopes over the
+    /// batch-ingest API.
+    ///
+    /// The spelling a table gets when it names no `traces`; the route
+    /// every Langfuse v3 instance, and a v4 instance in `legacy` or
+    /// `dual` write mode, takes as it stands.
+    #[default]
+    Ingest,
+
+    /// The `otlp` sink carries the trace; this sink sends the scores.
+    ///
+    /// The run's trace is the one the OTLP exporter ingests, and the
+    /// scores name its `OpenTelemetry` trace id, each one request to the
+    /// scores API — the batch accepts a score naming such a trace and
+    /// never stores it. The route a v4 instance in its default
+    /// `events_only` write mode is served whole on.
+    Otel,
+}
+
 /// The Langfuse export's configuration.
 ///
 /// What the binary resolves from a `[[telemetry.sinks]]` table of type
-/// `langfuse`: where the instance listens. The keys are the environment's
+/// `langfuse`: where the instance listens, and which route carries the
+/// trace. The keys are the environment's
 /// (`LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`) and are read by the
 /// exporter's own configuration at build time, so they never enter these
 /// options; the sink has no `capture` list, since the native route carries
@@ -790,6 +827,11 @@ pub struct LangfuseSinkOptions {
     /// `LANGFUSE_HOST` from the environment and then its own default. The
     /// options print the table's word alone, never a key.
     pub host: Option<String>,
+
+    /// Which route carries a run's trace, as the table's `traces` gives it.
+    ///
+    /// `Ingest` when the table omits the key.
+    pub traces: LangfuseTraces,
 }
 
 #[cfg(test)]
@@ -1021,6 +1063,7 @@ mod tests {
         // both, so the `Debug` is where they would otherwise print.
         let langfuse = LangfuseSinkOptions {
             host: Some("https://admin:p@ss@self.example/?key=q1".to_owned()),
+            ..LangfuseSinkOptions::default()
         };
         let text = format!("{langfuse:?}");
         assert!(
@@ -1031,7 +1074,10 @@ mod tests {
             text.contains("host: \"https://<userinfo>@self.example/?<query>\""),
             "the mask in the host's place: {text}"
         );
-        let omitted = LangfuseSinkOptions { host: None };
+        let omitted = LangfuseSinkOptions {
+            host: None,
+            ..LangfuseSinkOptions::default()
+        };
         let text = format!("{omitted:?}");
         assert!(
             text.contains("host: \"\""),

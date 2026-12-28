@@ -20,7 +20,7 @@ mod questions;
 mod queue;
 mod run;
 mod selection;
-mod session_commands;
+pub mod session_commands;
 mod stream;
 mod test_support;
 mod todos;
@@ -38,9 +38,7 @@ use self::context::{STATUS_BAR_AIR, STATUS_BAR_ROWS};
 use self::copies::copy_answer_notice;
 use self::copies::copy_verdict_notice;
 use self::exit::ExitState;
-use self::notices::{
-    ToolLane, compaction_notice_lines, index_summary_rows, thinking_section_lines,
-};
+use self::notices::{ToolLane, compaction_notice_lines, index_summary_rows};
 use self::permissions::PermissionState;
 use self::questions::QuestionState;
 use self::queue::QueueState;
@@ -48,7 +46,7 @@ use self::run::FramePacing;
 use self::selection::{
     BakeLayout, PinIdentity, ReshapeNote, ScrollPosture, SelectionState, Stick, take_locked,
 };
-use self::session_commands::{ConfigWrites, Pickers, ThemeBrowse};
+use self::session_commands::{ConfigState, Pickers, ThemeBrowse};
 use self::stream::FreezeCache;
 use self::todos::{ExpansionState, PlanState};
 use run::{Drain, repaint_cause};
@@ -58,11 +56,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::Graduation;
+use crate::ToolResultDisplay;
 use crate::cells::str_width;
 use crate::events::InputQuiesce;
 use crate::guidance::Guidance;
 use crate::message::{ActiveTool, ContentBlock, TokenCounts, TuiMessage};
-use crate::observer::{CompactionEvent, HealthNotice, TuiObserverState};
+use crate::observer::{CompactionEvent, HealthNotice, TuiObserverState, TurnPublication};
 use crate::queue::{ResumedTokens, SessionUpdate, Submission};
 use crate::splash;
 use crate::theme::Theme;
@@ -362,6 +361,196 @@ impl Sections {
     }
 }
 
+/// One drain's take from the shared lanes, kept in the order the lanes were read.
+///
+/// The rows a batch carried past the panel's figure, kept for the verdict that applies them.
+///
+/// One list per kind the landing judges by stamp, each in arrival order so
+/// the rejoin keeps the batch's own order: publications for the save hook
+/// and the compaction summaries, compaction rows for the transcript, and
+/// failures for their error rows. The panel takes them back into the next
+/// batch it lands, before that batch's own, and divides them again there.
+#[derive(Default)]
+struct AheadOfTheVerdict {
+    /// Engine histories published past the figure.
+    ///
+    /// The turn-end hook's save snapshot reads the newest of them once the
+    /// verdict has caught up, and the compaction summaries settle from them.
+    publications: Vec<TurnPublication>,
+
+    /// Compaction rows queued past the figure.
+    ///
+    /// A pass that settled in a conversation the panel has not seen the
+    /// transition out of; its row lands in the transcript the verdict
+    /// installs, with its summary debt.
+    compactions: Vec<CompactionEvent>,
+
+    /// Run failures recorded past the figure.
+    ///
+    /// Each an error row in the transcript of the run that failed, once
+    /// that transcript is the panel's; a failure recorded ahead also ends
+    /// the turn for the save, as a landed one does.
+    failures: Vec<crate::observer::RunFailure>,
+}
+
+/// What a frame moves out of the observer's buffers in one go, so the same
+/// landing serves a frame that lands it now and a frame that must hold it:
+/// a claim made past the panel's adoption takes its whole turn with it —
+/// the reply, the tool rows, the run's end, the compaction rows and the
+/// engine history the save reads — and nothing of that turn reaches the
+/// outgoing conversation or its file. A held batch is replayed through the
+/// unchanged landing once the verdict catches up, so the turn's save fires
+/// there with the conversation the verdict left standing.
+struct SharedBatch {
+    /// The moment of the drain, for the rows' own stamps.
+    ///
+    /// One clock reading for everything a batch lands, held with the batch:
+    /// a held turn's rows carry the time the drain took them rather than
+    /// the time the verdict happened to land them, and a reply and its run's
+    /// end share a stamp however the batch was divided.
+    now: chrono::DateTime<chrono::Utc>,
+
+    /// The retry episode lines the observer queued.
+    ///
+    /// A run's retry attempts and their wording, landed onto the episode's
+    /// own row: a held batch carries them so that row waits with the turn
+    /// they belong to.
+    retry_lines: Vec<crate::observer::RetryLine>,
+
+    /// The finalized replies, tool completions, sent prompts and run ends, in event order.
+    ///
+    /// The ordered lane the display drains: a sent prompt is where the
+    /// landing may part from the take, since a claim made past the panel's
+    /// adoption holds everything queued behind it in this list with it.
+    graduations: Vec<Graduation>,
+
+    /// The settled compaction rows, in draw order.
+    ///
+    /// Sorted by the draw each event took as it was queued, so the landing
+    /// reads them as the passes happened. A batch held at a claim lands the
+    /// ones queued under the claim's draw before the claim's row and carries
+    /// the rest with the turn, so a pass that settled behind the claim
+    /// stands behind it in the transcript too.
+    compactions: Vec<CompactionEvent>,
+
+    /// The turn-end engine histories the observer published.
+    ///
+    /// One publication per successful turn, each stamped with the driver's
+    /// overlay count at its push. A batch split at an ahead claim divides
+    /// them by that stamp: the ones published before the claim were the
+    /// outgoing run's and stay behind with those rows, and the ones under
+    /// it are the held turn's own, riding the hold to the save that reads
+    /// them.
+    turn_histories: Vec<TurnPublication>,
+
+    /// The run failures recorded, each under the count of the run that produced it.
+    ///
+    /// Each one its own error row when it lands, in the order recorded, in
+    /// the conversation its run served: a batch that dropped a turn lands
+    /// none of them — the failures were that turn's — and a batch split at
+    /// a claim lands the ones recorded under the claim's count before the
+    /// hold, on the outgoing conversation, while the ones at or past it
+    /// ride the hold with the prompt of the run they failed.
+    errors: Vec<crate::observer::RunFailure>,
+
+    /// The plan entries the runner's claims retired, with their generations.
+    ///
+    /// Published at the claim edge, ahead of the run; a held batch keeps them
+    /// so the plan rows a held claim retires leave the section when its row
+    /// lands, not a frame before the prompt is in the transcript.
+    retired: Vec<crate::observer::RetiredPlanEntry>,
+}
+
+impl SharedBatch {
+    /// Take everything the observer finished since the last frame.
+    ///
+    /// The one take a frame performs: each buffer is emptied under its own
+    /// lock, a poisoned one recovered as the observer's policy has it, and
+    /// the compaction rows are put in draw order here so the landing reads
+    /// them in the order they were emitted.
+    fn take(state: &TuiObserverState) -> Self {
+        let mut compactions = take_locked(&state.compactions);
+        compactions.sort_by_key(|event| event.seq);
+        Self {
+            now: chrono::Utc::now(),
+            retry_lines: take_locked(&state.retry_lines),
+            graduations: take_locked(&state.graduations),
+            compactions,
+            turn_histories: take_locked(&state.turn_histories),
+            errors: take_locked(&state.errors),
+            retired: take_locked(&state.retired_plan_entries),
+        }
+    }
+}
+
+/// One entry of the side list a pending session change keeps for the editor's recall.
+///
+/// The list is the editor's alone and keeps acceptance order, so the two
+/// kinds of entry replay in the order Up recalls them: a prompt queued behind
+/// the change and guidance the run took while it was pending land newest
+/// last, as they happened, rather than every prompt above every steer.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum PendingRecall {
+    /// A prompt queued behind the change, under its queue id.
+    ///
+    /// The id is the edit's handle: a prompt reworded while it waited has
+    /// its entry rewritten in place, so the editor recalls the wording the
+    /// run received and never the draft it replaced.
+    Prompt {
+        /// The queue id the prompt was submitted under.
+        ///
+        /// What an edit rewrites the entry through while the prompt waits:
+        /// the id of the queue's own slot, so a reworded prompt keeps one
+        /// entry and the list never carries the draft it replaced.
+        id: u64,
+        /// The prompt's wording as the run will receive it.
+        ///
+        /// The queued text rather than the composer's: an edit rewrites it
+        /// in place, so the editor's recall names the words the driver will
+        /// claim and never the draft it replaced.
+        text: String,
+    },
+
+    /// Guidance the run took while the change was pending.
+    ///
+    /// Carries no queue id — a steer leaves no slot to edit — and no shared
+    /// record: the saved recall takes the words when the steered row lands,
+    /// so unread guidance never becomes a saved prompt. It carries whether
+    /// the run has read it, so a steer the run ends without reading finds
+    /// its own entry when it goes back to the queue: two steers sharing
+    /// wording are told apart by which acceptance was read, never by the
+    /// first entry that spells the same.
+    Guidance {
+        /// The steered wording.
+        ///
+        /// The words as the run took them, kept for the editor's recall
+        /// alone: guidance leaves no queue slot, so nothing rewords it while
+        /// it waits, and the saved recall takes it only when the steered row
+        /// lands.
+        text: String,
+
+        /// Whether the run read this steer — its steered row landed.
+        ///
+        /// Set as the row lands, in acceptance order among the entries that
+        /// spell the same words; a return hands back the unread ones alone,
+        /// and each binds to the next unread entry with its words.
+        read: bool,
+    },
+}
+
+impl PendingRecall {
+    /// The entry's wording, for the editor's record.
+    ///
+    /// Both kinds spell the same way to the editor's history, so the replay
+    /// pushes one list of words in acceptance order and never asks which
+    /// lane an entry came from.
+    fn text(self) -> String {
+        match self {
+            Self::Prompt { text, .. } | Self::Guidance { text, .. } => text,
+        }
+    }
+}
+
 /// The main TUI application.
 ///
 /// Owns the event loop, the input buffer, and the shared state
@@ -488,10 +677,136 @@ pub struct TuiApp {
     /// See [`ThemeBrowse`].
     browse: ThemeBrowse,
 
-    /// The configuration's write-through state.
+    /// The configuration's layers: defaults, flags, and the session's
+    /// own overlay, with the defaults file a `/setg` edits.
     ///
-    /// See [`ConfigWrites`].
-    config_writes: ConfigWrites,
+    /// The panel resolves the effective config from these at every
+    /// change and keeps `config` as the result; see
+    /// [`ConfigState`] for the
+    /// layers' contracts.
+    pub(crate) config_state: ConfigState,
+
+    /// The saved-session composer history, when a host wired one.
+    ///
+    /// The panel records every sent prompt into it before the prompt
+    /// queues, so the turn-end save that follows already holds the
+    /// entry; a resume's seed and a `/clear`'s drop move it with the
+    /// conversation. `None` (a bare test app) keeps the recall list
+    /// editor-local only.
+    pub(crate) composer_history: Option<crate::input::ComposerHistory>,
+
+    /// Whether a `/clear` is waiting for the driver's confirmation.
+    ///
+    /// Set when the command is sent; consumed when the fresh session id
+    /// arrives, dropping the ended session's overlay and recall only
+    /// after the rotation actually landed.
+    pub(crate) pending_clear: bool,
+
+    /// The conversation a pending `/clear` emptied, kept until its verdict.
+    ///
+    /// The view empties when the command is keyed; a refused rotation puts
+    /// the rows back, whatever landed meanwhile behind them, and the verdict
+    /// that lands the rotation drops them. While the clear is pending every
+    /// publish carries these rows before whatever landed since, so the
+    /// ended conversation's file takes its late rows under its own saver
+    /// and never the emptied view alone.
+    pub(crate) cleared_view: Option<Vec<TuiMessage>>,
+
+    /// The prompts and guidance keyed behind a pending `/clear` or `/resume`, kept for the editor's recall.
+    ///
+    /// A prompt submitted while the change is pending is recorded on the
+    /// recall lists like any other — Up recalls it at once — and here,
+    /// keyed by its queue id: the lists evict their oldest at the cap and
+    /// drop a consecutive duplicate, so a full list or a prompt that repeats
+    /// the ended conversation's last one would not survive the verdict's
+    /// re-seed. Guidance the run takes meanwhile joins the same list, in the
+    /// order it was accepted, so Up recalls the two kinds as they happened.
+    /// When the verdict lands, the editor is re-seeded and this side list is
+    /// replayed into it alone — the shared cell takes each prompt from the
+    /// driver's claim, never from here — and an edit saved while a prompt
+    /// waited rewrites its entry, so the editor recalls the wording the run
+    /// received. When the change is refused, the list is dropped, the editor
+    /// never having lost a thing. Empty whenever no change is pending.
+    pub(crate) pending_fresh_recall: Vec<PendingRecall>,
+
+    /// The turns claimed past the adoption boundary the panel has applied, held for their verdict.
+    ///
+    /// A sent graduation carries the driver's overlay count at the claim and,
+    /// for a driver's claim, the session it was made under; one stamped past
+    /// the count the panel has applied, or naming a session the panel does
+    /// not hold, was made after a transition the panel has not taken — the
+    /// driver moved the saver and started the next run before the verdict
+    /// landed. Its row would join the outgoing conversation, to be replaced
+    /// or emptied by the verdict, and its recall would be lost to the
+    /// re-seed; and everything the run goes on to produce — the reply, the
+    /// tool rows, the turn-end save — would be published through the saver
+    /// the driver already moved, under a session whose prompt the file
+    /// never got. So the drain holds the whole turn from that claim on, as
+    /// the batches it took, in arrival order, and replays them after the
+    /// verdict that applies the count
+    /// ([`land_held_turn`](Self::land_held_turn)). Every held claim is a
+    /// post-transition one, so none is in the snapshot the verdict re-seeds
+    /// from: the two sets never overlap. A turn the panel is caught up with
+    /// never comes here, and a hold ends only with a verdict — a panel
+    /// torn down mid-hold loses the held rows, as it loses every lane it
+    /// had not drained.
+    held_turn: Vec<SharedBatch>,
+
+    /// Whether the drain is holding a turn, from an ahead claim until the verdict.
+    ///
+    /// Set when a sent graduation is found past the figure or under a
+    /// session the panel does not hold, and read for every batch after it:
+    /// while it stands, a whole batch joins [`held_turn`](Self::held_turn)
+    /// untouched, and a batch that meets the ahead claim mid-way is split
+    /// there — what preceded the claim lands on the outgoing conversation,
+    /// the rest waits with it. Cleared when the verdict replays the held
+    /// turn, and set again by the replay if the verdict did not catch up.
+    turn_held: bool,
+
+    /// The overlay count at the verdict that last replaced the conversation.
+    ///
+    /// The epoch a row's stamp is judged against for staleness: a row
+    /// stamped under a lower count was made in a conversation the panel has
+    /// left — emptied by a `/clear`, replaced by a resume, reloaded from its
+    /// file by a resume of the same session — and is dropped. A model or
+    /// provider switch moves the count but not this: the conversation
+    /// stands, and its rows land. Set by the two verdicts that replace the
+    /// transcript, [`SessionUpdate::SessionId`] with a clear and
+    /// [`SessionUpdate::Resumed`], from the figure each carries; zero
+    /// before any.
+    transcript_epoch: u64,
+
+    /// What batches carried past the panel's figure, waiting for the verdict that applies it.
+    ///
+    /// The one part of a batch with no claim ahead to hold it: an engine
+    /// history, a compaction row or a run failure stamped past the figure
+    /// was made after a transition whose verdict has not landed. Landed now,
+    /// the row would stand in the outgoing conversation, and a history
+    /// offered to the turn-end hook would be saved against the driver's
+    /// current target — the file of the session that followed. Each rejoins
+    /// the next batch that lands, where the hold divides by stamp or the
+    /// verdict has caught up.
+    ahead: AheadOfTheVerdict,
+
+    /// Whether a live `/resume` is waiting for the driver's verdict.
+    ///
+    /// Set when the command is sent; consumed when the adopted session or
+    /// the refusal lands. While it stands, a submitted prompt is the
+    /// resumed session's — the driver takes it under the adopted id once
+    /// the resume lands — and is kept in [`pending_fresh_recall`](Self::pending_fresh_recall)
+    /// for the editor's re-seed, to be replayed into the resumed session's
+    /// recall at the verdict, or let go at the refusal.
+    pub(crate) pending_resume: bool,
+
+    /// The turn-end publications no compaction notice has answered yet.
+    ///
+    /// A publication is consumed by the drain that takes it, but the
+    /// compaction event it carries the summary for may land in a later
+    /// drain — the observer queues the two in order, and a drain may run
+    /// between them. Unmatched publications wait here, the newest few,
+    /// and settle the notice when it lands; a matched one is dropped as
+    /// before.
+    compaction_publications_held: Vec<TurnPublication>,
 
     /// The composer's state: the editor, wrap geometry, and cache.
     ///
@@ -646,14 +961,26 @@ impl TuiApp {
             scroll: ScrollPosture::default(),
             pointer: SelectionState::default(),
             browse: ThemeBrowse::default(),
-            config_writes: ConfigWrites::default(),
+            config_state: ConfigState {
+                defaults: config.clone(),
+                ..ConfigState::default()
+            },
+            composer_history: None,
+            pending_clear: false,
+            cleared_view: None,
+            pending_fresh_recall: Vec::new(),
+            held_turn: Vec::new(),
+            turn_held: false,
+            transcript_epoch: 0,
+            ahead: AheadOfTheVerdict::default(),
+            pending_resume: false,
+            compaction_publications_held: Vec::new(),
             queue: QueueState::default(),
             questions: QuestionState::default(),
             completion: CompletionState::default(),
             plan: PlanState::default(),
             expansion: ExpansionState::default(),
             permission: PermissionState {
-                permission_session_start: boot_permission_pair(&config),
                 ..PermissionState::default()
             },
             freeze: FreezeCache::default(),
@@ -747,6 +1074,21 @@ impl TuiApp {
     /// carries it.
     pub fn set_session_id(&mut self, id: String) {
         self.host.session_id = Some(id);
+        self.note_panel_session();
+    }
+
+    /// Tell the shared state which session the conversation belongs to.
+    ///
+    /// The panel's identity for the turn-end hook: whatever the status bar
+    /// names, parsed as the session it names — an id that is no uuid names
+    /// none, and the hook publishes as before any session was named.
+    fn note_panel_session(&self) {
+        self.state.note_panel_session(
+            self.host
+                .session_id
+                .as_deref()
+                .and_then(|id| uuid::Uuid::parse_str(id).ok()),
+        );
     }
 
     /// Install the driver→panel channel for between-turns session updates.
@@ -767,101 +1109,189 @@ impl TuiApp {
     /// The status bar's two facts land here, and so does everything else
     /// the channel carries: a provider switch's settings, a resumed
     /// session's transcript, and the driver's notices. A model or provider
-    /// fact is saved to the config file as it lands — the write-through's
-    /// moment is the loop's verdict, never the send.
+    /// fact lands on the session's own layer as it arrives — the moment
+    /// is the loop's verdict, never the send. Once the update's own half is
+    /// applied, the turn held past the figure or the session it moved
+    /// replays — whichever verdict moved it: a `SessionId`'s or a
+    /// `Resumed`'s re-seed, a switch's count, a restore's figure.
     pub fn apply_session_update(&mut self, update: SessionUpdate) {
         match update {
-            SessionUpdate::SessionId { id } => self.host.session_id = Some(id),
-            SessionUpdate::ModelName { name } => {
-                if let Some(file) = self.config_writes.config_file.as_mut() {
-                    file.api.model.clone_from(&name);
-                }
-                self.reselect_model(Some(&name));
-                self.publish_transcript_now();
-                self.persist_config("model");
-            }
-            SessionUpdate::Provider {
-                model,
-                base_url,
-                api_type,
+            SessionUpdate::SessionId {
+                id,
+                cleared,
+                generation,
             } => {
-                if let Some(file) = self.config_writes.config_file.as_mut() {
-                    file.api.model.clone_from(&model);
+                self.host.session_id = Some(id);
+                self.note_panel_session();
+                if cleared {
+                    self.pending_clear = false;
+                    self.land_clear_on_the_panel();
+                    self.transcript_epoch = generation;
                 }
-                self.reselect_provider(model, base_url, &api_type);
-                self.publish_transcript_now();
-                self.persist_config("model");
+                self.config_state.overlay_generation = generation;
+            }
+            SessionUpdate::ModelName { overlay, .. } | SessionUpdate::Provider { overlay, .. } => {
+                self.set_session_overlay(overlay);
+                self.count_driver_overlay_change();
+                let _adopted = self.adopt_effective_config("model");
             }
             SessionUpdate::Resumed {
                 id,
                 transcript,
                 tokens,
                 permission_mode,
+                overlay,
+                history,
+                generation,
             } => {
                 self.config.runner.permission_mode = permission_mode;
+                self.set_session_overlay(overlay);
+                let _adopted = self.adopt_effective_config("resume");
+                self.apply_display_state();
+                self.config.runner.permission_mode = permission_mode;
+                let session = uuid::Uuid::parse_str(&id);
+                self.composer.input.set_history(history.clone());
+                if let Some(cell) = &self.composer_history {
+                    match session {
+                        Ok(session) => cell.replace_session(session, history),
+                        Err(_) => cell.replace(history),
+                    }
+                }
+                self.pending_resume = false;
+                for entry in std::mem::take(&mut self.pending_fresh_recall) {
+                    self.composer.input.record(entry.text());
+                }
                 self.adopt_resumed_session(id, transcript, tokens);
+                self.note_panel_session();
+                self.config_state.overlay_generation = generation;
+                self.transcript_epoch = generation;
             }
             SessionUpdate::PermissionMode { mode } => {
                 self.config.runner.permission_mode = mode;
             }
+            SessionUpdate::ConfigRestored {
+                overlay,
+                defaults,
+                generation,
+            } => {
+                self.set_session_overlay(overlay);
+                if let Some(document) = defaults {
+                    match dch_config::DchConfig::from_toml_value(document) {
+                        Ok(defaults) => self.config_state.defaults = defaults,
+                        Err(why) => self.post_notice(format!(
+                            "the loop restored its defaults, but the display could not re-read \
+                             them ({why}) — /config may show the refused value until the next \
+                             /setg"
+                        )),
+                    }
+                }
+                let _adopted = self.adopt_effective_config("config");
+                self.apply_display_state();
+                self.config_state.overlay_generation = generation;
+            }
+            SessionUpdate::ResumeRefused => {
+                self.pending_resume = false;
+                self.pending_fresh_recall.clear();
+            }
+            SessionUpdate::ClearRefused => {
+                self.pending_clear = false;
+                self.pending_fresh_recall.clear();
+                if let Some(mut rows) = self.cleared_view.take() {
+                    rows.append(&mut self.conversation);
+                    self.replace_conversation_with(rows, BakeCause::Resume);
+                }
+            }
+            SessionUpdate::RunningConfig { config } => {
+                match dch_config::DchConfig::from_toml_value(config) {
+                    Ok(mut config) => {
+                        if let Ok(layered) = dch_config::resolve(
+                            &self.config_state.defaults,
+                            &self.config_state.overlay,
+                            &self.config_state.flags,
+                        ) {
+                            crate::config_fields::with_display_keys_from(&mut config, &layered);
+                        }
+                        self.config = config;
+                        self.apply_display_state();
+                    }
+                    Err(why) => self.post_notice(format!(
+                        "the loop kept its configuration, but the display could not re-read \
+                         it ({why}) — /config may show a value the loop does not run until \
+                         the next /set"
+                    )),
+                }
+            }
+            SessionUpdate::OverlayCommitted { generation } => {
+                // No cell write: the driver's commit wrote both before it
+                // queued this, and the panel's config may lag it by a resume.
+                self.config_state.overlay_generation = generation;
+            }
             SessionUpdate::Notice { text } => self.post_notice(text),
             SessionUpdate::SessionCatalog { rows } => self.open_session_picker(rows),
         }
+        self.land_held_turn();
     }
 
-    /// Re-select `requested` over the user-stated base, replacing the
-    /// live `[api]`.
+    /// The session's own overlay, as the value commands hold it.
     ///
-    /// The panel's half of the no-accretion rule: a selection layers
-    /// onto the base, never onto the live config's already-selected
-    /// bundle, so the second switch of a session equals a restart naming
-    /// it rather than a stack of every selection so far. Only `[api]` is
-    /// replaced — the live config's display-side state (a `/theme`
-    /// change, the settled caches) is not the selection's to touch. A
-    /// name no entry declares keeps the base bundle under the bare name,
-    /// exactly as `select_model` treats the base's own model.
-    fn reselect_model(&mut self, requested: Option<&str>) {
-        let mut fresh = self.base_for_selection();
-        if fresh.select_model(requested).is_err()
-            && let Some(name) = requested
-        {
-            fresh.api.model = name.to_string();
-        }
-        self.config.api = fresh.api;
+    /// A read-only view for hosts and tests: the choices this session
+    /// stated, as the sparse document the saver writes and the driver
+    /// resolves from.
+    #[must_use]
+    pub fn session_overlay(&self) -> &dch_config::SessionOverlay {
+        &self.config_state.overlay
     }
 
-    /// Mirror a cross-provider verdict over the base the same way the
-    /// driver resolved it.
+    /// The session's recall list as the saver will write it.
     ///
-    /// The wire fields the update carries land first — they are the
-    /// rebuild's own report — and then the entry's layer resolves over
-    /// the base, so an entry's unstated fields inherit the user-stated
-    /// `[api]` rather than whichever provider ran before. Only `[api]`
-    /// is replaced, for the same reason [`reselect_model`](Self::reselect_model)
-    /// replaces only `[api]`.
-    fn reselect_provider(&mut self, model: String, base_url: String, api_type: &str) {
-        let mut fresh = self.base_for_selection();
-        fresh.api.model = model;
-        fresh.api.base_url = base_url;
-        if let Ok(kind) = serde_json::from_str::<dch_config::ApiType>(&format!("\"{api_type}\"")) {
-            fresh.api.api_type = kind;
-        }
-        let selected = fresh.api.model.clone();
-        let _selection = fresh.select_model(Some(&selected));
-        self.config.api = fresh.api;
+    /// A read-only view for hosts and tests: the prompts this session
+    /// sent, oldest first, as the shared cell holds them — `None` when no
+    /// shared cell is installed and only the editor recalls.
+    #[must_use]
+    pub fn session_history(&self) -> Option<Vec<String>> {
+        self.composer_history
+            .as_ref()
+            .map(crate::input::ComposerHistory::snapshot)
     }
 
-    /// Adopt a session the driver loaded: transcript, queue, and counters.
+    /// Recompute the effective config from the three layers.
+    ///
+    /// The one resolution the panel's verdict arms share: the layers
+    /// resolve, the result becomes the config the panel reads and
+    /// renders, and display keys whose value moved are applied to the
+    /// panel state. A resolution that refuses — the layers together
+    /// break a bound — leaves the previous config standing and reports
+    /// `false`, which a verdict arm reads as "the driver's word outranks
+    /// our layers; the layers are stale" without inventing a value.
+    pub(crate) fn adopt_effective_config(&mut self, key: &str) -> bool {
+        match dch_config::resolve(
+            &self.config_state.defaults,
+            &self.config_state.overlay,
+            &self.config_state.flags,
+        ) {
+            Ok(effective) => {
+                self.config = effective;
+                self.apply_live_config(key);
+                true
+            }
+            Err(_why) => false,
+        }
+    }
+
+    /// Adopt a session the driver loaded: transcript and counters.
     ///
     /// The display half of a live resume: the driver rebuilt the loop on
     /// the saved machine history and moved the save target onto the
     /// session's own file; this replaces what is shown with the loaded
-    /// conversation — the same seeding a launch resume performs — empties
-    /// the waiting queue (those prompts belonged to the conversation that
-    /// just ended), releases the summary debts the replaced conversation
-    /// still owed (their indexes name rows the replacement removes), and
-    /// restores the session's token accounting so the counters continue
-    /// the saved session's story instead of restarting at zero. The
+    /// conversation — the same seeding a launch resume performs — releases
+    /// the summary debts the replaced conversation still owed (their
+    /// indexes name rows the replacement removes), and restores the
+    /// session's token accounting so the counters continue the saved
+    /// session's story instead of restarting at zero. The waiting queue is
+    /// left as it stands: the ended conversation's prompts left it when
+    /// the resume was sent, and the prompts keyed behind the command
+    /// belong to the resumed session — the driver has not claimed them
+    /// yet, and a queue emptied here would take them unclaimed. The
     /// session-scoped mode override dies with the conversation it was
     /// recorded against: the adopted session's own mode stands, and
     /// `/unset permission_mode` in it must not resurrect the previous
@@ -874,19 +1304,11 @@ impl TuiApp {
         transcript: Vec<TuiMessage>,
         tokens: ResumedTokens,
     ) {
-        self.config_writes
-            .config_overrides
-            .remove("permission_mode");
         self.compaction_summary_owed.clear();
+        self.compaction_publications_held.clear();
         self.plan.latest_todos.clear();
         self.plan.todo_section_changes.clear();
         self.replace_conversation_with(transcript, BakeCause::Resume);
-        self.queue.handed = None;
-        self.state
-            .queued
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
         {
             let mut counts = self
                 .state
@@ -933,6 +1355,7 @@ impl TuiApp {
         self.scroll.reshaped_blocks.clear();
         self.scroll.pin_identity = None;
         self.scroll.settled_layout = None;
+        self.scroll.rows_remapped = false;
     }
 
     /// How long a theme switch waits for the event reader to
@@ -1114,20 +1537,16 @@ impl TuiApp {
     /// turn's end — but a run wedged on a silent stream never ends,
     /// and the exit must not wait for it: this fires the same hook
     /// with the conversation as it stands (the claim rows the run
-    /// already wrote) and whatever machine history is newest, so the
+    /// already wrote) and the newest machine history that stands for the
+    /// panel's session, read as the drain reads it, so the
     /// session file carries everything the user saw at the moment of
-    /// leaving. Idempotent with the drain's own firing — the worker
-    /// keeps the newest save.
+    /// leaving. Idempotent with the drain's own firing — the worker keeps
+    /// the newest save — and the same conversation while a clear is pending:
+    /// the kept rows and whatever landed since
+    /// (`fire_turn_end_hook`), under the ended session's saver.
     pub fn flush_turn_end(&mut self) {
-        if let Some(hook) = &self.host.turn_end_hook {
-            let machine = self
-                .state
-                .machine_history
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            hook(&self.conversation, machine.as_ref());
-        }
+        let machine = self.state.cached_machine_history();
+        self.fire_turn_end_hook(machine.as_ref());
     }
 
     /// Install a whole prior conversation as the session's starting
@@ -1350,10 +1769,58 @@ impl TuiApp {
     /// Invalidates the conversation and live caches so every
     /// completed tool body re-renders in the new mode on the next
     /// frame — the shapes differ across modes, so stale lines must
-    /// not linger until the next real event.
+    /// not linger until the next real event. A switch across Quiet
+    /// hides or restores every thinking section, a change in height
+    /// like a fold's, so a detached view takes the sections' notes
+    /// first and the settle keeps its top row where it was; a view
+    /// following the tail notes nothing and keeps following. The way back
+    /// has nothing to note — a Quiet frame paints no thinking line — so
+    /// the switch also carries the pin's identity across the restored
+    /// rows, as a rewrap does, by the posture's `rows_remapped` mark.
     pub fn set_verbosity(&mut self, verbosity: Verbosity) {
+        if matches!(verbosity, Verbosity::Quiet)
+            != matches!(self.display.verbosity, Verbosity::Quiet)
+        {
+            self.note_thinking_reshapes();
+            self.scroll.rows_remapped = true;
+        }
         self.display.verbosity = verbosity;
         self.invalidate_conversation_renders(BakeCause::Verbosity);
+    }
+
+    /// Note every painted thinking section's shape ahead of a level change.
+    ///
+    /// Quiet renders no thinking section, so returning to it removes
+    /// each painted section's rows and leaving it restores them — the
+    /// change in height a fold is, measured the fold's way: each section
+    /// takes a [`note_block_reshape_in`](Self::note_block_reshape_in)
+    /// against the map the last frame showed, and the next settle moves
+    /// a detached view's pin by what changed above it. A view following
+    /// the tail has no pin to move and notes nothing.
+    fn note_thinking_reshapes(&mut self) {
+        if self.scroll.stick.follows() {
+            return;
+        }
+        let mut first_rows: std::collections::BTreeMap<&String, usize> =
+            std::collections::BTreeMap::new();
+        for (row, key) in &self.bake.thinking_summary_lines {
+            let first = first_rows.entry(key).or_insert(*row);
+            *first = (*first).min(*row);
+        }
+        let notes: Vec<(String, Option<usize>)> = first_rows
+            .into_iter()
+            .map(|(key, row)| {
+                let message = self
+                    .bake
+                    .message_ranges
+                    .iter()
+                    .position(|range| range.contains(&row));
+                (key.clone(), message)
+            })
+            .collect();
+        for (key, message) in notes {
+            self.note_block_reshape_in(&key, message);
+        }
     }
 
     /// Advance to the next verbosity mode, wrapping around.
@@ -1369,27 +1836,6 @@ impl TuiApp {
             Verbosity::Verbose => Verbosity::Quiet,
         };
         self.set_verbosity(next);
-    }
-
-    /// Persist the standing transcript right now, out of band.
-    ///
-    /// The turn-end hook is the save path of record, but a model
-    /// switch changes the envelope's model field the moment it lands
-    /// — the saver's relabel is already in — and the file should say
-    /// so immediately, not at whatever turn ends next. This fires the
-    /// same hook a turn end does, with the conversation as it stands
-    /// and the engine's last committed history, so session.json is
-    /// rewritten under the new label at once.
-    fn publish_transcript_now(&mut self) {
-        let machine = self
-            .state
-            .machine_history
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(hook) = &self.host.turn_end_hook {
-            hook(&self.conversation, machine.as_ref());
-        }
     }
 
     /// Install the callback fired when a turn ends.
@@ -1526,17 +1972,22 @@ impl TuiApp {
         true
     }
 
-    /// Retire the handoff hide once its prompt left the queue.
+    /// Retire the handoff hide once its reason is gone.
     ///
     /// A claimed or dropped prompt is gone from the shared queue, and
     /// the window its hide justified is over. A prompt still waiting
-    /// keeps its hide — that shape means a driver that stopped
-    /// claiming, and the next submit clears the field before its own
-    /// push, so at most one row hides at a time.
+    /// keeps its hide only while the driver stays a channel hop from
+    /// its claim: the hide is the claim's own shadow. A pass that began
+    /// in the window between the submit and the claim — a `/compact`
+    /// standing ahead of the prompt in the channel — leaves the prompt
+    /// waiting for the pass's whole duration, and the hide lifts so the
+    /// row shows as waiting for as long as it does.
     fn settle_handed(&mut self) {
-        if let Some(id) = self.queue.handed
-            && self.queued_index_of(id).is_none()
-        {
+        let Some(id) = self.queue.handed else {
+            return;
+        };
+        let left_the_queue = self.queued_index_of(id).is_none();
+        if left_the_queue || !self.claim_is_a_channel_hop_away() {
             self.queue.handed = None;
         }
     }
@@ -2407,9 +2858,20 @@ impl TuiApp {
     /// pane that changes *width* rewraps every message, so the pin is also
     /// kept as a place in the transcript — message, unit, offset
     /// ([`PinIdentity`]) — and mapped onto the rebaked rows, where its row
-    /// index alone would name a different line.
+    /// index alone would name a different line. A switch across Quiet moves
+    /// the thinking sections' rows the same way at an unchanged width, and
+    /// is mapped the same way ([`ScrollPosture::rows_remapped`]). A pin on a
+    /// thinking section Quiet hides is kept as that section's identity on
+    /// every same-width frame while the section still exists and the reader
+    /// has not moved — the frames after the switch alike — so the way back
+    /// lands where the reader left it; a scroll of the reader's own, in a
+    /// frame that paints the section, names the row it lands on as the new
+    /// pin.
     fn settle_scroll_offset(&mut self, total_lines: usize, viewport: usize) {
         let width = usize::from(self.bake.conversation_cache_width);
+        // Read whatever the posture: a view following the tail now and
+        // detaching later does not remap against a switch it never showed.
+        let switched = std::mem::take(&mut self.scroll.rows_remapped);
         if self.scroll.stick.follows() {
             self.scroll.scroll_offset = 0;
             self.scroll.anchored_row = None;
@@ -2427,7 +2889,10 @@ impl TuiApp {
                 .saturating_add(landed_above)
                 .saturating_sub(left_above);
             let mut retained = None;
-            let pin = if width == self.scroll.settled_width {
+            let pin = if width == self.scroll.settled_width && !switched {
+                if !reader_moved {
+                    retained = self.hidden_pin_still_standing();
+                }
                 pin
             } else if reader_moved {
                 let layout = self.scroll.settled_layout.as_deref();
@@ -2439,13 +2904,24 @@ impl TuiApp {
                             retained = Some(identity);
                             row
                         }
+                        None if self.bake.pin_block_stands(identity) => {
+                            retained = Some(identity);
+                            pin
+                        }
                         None => pin,
                     },
                     None => pin,
                 }
             } else {
                 match self.scroll.pin_identity {
-                    Some(identity) => self.bake.pin_row_after_rewrap(identity).unwrap_or(pin),
+                    Some(identity) => match self.bake.pin_row_after_rewrap(identity) {
+                        Some(row) => row,
+                        None if self.bake.pin_block_stands(identity) => {
+                            retained = Some(identity);
+                            pin
+                        }
+                        None => pin,
+                    },
                     None => {
                         match self
                             .scroll
@@ -2489,6 +2965,23 @@ impl TuiApp {
         }
         self.pacing.last_layout_lines = total_lines;
         self.pacing.last_layout_viewport = viewport;
+    }
+
+    /// The view's pinned identity while the block it names stands hidden.
+    ///
+    /// A pin on a block the frame does not paint — a thinking section under
+    /// Quiet — maps to no row, so the row at the pin belongs to whatever the
+    /// frame shows beneath it. While the block still exists the identity is
+    /// the reader's own choice and is kept for it: naming the fallback row
+    /// instead would carry the view to that row the moment the block returned.
+    /// A pin whose block paints again, or whose block is gone, answers
+    /// `None`, and the settle reads the row at the pin as it does for any
+    /// other.
+    fn hidden_pin_still_standing(&self) -> Option<PinIdentity> {
+        self.scroll.pin_identity.filter(|identity| {
+            self.bake.pin_row_after_rewrap(*identity).is_none()
+                && self.bake.pin_block_stands(*identity)
+        })
     }
 
     /// The row the settle and [`pinned_row`](Self::pinned_row) move the pin
@@ -2762,7 +3255,30 @@ impl TuiApp {
         (landed_above, left_above)
     }
 
-    /// Take what the observer finished since the last frame.
+    /// Land one settled compaction pass as the conversation's next row.
+    ///
+    /// The row carries the pass's stats; a summary-less one owes its
+    /// summary to a publication and is noted by the pass it awaits, so
+    /// [`settle_compaction_summary`](Self::settle_compaction_summary)
+    /// can fill it in when that publication arrives.
+    fn land_compaction_event(&mut self, event: CompactionEvent) {
+        let CompactionEvent {
+            boundary: _,
+            pass,
+            record,
+            seq: _,
+        } = event;
+        let owed = matches!(&record, TuiMessage::Compacted { summary: None, .. });
+        let index = self.conversation.len();
+        self.push_message(record);
+        if owed {
+            self.compaction_summary_owed.push((pass, index));
+        }
+        let held = std::mem::take(&mut self.compaction_publications_held);
+        self.settle_compaction_summary(&held);
+    }
+
+    /// Take what the observer finished since the last frame, and land it or hold it.
     ///
     /// Finalized replies and completed tool calls alike move into
     /// the conversation as assistant messages; run failures
@@ -2773,13 +3289,376 @@ impl TuiApp {
     /// the conversation snapshot beside the newest engine history,
     /// the host's save point — and the moment the conversation's first
     /// user row lands, since a session exists once a prompt has been
-    /// submitted and that row is what opens it. A poisoned lock is
+    /// submitted and that row is what opens it. While a clear is pending
+    /// the hook receives the rows the keystroke kept followed by whatever
+    /// landed since — the ended conversation as it stands, never the
+    /// emptied view — and the publish is filed under the session it
+    /// belongs to ([`fire_turn_end_hook`](Self::fire_turn_end_hook)). A
+    /// poisoned lock is
     /// recovered — the same policy the observer writes with — so
     /// finalized data still graduates.
+    ///
+    /// A compaction row and a sent prompt travel in two queues but land
+    /// in the order they were emitted: each carries its draw from the
+    /// observer's event counter, and before a sent prompt lands, every
+    /// compaction queued under a lower draw lands first — a manual pass
+    /// settles before the driver claims the prompt waiting behind it,
+    /// and the conversation must read that way, not by queue.
+    ///
+    /// A claim made past the panel's adoption is where the landing parts
+    /// from the take: from that claim on, the batch — and every batch after
+    /// it — is held for the verdict ([`land_shared_batch`](Self::land_shared_batch)),
+    /// and nothing of that turn lands here. The returned guidance is
+    /// returned as before the landing: it is the queue's, not the
+    /// conversation's, and a run that ended never held it.
     fn drain_shared_state(&mut self) {
-        let graduations = take_locked(&self.state.graduations);
-        let retry_lines = take_locked(&self.state.retry_lines);
-        let now = chrono::Utc::now();
+        let batch = SharedBatch::take(&self.state);
+        for graduation in &batch.graduations {
+            if let Graduation::Sent {
+                text,
+                steered: true,
+                ..
+            } = graduation
+            {
+                let stamp = Self::stamped_under(graduation);
+                if self.sent_is_ahead(stamp) || !self.sent_is_stale(graduation, stamp) {
+                    self.mark_guidance_read(text);
+                }
+            }
+        }
+        if !self.state.agent_running.load(Ordering::SeqCst) {
+            self.return_guidance();
+        }
+        self.land_shared_batch(batch);
+    }
+
+    /// Land a completed tool call's row, with the detail the row keeps.
+    ///
+    /// The call's full input and output are retained for the detail view,
+    /// a diff receipt the write tools return expands the row in place, and a
+    /// plan the run wrote graduates here so the section follows the run's
+    /// own writes. The row joins the conversation as an assistant message
+    /// carrying the tool block, its success and elapsed time stamped.
+    fn land_tool_completion(
+        &mut self,
+        result: ToolResultDisplay,
+        now: chrono::DateTime<chrono::Utc>,
+    ) {
+        let mut todo_armed: Option<String> = None;
+        self.retain_tool_detail(&result.call_id, &result.full_input, &result.full_output);
+        if matches!(result.name.as_str(), "Edit" | "MultiEdit" | "Write")
+            && crate::diff::parse_receipt(&result.full_output).is_some()
+        {
+            self.expansion.expanded_tools.insert(result.call_id.clone());
+        }
+        if result.name == "TodoWrite" && !result.is_error {
+            todo_armed = self.graduate_todo_plan(&result);
+        }
+        self.push_message(TuiMessage::Assistant {
+            blocks: vec![ContentBlock::Tool {
+                name: result.name,
+                call_id: result.call_id,
+                input_preview: result.input_summary,
+                success: !result.is_error,
+                elapsed_secs: result.duration.as_secs_f64(),
+                output_preview: result.output_preview,
+                retained_input: result.full_input,
+            }],
+            timestamp: now,
+            duration_ms: None,
+        });
+        if let Some(id) = todo_armed {
+            self.expansion.auto_expanded_todo = Some(id);
+        }
+    }
+
+    /// Land one drain's take, or hold it from an ahead claim on.
+    ///
+    /// While a turn is held, a whole batch joins the hold untouched. A
+    /// batch that meets an ahead row mid-way is split there: the rows
+    /// before it land on the outgoing conversation, the compaction rows
+    /// queued under a lower draw than an ahead claim land before it as they
+    /// would have, and the claim with everything behind it — the rest of the
+    /// graduations, the compactions, the plan retirements — waits as a
+    /// batch of its own. The engine histories divide at the same place,
+    /// each by its own stamp: the ones published before the claim were the
+    /// outgoing run's — the held turn's run was still in flight when they
+    /// were published — and stay behind with those rows, because a history
+    /// carried across the verdict would be written under the session that
+    /// followed, or settle a summary in its transcript; the ones published
+    /// under the claim are the held turn's own and go with it. The outgoing
+    /// rows' own save does not fire either — the saver has already moved,
+    /// and a publish now would file them under that session — the driver
+    /// having published the run's machine history itself. A row stamped
+    /// under the count before the conversation's last replacement was
+    /// produced in a conversation it has left, and is dropped rather than
+    /// landed in the one that followed, whichever order the verdict and the
+    /// drain arrived in — and a claim dropped by its session takes the rows
+    /// of its turn with it, whatever their stamps: they were made for a
+    /// conversation the panel does not hold. A history published ahead of
+    /// the panel's figure is stashed for the batch that lands after the
+    /// verdict, never offered to the hook now. A batch landed whole closes as the drain
+    /// always did: the failure rows, the remaining compactions, the
+    /// compaction summaries, the retired plan rows, and the turn-end hook
+    /// on a turn that ended or a conversation's first prompt. The hook is
+    /// what the hold carries for the save: a held turn saves when it lands,
+    /// against the conversation the verdict left, with its own engine
+    /// history.
+    /// Deliberately one arm: every phase of a shared batch lands in the
+    /// order the transcript reads, so the function is kept whole.
+    #[allow(clippy::too_many_lines)]
+    fn land_shared_batch(&mut self, batch: SharedBatch) {
+        if self.turn_held {
+            self.held_turn.push(batch);
+            return;
+        }
+        let SharedBatch {
+            now,
+            retry_lines,
+            graduations,
+            compactions,
+            turn_histories,
+            errors,
+            retired,
+        } = batch;
+        let mut ahead = std::mem::take(&mut self.ahead);
+        let figure = self.config_state.overlay_generation;
+        ahead.publications.extend(turn_histories);
+        let (turn_histories, still_ahead): (Vec<_>, Vec<_>) = ahead
+            .publications
+            .into_iter()
+            .partition(|publication| publication.boundary <= figure);
+        self.ahead.publications = still_ahead;
+        ahead.compactions.extend(compactions);
+        let (mut compactions, still_ahead): (Vec<_>, Vec<_>) = ahead
+            .compactions
+            .into_iter()
+            .partition(|event| event.boundary <= figure);
+        self.ahead.compactions = still_ahead;
+        compactions.retain(|event| event.boundary >= self.transcript_epoch);
+        ahead.failures.extend(errors);
+        let (mut errors, still_ahead): (Vec<_>, Vec<_>) = ahead
+            .failures
+            .into_iter()
+            .partition(|failure| failure.boundary <= figure);
+        self.ahead.failures = still_ahead;
+        self.land_retry_lines(retry_lines, now);
+        let mut turn_ended = false;
+        let mut first_prompt = false;
+        let mut remaining: std::collections::VecDeque<Graduation> = graduations.into();
+        let mut stale_turn_seen = false;
+        let mut dropped_turn = false;
+        let mut dropped_by_session: Vec<u64> = Vec::new();
+        let mut landed_claims: Vec<u64> = Vec::new();
+        while let Some(graduation) = remaining.pop_front() {
+            let stamp = Self::stamped_under(&graduation);
+            if let Graduation::Sent { seq, .. } = &graduation
+                && self.sent_is_ahead(stamp)
+            {
+                self.land_compactions_before(*seq, &mut compactions);
+                let (outgoing, held): (Vec<_>, Vec<_>) = errors
+                    .into_iter()
+                    .partition(|failure| failure.boundary < stamp);
+                errors = held;
+                self.land_failure_rows(outgoing, now);
+                self.turn_held = true;
+                let first_under_the_claim = turn_histories
+                    .iter()
+                    .position(|publication| publication.boundary >= stamp)
+                    .unwrap_or(turn_histories.len());
+                let turn_histories: Vec<_> = turn_histories
+                    .into_iter()
+                    .skip(first_under_the_claim)
+                    .collect();
+                remaining.push_front(graduation);
+                self.held_turn.push(SharedBatch {
+                    now,
+                    retry_lines: Vec::new(),
+                    graduations: remaining.into_iter().collect(),
+                    compactions,
+                    turn_histories,
+                    errors,
+                    retired,
+                });
+                return;
+            }
+            if self.sent_is_stale(&graduation, stamp) {
+                stale_turn_seen = true;
+                dropped_turn = true;
+                if matches!(
+                    graduation,
+                    Graduation::Sent {
+                        session: Some(_),
+                        ..
+                    }
+                ) && stamp >= self.transcript_epoch
+                {
+                    dropped_by_session.push(stamp);
+                }
+                continue;
+            }
+            if matches!(graduation, Graduation::Sent { .. }) {
+                dropped_turn = false;
+                landed_claims.push(stamp);
+            } else if dropped_turn {
+                continue;
+            }
+            turn_ended |= !matches!(graduation, Graduation::Sent { .. });
+            match graduation {
+                Graduation::Sent {
+                    text, steered, seq, ..
+                } => {
+                    self.land_compactions_before(seq, &mut compactions);
+                    first_prompt |= self.land_sent_prompt(text, steered, now);
+                }
+                Graduation::Reply {
+                    text,
+                    thinking,
+                    boundary: _,
+                } => {
+                    let mut blocks = Vec::new();
+                    blocks.extend(thinking);
+                    if !text.is_empty() {
+                        blocks.push(ContentBlock::Text { text });
+                    }
+                    self.push_message(TuiMessage::Assistant {
+                        blocks,
+                        timestamp: now,
+                        duration_ms: None,
+                    });
+                }
+                Graduation::RunEnded {
+                    duration_ms,
+                    success,
+                    boundary: _,
+                } => {
+                    self.plan.plan_interrupted = !success;
+                    self.exit.cancel_arm = false;
+                    if let Some(TuiMessage::Assistant {
+                        duration_ms: reply_duration,
+                        ..
+                    }) = self.conversation.last_mut()
+                    {
+                        *reply_duration = Some(duration_ms);
+                        self.bake.bump_generation();
+                    }
+                }
+                Graduation::Tool {
+                    result,
+                    boundary: _,
+                } => {
+                    self.land_tool_completion(result, now);
+                }
+            }
+        }
+        let (settled, machine_history) = self.settle_publications(turn_histories, stale_turn_seen);
+        turn_ended |= machine_history.is_some();
+        let eligible: Vec<_> = errors
+            .into_iter()
+            .filter(|failure| {
+                let dropped_unclaimed = dropped_by_session.contains(&failure.boundary)
+                    && !landed_claims.contains(&failure.boundary);
+                !dropped_unclaimed && failure.boundary >= self.transcript_epoch
+            })
+            .collect();
+        turn_ended |= !eligible.is_empty();
+        self.land_failure_rows(eligible, now);
+        for event in compactions.drain(..) {
+            self.land_compaction_event(event);
+        }
+        if !stale_turn_seen {
+            self.settle_compaction_summary(&settled);
+        }
+        if let Some(latest) = self.copy.drain_newest_verdict() {
+            let wording = copy_verdict_notice(latest);
+            if !wording.is_empty() {
+                self.post_notice(wording.to_string());
+            }
+        }
+        if !retired.is_empty() {
+            self.plan.latest_todos.retain(|row| {
+                !matches!(row.status, todo_view::TodoStatus::Pending)
+                    || !retired.iter().any(|entry| {
+                        entry.id == row.id
+                            && entry.subject == row.subject
+                            && entry.generation > self.plan.todo_generation
+                    })
+            });
+        }
+        if turn_ended || first_prompt {
+            self.fire_turn_end_hook(machine_history.as_ref());
+        }
+    }
+
+    /// Fire the turn-end hook with the conversation a save persists.
+    ///
+    /// The panel's conversation, except while a clear is pending: the
+    /// keystroke emptied the view and kept the rows, and the save carries
+    /// those followed by whatever landed since, under the session the panel
+    /// still names — the ended conversation's own saver, retired by the
+    /// rotation if the driver has moved on.
+    fn fire_turn_end_hook(&mut self, machine: Option<&Arc<Vec<loopctl::message::Message>>>) {
+        let Some(hook) = &self.host.turn_end_hook else {
+            return;
+        };
+        if let Some(kept) = self.cleared_view.as_deref() {
+            let mut rows = kept.to_vec();
+            rows.extend(self.conversation.iter().cloned());
+            hook(&rows, machine);
+        } else {
+            hook(&self.conversation, machine);
+        }
+    }
+
+    /// Name the machine history the hook reads, among publications the figure has caught up with.
+    ///
+    /// Called with the publications already divided by the figure
+    /// ([`AheadOfTheVerdict`]). A publication under the transcript epoch, in
+    /// a batch that dropped no turn, says a turn of this conversation ended
+    /// and published; the history handed back for the save is then the
+    /// newest committed one — the shared cache the driver writes at every
+    /// resolution in commit order, the manual compaction's fold included,
+    /// which no publication carries — and the publication's own history
+    /// stands in only before any turn has resolved, or when the cache was
+    /// stored for another session: the driver stores a resumed session's
+    /// history before the panel applies the verdict, and a publication
+    /// drained in that window belongs to the conversation the cache has
+    /// already left, so it keeps its own history. A publication from
+    /// under the epoch was published in a conversation the panel has left
+    /// and ends nothing. The publications come back for the compaction
+    /// summaries they may still owe.
+    fn settle_publications(
+        &mut self,
+        turn_histories: Vec<TurnPublication>,
+        stale_turn_seen: bool,
+    ) -> (
+        Vec<TurnPublication>,
+        Option<Arc<Vec<loopctl::message::Message>>>,
+    ) {
+        let published = turn_histories.last().filter(|publication| {
+            !stale_turn_seen && publication.boundary >= self.transcript_epoch
+        });
+        let cached = self.state.cached_machine_history();
+        let machine_history = published.map(|publication| {
+            cached
+                .clone()
+                .unwrap_or_else(|| Arc::clone(&publication.history))
+        });
+        (turn_histories, machine_history)
+    }
+
+    /// Land the retry episode lines the observer queued, each onto its own row.
+    ///
+    /// An episode's later line rewrites the row its first line opened — the
+    /// row is the episode's, not the attempt's — and rebakes or bumps the
+    /// bake as the rewrite's position calls for; a first line opens a
+    /// system row and the episode's index is remembered by it, so the next
+    /// line finds the row however the conversation has grown since.
+    fn land_retry_lines(
+        &mut self,
+        retry_lines: Vec<crate::observer::RetryLine>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) {
         for line in retry_lines {
             if let Some(index) = self.tools.retry_row_index.get(&line.episode).copied() {
                 if let Some(TuiMessage::System { text, .. }) = self.conversation.get_mut(index) {
@@ -2799,133 +3678,68 @@ impl TuiApp {
                 self.tools.retry_row_index.insert(line.episode, index);
             }
         }
-        if !self.state.agent_running.load(Ordering::SeqCst) {
-            self.return_guidance();
-        }
-        let mut turn_ended = graduations
-            .iter()
-            .any(|graduation| !matches!(graduation, Graduation::Sent { .. }));
-        let mut first_prompt = false;
-        let turn_histories = take_locked(&self.state.turn_histories);
-        let machine_history = turn_histories
-            .last()
-            .map(|publication| Arc::clone(&publication.history));
-        turn_ended |= machine_history.is_some();
-        for graduation in graduations {
-            match graduation {
-                Graduation::Sent { text, steered } => {
-                    first_prompt |= self.land_sent_prompt(text, steered, now);
-                }
-                Graduation::Reply { text, thinking } => {
-                    let mut blocks = Vec::new();
-                    blocks.extend(thinking);
-                    if !text.is_empty() {
-                        blocks.push(ContentBlock::Text { text });
-                    }
-                    self.push_message(TuiMessage::Assistant {
-                        blocks,
-                        timestamp: now,
-                        duration_ms: None,
-                    });
-                }
-                Graduation::RunEnded {
-                    duration_ms,
-                    success,
-                } => {
-                    self.plan.plan_interrupted = !success;
-                    self.exit.cancel_arm = false;
-                    if let Some(TuiMessage::Assistant {
-                        duration_ms: reply_duration,
-                        ..
-                    }) = self.conversation.last_mut()
-                    {
-                        *reply_duration = Some(duration_ms);
-                        self.bake.bump_generation();
-                    }
-                }
-                Graduation::Tool(result) => {
-                    let mut todo_armed: Option<String> = None;
-                    self.retain_tool_detail(
-                        &result.call_id,
-                        &result.full_input,
-                        &result.full_output,
-                    );
-                    if matches!(result.name.as_str(), "Edit" | "MultiEdit" | "Write")
-                        && crate::diff::parse_receipt(&result.full_output).is_some()
-                    {
-                        self.expansion.expanded_tools.insert(result.call_id.clone());
-                    }
-                    if result.name == "TodoWrite" && !result.is_error {
-                        todo_armed = self.graduate_todo_plan(&result);
-                    }
-                    self.push_message(TuiMessage::Assistant {
-                        blocks: vec![ContentBlock::Tool {
-                            name: result.name,
-                            call_id: result.call_id,
-                            input_preview: result.input_summary,
-                            success: !result.is_error,
-                            elapsed_secs: result.duration.as_secs_f64(),
-                            output_preview: result.output_preview,
-                            retained_input: result.full_input,
-                        }],
-                        timestamp: now,
-                        duration_ms: None,
-                    });
-                    if let Some(id) = todo_armed {
-                        self.expansion.auto_expanded_todo = Some(id);
-                    }
-                }
+    }
+
+    /// Land the mode driver's run failures as error rows, in the order recorded.
+    ///
+    /// A failed run's own record on the transcript: each failure its own
+    /// row, stamped as it lands.
+    ///
+    /// Called with whatever failures a landing owes — a batch landed whole
+    /// owes all of its own, and a batch split at an ahead claim owes the
+    /// ones recorded under the claim, which were the outgoing run's. A
+    /// failure recorded in a conversation the panel has left is dropped
+    /// here rather than rowed into the one that replaced it, by the count
+    /// it carries.
+    fn land_failure_rows(
+        &mut self,
+        errors: Vec<crate::observer::RunFailure>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) {
+        for failure in errors {
+            if failure.boundary < self.transcript_epoch {
+                continue;
             }
-        }
-        let compactions = take_locked(&self.state.compactions);
-        let errors = take_locked(&self.state.errors);
-        turn_ended |= !errors.is_empty();
-        for text in errors {
             self.push_message(TuiMessage::Error {
-                text,
+                text: failure.text,
                 timestamp: now,
             });
         }
-        for event in compactions {
-            let CompactionEvent { pass, record } = event;
-            let owed = matches!(&record, TuiMessage::Compacted { summary: None, .. });
-            let index = self.conversation.len();
-            self.push_message(record);
-            if owed {
-                self.compaction_summary_owed.push((pass, index));
-            }
-        }
-        self.settle_compaction_summary(&turn_histories);
-        if let Some(latest) = self.copy.drain_newest_verdict() {
-            let wording = copy_verdict_notice(latest);
-            if !wording.is_empty() {
-                self.post_notice(wording.to_string());
-            }
-        }
-        let retired = take_locked(&self.state.retired_plan_entries);
-        if !retired.is_empty() {
-            self.plan.latest_todos.retain(|row| {
-                !matches!(row.status, todo_view::TodoStatus::Pending)
-                    || !retired.iter().any(|entry| {
-                        entry.id == row.id
-                            && entry.subject == row.subject
-                            && entry.generation > self.plan.todo_generation
-                    })
-            });
-        }
-        if (turn_ended || first_prompt)
-            && let Some(hook) = &self.host.turn_end_hook
-        {
-            hook(&self.conversation, machine_history.as_ref());
+    }
+
+    /// Land every compaction row queued under a lower draw than `seq`, in draw order.
+    ///
+    /// Whatever pass settled before a claim is landed before the claim's
+    /// row: the prompt was waiting behind that pass while the driver held
+    /// the loop, and the conversation must read that way — the pass's row
+    /// first, the prompt that queued behind it under it — rather than in
+    /// the order two buffers would happen to drain in.
+    fn land_compactions_before(&mut self, seq: u64, pending: &mut Vec<CompactionEvent>) {
+        let before = pending
+            .iter()
+            .position(|event| event.seq >= seq)
+            .unwrap_or(pending.len());
+        for event in pending.drain(..before) {
+            self.land_compaction_event(event);
         }
     }
 
-    /// Land a sent prompt's row, and say whether it is the conversation's
-    /// first.
+    /// Land a sent prompt's row, and say whether it is the conversation's first.
     ///
-    /// The row joins the conversation, and the plan a non-steered prompt
-    /// interrupts is retired. The answer is `true` when no user row stood
-    /// before it: the first prompt is the save point that opens the session.
+    /// The row joins the conversation, and the shared recall takes the prompt
+    /// with it — the driver's claim is what makes a queued prompt one the
+    /// session sent, so the saver's list follows the row and never the
+    /// keystroke. This is the one writer of the shared list for a sent
+    /// prompt, and it runs only for a graduation the panel is caught up
+    /// with: the drain holds one made past its figure or under a session the
+    /// panel does not hold ([`sent_is_ahead`](Self::sent_is_ahead)), so by
+    /// the time a row lands, the conversation and the cell are the session's
+    /// the claim names. The plan a non-steered prompt interrupts is retired.
+    /// The answer is `true` when no user row stood before it: the first
+    /// prompt is the save point that opens the session. A steered row's
+    /// acceptance was marked read when the drain took it
+    /// ([`drain_shared_state`](Self::drain_shared_state)), before any return
+    /// was matched against the side list.
     fn land_sent_prompt(
         &mut self,
         text: String,
@@ -2936,6 +3750,9 @@ impl TuiApp {
             .conversation
             .iter()
             .any(|message| matches!(message, TuiMessage::User { .. }));
+        if let Some(history) = &self.composer_history {
+            history.push(text.clone());
+        }
         self.push_message(TuiMessage::User {
             text,
             timestamp: now,
@@ -2949,6 +3766,89 @@ impl TuiApp {
         first
     }
 
+    /// The figure a graduation was produced under, whichever kind it is.
+    ///
+    /// Every row carries the driver's overlay count at its push, so the
+    /// landing judges a reply or a run's end against the figure the panel
+    /// has applied, by the same rule as a claim, never by its position in
+    /// a batch alone. Only a claim is ever ahead: every row of its turn
+    /// carries its count or a later one and waits with it, batch by batch.
+    fn stamped_under(graduation: &Graduation) -> u64 {
+        match graduation {
+            Graduation::Sent { boundary, .. }
+            | Graduation::Reply { boundary, .. }
+            | Graduation::RunEnded { boundary, .. }
+            | Graduation::Tool { boundary, .. } => *boundary,
+        }
+    }
+
+    /// Whether a graduation was made past the adoption the panel has applied.
+    ///
+    /// Read off the figure alone: a claim stamped with the driver's overlay
+    /// count above the one the panel has applied was made after a
+    /// transition — a resume, a clear, a switch — whose verdict has not
+    /// landed, and the conversation and the cell are still the outgoing
+    /// session's. The verdict that applies the count is coming, so the turn
+    /// waits for it.
+    fn sent_is_ahead(&self, stamp: u64) -> bool {
+        stamp > self.config_state.overlay_generation
+    }
+
+    /// Whether a graduation was produced in a conversation the panel has left.
+    ///
+    /// The stamp decides, against the transcript epoch rather than the
+    /// figure: a row from under a lower count than the count at the
+    /// verdict that last replaced the conversation was made before that
+    /// replacement, and the conversation it belonged to is gone — emptied
+    /// by a `/clear`, replaced by a resume, or, for a same-session resume,
+    /// reloaded from a file that already carries it. A model switch moves
+    /// the figure without moving the epoch, so the retained conversation's
+    /// rows are never dropped for it. Such a row is dropped, never landed in
+    /// the one that followed and never held for a verdict that already came.
+    /// A claim adds the session as the belt beneath the stamp: one naming a
+    /// session the panel does not hold is dropped at its own figure too,
+    /// since the verdict that would adopt it has not.
+    fn sent_is_stale(&self, graduation: &Graduation, stamp: u64) -> bool {
+        stamp < self.transcript_epoch
+            || matches!(graduation, Graduation::Sent { session: Some(session), .. } if !self.holds_session(*session))
+    }
+
+    /// Whether `session` is the one the panel holds.
+    ///
+    /// Read off the id the last verdict or the launch named; an id that is
+    /// no uuid, and a panel no host has named a session for, hold nothing.
+    fn holds_session(&self, session: uuid::Uuid) -> bool {
+        self.host
+            .session_id
+            .as_deref()
+            .is_some_and(|held| uuid::Uuid::parse_str(held) == Ok(session))
+    }
+
+    /// Replay the held turn, oldest batch first, now that a verdict has landed.
+    ///
+    /// Called at the end of every update, after the update's own half — the
+    /// `/clear`'s emptying or the resume's re-seed of the conversation and
+    /// the cell, the figure a verdict assigns, the session it names — so a
+    /// held claim's row joins the conversation the panel now holds, its
+    /// recall lands on the cell as the verdict left it, and the turn's own
+    /// rows and save follow it through the unchanged landing: the reply
+    /// under the prompt, the turn-end hook against the conversation the
+    /// verdict left standing, a first prompt's save at its landing. The
+    /// replay re-holds from any claim still ahead, by figure or by session,
+    /// and every batch behind it waits with it for the verdict that catches
+    /// up. A held claim is a claim made after the transition the verdict
+    /// applied, so it is never one of the prompts the verdict's own history
+    /// carries — the two sets are disjoint.
+    fn land_held_turn(&mut self) {
+        if self.held_turn.is_empty() {
+            return;
+        }
+        self.turn_held = false;
+        for batch in std::mem::take(&mut self.held_turn) {
+            self.land_shared_batch(batch);
+        }
+    }
+
     /// Flatten the conversation into styled lines for the given width.
     ///
     /// Assistant text goes through the markdown pipeline with the
@@ -2960,9 +3860,11 @@ impl TuiApp {
     /// styled plaintext at the pane width, so a long failure body
     /// stays readable instead of clipping at the right edge; a
     /// completed tool block renders its verbosity-shaped summary
-    /// line(s) between the text blocks around it. A blank line
-    /// separates a user message from the agent material beside it,
-    /// and each user turn opens and closes with a padding row the
+    /// line(s) between the text blocks around it; a thinking block
+    /// renders its section, or nothing under Quiet — its slot in
+    /// the indexes kept, with no rows. A blank line separates a
+    /// user message from the agent material beside it, and each
+    /// user turn opens and closes with a padding row the
     /// caller tints as part of its box — pad and blank together are
     /// the boundary's breathing room. The live region
     /// (streaming text, in-flight tools) is assembled by the caller.
@@ -3035,23 +3937,15 @@ impl TuiApp {
                         units.push(lines.len());
                         let first = lines.len();
                         match block {
-                            ContentBlock::Thinking {
-                                text,
-                                redacted,
-                                duration_ms,
-                            } => {
-                                let key = format!("m{message_index}b{block_index}");
-                                let expanded = self.expansion.expanded_thinking.contains(&key);
-                                lines.extend(thinking_section_lines(
-                                    text,
-                                    *redacted,
-                                    *duration_ms,
-                                    expanded,
-                                    usize::from(width),
-                                    self.theme.ui.dim,
-                                ));
-                                index_summary_rows(thinking_lines, first, lines.len(), &key);
-                                note_paragraph_units(lines, first, &mut units);
+                            ContentBlock::Thinking { .. } => {
+                                self.push_thinking_block_lines(
+                                    block,
+                                    &format!("m{message_index}b{block_index}"),
+                                    width,
+                                    lines,
+                                    thinking_lines,
+                                    &mut units,
+                                );
                             }
                             ContentBlock::Text { text } => {
                                 lines.extend(markdown::render_markdown(
@@ -3209,8 +4103,13 @@ type SelectableShape = (usize, usize, usize, usize, usize, usize, usize);
 /// and a rewrap maps the scroll pin's offset across its unit in proportion
 /// to the unit's rows — within one paragraph that lands on the same line,
 /// where across a whole block the blank rows between paragraphs would skew
-/// the proportion onto a neighbour.
-fn note_paragraph_units(lines: &[Line<'static>], first: usize, units: &mut Vec<usize>) {
+/// the proportion onto a neighbour. Reached from the thinking block builder
+/// in `notices` as well as from the layout here.
+pub(in crate::app) fn note_paragraph_units(
+    lines: &[Line<'static>],
+    first: usize,
+    units: &mut Vec<usize>,
+) {
     let Some(rows) = lines.get(first..) else {
         return;
     };
@@ -3254,18 +4153,4 @@ fn ground_default_cells(buffer: &mut ratatui::buffer::Buffer, canvas: Color) {
             cell.bg = canvas;
         }
     }
-}
-
-/// The boot-time permission pair a stand-in config save restores.
-///
-/// What the session started under — the mode and preset selection as
-/// the constructor's config stated them, flag- or file-named —
-/// captured once so no later `/mode` or `/preset` swap rides a
-/// stand-in save into a file it promised never to touch, and no
-/// initial flag-stated pair rides one out.
-fn boot_permission_pair(config: &DchConfig) -> (dch_config::PermissionMode, Option<String>) {
-    (
-        config.runner.permission_mode,
-        config.permissions.preset.clone(),
-    )
 }

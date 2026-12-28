@@ -2,6 +2,7 @@
 //! relay: what a runner's requests will look like, and the requests dch
 //! makes beside the run — a session title, a context-window probe.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use loopctl::tool::ToolRegistry;
@@ -48,19 +49,31 @@ pub(crate) enum AuxOutcome {
 /// so the event names them, never the empty configured values, and the host
 /// is the endpoint the requests will reach, a stock profile's included.
 ///
+/// A host's sink for the system prompt a build composes.
+///
+/// The one road the prompt takes to the host's telemetry: an event and a
+/// span are shown to every `tracing` layer, and a `DEBUG` log prints an
+/// event's fields and, in its span context, a span's, so the prompt rides
+/// neither. [`request_shape`] calls the sink on the emitting thread just
+/// before the shape's event, with the prompt or with `None`.
+pub type RequestPromptSink = Arc<dyn Fn(Option<&str>) + Send + Sync>;
+
 /// A `tracing` event the telemetry relay lifts into `model.request_shape`:
 /// the model, the provider family, the base URL's host — never its path or
 /// a key — the tools advertised as a comma-joined list, the turn ceiling,
 /// the resolved context window and the system prompt's length. The prompt
-/// itself rides beside only while the process-wide prompt switch
+/// itself rides no event and no span, both shown to every `tracing` layer;
+/// it goes to the host's `sink` just before the event, on the same thread
+/// — the host's relay holds it for the record and gates it by its own
+/// policy — and only while the process-wide prompt switch
 /// ([`loopctl::tracing_spans::prompt_capture`], which the host sets from
-/// its strictest capturing policy) is on: the event is shared with every
-/// `tracing` layer, and a plain `DEBUG` log of this target must not carry
-/// a prompt no sink captures. The list and the host are built only when
-/// something listens for the target: with telemetry installed the relay
-/// answers `sometimes` for every callsite, so the fields are built and the
-/// relay's own admission decides whether the record is written; a run with
-/// nothing listening pays the check and nothing else.
+/// what its destinations serve) is on; `None` to the sink otherwise, so
+/// nothing an earlier build held can stand in for this one's.
+/// The list and the host are built only when something listens for the
+/// target: with telemetry installed the relay answers `sometimes` for every
+/// callsite, so the fields are built and the relay's own admission decides
+/// whether the record is written; a run with nothing listening pays the
+/// check and nothing else.
 pub(crate) fn request_shape(
     model: &str,
     base_url: &str,
@@ -68,12 +81,16 @@ pub(crate) fn request_shape(
     registry: &ToolRegistry,
     context_window: u64,
     system_prompt: Option<&str>,
+    sink: Option<&RequestPromptSink>,
 ) {
     if !tracing::enabled!(target: "dch::model", tracing::Level::DEBUG) {
         return;
     }
     let host = base_url_host(base_url);
     let prompt = system_prompt.filter(|_| loopctl::tracing_spans::prompt_capture());
+    if let Some(sink) = sink {
+        sink(prompt);
+    }
     let tools = registry.tool_names().join(",");
     let provider = serde_json::to_value(config.api.api_type)
         .ok()
@@ -87,7 +104,6 @@ pub(crate) fn request_shape(
         tools = %tools,
         max_turns = config.runner.max_turns,
         context_window,
-        system_prompt = prompt.unwrap_or(""),
         system_prompt_chars = system_prompt.map_or(0, |prompt| prompt.chars().count()),
     );
 }
@@ -160,7 +176,7 @@ pub(crate) fn aux_request(purpose: &str, model: &str, started: Instant, outcome:
 
 #[cfg(test)]
 mod tests {
-    use crate::event_capture::capture;
+    use crate::event_capture::{Captured, capture};
 
     use super::*;
 
@@ -168,6 +184,45 @@ mod tests {
     /// is process-wide, so a test that turns it off would silence another's
     /// prompt mid-build.
     static SWITCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// What a test's request-prompt sink was handed, in order.
+    ///
+    /// One entry per build the sink was called for: the prompt the build
+    /// composed, or `None` where the prompt switch was off.
+    type Handed = Arc<std::sync::Mutex<Vec<Option<String>>>>;
+
+    /// A sink for the request prompt that keeps what it is handed, and the
+    /// record it keeps it in.
+    ///
+    /// The builder owns the sink while the test reads the record back, so
+    /// the two come apart here: the harness every emitter pin drives.
+    fn prompt_sink() -> (RequestPromptSink, Handed) {
+        let held = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = {
+            let held = Arc::clone(&held);
+            move |prompt: Option<&str>| {
+                held.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(prompt.map(str::to_owned));
+            }
+        };
+        (Arc::new(sink), held)
+    }
+
+    /// Whether anything the bare subscriber kept — an event's field or a
+    /// span's — holds `text`.
+    ///
+    /// The search the pins make over a subscriber that hides nothing: the
+    /// shape's event and every span opened while it was recorded, scanned
+    /// for a line of the prompt the sink was handed.
+    fn anything_holds(recorder: &crate::event_capture::Recorder, text: &str) -> bool {
+        recorder
+            .events()
+            .iter()
+            .chain(recorder.spans().iter())
+            .flat_map(Captured::values)
+            .any(|value| value.contains(text))
+    }
 
     /// A configuration whose endpoint names no real server and whose family
     /// is named, with the window stated so the builder asks nothing.
@@ -236,12 +291,15 @@ mod tests {
         // One event per runner build: the model and the provider family, the
         // endpoint's host without its path, every advertised tool, the turn
         // ceiling, the window the builder resolved, and the system prompt's
-        // length — the prompt itself beside, for the relay to gate.
+        // length — the prompt itself to the host's sink, for the relay to
+        // gate, and on no event and no span a bare subscriber can read.
         let _held = SWITCH.lock().await;
         let (recorder, _guard) = capture();
+        let (sink, handed) = prompt_sink();
         let dir = tempfile::tempdir().expect("tempdir");
         let config = config_with("http://127.0.0.1:1/v1");
         let _runner = crate::Runner::builder(&config, dir.path())
+            .with_request_prompt_sink(move |prompt| sink(prompt))
             .build()
             .await
             .expect("the runner constructs");
@@ -265,13 +323,31 @@ mod tests {
         }
         assert_eq!(shape.field("max_turns"), Some("200"), "{shape:?}");
         assert_eq!(shape.field("context_window"), Some("90000"), "{shape:?}");
-        let prompt = shape
-            .field("system_prompt")
-            .expect("the prompt rides beside");
         assert!(
-            !prompt.is_empty(),
-            "the prompt is there for the relay to gate: {shape:?}"
+            shape.field("system_prompt").is_none(),
+            "the event carries no prompt: {shape:?}"
         );
+        assert!(
+            !recorder
+                .spans()
+                .iter()
+                .any(|span| span.target() == "dch::model"),
+            "and no span on the model's target came of it: {:?}",
+            recorder.spans()
+        );
+        let handed = handed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            handed.len(),
+            1,
+            "the sink is called once per build: {handed:?}"
+        );
+        let prompt = handed[0]
+            .as_deref()
+            .filter(|prompt| !prompt.is_empty())
+            .expect("the prompt goes to the host's sink");
         let chars: usize = shape
             .field("system_prompt_chars")
             .expect("its length")
@@ -280,7 +356,17 @@ mod tests {
         assert_eq!(
             chars,
             prompt.chars().count(),
-            "the length matches the prompt: {shape:?}"
+            "the length the event names is the sink's prompt: {shape:?}"
+        );
+        let line = prompt
+            .lines()
+            .find(|line| !line.is_empty())
+            .expect("the prompt has a line");
+        assert!(
+            !anything_holds(&recorder, line),
+            "and a bare subscriber holds none of it: {:?} {:?}",
+            recorder.events(),
+            recorder.spans()
         );
     }
 
@@ -318,14 +404,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_request_shape_carries_the_prompt_only_while_the_prompt_switch_is_on() {
-        // The event is shared with every `tracing` layer: a plain `DEBUG`
-        // log of the target would carry the prompt. So the prompt rides only
-        // while the process-wide switch — the host sets it from its
-        // strictest capturing policy — is on; its length is metadata and
-        // rides either way. The switch is process-wide: the lock every shape
-        // test holds serializes this one, and the switch is put back as the
-        // test found it.
+    async fn the_request_shape_hands_the_prompt_to_the_sink_only_while_the_prompt_switch_is_on() {
+        // Every `tracing` layer is shown an event and a span, a `DEBUG` log
+        // among them, so the prompt rides neither: it goes to the host's
+        // sink, and only while the process-wide switch — the host sets it
+        // from what its destinations serve — is on, `None` to the sink
+        // otherwise; its length is metadata and rides on the event either
+        // way. The switch is process-wide: the lock every shape test holds
+        // serializes this one, and the switch is put back as the test found
+        // it.
         let _held = SWITCH.lock().await;
         let before = loopctl::tracing_spans::prompt_capture();
         let dir = tempfile::tempdir().expect("tempdir");
@@ -333,21 +420,38 @@ mod tests {
         for (on, carries) in [(false, false), (true, true)] {
             loopctl::tracing_spans::set_prompt_capture(on);
             let (recorder, _guard) = capture();
+            let (sink, handed) = prompt_sink();
             let _runner = crate::Runner::builder(&config, dir.path())
+                .with_request_prompt_sink(move |prompt| sink(prompt))
                 .build()
                 .await
                 .expect("the runner constructs");
             let events = recorder.of_kind("model.request_shape");
             assert_eq!(events.len(), 1, "one request shape per build: {events:?}");
-            let prompt = events[0]
-                .field("system_prompt")
-                .expect("the field is there");
+            assert!(
+                events[0].field("system_prompt").is_none(),
+                "the event carries no prompt with the switch {on}: {events:?}"
+            );
+            assert!(
+                !recorder
+                    .spans()
+                    .iter()
+                    .any(|span| span.target() == "dch::model"),
+                "and no span on the model's target: {:?}",
+                recorder.spans()
+            );
+            let handed = handed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            assert_eq!(handed.len(), 1, "the sink is called once: {handed:?}");
             assert_eq!(
-                !prompt.is_empty(),
+                handed[0]
+                    .as_deref()
+                    .is_some_and(|prompt| !prompt.is_empty()),
                 carries,
-                "the prompt {} the event with the switch {}: {events:?}",
-                if carries { "rides" } else { "stays off" },
-                on
+                "the prompt {} the sink with the switch {on}: {handed:?}",
+                if carries { "reaches" } else { "stays off" }
             );
             let chars: usize = events[0]
                 .field("system_prompt_chars")

@@ -41,6 +41,9 @@ fn config() -> DchConfig {
     config
 }
 
+/// The session a harness panel is named before a claim is recorded under it.
+const HELD_SESSION: &str = "33333333-3333-3333-3333-333333333333";
+
 /// An app over observer state the test keeps a handle to, plus that state.
 ///
 /// The queue is shared by construction — the app writes prompts into it and
@@ -50,6 +53,20 @@ fn app_with_state() -> (TuiApp, dch_tui::TuiObserverState) {
     let (observer, kept) = dch_tui::TuiObserverState::new().into_observer();
     drop(observer);
     (TuiApp::from_observer_state(config(), kept.clone()), kept)
+}
+
+/// Record a claim as the loop does when a run starts.
+///
+/// The driver's claim names the session its save target stands on, and the
+/// panel's shared recall takes it only under the session the panel holds — so
+/// the panel is named [`HELD_SESSION`] first, as a launch names it before the
+/// loop starts, and the claim is recorded under that.
+fn claim_sent(app: &mut TuiApp, kept: &dch_tui::TuiObserverState, text: String) {
+    app.set_session_id(HELD_SESSION.to_string());
+    kept.push_sent(
+        uuid::Uuid::parse_str(HELD_SESSION).expect("the held session is a uuid"),
+        text,
+    );
 }
 
 fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
@@ -1261,7 +1278,7 @@ fn a_claimed_prompt_lands_in_the_transcript_and_leaves_the_section() {
     let id = run_id(rx.try_recv().expect("the submission was sent"));
     let text = claim(&kept, id).expect("the queue held the prompt");
     // The driver hands the claim to the display as the run starts.
-    kept.push_sent(text);
+    claim_sent(&mut app, &kept, text);
 
     let rendered = rows(&mut app, 80, 24);
 
@@ -1303,12 +1320,14 @@ fn a_commit_on_a_prompt_the_run_already_took_goes_out_as_a_correction() {
     let _rendered = rows(&mut app, 80, 24);
     press(&mut app, &plain(KeyCode::Enter));
 
+    let dch_tui::Submission::Correct { id, text } =
+        rx.try_recv().expect("the fix reaches the driver")
+    else {
+        panic!("the fix travels as a correction");
+    };
     assert_eq!(
-        rx.try_recv().expect("the fix reaches the driver"),
-        dch_tui::Submission::Correct {
-            id: edited_from,
-            text: "the prompt under edit — fixed after the fact".to_string(),
-        },
+        (id, text.as_str()),
+        (edited_from, "the prompt under edit — fixed after the fact"),
         "the fix cannot be written back into a prompt already sent, so it goes \
          out as a correction naming the entry it came from: the driver is the \
          one holding the conversation the superseded wording sits in, so only \
@@ -1775,8 +1794,9 @@ fn a_run_ending_leaves_the_waiting_prompts_alone() {
     let (mut app, kept, mut rx) = app_with_waiting(&["runs now", "waits after", "waits last"]);
     let first = run_id(rx.try_recv().expect("the first submission"));
     let text = claim(&kept, first).expect("the front prompt");
-    kept.push_sent(text);
+    claim_sent(&mut app, &kept, text);
     kept.graduations.lock().unwrap().push(Graduation::Reply {
+        boundary: 0,
         text: "an answer".to_string(),
         thinking: None,
     });
@@ -1872,11 +1892,12 @@ fn a_prompt_claimed_after_an_answer_lands_below_it() {
     let (mut app, kept, mut rx) = app_with_waiting(&["asks again"]);
     let id = run_id(rx.try_recv().expect("the submission was sent"));
     kept.graduations.lock().unwrap().push(Graduation::Reply {
+        boundary: 0,
         text: "an answer to the prompt before it".to_string(),
         thinking: None,
     });
     let text = claim(&kept, id).expect("the queue held the prompt");
-    kept.push_sent(text);
+    claim_sent(&mut app, &kept, text);
 
     rows(&mut app, 80, 24);
 
@@ -1897,13 +1918,14 @@ fn rows_keep_the_order_they_happened_in_however_they_arrive() {
     let first = run_id(rx.try_recv().expect("the first submission"));
     let second = run_id(rx.try_recv().expect("the second submission"));
     let first_text = claim(&kept, first).expect("the front prompt");
-    kept.push_sent(first_text);
+    claim_sent(&mut app, &kept, first_text);
     kept.graduations.lock().unwrap().push(Graduation::Reply {
+        boundary: 0,
         text: "the first answer".to_string(),
         thinking: None,
     });
     let second_text = claim(&kept, second).expect("the next prompt");
-    kept.push_sent(second_text);
+    claim_sent(&mut app, &kept, second_text);
 
     rows(&mut app, 80, 24);
 

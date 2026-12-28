@@ -53,6 +53,40 @@ const TODO_NUDGE_TARGET: &str = "dch_loop::todo_nudge";
 /// because those events carry no `kind` field of their own.
 const FORENSICS_TARGET: &str = "loopctl::provider::forensics";
 
+thread_local! {
+    /// The system prompt the shape's event on this thread is about to lift.
+    ///
+    /// Set by [`hold_request_prompt`] from the thread about to emit
+    /// `model.request_shape`, taken by [`RelayLayer`] at that event: the
+    /// two calls sit on one stack, so the slot is the thread's own and no
+    /// lock orders them.
+    static REQUEST_PROMPT: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Hold the system prompt a build composed, for its request shape's record.
+///
+/// The host's sink for the prompt calls this just before the build emits
+/// `model.request_shape`, on the same thread, with the prompt or with
+/// `None` — which clears what an earlier build left, so nothing stale can
+/// ride. The relay takes it at that event and gates it by its own policy:
+/// a recorder capturing no prompts drops it unread. The prompt thereby
+/// rides no `tracing` event and no span, which every layer is shown, and
+/// no log layer can print it; a host that holds nothing gives the record
+/// the shape and the prompt's length alone.
+pub fn hold_request_prompt(text: Option<&str>) {
+    REQUEST_PROMPT.with_borrow_mut(|slot| *slot = text.map(str::to_owned));
+}
+
+/// The held prompt, if this thread holds one, taken.
+///
+/// Taken rather than read, so the event it was held for is the one record
+/// that carries it: a later shape event on the thread finds the slot empty
+/// unless its own build held a prompt.
+fn take_request_prompt() -> Option<String> {
+    REQUEST_PROMPT.with_borrow_mut(Option::take)
+}
+
 /// The fields that hold the operator's words to the model.
 ///
 /// Dropped unless the policy captures [`Capture::Prompts`]; the emitters
@@ -168,7 +202,9 @@ impl RelayLayer {
     /// `trace.event` alone, whose shape names it. A kind's gated field meets
     /// its class here too — a tool call's `input` without `tool_io` leaves
     /// its bytes and hash in place — since the kind is known only once the
-    /// fields have been read.
+    /// fields have been read. The request shape's prompt is taken from the
+    /// thread's slot here ([`hold_request_prompt`]), under the prompt gate:
+    /// it rides no event, so no layer but this one ever sees it.
     fn lift<S: Subscriber + for<'lookup> LookupSpan<'lookup>>(
         &self,
         event: &Event<'_>,
@@ -191,6 +227,12 @@ impl RelayLayer {
                 && let Some(value) = fields.remove(field)
             {
                 stand_in(&mut fields, field, &value);
+            }
+            if kind == Kind::ModelRequestShape
+                && let Some(prompt) = take_request_prompt()
+                && self.policy.captures(Capture::Prompts)
+            {
+                fields.insert("system_prompt".to_string(), Value::String(prompt));
             }
         }
         let span = span_path(ctx, event);
@@ -368,11 +410,6 @@ fn parent_chain<S: Subscriber + for<'lookup> LookupSpan<'lookup>>(
     chain.join(" > ")
 }
 
-/// The path of enclosing span names, root first, joined with ` > `.
-///
-/// Read from the registry at the event: the spans the emitter entered,
-/// whoever admitted them, so a record names the run and the turn it
-/// happened in; empty for an event with no enclosing span.
 fn span_path<S: Subscriber + for<'lookup> LookupSpan<'lookup>>(
     ctx: &Context<'_, S>,
     event: &Event<'_>,
@@ -818,6 +855,81 @@ mod tests {
             opened[1].data["fields"]["system_prompt"],
             json!("the system prompt"),
             "recorded into the span after it opened"
+        );
+    }
+
+    #[test]
+    fn the_request_shape_takes_the_held_prompt_under_the_prompt_gate() {
+        // The prompt rides no event and no span: the host's sink holds it
+        // on the emitting thread just before the shape's event, and the
+        // relay takes it there — behind its own gate, so a recorder
+        // capturing no prompts drops it unread — and the record carries it
+        // beside the event's own fields. Taken, not read: a second shape
+        // event on the thread carries nothing of the first's prompt.
+        let shape = || {
+            tracing::debug!(
+                target: "dch::model",
+                kind = "model.request_shape",
+                model = "m",
+                system_prompt_chars = 17usize,
+            );
+        };
+        let (handle, sink) = recorder_at(Detail::Full, &[Capture::Prompts]);
+        let captured = relayed(&handle, &sink, || {
+            hold_request_prompt(Some("the system prompt"));
+            shape();
+        });
+        let lifted = of_kind(&captured, Kind::ModelRequestShape);
+        assert_eq!(lifted.len(), 1, "one record: {captured:?}");
+        assert_eq!(
+            lifted[0].data["system_prompt"],
+            json!("the system prompt"),
+            "the held prompt rides the record: {lifted:?}"
+        );
+        assert_eq!(lifted[0].data["model"], json!("m"), "{lifted:?}");
+        assert_eq!(
+            lifted[0].data["system_prompt_chars"],
+            json!(17),
+            "{lifted:?}"
+        );
+        assert!(
+            of_kind(&captured, Kind::TraceSpan).is_empty(),
+            "and no span came of it: {captured:?}"
+        );
+
+        let (handle, sink) = recorder_at(Detail::Full, &[]);
+        let withheld = relayed(&handle, &sink, || {
+            hold_request_prompt(Some("the system prompt"));
+            shape();
+        });
+        let lifted = of_kind(&withheld, Kind::ModelRequestShape);
+        assert_eq!(lifted.len(), 1, "the record still is: {withheld:?}");
+        assert!(
+            lifted[0].data.get("system_prompt").is_none(),
+            "behind the prompt gate, as an event's field would be: {lifted:?}"
+        );
+        assert_eq!(
+            lifted[0].data["system_prompt_chars"],
+            json!(17),
+            "the length is metadata, and rides: {lifted:?}"
+        );
+
+        let (handle, sink) = recorder_at(Detail::Full, &[Capture::Prompts]);
+        let twice = relayed(&handle, &sink, || {
+            hold_request_prompt(Some("the first's prompt"));
+            shape();
+            shape();
+        });
+        let lifted = of_kind(&twice, Kind::ModelRequestShape);
+        assert_eq!(lifted.len(), 2, "{twice:?}");
+        assert_eq!(
+            lifted[0].data["system_prompt"],
+            json!("the first's prompt"),
+            "{lifted:?}"
+        );
+        assert!(
+            lifted[1].data.get("system_prompt").is_none(),
+            "taken once: the second event holds nothing: {lifted:?}"
         );
     }
 

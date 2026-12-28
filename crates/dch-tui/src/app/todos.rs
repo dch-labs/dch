@@ -101,8 +101,9 @@ impl TuiApp {
     /// Every row of the live block — marker or expanded body — drives
     /// the session's Follow/Suppressed mode, as tool blocks do; a
     /// completed section's rows toggle that section's display alone.
-    /// Returns whether the press belonged to a thinking section at
-    /// all, so callers can fall through to the tool rows.
+    /// Under Quiet no thinking row stands, so the press never belongs
+    /// to one. Returns whether the press belonged to a thinking
+    /// section at all, so callers can fall through to the tool rows.
     pub(crate) fn toggle_thinking_at(&mut self, column: u16, row: u16) -> bool {
         let Some(view) = self.pointer.last_view else {
             return false;
@@ -562,8 +563,10 @@ pub(crate) struct ExpansionState {
     /// Follow renders live reasoning expanded and auto-collapses at
     /// graduation; Suppressed renders every stream collapsed from its
     /// first delta. Only clicks on the live row change it — completed
-    /// sections toggle their own display and leave this untouched.
-    /// Session-only: never persisted, every session starts in Follow.
+    /// sections toggle their own display and leave this untouched, and
+    /// under Quiet the live row does not render, so nothing changes it
+    /// there. Session-only: never persisted, every session starts in
+    /// Follow.
     pub(crate) thinking_mode: ThinkingMode,
 
     /// Which completed thinking sections render expanded, by block key.

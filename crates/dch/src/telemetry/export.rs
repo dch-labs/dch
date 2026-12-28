@@ -77,28 +77,29 @@ impl SharedOtel {
     ///
     /// A copy of the layer still held elsewhere, or the provider's own
     /// flush or shutdown failing, in the SDK's words.
-    pub(crate) fn shut_down(self) -> Result<(), String> {
-        let Ok(layer) = Arc::try_unwrap(self.layer) else {
-            return Err("the exporter's layer is still in the subscriber".to_string());
-        };
-        layer.shutdown().map_err(|error| error.to_string())
+    pub(crate) fn shut_down(&self) -> Result<(), String> {
+        // The pinned loopctl takes the teardown by reference (idempotent):
+        // the slot, the install and this hook all hold clones of the layer,
+        // and a consuming call could not run through them — the meter's
+        // final flush would be lost on every exit.
+        self.layer.shutdown().map_err(|error| error.to_string())
     }
 }
 
-/// Build the exporter for `otlp` over the recorder's metrics hooks, under
-/// `policy`.
+/// Build the exporter for `otlp` over the recorder's metrics hooks, under `policy`.
 ///
 /// `policy` is the sink's own — the global one narrowed to the table's
-/// `capture` list — and every content decision is read from it: the prompt
-/// switch and the content target's admission follow `captures`, so a class
-/// the global policy withholds, by its `capture` set or its `detail`, never
-/// turns either on however the table lists it.
+/// `capture` list — and the content target's admission is read from it, so
+/// a class the global policy withholds, by its `capture` set or its
+/// `detail`, never reaches the export however the table lists it.
 ///
-/// The prompt switch is set once the layer stands: the layer reads nothing
-/// of it, but every span it forwards from here on is recorded under it, so
-/// the tree at `DEBUG` travels without the prompt unless the sink captures
-/// `prompts` — and a table the exporter cannot be built from leaves the
-/// switch where it was, since nothing stands to export under it. A
+/// The process-wide switches are not this builder's: the caller sets them
+/// once from the content the destinations built serve, this exporter's
+/// `policy` among them, and a table the exporter cannot be built from
+/// contributes nothing — so a refused exporter leaves the turn's input and
+/// reply and a tool call's arguments and result off the shared span rather
+/// than published to every subscriber with no destination served. Only the
+/// raw `query` is withheld by key. A
 /// collector that cannot be reached is not the builder's to know: the
 /// exporter posts on its own clock, and a post that fails is lost there,
 /// with no retry of it — the only refusals here are a configuration the
@@ -108,14 +109,33 @@ impl SharedOtel {
 ///
 /// The exporter's own reason, in the SDK's words, when the layer cannot be
 /// built from the configuration — an endpoint it cannot parse, a client it
-/// cannot start.
+/// cannot start — and the transport refusal for an endpoint a credential
+/// rides over cleartext ([`credential_transport_refusal`]), the table's
+/// headers and the environment's for the trace signal
+/// ([`environment_header_names`]) judged alike. Every variable of the
+/// environment the build reads comes through `lookup`.
 #[cfg(feature = "telemetry-otel")]
 pub(crate) fn build(
     otlp: &OtlpSinkOptions,
     policy: &ContentPolicy,
     agent: Arc<MetricsObserver>,
     registry: Arc<MetricsRegistry>,
+    lookup: super::EnvLookup<'_>,
 ) -> Result<SharedOtel, String> {
+    let environment = environment_header_names(TRACE_HEADERS_VAR, lookup);
+    let headers = otlp
+        .headers
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .chain(environment.iter().map(String::as_str));
+    if let Some(refusal) = credential_transport_refusal(
+        &otlp.endpoint,
+        "the otlp sink's endpoint",
+        headers,
+        |name| lookup(name).ok().map(std::ffi::OsString::from),
+    ) {
+        return Err(refusal);
+    }
     let metrics = match otlp.metrics {
         dch_telemetry::MetricsMode::Off => None,
         dch_telemetry::MetricsMode::SpanAttributes => Some(OtelMetricsMode::SpanAttributes),
@@ -130,19 +150,111 @@ pub(crate) fn build(
         observer: Some(agent),
         registry: Some(registry),
         headers: otlp.headers.clone(),
-        withheld_fields: Vec::new(),
+        withheld_fields: vec![loopctl::tracing_spans::fields::QUERY.to_owned()],
     };
     let layer = loopctl_otel::otel_layer(&config).map_err(|error| error.to_string())?;
-    #[cfg(test)]
-    let _switch = crate::telemetry::test_support::lock_prompt_switch();
-    loopctl::tracing_spans::set_prompt_capture(policy.captures(Capture::Prompts));
-    let content = [Capture::Prompts, Capture::Responses, Capture::ToolIo]
-        .into_iter()
-        .any(|class| policy.captures(class));
     Ok(SharedOtel {
         layer: Arc::new(layer),
-        admits: admission(content),
+        admits: admission(captures_content(policy)),
     })
+}
+
+/// Whether `policy` serves any content class, the one judgment both
+/// exporters' gates are built from.
+///
+/// A prompt, a reply or tool I/O captured under the policy — the trace
+/// exporter's own read, which the logs pipeline takes too, so the two gates
+/// admit the content target together or hold it together.
+#[cfg(feature = "telemetry-otel")]
+pub(crate) fn captures_content(policy: &ContentPolicy) -> bool {
+    [Capture::Prompts, Capture::Responses, Capture::ToolIo]
+        .into_iter()
+        .any(|class| policy.captures(class))
+}
+
+/// The transport refusal for `endpoint`, when a header name carries a credential to it.
+///
+/// Judged where an exporter is built, once a value rides the header — never
+/// by the loader, which reads the table before the environment does and
+/// would refuse a dormant table a launch builds no exporter from. The names
+/// are whatever the caller's exporter will send: a table's resolved headers
+/// and, for an OTLP exporter, the environment's for its signal
+/// ([`environment_header_names`]), since the SDK merges those beside the
+/// table's and a credential the environment states rides the endpoint as a
+/// table's does. A name
+/// that of a credential ([`dch_config::is_credential_header`]) reaches the
+/// endpoint on every export, so the endpoint must satisfy
+/// [`dch_config::require_secure_url`]: `https://`, or `http://` on a loopback
+/// host with no proxy the connection would use standing before it, the
+/// bypass list counted through `lookup`. A set naming none of them
+/// builds on the scheme check the loader made alone. The refusal names
+/// `what`, never the endpoint, which may carry a credential in its userinfo
+/// or its query.
+pub(crate) fn credential_transport_refusal<'h>(
+    endpoint: &str,
+    what: &str,
+    headers: impl IntoIterator<Item = &'h str>,
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<String> {
+    headers
+        .into_iter()
+        .any(dch_config::is_credential_header)
+        .then(|| {
+            dch_config::require_secure_url_from(endpoint, what, lookup)
+                .err()
+                .map(|err| err.to_string())
+        })
+        .flatten()
+}
+
+/// The OTLP header variable every signal falls back to when its own is unset.
+///
+/// The one the SDK reads for a signal whose own variable the environment
+/// does not hold, so it is judged with that signal's headers too.
+#[cfg(feature = "telemetry-otel")]
+pub(crate) const OTEL_EXPORTER_OTLP_HEADERS: &str = "OTEL_EXPORTER_OTLP_HEADERS";
+
+/// The trace exporter's own header variable.
+///
+/// What the trace exporter merges beside the table's headers
+/// ([`environment_header_names`]), and what its transport refusal judges.
+#[cfg(feature = "telemetry-otel")]
+pub(crate) const TRACE_HEADERS_VAR: &str = "OTEL_EXPORTER_OTLP_TRACES_HEADERS";
+
+/// The logs exporter's own header variable.
+///
+/// The logs pipeline's counterpart of [`TRACE_HEADERS_VAR`]: merged beside
+/// the table's headers, and judged by the logs' own transport refusal.
+#[cfg(feature = "telemetry-otel-logs")]
+pub(crate) const LOGS_HEADERS_VAR: &str = "OTEL_EXPORTER_OTLP_LOGS_HEADERS";
+
+/// The header names the exporter for `signal_var` merges from the
+/// environment, as it reads them.
+///
+/// The SDK's rule for both its transports: the signal's own variable and,
+/// only when that is unset, the common one — never both — as comma-separated
+/// `key=value` pairs with both sides trimmed, an entry whose key or value is
+/// empty dropped. Read here through `lookup` so the transport refusal judges
+/// a credential the environment states as it judges one the table names: the
+/// exporter sends either over the endpoint it is given.
+#[cfg(feature = "telemetry-otel")]
+pub(crate) fn environment_header_names(
+    signal_var: &str,
+    lookup: super::EnvLookup<'_>,
+) -> Vec<String> {
+    let Some(text) = lookup(signal_var)
+        .or_else(|_| lookup(OTEL_EXPORTER_OTLP_HEADERS))
+        .ok()
+    else {
+        return Vec::new();
+    };
+    text.split_terminator(',')
+        .map(str::trim)
+        .filter_map(|entry| entry.split_once('='))
+        .map(|(key, value)| (key.trim(), value.trim()))
+        .filter(|(key, value)| !key.is_empty() && !value.is_empty())
+        .map(|(key, _)| key.to_owned())
+        .collect()
 }
 
 /// What the gate admits.

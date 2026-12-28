@@ -21,6 +21,7 @@ use loopctl::tool::builtin::fs::FileSession;
 
 use crate::DchClient;
 use crate::RunnerError;
+use crate::model_events::RequestPromptSink;
 use crate::permission::permission_layer_live;
 use crate::runner::RetirementSink;
 use crate::runner::Runner;
@@ -63,6 +64,7 @@ impl Runner {
             interactive_tools: true,
             todo_nudge: None,
             retirement_sink: None,
+            request_prompt_sink: None,
         }
     }
 }
@@ -223,6 +225,12 @@ pub struct RunnerBuilder<'a> {
     /// [`take_claim_retirements`](Runner::take_claim_retirements)
     /// after its runs instead.
     retirement_sink: Option<RetirementSink>,
+
+    /// The host's sink for the system prompt each build composes.
+    ///
+    /// Set by [`with_request_prompt_sink`](Self::with_request_prompt_sink);
+    /// `None` on a host whose telemetry takes the length alone.
+    request_prompt_sink: Option<RequestPromptSink>,
 }
 
 /// The host-supplied halves of the todo nudge.
@@ -537,6 +545,26 @@ impl RunnerBuilder<'_> {
         self
     }
 
+    /// Register the host's sink for the system prompt a build composes.
+    ///
+    /// Called once per build, on the thread that emits the request shape's
+    /// event and just before it: with the prompt while the process-wide
+    /// prompt switch is on, with `None` otherwise, so nothing an earlier
+    /// build held stands in for this one's. The prompt rides no `tracing`
+    /// event or span — both are shown to every layer, a `DEBUG` log among
+    /// them — so the host's relay reads it from this sink for the records
+    /// of the sinks that capture prompts, and no log layer prints it. A
+    /// host that registers no sink gives its records the shape and the
+    /// prompt's length alone.
+    #[must_use]
+    pub fn with_request_prompt_sink(
+        mut self,
+        sink: impl Fn(Option<&str>) + Send + Sync + 'static,
+    ) -> Self {
+        self.request_prompt_sink = Some(Arc::new(sink));
+        self
+    }
+
     /// Assemble the [`Runner`].
     ///
     /// Constructs the provider client, composes the system prompt (role,
@@ -612,6 +640,7 @@ impl RunnerBuilder<'_> {
             &registry,
             resolved_window,
             session_config.system_prompt.as_deref(),
+            self.request_prompt_sink.as_ref(),
         );
         let run_config = self.config.to_run_config();
 
