@@ -384,9 +384,15 @@ impl TuiApp {
     /// `permission_mode` that differs from the panel's previous config is a
     /// classification, not a choice, and can be a damaged restore's settled
     /// mode catching up with its layers. A reload's mode therefore reaches
-    /// the gate only through the driver's committed verdict, with the
-    /// generation check and the settled-mode restore a failed rebuild
-    /// already makes. Answers whether the command crossed to a loop.
+    /// the gate only through the driver's committed verdict: the command
+    /// carries the mode the cell held when it was keyed
+    /// ([`SessionCommand::Mode::deferred_from`]), and the driver writes the
+    /// reloaded mode into the cell once the rebuild stands — only while the
+    /// cell still holds that mode, so a newer `/mode` keyed meanwhile is the
+    /// one that stands — or leaves the cell where it was when the rebuild
+    /// fails, with the generation check and the settled-mode restore a
+    /// failed rebuild already makes. Answers whether the command crossed to
+    /// a loop.
     pub(crate) fn move_permission_mode_live(
         &mut self,
         defaults: Option<Box<dch_config::DchConfig>>,
@@ -394,11 +400,17 @@ impl TuiApp {
         defaults_written: bool,
         live: bool,
     ) -> bool {
-        if live && let Some(cell) = self.permission.permission_mode_cell.as_ref() {
-            *cell
+        let cell = self.permission.permission_mode_cell.as_ref();
+        let mut deferred_from = None;
+        if let Some(cell) = cell {
+            let mut cell = cell
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                self.config.runner.permission_mode;
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if live {
+                *cell = self.config.runner.permission_mode;
+            } else {
+                deferred_from = Some(*cell);
+            }
         }
         self.send_command(SessionCommand::Mode {
             mode: self.config.runner.permission_mode,
@@ -407,6 +419,7 @@ impl TuiApp {
             defaults,
             defaults_hash,
             defaults_written,
+            deferred_from,
         })
     }
 

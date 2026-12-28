@@ -120,6 +120,7 @@ pub(crate) async fn apply_session_command(
             defaults,
             defaults_hash,
             defaults_written,
+            deferred_from,
         } => {
             Box::pin(move_mode(
                 runner,
@@ -133,6 +134,7 @@ pub(crate) async fn apply_session_command(
                     defaults,
                     defaults_hash,
                     written: defaults_written,
+                    deferred_from,
                 },
             ))
             .await;
@@ -849,6 +851,7 @@ mod tests {
                 defaults: None,
                 defaults_hash: None,
                 defaults_written: true,
+                deferred_from: None,
             },
             &mut context,
         )
@@ -924,6 +927,7 @@ mod tests {
                 defaults: None,
                 defaults_hash: None,
                 defaults_written: true,
+                deferred_from: None,
             },
             &mut context,
         )
@@ -949,6 +953,7 @@ mod tests {
                 defaults: None,
                 defaults_hash: None,
                 defaults_written: true,
+                deferred_from: None,
             },
             &mut context,
         )
@@ -2978,6 +2983,7 @@ mod tests {
                 defaults: None,
                 defaults_hash: None,
                 written: true,
+                deferred_from: None,
             },
         )
         .await;

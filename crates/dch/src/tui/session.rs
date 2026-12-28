@@ -1534,16 +1534,24 @@ fn git_branch(workdir: &Path) -> Option<String> {
 /// not flushed yet; with none waiting, the file's content stands under the
 /// queued envelope. A launch-flag-named mode still outranks the queued one.
 ///
-/// None of this lands over a record the writer wrote after the newest
-/// queued save was handed over: that record already carries the envelope —
-/// a publish clones the saver as it stands — and its recall is the fresher,
-/// so folding the older queue over it would trade a finished prompt's
-/// recall for the queue's. The record stands whole in that case.
+/// None of this lands over a record the queue does not extend: a disk
+/// record whose rows already carry the queued transcript's, or whose recall
+/// holds prompts beyond the queued envelope's, already carries the envelope
+/// — a publish clones the saver as it stands — and its content is the
+/// fresher, so folding the older queue over it would trade a finished
+/// prompt's rows and recall for the queue's. That judgment is made on
+/// content, by provenance
+/// ([`disk_supersedes_queued`](crate::resume::disk_supersedes_queued)),
+/// before the machine file is read, and handed in as `superseded`: the same
+/// decision picks the machine floor, so the record the resume keeps and the
+/// history it is judged against are one choice. The record stands whole in
+/// that case.
 fn adopt_queued_snapshots(
     outcome: &mut crate::resume::ResumeOutcome,
     queued: crate::tui::transcript::QueuedForResume,
+    superseded: bool,
 ) {
-    if outcome.saved_at > queued.saved_at {
+    if superseded {
         return;
     }
     outcome.saved_at = queued.saved_at;
@@ -1633,11 +1641,14 @@ fn adopt_resumed_permission_mode(
 /// newest queued state is folded over the file's: a transcript still
 /// waiting on the writer is adopted in place of the stale file, and the
 /// envelope of any queued save — a commit the writer has not landed —
-/// over the file's own, whatever the writer's timing. The disk machine
-/// snapshot is judged against the transcript the resume keeps, chosen by
-/// the same rule before the machine file is read: the queued transcript's
-/// stamp when the queue is the newer record, the disk's own when the disk
-/// was written after the queued envelope.
+/// over the file's own, whatever the writer's timing. Which of the two is
+/// the newer record is judged by provenance, never by the stamps the clocks
+/// wrote ([`disk_supersedes_queued`](crate::resume::disk_supersedes_queued)):
+/// the queue while its rows extend the disk's, the disk once they do not.
+/// The disk machine snapshot is judged against the transcript the resume
+/// keeps, chosen by that one decision before the machine file is read: the
+/// queued transcript's stamp when the queue is the newer record, the disk's
+/// own when the disk supersedes the queue.
 fn load_resumable_session(
     id: &str,
     transcript: &TranscriptHandle,
@@ -1652,15 +1663,25 @@ fn load_resumable_session(
         return None;
     };
     let queued = transcript.latest_queued_for(target);
-    let stamps = queued.as_ref().map(|queued| crate::resume::QueuedStamps {
-        envelope: queued.saved_at,
-        transcript: queued
-            .transcript
-            .as_ref()
-            .map(|transcript| transcript.saved_at),
-    });
-    let Ok(mut outcome) =
-        crate::resume::load_for_resume_in_with_floor(target, sessions_root, stamps.as_ref())
+    let provenance = queued
+        .as_ref()
+        .map(|queued| crate::resume::QueuedProvenance {
+            rows: queued
+                .transcript
+                .as_ref()
+                .map(|transcript| transcript.messages.as_slice()),
+            retried: queued
+                .transcript
+                .as_ref()
+                .is_some_and(|transcript| transcript.retried),
+            own_history: queued.own_history.as_slice(),
+            transcript_saved_at: queued
+                .transcript
+                .as_ref()
+                .map(|transcript| transcript.saved_at),
+        });
+    let Ok((mut outcome, superseded)) =
+        crate::resume::load_for_resume_in_with_floor(target, sessions_root, provenance.as_ref())
     else {
         post_session_notice(
             session_tx,
@@ -1669,7 +1690,7 @@ fn load_resumable_session(
         return None;
     };
     if let Some(queued) = queued {
-        adopt_queued_snapshots(&mut outcome, queued);
+        adopt_queued_snapshots(&mut outcome, queued, superseded);
     }
     Some((target, outcome))
 }
@@ -2192,6 +2213,7 @@ mod tests {
                 tokens: crate::session::SessionTokens::default(),
                 machine: None,
                 saved_at: chrono::Utc::now(),
+                retried: false,
             }),
             model: "fresh".to_string(),
             permission_mode: None,
@@ -2199,9 +2221,10 @@ mod tests {
             overlay: queued_overlay,
             saved_at: chrono::Utc::now(),
             history: vec!["the queued prompt".to_string()],
+            own_history: vec!["the queued prompt".to_string()],
             defaults_hash: Some(2),
         };
-        adopt_queued_snapshots(&mut outcome, queued);
+        adopt_queued_snapshots(&mut outcome, queued, false);
         assert_eq!(
             outcome
                 .overlay
@@ -2376,10 +2399,8 @@ mod tests {
             ),
         ));
         let now = chrono::Utc::now();
-        handle.send(
-            vec![user("T1's turn")],
-            crate::session::SessionTokens::default(),
-        );
+        let t1 = user("T1's turn");
+        handle.send(vec![t1.clone()], crate::session::SessionTokens::default());
         saver
             .save_machine(
                 &[loopctl::message::Message::user("M1's history")],
@@ -2390,11 +2411,11 @@ mod tests {
             .expect("the machine snapshot lands between the two");
         saver
             .save_at(
-                &[user("T2's completed turn")],
+                &[t1, user("T2's completed turn")],
                 crate::session::SessionTokens::default(),
                 now + chrono::Duration::hours(1),
             )
-            .expect("the disk record is the newer");
+            .expect("the disk record carries the queued turn and more: the newer record");
 
         let (tx, _rx) = mpsc::unbounded_channel();
         let (_, outcome) =
@@ -2462,6 +2483,52 @@ mod tests {
         assert!(
             outcome.machine.is_some_and(|machine| !machine.is_empty()),
             "and M1, fresh against it, is adopted with it"
+        );
+
+        // The floor is the adopted transcript's publish moment, never the
+        // disk record's: a disk machine snapshot stamped after the disk
+        // record but before the queued publish predates the transcript the
+        // resume keeps, and reads as absent.
+        let stale_base = tempfile::tempdir().expect("sessions tempdir");
+        let stale_id = uuid::Uuid::new_v4();
+        let stale_saver = crate::session::SessionSaver::with_base_dir(
+            stale_id,
+            "the model".to_string(),
+            stale_base.path().to_path_buf(),
+        );
+        stale_saver
+            .save_at(
+                &[user("the older disk turn")],
+                crate::session::SessionTokens::default(),
+                now - chrono::Duration::hours(1),
+            )
+            .expect("the disk record is the older");
+        stale_saver
+            .save_machine(
+                &[loopctl::message::Message::user("M1's history")],
+                now - chrono::Duration::minutes(30),
+                0,
+                crate::session::MachinePairing::Display,
+            )
+            .expect("the machine snapshot lands after the disk record, before the publish");
+        let stale_handle = TranscriptHandle::handle_without_writer(Arc::new(
+            crate::session::SessionSaver::with_base_dir(
+                stale_id,
+                "the model".to_string(),
+                stale_base.path().to_path_buf(),
+            ),
+        ));
+        stale_handle.send(
+            vec![user("T1's newer turn")],
+            crate::session::SessionTokens::default(),
+        );
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_, outcome) =
+            load_resumable_session(&stale_id.to_string(), &stale_handle, stale_base.path(), &tx)
+                .expect("it loads");
+        assert!(
+            outcome.machine.is_none(),
+            "M1, fresh against the disk record, is stale against the queued transcript the resume keeps"
         );
     }
 
@@ -2607,6 +2674,12 @@ mod tests {
             "the newer disk recall stands over the older queued envelope's"
         );
         assert_eq!(
+            outcome.saved_at,
+            first + chrono::Duration::seconds(1),
+            "and the record stands whole: its stamp is the one the machine floor and the next \
+             save read, not the envelope's queue moment"
+        );
+        assert_eq!(
             outcome.overlay.get("display.theme"),
             Some(&toml::Value::String("nord".to_string())),
             "and the record's own layer, which the publish's cloned saver already carried"
@@ -2617,6 +2690,200 @@ mod tests {
                 .iter()
                 .any(|message| matches!(message, dch_tui::TuiMessage::User { text, .. } if text == "the finished turn")),
             "with the finished prompt's row beside its recall"
+        );
+    }
+
+    /// Poll until `holds` does, within five seconds, or panic naming `what`.
+    fn wait_until(what: &str, mut holds: impl FnMut() -> bool) {
+        let started = std::time::Instant::now();
+        while !holds() {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "{what} did not land within the bound"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_resume_keeps_a_completed_queued_turn_the_clock_dates_before_the_disk_record() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // Turn A is on disk, stamped while the clock ran ahead; the clock is
+        // corrected back, turn B completes, and its display save fails against
+        // a read-only store, owed with A's row before it. By stamps the disk
+        // reads as the newer record and the resume drops B; by rows the owed
+        // transcript extends the disk's, and the resume adopts the turn.
+        let base = tempfile::tempdir().expect("sessions tempdir");
+        let id = uuid::Uuid::new_v4();
+        let saver = Arc::new(
+            crate::session::SessionSaver::with_base_dir(
+                id,
+                "the model".to_string(),
+                base.path().to_path_buf(),
+            )
+            .with_history(vec!["turn A".to_string(), "turn B".to_string()]),
+        );
+        let ahead = chrono::Utc::now() + chrono::Duration::hours(1);
+        let a = user("turn A");
+        let b = user("turn B");
+        saver
+            .save_at(
+                std::slice::from_ref(&a),
+                crate::session::SessionTokens::default(),
+                ahead,
+            )
+            .expect("turn A stands, stamped ahead of the correction");
+        let (handle, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
+        let dir = base.path().join(id.to_string());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555))
+            .expect("the session directory goes read-only");
+        handle.send(vec![a, b], crate::session::SessionTokens::default());
+        wait_until("the publish is owed", || {
+            handle.latest_queued_for(id).is_some_and(|queued| {
+                queued
+                    .transcript
+                    .is_some_and(|transcript| transcript.retried)
+            })
+        });
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))
+            .expect("the session directory is writable again");
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_, outcome) = load_resumable_session(&id.to_string(), &handle, base.path(), &tx)
+            .expect("the file loads");
+        worker.join();
+        assert!(
+            outcome.messages.iter().any(|message| matches!(message,
+                dch_tui::TuiMessage::User { text, .. } if text == "turn B")),
+            "the completed turn's rows are adopted over the disk record the clock dated later"
+        );
+        assert_eq!(
+            outcome.history,
+            vec!["turn A".to_string(), "turn B".to_string()],
+            "with the owed transcript's recall"
+        );
+        assert!(
+            outcome.saved_at < ahead,
+            "under the queued transcript's stamp: the one the machine floor followed"
+        );
+    }
+
+    #[test]
+    fn a_resume_keeps_the_disk_record_that_carries_the_queued_rows_and_more() {
+        // Turn B's publish waits on a stalled writer when another writer
+        // lands a record carrying A's and B's rows and a turn beyond them.
+        // The disk is the newer record by content, whatever the stamps say:
+        // the resume keeps it, and the waiting transcript neither replaces
+        // the newer rows nor dates the machine floor.
+        let base = tempfile::tempdir().expect("sessions tempdir");
+        let id = uuid::Uuid::new_v4();
+        let saver = crate::session::SessionSaver::with_base_dir(
+            id,
+            "the model".to_string(),
+            base.path().to_path_buf(),
+        );
+        let a = user("turn A");
+        let b = user("turn B");
+        let handle = TranscriptHandle::handle_without_writer(Arc::new(
+            crate::session::SessionSaver::with_base_dir(
+                id,
+                "the model".to_string(),
+                base.path().to_path_buf(),
+            )
+            .with_history(vec!["turn A".to_string(), "turn B".to_string()]),
+        ));
+        handle.send(
+            vec![a.clone(), b.clone()],
+            crate::session::SessionTokens::default(),
+        );
+        let landed = chrono::Utc::now() + chrono::Duration::hours(1);
+        saver
+            .save_at(
+                &[a, b, user("turn C")],
+                crate::session::SessionTokens::default(),
+                landed,
+            )
+            .expect("the other writer's record lands, stamped after the waiting publish");
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_, outcome) = load_resumable_session(&id.to_string(), &handle, base.path(), &tx)
+            .expect("the file loads");
+        assert!(
+            outcome.messages.iter().any(|message| matches!(message,
+                dch_tui::TuiMessage::User { text, .. } if text == "turn C")),
+            "the disk transcript, which carries the queued rows and more, is the one kept"
+        );
+        assert_eq!(
+            outcome.saved_at, landed,
+            "and it dates the machine floor, not the waiting transcript"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_resume_keeps_the_disk_record_over_an_owed_transcript_of_another_lineage() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // Turn B's publish is owed behind a read-only store when another
+        // writer lands a record of another lineage — rows that neither extend
+        // B's nor are extended by them. The owed transcript's own write would
+        // give way to that file, so the resume keeps the disk record too; a
+        // first publish waiting instead would land over it, and be adopted.
+        let base = tempfile::tempdir().expect("sessions tempdir");
+        let id = uuid::Uuid::new_v4();
+        let saver = Arc::new(
+            crate::session::SessionSaver::with_base_dir(
+                id,
+                "the model".to_string(),
+                base.path().to_path_buf(),
+            )
+            .with_history(vec!["turn A".to_string(), "turn B".to_string()]),
+        );
+        let a = user("turn A");
+        let b = user("turn B");
+        saver
+            .save_at(
+                std::slice::from_ref(&a),
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("turn A stands");
+        let (handle, worker) = TranscriptWorker::spawn(Arc::clone(&saver));
+        let dir = base.path().join(id.to_string());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555))
+            .expect("the session directory goes read-only");
+        handle.send(vec![a, b], crate::session::SessionTokens::default());
+        wait_until("the publish is owed", || {
+            handle.latest_queued_for(id).is_some_and(|queued| {
+                queued
+                    .transcript
+                    .is_some_and(|transcript| transcript.retried)
+            })
+        });
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))
+            .expect("the session directory is writable again");
+        let other = crate::session::SessionSaver::with_base_dir(
+            id,
+            "the model".to_string(),
+            base.path().to_path_buf(),
+        );
+        other
+            .save_at(
+                &[user("another lineage's turn")],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the other lineage's record lands");
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_, outcome) = load_resumable_session(&id.to_string(), &handle, base.path(), &tx)
+            .expect("the file loads");
+        worker.join();
+        assert!(
+            outcome.messages.iter().all(|message| matches!(message,
+                dch_tui::TuiMessage::User { text, .. } if text == "another lineage's turn")),
+            "the disk record stands: the owed transcript's own write would give way to it: {:?}",
+            outcome.messages
         );
     }
 

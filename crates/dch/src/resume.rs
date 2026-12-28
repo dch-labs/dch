@@ -508,46 +508,88 @@ fn scrub_json_strings(
 /// same conditions the session loader reports, mapped once for the
 /// resume flow.
 pub(crate) fn load_for_resume_in(id: Uuid, base: &Path) -> Result<ResumeOutcome, ResumeError> {
-    load_for_resume_in_with_floor(id, base, None)
+    load_for_resume_in_with_floor(id, base, None).map(|(outcome, _)| outcome)
 }
 
-/// The stamps a live resume holds for its target, to judge the disk machine snapshot against.
-///
-/// What the save lane still holds for the session when the disk is read: the
-/// newest display save's stamp, and the publish moment of a transcript still
-/// queued. The two decide which transcript the resume keeps, and the machine
-/// snapshot must be judged against that one — never against a transcript the
-/// resume is about to set aside.
-pub(crate) struct QueuedStamps {
-    /// When the newest queued display save of the session was handed to the writer.
+pub(crate) struct QueuedProvenance<'a> {
+    /// The queued transcript's rows, when a publish waits.
     ///
-    /// The envelope's stamp: a disk record written after it already carries
-    /// that envelope, so the record stands whole and its own content is the
-    /// adopted transcript.
-    pub(crate) envelope: chrono::DateTime<chrono::Utc>,
+    /// Judged against the disk record's rows by identity, the way the
+    /// transcript's own write is judged ([`rows_extend`](crate::session::rows_extend)), whatever either
+    /// stamp says.
+    pub(crate) rows: Option<&'a [TuiMessage]>,
+
+    /// Whether the queued transcript is the retry of a failed write.
+    ///
+    /// Decides a transcript whose rows neither extend the disk's nor are
+    /// extended by them: a retry's write gives way to such a file
+    /// [`SessionError::Superseded`],
+    /// so the disk supersedes it, while a first publish lands over the file
+    /// as last writer, so the resume adopts what the file is about to hold.
+    pub(crate) retried: bool,
+
+    /// The newest queued saver's own recall, for the queue's envelope alone.
+    ///
+    /// With no transcript waiting, the disk record supersedes the envelope
+    /// when its recall carries this one whole and holds prompts beyond it
+    /// ([`recall_outgrows`](crate::session::recall_outgrows)): a publish
+    /// landed after the commit's saver was cloned and carried the envelope
+    /// with it. The envelope rides the adoption otherwise — its own write
+    /// lands over whatever record stands, and so does the adoption.
+    pub(crate) own_history: &'a [String],
 
     /// The publish moment of the queued transcript, when one stands.
     ///
-    /// The adopted content's stamp whenever the queue is the newer record;
-    /// `None` when the queue holds the envelope alone and the disk keeps
-    /// the content.
-    pub(crate) transcript: Option<chrono::DateTime<chrono::Utc>>,
+    /// The machine floor whenever the queue is the newer record; `None` when
+    /// the queue holds the envelope alone and the disk keeps the content.
+    pub(crate) transcript_saved_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Whether the disk record supersedes the queue, by provenance.
+///
+/// The one judgment the live resume's selection and its machine floor share,
+/// made on content rather than on the stamps the clocks wrote. A transcript
+/// in the queue is judged by its rows: the queue is the newer record while
+/// its rows extend the disk's, the disk is while its rows extend the
+/// queued transcript's, and a transcript of another lineage altogether is
+/// judged as its own write would be — a retry gives way, a first publish
+/// lands. An envelope alone is judged by the disk's recall outgrowing the
+/// queued saver's own or not. A clock corrected backwards dates a
+/// completed turn's failed save before the record it grew from; by rows the
+/// queue is still the newer record, and the resume adopts the turn.
+pub(crate) fn disk_supersedes_queued(
+    disk_rows: &[TuiMessage],
+    disk_history: &[String],
+    queued: &QueuedProvenance<'_>,
+) -> bool {
+    let Some(rows) = queued.rows else {
+        return crate::session::recall_outgrows(queued.own_history, disk_history);
+    };
+    if crate::session::rows_extend(disk_rows, rows) {
+        return false;
+    }
+    if crate::session::rows_extend(rows, disk_rows) {
+        return true;
+    }
+    queued.retried
 }
 
 /// Load one saved session for resuming, with the machine snapshot judged against the transcript the resume keeps.
 ///
-/// The live resume's freshness rule, decided before the machine file is
-/// read. With nothing queued the disk transcript is the adopted one and its
-/// own stamp is the floor, as at a launch. With a queued state the record
-/// the resume keeps is chosen the way the adoption chooses it: a disk record
-/// written after the queued envelope's stamp already carries that envelope,
-/// so the disk stands whole and the floor is the disk transcript's stamp; a
-/// newer queued state adopts the queued transcript, and the floor is its
-/// publish moment, or the disk's own when the queue holds the envelope
-/// alone. A machine snapshot that predates the floor reads as absent — the
-/// derive walk over the adopted transcript covers the difference — so the
-/// runner never continues a history older than the transcript the panel
-/// shows.
+/// The live resume's freshness rule, decided by the same provenance as the
+/// adoption ([`disk_supersedes_queued`]) before the machine file is read.
+/// With nothing queued the disk transcript is the adopted one and its own
+/// stamp is the floor, as at a launch. With a queued state the record the
+/// resume keeps is chosen by content: a disk record the queue does not
+/// extend already carries the envelope and the newer content, so the disk
+/// stands whole and the floor is the disk transcript's stamp; a queued state
+/// the disk does not supersede adopts the queued transcript, and the floor
+/// is its publish moment, or the disk's own when the queue holds the
+/// envelope alone. A machine snapshot that predates the floor reads as
+/// absent — the derive walk over the adopted transcript covers the
+/// difference — so the runner never continues a history older than the
+/// transcript the panel shows. Answers the outcome beside whether the disk
+/// superseded the queue, for the adoption to honor.
 ///
 /// # Errors
 ///
@@ -558,13 +600,14 @@ pub(crate) struct QueuedStamps {
 pub(crate) fn load_for_resume_in_with_floor(
     id: Uuid,
     base: &Path,
-    queued: Option<&QueuedStamps>,
-) -> Result<ResumeOutcome, ResumeError> {
+    queued: Option<&QueuedProvenance<'_>>,
+) -> Result<(ResumeOutcome, bool), ResumeError> {
     let loaded = crate::session::load_with_meta_in(id, base)?;
+    let superseded = queued
+        .is_some_and(|queued| disk_supersedes_queued(&loaded.messages, &loaded.history, queued));
     let machine_floor = match queued {
-        Some(queued) if loaded.saved_at > queued.envelope => loaded.saved_at,
-        Some(queued) => queued.transcript.unwrap_or(loaded.saved_at),
-        None => loaded.saved_at,
+        Some(queued) if !superseded => queued.transcript_saved_at.unwrap_or(loaded.saved_at),
+        _ => loaded.saved_at,
     };
     let messages: Vec<TuiMessage> = loaded
         .messages
@@ -584,20 +627,23 @@ pub(crate) fn load_for_resume_in_with_floor(
             ),
             None => (None, 0),
         };
-    Ok(ResumeOutcome {
-        session_id: id,
-        model: loaded.model,
-        messages,
-        tokens: loaded.tokens,
-        machine,
-        machine_compactions,
-        title: loaded.title,
-        permission_mode: loaded.permission_mode,
-        overlay: loaded.overlay,
-        history: loaded.history,
-        defaults_hash: loaded.defaults_hash,
-        saved_at: loaded.saved_at,
-    })
+    Ok((
+        ResumeOutcome {
+            session_id: id,
+            model: loaded.model,
+            messages,
+            tokens: loaded.tokens,
+            machine,
+            machine_compactions,
+            title: loaded.title,
+            permission_mode: loaded.permission_mode,
+            overlay: loaded.overlay,
+            history: loaded.history,
+            defaults_hash: loaded.defaults_hash,
+            saved_at: loaded.saved_at,
+        },
+        superseded,
+    ))
 }
 
 /// Reconstruct the agent-facing conversation from the display model.

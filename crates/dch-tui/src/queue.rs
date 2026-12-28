@@ -410,6 +410,17 @@ pub enum SessionCommand {
         /// `true` for a `/setg` write and a `/unsetg` that removed a default;
         /// `false` for a reload of a file the command left as it stood.
         defaults_written: bool,
+
+        /// The mode the shared cell held when the command was keyed, when
+        /// the display left the flip to the driver.
+        ///
+        /// `None` for an operator's `/mode` or `/unset permission_mode`:
+        /// the display flipped the cell on the spot, so it already carries
+        /// `mode`. `Some(was)` for a reload of the defaults, which writes
+        /// no cell: the driver commits `mode` once the rebuild stands,
+        /// writing the cell only while it still holds `was`, so a newer
+        /// explicit `/mode` keyed meanwhile is never overwritten.
+        deferred_from: Option<dch_config::PermissionMode>,
     },
 
     /// Rebuild the runner on a different provider, carrying the

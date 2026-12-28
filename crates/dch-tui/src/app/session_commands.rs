@@ -8722,7 +8722,12 @@ mod tests {
             value: "read_only".to_string(),
         });
         let crate::queue::Submission::Command {
-            command: SessionCommand::Mode { mode, .. },
+            command:
+                SessionCommand::Mode {
+                    mode,
+                    deferred_from,
+                    ..
+                },
         } = rx.try_recv().expect("the moved mode crosses to the driver")
         else {
             panic!("a moved mode is a mode command")
@@ -8731,6 +8736,11 @@ mod tests {
             mode,
             dch_config::PermissionMode::ReadOnly,
             "the driver is asked for the mode the file now defaults to"
+        );
+        assert_eq!(
+            deferred_from,
+            Some(running),
+            "and told the mode the cell held, to commit under once the rebuild stands"
         );
         assert_eq!(
             *cell
@@ -8743,7 +8753,12 @@ mod tests {
             name: Some("interactive".to_string()),
         });
         let crate::queue::Submission::Command {
-            command: SessionCommand::Mode { mode, .. },
+            command:
+                SessionCommand::Mode {
+                    mode,
+                    deferred_from,
+                    ..
+                },
         } = rx
             .try_recv()
             .expect("the operator's mode crosses to the driver")
@@ -8751,6 +8766,10 @@ mod tests {
             panic!("a /mode is a mode command")
         };
         assert_eq!(mode, dch_config::PermissionMode::Interactive);
+        assert_eq!(
+            deferred_from, None,
+            "the operator's move flipped the cell itself: nothing is left for the driver to commit"
+        );
         assert_eq!(
             *cell
                 .lock()

@@ -393,6 +393,7 @@ impl TranscriptHandle {
             tokens,
             saved_at,
             revision: 0,
+            envelope_revision: 0,
             retried: false,
             saver,
         });
@@ -634,6 +635,10 @@ impl TranscriptHandle {
             }
             WaitingDisplay::Metadata { saver, .. } => saver.settings_over_the_file().into_parts(),
         };
+        let own_history = match envelope {
+            WaitingDisplay::Published(snapshot) => snapshot.saver.history().to_vec(),
+            WaitingDisplay::Metadata { saver, .. } => saver.history().to_vec(),
+        };
         let transcript = newest_published(&pending, id).map(|display| QueuedTranscript {
             messages: display.messages.clone(),
             tokens: display.tokens,
@@ -657,6 +662,7 @@ impl TranscriptHandle {
                     )
                 }),
             saved_at: display.saved_at,
+            retried: display.retried,
         });
         Some(QueuedForResume {
             transcript,
@@ -664,6 +670,7 @@ impl TranscriptHandle {
             model,
             overlay,
             history,
+            own_history,
             defaults_hash,
             permission_mode,
             title,
@@ -1273,6 +1280,16 @@ struct TranscriptSnapshot {
     /// supersession reads this; the file's own stamp stays `saved_at`.
     revision: u64,
 
+    /// The freshness of the envelope this publish carries, in queue counts.
+    ///
+    /// Its own revision at the publish, and a fresh count whenever a commit
+    /// restamps the waiting transcript in place
+    /// ([`push_metadata`](PendingSaves::push_metadata)): the resume reads
+    /// the newest envelope by it ([`newest_for`]) while the pairing revision
+    /// stands, so an envelope a newer metadata save knows nothing of is not
+    /// passed over for that save's.
+    envelope_revision: u64,
+
     /// The live record this publish's landed write settles, when an
     /// adoption restamped it under a standing flag.
     ///
@@ -1558,6 +1575,20 @@ impl WaitingDisplay {
         }
     }
 
+    /// The freshness of the envelope this entry carries, in queue counts.
+    ///
+    /// What the resume's envelope read compares ([`newest_for`]): a publish
+    /// takes its own count and a fresh one each time a commit restamps it in
+    /// place, so the envelope it carries is judged newer than a metadata
+    /// save queued before that commit, whatever the pairing revision says;
+    /// a metadata save's envelope is as fresh as its queue count.
+    fn envelope_revision(&self) -> u64 {
+        match self {
+            Self::Published(snapshot) => snapshot.envelope_revision,
+            Self::Metadata { revision, .. } => *revision,
+        }
+    }
+
     /// The saver this entry carries, in either arm.
     ///
     /// The one identity a clone and the entry it was cloned from are
@@ -1585,9 +1616,11 @@ impl WaitingDisplay {
 
     /// Mark a published transcript as the retry of a write that failed.
     ///
-    /// The queue's word when it moves an owed entry back into the writer's
-    /// way: the write that follows is judged against the file's rows, where
-    /// a fresh publish is not.
+    /// The queue's word when a write fails and the entry goes owed, read
+    /// again when the queue moves it back into the writer's way: the write
+    /// that follows is judged against the file's rows, where a fresh publish
+    /// is not, and a resume reads the same mark to judge the entry as that
+    /// write would go.
     fn mark_retried(&mut self) {
         if let Self::Published(snapshot) = self {
             snapshot.retried = true;
@@ -1979,6 +2012,7 @@ impl PendingSaves {
     fn push_display(&mut self, mut snapshot: TranscriptSnapshot) -> u64 {
         self.resettle_retry();
         snapshot.revision = self.next_revision();
+        snapshot.envelope_revision = snapshot.revision;
         let revision = snapshot.revision;
         let id = snapshot.saver.session_id();
         let carried: Vec<_> = self
@@ -2057,11 +2091,13 @@ impl PendingSaves {
         self.display.retain(|waiting| {
             waiting.session_id() != id || matches!(waiting, WaitingDisplay::Published(_))
         });
+        let restamped_as = overwritten.map(|_| self.next_revision());
         let waiting = self
             .display
             .iter_mut()
             .find(|waiting| waiting.session_id() == id);
         if let Some(WaitingDisplay::Published(snapshot)) = waiting {
+            snapshot.envelope_revision = restamped_as.unwrap_or(snapshot.envelope_revision);
             snapshot.saver = saver;
             return;
         }
@@ -2164,12 +2200,13 @@ impl PendingSaves {
     /// owes its session ([`retire_superseded_debt`](Self::retire_superseded_debt)).
     /// Nothing else is dropped on either path.
     fn settle_display_write(&mut self, attempted: &WaitingDisplay, succeeded: bool) {
-        let Some(current) = self.in_flight_display.first().cloned() else {
+        let Some(mut current) = self.in_flight_display.first().cloned() else {
             return;
         };
         self.in_flight_display.remove(0);
         let restamped = !Arc::ptr_eq(current.saver(), attempted.saver());
         if !succeeded {
+            current.mark_retried();
             self.retry.push(current);
             return;
         }
@@ -2446,8 +2483,9 @@ fn published_for(id: uuid::Uuid, waiting: &WaitingDisplay) -> Option<&Transcript
 /// transcript of a session whichever half it stands in, and an owed failure is
 /// read rather than skipped, since the process still holds it as the
 /// session's debt. The envelope is chosen from the same walk by revision
-/// ([`newest_for`]), since a transcript moved back ahead of a newer envelope
-/// breaks the order for envelopes.
+/// ([`newest_for`]), by envelope freshness rather than pairing revision,
+/// since a transcript moved back ahead of a newer envelope breaks the order
+/// for envelopes.
 fn display_halves(pending: &PendingSaves) -> impl Iterator<Item = &WaitingDisplay> {
     pending
         .display
@@ -2463,15 +2501,19 @@ fn display_halves(pending: &PendingSaves) -> impl Iterator<Item = &WaitingDispla
 /// snapshot's saver or a metadata save's, so a setting the session accepted
 /// reaches the resume although the writer has not landed it, and a save the
 /// writer failed and still owes is read rather than passed over for an older
-/// file. Newest by [`revision`](WaitingDisplay::revision), the maximum across
-/// the three pools — never by queue location, since the pools do not order
-/// saves by hand-over: a transcript spliced back ahead of a newer
+/// file. Newest by envelope freshness
+/// ([`envelope_revision`](WaitingDisplay::envelope_revision)), the maximum
+/// across the three pools — never by queue location, since the pools do not
+/// order saves by hand-over: a transcript spliced back ahead of a newer
 /// envelope waiting in flight would otherwise shadow the envelope, and the
-/// resume would adopt a setting the session has already moved past.
+/// resume would adopt a setting the session has already moved past. Nor by
+/// the pairing revision alone: a commit that restamps a waiting transcript
+/// in place moves its envelope past a metadata save queued before it
+/// without touching the revision its snapshot is paired by.
 fn newest_for(pending: &PendingSaves, id: uuid::Uuid) -> Option<&WaitingDisplay> {
     display_halves(pending)
         .filter(|waiting| waiting.session_id() == id)
-        .max_by_key(|waiting| waiting.revision())
+        .max_by_key(|waiting| waiting.envelope_revision())
 }
 
 /// The newest published transcript of `id`, whichever half it stands in.
@@ -2529,6 +2571,16 @@ pub(crate) struct QueuedForResume {
     /// than the file's whenever the writer stalled, for the same
     /// reason the layer is.
     pub(crate) history: Vec<String>,
+
+    /// The newest saver's own recall, before the file's is merged into it.
+    ///
+    /// The provenance the resume judges an envelope alone by
+    /// ([`disk_supersedes_queued`](crate::resume::disk_supersedes_queued)):
+    /// a disk record whose recall carries these prompts whole and holds
+    /// more beyond them was written by a publish that landed after this
+    /// saver was cloned, and already carries the envelope.
+    pub(crate) own_history: Vec<String>,
+
     /// The defaults hash the queued state carried.
     ///
     /// A `/setg` that landed after the file's last write made the
@@ -2588,6 +2640,15 @@ pub(crate) struct QueuedTranscript {
     /// The freshness boundary the disk machine snapshot is re-judged
     /// against once this transcript becomes the adopted truth.
     pub(crate) saved_at: chrono::DateTime<chrono::Utc>,
+
+    /// Whether the publish is the retry of a failed write.
+    ///
+    /// Read by the resume's provenance judgment
+    /// ([`disk_supersedes_queued`](crate::resume::disk_supersedes_queued))
+    /// for a transcript whose rows neither extend the disk record's nor
+    /// are extended by them: a retry's write gives way to such a file and
+    /// the disk supersedes it, while a first publish lands over it.
+    pub(crate) retried: bool,
 }
 
 /// The single writer thread that persists turn-end snapshots.
@@ -2908,9 +2969,16 @@ impl TranscriptWorker {
     /// display still carries it
     /// ([`MachinePairing::AfterFailure`](crate::session::MachinePairing::AfterFailure)):
     /// the history is on disk before an abrupt end can lose it, and a newer
-    /// pair another instance landed meanwhile is never overwritten. A
-    /// snapshot whose transcript is gone — superseded by a newer publish — is
-    /// dropped: its history predates the display beside it.
+    /// pair another instance landed meanwhile is never overwritten. That
+    /// early write is a safety net, not the pair: while the run goes on the
+    /// snapshot stays taken, unwritten again until its transcript's retry
+    /// lands, and is then written a second time under the publication the
+    /// retry published — so the file keeps a pair the resume restores rather
+    /// than one it rejects for an older publication. A retry that gives way
+    /// drops it with the transcript, and the quit's own last attempt is the
+    /// one case that writes it and lets it go. A snapshot whose transcript is
+    /// gone — superseded by a newer publish — is dropped: its history
+    /// predates the display beside it.
     fn write_taken(
         pending: &Arc<std::sync::Mutex<PendingSaves>>,
         display: Option<WaitingDisplay>,
@@ -3012,6 +3080,7 @@ impl TranscriptWorker {
                 };
                 let written = pinned
                     .map(|pinned| pinned.save_machine(&messages, saved_at, compactions, pairing));
+                let landed_early = matches!(written, Some(Ok(())));
                 let settled = match written {
                     Some(Ok(())) | None => true,
                     Some(Err(err)) if after_failure && is_refused(err.as_ref()) => {
@@ -3025,10 +3094,17 @@ impl TranscriptWorker {
                         !after_failure
                     }
                 };
+                let kept_for_the_retry = after_failure && !quitting && landed_early;
+                if kept_for_the_retry {
+                    tracing::debug!(
+                        "the machine snapshot of a failed transcript is written under the publication its \
+                         attempt read, and kept for the retry's landing"
+                    );
+                }
                 let mut guard = pending
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if settled {
+                if settled && !kept_for_the_retry {
                     guard.in_flight_machine.remove(at);
                     if let (Some(session), Some(paired)) = (session, paired) {
                         guard.forget_failed(session, paired);
@@ -3077,12 +3153,6 @@ impl TranscriptWorker {
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         (guard.display_front(), guard.machine_front())
                     };
-                    // Nothing the writer holds can progress: the display fronts
-                    // are done and every machine snapshot left is paired with a
-                    // transcript the take or the quit's owed retry has to move
-                    // first. Yielding here is what lets the outer loop promote
-                    // the waiting transcript, or reach the owed retry, instead
-                    // of holding a snapshot it would defer forever.
                     if display.is_none() && machine.is_none() {
                         break;
                     }
@@ -3448,6 +3518,7 @@ mod tests {
                     saver: Arc::clone(&owed),
                     saved_at: adopted_at,
                     revision: 1,
+                    envelope_revision: 1,
                     retried: false,
                 }));
         }
@@ -5076,6 +5147,7 @@ mod tests {
                     saver: Arc::clone(&owed),
                     saved_at: adopted_at,
                     revision: 1,
+                    envelope_revision: 1,
                     retried: false,
                 }));
         }
@@ -9064,6 +9136,96 @@ mod tests {
     }
 
     #[test]
+    fn a_commit_that_restamps_a_waiting_transcript_makes_its_envelope_the_newest() {
+        // T0 (revision 1) waits while M1 (revision 2, the theme) is in
+        // flight. A later commit of the statusline finds no waiting metadata
+        // save to replace and no room beside the in-flight one, so it
+        // restamps T0 in place: T0's envelope takes a fresh count and is the
+        // newest — the resume adopts the statusline with M1's theme — while
+        // the revision its snapshot is paired by stands where it was.
+        let (saver, _dir, id) = worker_saver();
+        let handle = TranscriptHandle::handle_without_writer(Arc::clone(&saver));
+        handle.send(
+            vec![user("the completed turn")],
+            crate::session::SessionTokens::default(),
+        );
+        let transcript = take_as_the_writer(&handle);
+        let mut nord = dch_config::SessionOverlay::new();
+        nord.set("display.theme", toml::Value::String("nord".to_string()));
+        handle.set_overlay(nord.clone());
+        assert!(
+            handle.persist_metadata(),
+            "the envelope waits behind the transcript"
+        );
+        let envelope = take_as_the_writer(&handle);
+        {
+            let mut pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.settle_display_write(&transcript, false);
+        }
+        assert!(handle.persist_metadata(), "the transcript moves back ahead");
+        {
+            let pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                matches!(pending.display.first(), Some(WaitingDisplay::Published(_)))
+                    && matches!(
+                        pending.in_flight_display.first(),
+                        Some(WaitingDisplay::Metadata { .. })
+                    ),
+                "the fixture: the transcript waits, the envelope is in flight"
+            );
+        }
+        let mut short = nord.clone();
+        short.set(
+            "display.statusline",
+            toml::Value::String("short".to_string()),
+        );
+        handle.set_overlay(short);
+        assert!(
+            handle.persist_metadata(),
+            "the commit restamps the waiting transcript in place"
+        );
+        {
+            let pending = handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(WaitingDisplay::Published(snapshot)) = pending.display.first() else {
+                panic!("the transcript still waits")
+            };
+            assert!(
+                snapshot.revision < envelope.revision(),
+                "its pairing revision stands below the in-flight save's"
+            );
+            assert_eq!(
+                snapshot.envelope_revision,
+                envelope.revision() + 1,
+                "while its envelope took a fresh count past the in-flight save's"
+            );
+        }
+        let read = handle.latest_queued_for(id).expect("the queued state");
+        assert_eq!(
+            read.overlay.get("display.statusline"),
+            Some(&toml::Value::String("short".to_string())),
+            "the resume adopts the accepted statusline"
+        );
+        assert_eq!(
+            read.overlay.get("display.theme"),
+            Some(&toml::Value::String("nord".to_string())),
+            "with the in-flight save's theme, carried into the restamp"
+        );
+        assert!(
+            read.transcript.is_some(),
+            "and the content is still the transcript's, read apart"
+        );
+    }
+
+    #[test]
     fn an_owed_transcript_moves_back_into_the_writer_s_way_as_a_retry() {
         let (saver, _dir, id) = worker_saver();
         let handle = TranscriptHandle::handle_without_writer(Arc::clone(&saver));
@@ -9695,6 +9857,15 @@ mod tests {
             vec!["A's later history".to_string()],
             "the failed transcript does not take the engine's history down with it"
         );
+        assert!(
+            handle
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .in_flight_machine
+                .is_empty(),
+            "and the quit's write lets the snapshot go: no retry is left to land it under"
+        );
     }
 
     #[test]
@@ -9837,7 +10008,10 @@ mod tests {
         // snapshot, pinned here to a saver over a writable copy of the same
         // display file, is written in that very pass — under the publication
         // the failed attempt read — rather than held for a retry or an
-        // orderly quit an abrupt end may not bring.
+        // orderly quit an abrupt end may not bring. That write is the safety
+        // net, not the pair: the snapshot stays taken, and the retry's
+        // landing writes it again under the publication the retry published,
+        // into the store the pair belongs to.
         let (saver, dir, id) = worker_saver();
         let handle = TranscriptHandle::handle_without_writer(Arc::clone(&saver));
         let opening = user("the opening turn");
@@ -9902,9 +10076,10 @@ mod tests {
             let guard = pending
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            assert!(
-                guard.in_flight_machine.is_empty(),
-                "and its snapshot was written in the failed pass, not held"
+            assert_eq!(
+                guard.in_flight_machine.len(),
+                1,
+                "and its snapshot, written in the failed pass, stays taken for the retry"
             );
         }
         let copied = crate::session::load_with_meta_in(id, writable.path())
@@ -9928,6 +10103,51 @@ mod tests {
             std::fs::Permissions::from_mode(0o755),
         )
         .expect("the session directory is writable again");
+        // The retry: the owed transcript goes back to the front, and the pass
+        // that lands it writes the held snapshot under its publication.
+        {
+            let mut guard = pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                guard.requeue_failed_of(id),
+                "the owed transcript goes back to the queue"
+            );
+        }
+        take_both(&handle);
+        let (display, machine_front) = {
+            let guard = pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (guard.display_front(), guard.machine_front())
+        };
+        let taken = machine_front.expect("the held snapshot is the front");
+        TranscriptWorker::write_taken(&pending, display, Some(taken), false);
+        assert!(owed_kinds(&handle).is_empty(), "the retry landed");
+        let held = crate::session::load_with_meta_in(id, dir.path()).expect("the retry's file");
+        assert_eq!(
+            held.publication, 2,
+            "the retry published under the next publication"
+        );
+        let (history, _) =
+            crate::session::load_machine_in(id, dir.path(), held.saved_at, held.publication)
+                .expect("the snapshot was written again under the retry's publication");
+        assert_eq!(
+            history
+                .iter()
+                .map(loopctl::message::Message::text_content)
+                .collect::<Vec<_>>(),
+            vec!["the unsaved history".to_string()]
+        );
+        {
+            let guard = pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                guard.in_flight_machine.is_empty(),
+                "and nothing stays taken once the pair has landed"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -10373,6 +10593,7 @@ mod tests {
                     saver: Arc::clone(&saver),
                     saved_at: queued_at - chrono::Duration::seconds(2),
                     revision: 1,
+                    envelope_revision: 1,
                     retried: false,
                 }));
             // The clock stepped back between M0 and M1: M1's stamp is the
@@ -10495,6 +10716,7 @@ mod tests {
                     ),
                     saved_at: read_at,
                     revision: 1,
+                    envelope_revision: 1,
                     retried: false,
                 }));
             pending
@@ -10515,6 +10737,7 @@ mod tests {
                     // publish: an earlier stamp, a later place.
                     saved_at: read_at - chrono::Duration::seconds(1),
                     revision: 2,
+                    envelope_revision: 2,
                     retried: false,
                 }));
         }
@@ -10657,6 +10880,7 @@ mod tests {
                     // The clock stepped back: an earlier stamp, a later place.
                     saved_at: first.stamped_at() - chrono::Duration::seconds(1),
                     revision: 2,
+                    envelope_revision: 2,
                     retried: false,
                 }));
         }
@@ -10896,6 +11120,7 @@ mod tests {
                     saver: Arc::clone(&failed),
                     saved_at: queued_at,
                     revision: 2,
+                    envelope_revision: 2,
                     retried: false,
                 }));
         }
@@ -10999,6 +11224,7 @@ mod tests {
                     saver: Arc::clone(&stale),
                     saved_at: queued_at,
                     revision: 2,
+                    envelope_revision: 2,
                     retried: false,
                 }));
         }
@@ -11071,6 +11297,7 @@ mod tests {
                     saver,
                     saved_at: queued_at,
                     revision: 2,
+                    envelope_revision: 2,
                     retried: false,
                 }));
         }
