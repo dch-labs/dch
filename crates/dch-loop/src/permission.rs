@@ -118,17 +118,22 @@ fn ask_event(mode: PermissionMode, ctx: &ToolDispatchContext, shape: &CallShape)
 /// call beside it. The resolver and the snapshots ride in the closure's
 /// builder, so the returned middleware is self-contained and the
 /// pipeline never sees the seam.
+///
+/// `builtin_skill` states whether the registries' `Skill` is the builtin
+/// one; the shape reads it on every dispatch, so the classification is
+/// decided at the dispatch and not frozen into the middleware's name table.
 fn permission_gate(
     mode_source: impl Fn() -> PermissionMode + Send + Sync + 'static,
     resolver: Option<std::sync::Arc<dyn PermissionAskResolver>>,
     config_rules: ConfigRulesView,
     memory: MemorySnapshot,
+    builtin_skill: bool,
 ) -> PermissionMiddleware {
     let asks = resolver.is_some();
     let middleware =
         PermissionMiddleware::from_context().with_named_check("dch-permission-gate", move |ctx| {
             let mode = mode_source();
-            let shape = call_shape(ctx);
+            let shape = call_shape(ctx, builtin_skill);
             let decision = evaluate(mode, &(config_rules)(), &(memory)(), &shape);
             tracing::debug!(
                 tool = %ctx.tool_name,
@@ -167,16 +172,23 @@ fn permission_gate(
 /// a prompt naming the tool, its category, and the mode. Without a
 /// resolver an `Ask` degrades to a denial inside the middleware —
 /// correct for headless runs, which have no one to ask.
+///
+/// `builtin_skill` says whether the registries hold the builtin `Skill`
+/// tool; a host that composes no skills passes `false`, and a dispatch
+/// under that name is then a provider's tool, classified
+/// [`ToolCategory::Unclassified`] like any unknown name.
 #[must_use]
 pub fn permission_layer(
     mode: PermissionMode,
     resolver: Option<std::sync::Arc<dyn PermissionAskResolver>>,
+    builtin_skill: bool,
 ) -> PermissionMiddleware {
     permission_gate(
         move || mode,
         resolver,
         std::sync::Arc::new(Vec::new),
         std::sync::Arc::new(dch_permissions::empty_view),
+        builtin_skill,
     )
 }
 
@@ -186,10 +198,15 @@ pub fn permission_layer(
 /// the cell on **every dispatch**, so a host that moves
 /// the mode while a run is in flight — `/mode` mid-run — has the
 /// very next tool call under the new mode, no rebuild owed.
+///
+/// `builtin_skill` is [`permission_layer`]'s: whether the registries hold
+/// the builtin `Skill` tool, so a dispatch under that name is classified as
+/// the builtin or as a provider's tool accordingly.
 #[must_use]
 pub fn permission_layer_shared(
     mode: dch_config::SharedPermissionMode,
     resolver: Option<std::sync::Arc<dyn PermissionAskResolver>>,
+    builtin_skill: bool,
 ) -> PermissionMiddleware {
     permission_gate(
         move || {
@@ -200,6 +217,7 @@ pub fn permission_layer_shared(
         resolver,
         std::sync::Arc::new(Vec::new),
         std::sync::Arc::new(dch_permissions::empty_view),
+        builtin_skill,
     )
 }
 
@@ -216,12 +234,18 @@ pub fn permission_layer_shared(
 /// `remembered` as the rule that allowed it. Without a resolver an `Ask`
 /// degrades to a denial inside the middleware — correct for headless
 /// runs, which have no one to ask.
+///
+/// `builtin_skill` is [`permission_layer`]'s: the runner passes whether its
+/// composition registered the builtin `Skill` tool, which is the same fact
+/// the registries were built on, so the gate and the registry cannot
+/// disagree about what a dispatch named `Skill` reaches.
 #[must_use]
 pub fn permission_layer_live(
     mode: dch_config::SharedPermissionMode,
     resolver: Option<std::sync::Arc<dyn PermissionAskResolver>>,
     config_rules: ConfigRulesView,
     memory: MemorySnapshot,
+    builtin_skill: bool,
 ) -> PermissionMiddleware {
     permission_gate(
         move || {
@@ -232,6 +256,7 @@ pub fn permission_layer_live(
         resolver,
         config_rules,
         memory,
+        builtin_skill,
     )
 }
 
@@ -300,15 +325,27 @@ fn ask_check(
 /// targets spelled relative to the working directory. Everything
 /// downstream — config rules, remembered coverage, the matrix — reads
 /// only this shape, so the parsers live in the domain and nowhere else.
-fn call_shape(ctx: &ToolDispatchContext) -> CallShape {
+///
+/// The category comes from the name table, with one judgment the table
+/// cannot make: `Skill` is the reader it is classified as only when the
+/// registries' `Skill` is the builtin — when `builtin_skill` is false, a
+/// dispatch under that name reaches a provider's tool, which keeps the
+/// `Unclassified` outcome every unknown tool had before the builtin
+/// existed, blocked in read-only and asked in interactive.
+fn call_shape(ctx: &ToolDispatchContext, builtin_skill: bool) -> CallShape {
     let command = if ctx.tool_name == "Bash" {
         ctx.input.get("command").and_then(serde_json::Value::as_str)
     } else {
         None
     };
+    let category = if ctx.tool_name == dch_tools::skills::SKILL_TOOL_NAME && !builtin_skill {
+        ToolCategory::Unclassified
+    } else {
+        tool_category(&ctx.tool_name)
+    };
     CallShape {
         tool: ctx.tool_name.clone(),
-        category: tool_category(&ctx.tool_name),
+        category,
         furniture: is_session_furniture(&ctx.tool_name, &ctx.input),
         shell_reads_only: command.is_some_and(shell_reads_only),
         segments: command.map_or_else(Vec::new, command_segments),
@@ -358,7 +395,7 @@ mod tests {
     }
 
     fn verdict(mode: PermissionMode, ctx: &ToolDispatchContext) -> dch_permissions::Decision {
-        evaluate(mode, &[], &MemoryView::empty(), &call_shape(ctx))
+        evaluate(mode, &[], &MemoryView::empty(), &call_shape(ctx, true))
     }
 
     #[test]
@@ -616,7 +653,7 @@ mod tests {
             "Bash",
             serde_json::json!({"command": "echo sk-super-secret-value", "timeout": 5}),
         );
-        let shape = call_shape(&ctx);
+        let shape = call_shape(&ctx, true);
         ask_event(PermissionMode::Interactive, &ctx, &shape);
         let events = recorder.of_kind("permission.ask");
         assert_eq!(events.len(), 1, "{events:?}");

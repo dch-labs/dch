@@ -32,7 +32,6 @@ pub use discover::SkillDiagnostic;
 pub use discover::SkillRoot;
 pub use discover::discover;
 pub use discover::list_resources;
-pub use discover::read_capped;
 pub use frontmatter::Frontmatter;
 pub use frontmatter::FrontmatterError;
 pub use frontmatter::InvocationName;

@@ -8,13 +8,18 @@
 //! `/skills` lists and details in the transcript, the lane `/help` uses; the
 //! refusals are short notices. `/skill <name> [args]` sends
 //! [`crate::queue::SessionCommand::LoadSkill`], which the driver renders
-//! through the one substitution implementation and answers with
-//! [`crate::queue::SessionUpdate::SkillPrompt`]. No skill text is ever parsed
-//! as a command: the rendered prompt is submitted literally.
+//! through the one substitution implementation and runs as the next turn,
+//! in the position the invocation holds. No skill text is ever parsed as a
+//! command: the rendered prompt goes to the model as the user's words.
 
 use crate::queue::SessionCommand;
 
 use super::TuiApp;
+
+/// The composer prefixes whose completion cycles walk skill names.
+///
+/// A cycle opened on one of these holds a snapshot of the rows; [`TuiApp::refresh_skills`] retires it when the names change.
+const CYCLE_PREFIXES: [&str; 2] = ["/skill ", "/skills "];
 
 /// One skill as the TUI shows it, built by the binary from the session's index.
 ///
@@ -41,8 +46,7 @@ pub struct SkillRow {
 
     /// The skill directory, as discovered — shown by `/skills <name>`.
     ///
-    /// The base a bundled file's path resolves against, and what
-    /// `${CLAUDE_SKILL_DIR}` becomes.
+    /// What `${CLAUDE_SKILL_DIR}` carries into the body; the files themselves resolve against the directory's anchor, the real path discovery recorded, which the display neither sees nor needs.
     pub location: String,
 
     /// The compatibility note, allowed tools, and invocation flags, when any.
@@ -168,8 +172,11 @@ impl TuiApp {
     ///
     /// The rows a rebuild found: `/skills`, completion and `/skill`'s name
     /// check resolve against them from the next frame, so a skill the first
-    /// build did not see is runnable and one since removed is not offered.
-    /// The report stays the launch one's, already in the transcript.
+    /// build did not see is runnable and one since removed is not offered —
+    /// and a completion cycle still walking the old names is retired, so the
+    /// popup re-derives from the rows rather than going on offering a skill
+    /// that is gone. The report stays the launch one's, already in the
+    /// transcript.
     pub fn refresh_skills(&mut self, notice: SkillsNotice) {
         self.take_skills(notice);
     }
@@ -180,13 +187,16 @@ impl TuiApp {
     /// hint and even its directory name reach the terminal through these
     /// rows, on a lane that bypasses the tool-capture sanitizer — so they
     /// pass through it here. The description is already the prompt-sanitised
-    /// form discovery made.
+    /// form discovery made. A change to the names completion offers retires
+    /// a standing `/skill` or `/skills` cycle, whose candidate list is a
+    /// snapshot of the rows it was derived from.
     fn take_skills(&mut self, notice: SkillsNotice) {
         let SkillsNotice {
             rows,
             diagnostics,
             disabled,
         } = notice;
+        let offered_before = self.user_invocable_skill_names();
         self.skills = rows
             .into_iter()
             .map(|mut row| {
@@ -201,6 +211,22 @@ impl TuiApp {
             .collect();
         self.skill_diagnostics = diagnostics;
         self.skill_disabled = disabled;
+        if self.user_invocable_skill_names() != offered_before {
+            self.retire_skill_completion();
+        }
+    }
+
+    /// Retire a standing `/skill` or `/skills` completion cycle.
+    ///
+    /// The cycle's candidates are the names the rows held when it opened; once the rows change, a cycle that keeps walking them offers a skill that may no longer exist. Only the skill commands' cycles go — a `/model` walk standing at the same moment is not about skills.
+    fn retire_skill_completion(&mut self) {
+        if self.completion.completion.as_ref().is_some_and(|cycle| {
+            CYCLE_PREFIXES
+                .iter()
+                .any(|prefix| cycle.prefix.starts_with(prefix))
+        }) {
+            self.completion.completion = None;
+        }
     }
 
     /// The names `/skill` and `/skills`' completion offers: the user-invocable ones.
@@ -363,7 +389,6 @@ impl TuiApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::queue::SessionUpdate;
     use crate::queue::Submission;
     use std::sync::atomic::Ordering;
 
@@ -723,26 +748,6 @@ mod tests {
     }
 
     #[test]
-    fn skill_prompt_update_submits_literal_text() {
-        let (mut app, _rx) = wired();
-        let rendered = "/skill pdf".to_owned();
-        app.apply_session_update(SessionUpdate::SkillPrompt {
-            text: rendered.clone(),
-        });
-        assert_eq!(app.queued_len(), 1, "the rendered prompt is queued");
-        let (_, shown) = app.queued_at(0).expect("one queued prompt");
-        assert_eq!(
-            shown, rendered,
-            "byte for byte, never slash-parsed: a one-line text that parses as a command is the case that would differ"
-        );
-        assert_eq!(
-            app.notice_text(),
-            None,
-            "and no command verdict was posted instead"
-        );
-    }
-
-    #[test]
     fn completion_offers_user_invocable_skill_names() {
         let mut app = super::super::test_support::app();
         let mut hidden = row("hidden", "project", "d");
@@ -765,5 +770,78 @@ mod tests {
         let offered = crate::commands::complete("/skill p", sources);
         assert!(offered.contains(&"pdf".to_owned()), "{offered:?}");
         assert!(!offered.contains(&"hidden".to_owned()), "{offered:?}");
+    }
+
+    /// A Tab key, as the terminal delivers it: opens or steps the completion cycle.
+    ///
+    /// The key handler's own path into the popup, so the cycle a test walks is the one a user's Tab opens.
+    fn tab(app: &mut TuiApp) {
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Tab,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+    }
+
+    #[test]
+    fn a_refresh_that_changes_the_names_retires_a_standing_skill_cycle() {
+        let mut app = super::super::test_support::app();
+        feed(
+            &mut app,
+            vec![row("pdf", "project", "d"), row("xlsx", "project", "d")],
+            Vec::new(),
+            Vec::new(),
+        );
+        app.composer.input.set_text("/skill ".to_string());
+        tab(&mut app);
+        let (_, candidates) = app.popup_candidates().expect("a cycle stands");
+        assert!(
+            candidates.contains(&"pdf".to_owned()),
+            "Tab's first row was pdf, and the cycle still lists it: {candidates:?}"
+        );
+        assert!(
+            app.composer.input.text().starts_with("/skill pdf"),
+            "{}",
+            app.composer.input.text()
+        );
+
+        app.refresh_skills(SkillsNotice {
+            rows: vec![row("xlsx", "project", "d")],
+            diagnostics: Vec::new(),
+            disabled: Vec::new(),
+        });
+        assert!(
+            app.popup_candidates()
+                .is_none_or(|(_, candidates)| !candidates.contains(&"pdf".to_owned())),
+            "a rebuild that removed pdf retires the cycle that kept offering it: {:?}",
+            app.popup_candidates()
+        );
+        app.composer.input.set_text("/skill ".to_string());
+        let (_, candidates) = app.popup_candidates().expect("re-derived from the rows");
+        assert_eq!(candidates, vec!["xlsx".to_owned()]);
+    }
+
+    #[test]
+    fn skills_completion_keeps_the_whole_typed_name_as_the_fragment() {
+        let mut app = super::super::test_support::app();
+        feed(
+            &mut app,
+            vec![row("pdf", "project", "d"), row("my skill", "project", "d")],
+            Vec::new(),
+            Vec::new(),
+        );
+        app.composer.input.set_text("/skills my s".to_string());
+        let (prefix, candidates) = app.popup_candidates().expect("a cycle stands");
+        assert_eq!(
+            prefix, "/skills ",
+            "the span stops after the command word, as /preset's does"
+        );
+        assert_eq!(candidates, vec!["my skill".to_owned()]);
+        app.composer.input.set_text("/skill my".to_string());
+        let (_, candidates) = app.popup_candidates().expect("a cycle stands");
+        assert_eq!(
+            candidates,
+            vec!["\"my skill\"".to_owned()],
+            "for /skill the name is offered in the quoted spelling the command reads back"
+        );
     }
 }

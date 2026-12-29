@@ -84,10 +84,22 @@ fn gated_pipeline(
     resolver: Option<Arc<dyn PermissionAskResolver>>,
     probe: Probe,
 ) -> ToolPipeline {
+    gated_pipeline_over(mode, resolver, probe, false)
+}
+
+/// [`gated_pipeline`] with the gate told whether the registries' `Skill` is the builtin.
+///
+/// The fact the runner knows from its composition and a probe cannot: a dispatch named `Skill` is the builtin's reader only when one was registered.
+fn gated_pipeline_over(
+    mode: PermissionMode,
+    resolver: Option<Arc<dyn PermissionAskResolver>>,
+    probe: Probe,
+    builtin_skill: bool,
+) -> ToolPipeline {
     let registry = ToolRegistry::new();
     registry.register(probe);
     ToolPipeline::builder()
-        .with_middleware(permission_layer(mode, resolver))
+        .with_middleware(permission_layer(mode, resolver, builtin_skill))
         .with_core(Arc::new(registry))
         .build()
         .expect("static composition builds")
@@ -439,6 +451,40 @@ async fn unknown_tools_fail_closed_through_the_layer() {
 }
 
 #[tokio::test]
+async fn a_providers_tool_named_skill_is_unclassified_unless_the_builtin_stands() {
+    let probe = || Probe { name: "Skill" };
+    let blocked = gated_pipeline_over(ReadOnly, None, probe(), false);
+    let result = blocked.invoke(dispatch_for("Skill", fresh_cancel())).await;
+    let text = result.output.to_string();
+    assert!(
+        result.is_error && text.contains("ReadOnly") && text.contains("Unclassified"),
+        "with no builtin registered, a provider's Skill keeps the unknown-tool outcome — blocked in read-only: {text}"
+    );
+
+    let (resolver, seen) = recording();
+    let asked = gated_pipeline_over(Interactive, Some(resolver), probe(), false);
+    let result = asked.invoke(dispatch_for("Skill", fresh_cancel())).await;
+    assert!(
+        !result.is_error,
+        "the ask was answered once: {}",
+        result.output
+    );
+    assert_eq!(
+        seen.lock().map(|log| log.len()).expect("log"),
+        1,
+        "Interactive asks for a provider's Skill as for any unclassified tool"
+    );
+
+    let (resolver, seen) = recording();
+    let free = gated_pipeline_over(ReadOnly, Some(resolver), probe(), true);
+    let result = free.invoke(dispatch_for("Skill", fresh_cancel())).await;
+    assert!(
+        !result.is_error && seen.lock().map(|log| log.is_empty()).expect("log"),
+        "the builtin Skill is a reader: free in read-only, and no ask is raised"
+    );
+}
+
+#[tokio::test]
 async fn read_only_runs_a_command_that_only_looks() {
     let pipeline = gated_pipeline(ReadOnly, None, Probe { name: "Bash" });
     let command = serde_json::json!({ "command": "git log --oneline" });
@@ -501,6 +547,7 @@ fn live_pipeline(
             resolver,
             std::sync::Arc::new(move || rules.clone()),
             std::sync::Arc::new(move || remembered.clone()),
+            false,
         ))
         .with_core(Arc::new(registry))
         .build()

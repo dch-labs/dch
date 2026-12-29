@@ -83,6 +83,49 @@ async fn rebuild_engine_under_the_fresh_id(
     }
 }
 
+/// Render a `/skill` invocation into the turn it runs.
+///
+/// The one place a `LoadSkill` command becomes text. The name and the
+/// invocation flag are checked against the runner's own index — the index
+/// the loop is running on, not the display's rows, which a rebuild's
+/// refreshed rows may not have reached when the user keyed the command — so
+/// a skill that became model-only since the display offered it is refused
+/// here, before any file is read. The body itself is rendered through
+/// [`dch_tools::skills::load_skill`], the one substitution implementation the
+/// `Skill` tool uses, with the session's id and the runner's working
+/// directory.
+///
+/// # Errors
+///
+/// The refusal's text: a name the session does not hold, a skill the user
+/// may not invoke, or a file that cannot be read or rendered.
+pub(crate) fn render_skill_turn(
+    runner: &dch_loop::Runner,
+    name: &str,
+    args: Option<&str>,
+) -> Result<String, String> {
+    if let Some(skill) = runner.skills().get(name)
+        && !skill.user_invocable
+    {
+        return Err(format!(
+            "skill {name:?} is not user-invocable; the model loads it on a match"
+        ));
+    }
+    let session_id = runner.session_id().to_string();
+    let cwd = runner.context().cwd.display().to_string();
+    dch_tools::skills::load_skill(
+        runner.skills(),
+        name,
+        args,
+        dch_tools::skills::ActivationContext {
+            cwd: &cwd,
+            session_id: &session_id,
+        },
+        runner.skill_options(),
+    )
+    .map_err(|err| err.to_string())
+}
+
 /// Carry out one session command on the driver's loop, at rest.
 ///
 /// Every command's effect lands on the runner or the session state the
@@ -99,7 +142,10 @@ async fn rebuild_engine_under_the_fresh_id(
 /// an outcome the display cannot see for itself travels back over the
 /// session channel: the applied model, the fresh or adopted id, the
 /// loaded transcript, or a notice saying a refusal or failure kept
-/// things as they were.
+/// things as they were. A `LoadSkill` reaching this lane is answered
+/// with a notice saying so: the submission loop renders a `/skill`
+/// invocation as a turn before any command gets here, and no turn can
+/// start from a between-turns act.
 pub(crate) async fn apply_session_command(
     runner: &mut dch_loop::Runner,
     transcript: &TranscriptHandle,
@@ -164,26 +210,13 @@ pub(crate) async fn apply_session_command(
             ))
             .await
         }
-        SessionCommand::LoadSkill { name, args } => {
-            let session_id = runner.session_id().to_string();
-            let cwd = runner.context().cwd.display().to_string();
-            let rendered = dch_tools::skills::load_skill(
-                runner.skills(),
-                &name,
-                args.as_deref(),
-                dch_tools::skills::ActivationContext {
-                    cwd: &cwd,
-                    session_id: &session_id,
-                },
-                runner.skill_options(),
+        SessionCommand::LoadSkill { name, .. } => {
+            post_session_notice(
+                session_tx,
+                format!(
+                    "skill {name:?} was not run: a /skill invocation runs as a turn, which only the submission loop starts"
+                ),
             );
-            let update = match rendered {
-                Ok(text) => SessionUpdate::SkillPrompt { text },
-                Err(err) => SessionUpdate::Notice {
-                    text: format!("skill {name:?} was not loaded: {err}"),
-                },
-            };
-            let _sent = session_tx.send(update);
             false
         }
         SessionCommand::ListSessions => {
@@ -591,6 +624,7 @@ mod tests {
             },
             transcript.clone(),
             session_tx,
+            None,
         )));
         let update = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
             .await
@@ -1109,6 +1143,7 @@ mod tests {
             },
             transcript.clone(),
             session_tx,
+            None,
         )));
         let update = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
             .await
@@ -3277,6 +3312,7 @@ mod tests {
             )))
             .0,
             session_tx,
+            None,
         )));
         let update = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
             .await
@@ -3360,6 +3396,7 @@ mod tests {
             },
             handle.clone(),
             session_tx,
+            None,
         )));
         let update = crate::tui::test_support::next_update(&mut session_rx).await;
         let SessionUpdate::Resumed {
@@ -3467,6 +3504,7 @@ mod tests {
             },
             handle.clone(),
             session_tx,
+            None,
         )));
         let update = crate::tui::test_support::next_update(&mut session_rx).await;
         assert!(
@@ -3541,6 +3579,7 @@ mod tests {
             },
             parked_transcript(),
             session_tx,
+            None,
         )));
         let update = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
             .await
@@ -4949,6 +4988,7 @@ mod tests {
             },
             handle.clone(),
             session_tx,
+            None,
         )));
         let first = crate::tui::test_support::next_update(&mut session_rx).await;
         let first = match first {
@@ -5041,7 +5081,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn driver_load_skill_renders_through_dch_tools() {
+    async fn render_skill_turn_renders_through_dch_tools() {
         let dir = tempfile::tempdir().expect("workdir");
         std::fs::create_dir_all(dir.path().join(".agents/skills/pdf")).expect("mkdirs");
         std::fs::write(
@@ -5049,6 +5089,51 @@ mod tests {
             "---\nname: pdf\ndescription: d.\n---\n# PDF\n\nFill forms in ${CLAUDE_PROJECT_DIR}.\n",
         )
         .expect("write the skill");
+        let runner = dch_loop::Runner::builder(&unreachable_config(), dir.path())
+            .build()
+            .await
+            .expect("constructs offline");
+        let text = render_skill_turn(&runner, "pdf", Some("extract a.pdf")).expect("renders");
+        assert!(text.contains("<skill_content name=\"pdf\">"), "{text}");
+        assert!(
+            text.contains(&format!("Fill forms in {}.", dir.path().display())),
+            "${{CLAUDE_PROJECT_DIR}} is the runner's cwd: {text}"
+        );
+        assert!(text.contains("ARGUMENTS: extract a.pdf"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn render_skill_turn_refuses_an_unknown_name_and_a_model_only_skill() {
+        let dir = tempfile::tempdir().expect("workdir");
+        std::fs::create_dir_all(dir.path().join(".agents/skills/secret")).expect("mkdirs");
+        std::fs::write(
+            dir.path().join(".agents/skills/secret/SKILL.md"),
+            "---\nname: secret\ndescription: d.\nuser-invocable: false\n---\n# Secret\n",
+        )
+        .expect("write the skill");
+        let runner = dch_loop::Runner::builder(&unreachable_config(), dir.path())
+            .build()
+            .await
+            .expect("constructs offline");
+        let unknown = render_skill_turn(&runner, "nope", None).expect_err("unknown");
+        assert!(
+            unknown.contains("\"nope\"") && unknown.contains("## Skill"),
+            "{unknown}"
+        );
+        let model_only = render_skill_turn(&runner, "secret", None).expect_err("model-only");
+        assert!(
+            model_only.contains("not user-invocable"),
+            "the live index's flag is what refuses, whatever the display's rows said: {model_only}"
+        );
+        assert!(
+            !model_only.contains("Secret"),
+            "no body was rendered: {model_only}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_load_skill_on_the_between_turns_lane_is_refused_with_a_notice() {
+        let dir = tempfile::tempdir().expect("workdir");
         let mut runner = dch_loop::Runner::builder(&unreachable_config(), dir.path())
             .build()
             .await
@@ -5064,55 +5149,18 @@ mod tests {
             &session_tx,
             SessionCommand::LoadSkill {
                 name: "pdf".to_owned(),
-                args: Some("extract a.pdf".to_owned()),
-            },
-            &mut context,
-        )
-        .await;
-        assert!(
-            !landed,
-            "the loop is untouched, so there is no boundary to retire"
-        );
-        let update = session_rx.try_recv().expect("a SkillPrompt");
-        let SessionUpdate::SkillPrompt { text } = update else {
-            panic!("expected SkillPrompt, got {update:?}");
-        };
-        assert!(text.contains("<skill_content name=\"pdf\">"), "{text}");
-        assert!(
-            text.contains(&format!("Fill forms in {}.", dir.path().display())),
-            "${{CLAUDE_PROJECT_DIR}} is the runner's cwd: {text}"
-        );
-        assert!(text.contains("ARGUMENTS: extract a.pdf"), "{text}");
-    }
-
-    #[tokio::test]
-    async fn driver_load_skill_unknown_is_a_notice() {
-        let dir = tempfile::tempdir().expect("workdir");
-        let mut runner = dch_loop::Runner::builder(&unreachable_config(), dir.path())
-            .build()
-            .await
-            .expect("constructs offline");
-        let sessions = tempfile::tempdir().expect("sessions");
-        let (_, state) = TuiObserverState::new().into_observer();
-        let lanes = InteractiveLanes::detached();
-        let (mut context, transcript) = layered_context(sessions.path(), state, lanes);
-        let (session_tx, mut session_rx) = mpsc::unbounded_channel();
-        apply_session_command(
-            &mut runner,
-            &transcript,
-            &session_tx,
-            SessionCommand::LoadSkill {
-                name: "nope".to_owned(),
                 args: None,
             },
             &mut context,
         )
         .await;
-        let update = session_rx.try_recv().expect("a Notice");
-        let SessionUpdate::Notice { text } = update else {
-            panic!("expected Notice, got {update:?}");
+        assert!(!landed);
+        let SessionUpdate::Notice { text } = session_rx.try_recv().expect("a Notice") else {
+            panic!("expected a Notice");
         };
-        assert!(text.contains("\"nope\""), "{text}");
-        assert!(text.contains("## Skill"), "{text}");
+        assert!(
+            text.contains("\"pdf\"") && text.contains("runs as a turn"),
+            "{text}"
+        );
     }
 }

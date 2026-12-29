@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 
 use super::commands::apply_session_command;
 use super::commands::post_session_notice;
+use super::commands::render_skill_turn;
 use super::corrections::{
     apply_correction_cut, exit_owns_cancel, pull_corrected_wording, pull_pending_correction,
     rescue_correction_text, rescue_stranded_corrections,
@@ -349,14 +350,15 @@ pub(crate) fn retirement_publisher(
     }
 }
 
-/// Apply one queued command and retire the boundary it ended.
+/// Apply one queued between-turns command and retire the boundary it ended.
 ///
 /// A command that replaced the conversation — a landed rotation, an
 /// adopted resume — takes the recorded claim with it: the runner the
 /// boundary named is gone, and a correction naming that runner must
 /// not rewind its replacement with the old prefix. A command that
 /// left the conversation unchanged keeps both states, so its own
-/// correction semantics still apply.
+/// correction semantics still apply. A `/skill` invocation never comes
+/// here: the loop renders it as a turn before this is reached.
 async fn apply_command_and_retire_boundary(
     runner: &mut dch_loop::Runner,
     transcript: &TranscriptHandle,
@@ -370,6 +372,99 @@ async fn apply_command_and_retire_boundary(
     if replaced {
         *last_claim = None;
         *interrupted_for = None;
+    }
+}
+
+/// Put the session's `--skill` preload ahead of the first turn's text.
+///
+/// The prefix is spent on the first turn the loop sends, whatever submitted
+/// it — a queued prompt, a correction, or a `/skill` invocation's own
+/// instructions — and remembered against the queued entry it rode, so a
+/// correction of that very turn carries it again: a rewording of the first
+/// task never drops the skill the session was started with. A later turn, or
+/// a correction of any other, goes out as written.
+fn attach_skill_prefix(
+    prefix: &mut Option<String>,
+    spent_on: &mut Option<(u64, String)>,
+    claimed: Option<u64>,
+    text: String,
+) -> String {
+    if let Some(prefix) = prefix.take() {
+        if let Some(id) = claimed {
+            *spent_on = Some((id, prefix.clone()));
+        }
+        return format!("{prefix}\n\n{text}");
+    }
+    if let Some((id, held)) = spent_on.as_ref()
+        && Some(*id) == claimed
+    {
+        return format!("{held}\n\n{text}");
+    }
+    text
+}
+
+/// Take one submission and produce the turn it asks the loop to send, if any.
+///
+/// A run claims its queued entry and records the claim the corrections
+/// measure against; a correction cuts the turn it supersedes where the claim
+/// still names it; a command either acts between turns and yields nothing, or
+/// — a `/skill` invocation — renders its instructions here, in the command's
+/// own position, so nothing queued behind the invocation can run ahead of
+/// them. A refusal or a render failure posts its notice and yields nothing.
+/// The second half of the pair is the queued entry the turn came from, when
+/// one was claimed, which the `--skill` prefix is remembered against.
+async fn submission_turn(
+    runner: &mut dch_loop::Runner,
+    submission: Submission,
+    context: &mut DriverContext,
+    transcript: &TranscriptHandle,
+    session_tx: &mpsc::UnboundedSender<SessionUpdate>,
+    last_claim: &mut Option<crate::tui::corrections::ClaimBoundary>,
+    interrupted_for: &mut Option<u64>,
+) -> Option<(String, Option<u64>)> {
+    match submission {
+        Submission::Run { id } => {
+            let text = take_queued(&context.state, id, &context.shutting_down)?;
+            let history = std::sync::Arc::new(runner.committed_history());
+            *last_claim = Some((id, history.len(), history));
+            context.state.live_claim.store(id, Ordering::SeqCst);
+            *interrupted_for = None;
+            Some((text, Some(id)))
+        }
+        Submission::Correct { id, text } => {
+            let interrupted = interrupted_for
+                .take()
+                .is_some_and(|cancelled| cancelled == id);
+            cut_superseded_turn(runner, &context.state, last_claim, id, interrupted);
+            Some((text, Some(id)))
+        }
+        Submission::Command { command } => match command {
+            SessionCommand::LoadSkill { name, args } => {
+                match render_skill_turn(runner, &name, args.as_deref()) {
+                    Ok(text) => Some((text, None)),
+                    Err(reason) => {
+                        post_session_notice(
+                            session_tx,
+                            format!("skill {name:?} was not loaded: {reason}"),
+                        );
+                        None
+                    }
+                }
+            }
+            between => {
+                Box::pin(apply_command_and_retire_boundary(
+                    runner,
+                    transcript,
+                    session_tx,
+                    between,
+                    context,
+                    last_claim,
+                    interrupted_for,
+                ))
+                .await;
+                None
+            }
+        },
     }
 }
 
@@ -457,16 +552,26 @@ fn cut_superseded_turn(
 /// into the transcript echo's shared buffer: their words left the
 /// queue with the claim, so an unclaimed row is the only durable
 /// hand-back they take.
+///
+/// A `/skill` command is the one command that is a turn: its rendered
+/// instructions are sent from the slot the command holds, so a task the
+/// user queued right behind the invocation cannot run ahead of them.
+/// `skill_prefix` is the session's `--skill` preload — the instructions the
+/// flag named, rendered before the terminal opened — spent ahead of the
+/// first turn the loop sends and attached again to a correction of that
+/// turn ([`attach_skill_prefix`]).
 pub(crate) async fn run_driver_loop(
     mut runner: dch_loop::Runner,
     mut receiver: mpsc::UnboundedReceiver<Submission>,
     mut context: DriverContext,
     transcript: TranscriptHandle,
     session_tx: mpsc::UnboundedSender<SessionUpdate>,
+    mut skill_prefix: Option<String>,
 ) {
     let mut last_claim: Option<crate::tui::corrections::ClaimBoundary> = None;
     let mut revived: std::collections::VecDeque<Submission> = std::collections::VecDeque::new();
     let mut interrupted_for: Option<u64> = None;
+    let mut prefix_spent_on: Option<(u64, String)> = None;
     context.state.record_todos_undone(runner.todo_undone());
     loop {
         if context.shutting_down.load(Ordering::SeqCst) {
@@ -490,44 +595,20 @@ pub(crate) async fn run_driver_loop(
             revived.push_front(submission);
             break;
         }
-        let text = match submission {
-            Submission::Run { id } => {
-                let Some(text) = take_queued(&context.state, id, &context.shutting_down) else {
-                    continue;
-                };
-                let claimed = std::sync::Arc::new(runner.committed_history());
-                last_claim = Some((id, claimed.len(), claimed));
-                context.state.live_claim.store(id, Ordering::SeqCst);
-                interrupted_for = None;
-                text
-            }
-            Submission::Correct { id, text } => {
-                let interrupted = interrupted_for
-                    .take()
-                    .is_some_and(|cancelled| cancelled == id);
-                cut_superseded_turn(
-                    &mut runner,
-                    &context.state,
-                    &mut last_claim,
-                    id,
-                    interrupted,
-                );
-                text
-            }
-            Submission::Command { command } => {
-                Box::pin(apply_command_and_retire_boundary(
-                    &mut runner,
-                    &transcript,
-                    &session_tx,
-                    command,
-                    &mut context,
-                    &mut last_claim,
-                    &mut interrupted_for,
-                ))
-                .await;
-                continue;
-            }
+        let Some((text, claimed)) = submission_turn(
+            &mut runner,
+            submission,
+            &mut context,
+            &transcript,
+            &session_tx,
+            &mut last_claim,
+            &mut interrupted_for,
+        )
+        .await
+        else {
+            continue;
         };
+        let text = attach_skill_prefix(&mut skill_prefix, &mut prefix_spent_on, claimed, text);
         let naming_prompt = crate::messages::naming_subject(&runner.committed_history(), &text);
         name_session_if_owed(&transcript, &context, &naming_prompt);
         context.state.mark_run_started();
@@ -641,6 +722,21 @@ pub(crate) async fn drive_submissions(
     shutting_down: Arc<AtomicBool>,
     transcript: TranscriptHandle,
 ) {
+    drive_submissions_with(runner, receiver, state, shutting_down, transcript, None).await;
+}
+
+/// [`drive_submissions`] with a `--skill` preload for the first turn.
+///
+/// The rig for the prefix pins: the same context and parked transcript, and the instructions the flag named ahead of the first task.
+#[cfg(test)]
+pub(crate) async fn drive_submissions_with(
+    runner: dch_loop::Runner,
+    receiver: mpsc::UnboundedReceiver<Submission>,
+    state: TuiObserverState,
+    shutting_down: Arc<AtomicBool>,
+    transcript: TranscriptHandle,
+    skill_prefix: Option<String>,
+) {
     let (session_tx, _session_rx) = mpsc::unbounded_channel();
     state.adopt_runner_handles(runner.cancel_signal(), None);
     Box::pin(run_driver_loop(
@@ -664,6 +760,7 @@ pub(crate) async fn drive_submissions(
         },
         transcript,
         session_tx,
+        skill_prefix,
     ))
     .await;
 }
@@ -879,6 +976,7 @@ mod tests {
                 },
                 parked_transcript(),
                 session_tx,
+                None,
             ),
         )
         .await
@@ -1008,6 +1106,7 @@ mod tests {
                 },
                 parked_transcript(),
                 session_tx,
+                None,
             ),
         )
         .await
@@ -1545,6 +1644,122 @@ mod tests {
         // test's lifetime; the driver is stopped rather than left to wait
         // on it — the claim was already observed at the seam every turn
         // takes.
+        driver.abort();
+    }
+
+    #[test]
+    fn the_skill_prefix_rides_the_first_turn_and_its_correction_alone() {
+        let mut prefix = Some("# PDF".to_owned());
+        let mut spent_on = None;
+        assert_eq!(
+            attach_skill_prefix(
+                &mut prefix,
+                &mut spent_on,
+                Some(7),
+                "fill the form".to_owned()
+            ),
+            "# PDF\n\nfill the form"
+        );
+        assert_eq!(
+            spent_on,
+            Some((7, "# PDF".to_owned())),
+            "spent against the entry it rode"
+        );
+        assert!(prefix.is_none());
+        assert_eq!(
+            attach_skill_prefix(
+                &mut prefix,
+                &mut spent_on,
+                Some(7),
+                "fill it again".to_owned()
+            ),
+            "# PDF\n\nfill it again",
+            "a correction of the first turn carries the skill again"
+        );
+        assert_eq!(
+            attach_skill_prefix(&mut prefix, &mut spent_on, Some(8), "next task".to_owned()),
+            "next task"
+        );
+        assert_eq!(
+            attach_skill_prefix(&mut prefix, &mut spent_on, None, "a /skill turn".to_owned()),
+            "a /skill turn"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_skill_flag_prefix_rides_the_first_task_alone() {
+        let server = SseServer::start_timed(vec![
+            (sse_text_turn("one"), std::time::Duration::ZERO),
+            (sse_text_turn("two"), std::time::Duration::ZERO),
+        ])
+        .await;
+        let dir = tempfile::tempdir().expect("workdir");
+        let runner = dch_loop::Runner::builder(&sse_config(server.port), dir.path())
+            .build()
+            .await
+            .expect("offline runner construction");
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (tx, rx) = mpsc::unbounded_channel();
+        queue_prompt(&state, &tx, "fill the form");
+        queue_prompt(&state, &tx, "and this one too");
+        drop(tx);
+
+        let driver = tokio::spawn(drive_submissions_with(
+            runner,
+            rx,
+            state.clone(),
+            shutdown_flag(false),
+            parked_transcript(),
+            Some("# PDF\n\nFill the form.".to_owned()),
+        ));
+        wait_until(|| claimed(&state).len() == 2).await;
+        let sent = claimed(&state);
+        assert_eq!(
+            sent[0], "# PDF\n\nFill the form.\n\nfill the form",
+            "the flag's instructions sit ahead of the first task's text, as the headless flag places them"
+        );
+        assert_eq!(sent[1], "and this one too", "spent once");
+        driver.abort();
+    }
+
+    #[tokio::test]
+    async fn a_skill_invocation_runs_ahead_of_the_task_queued_behind_it() {
+        let server = SseServer::start_timed(vec![
+            (sse_text_turn("one"), std::time::Duration::ZERO),
+            (sse_text_turn("two"), std::time::Duration::ZERO),
+        ])
+        .await;
+        let dir = tempfile::tempdir().expect("workdir");
+        std::fs::create_dir_all(dir.path().join(".agents/skills/pdf")).expect("mkdirs");
+        std::fs::write(
+            dir.path().join(".agents/skills/pdf/SKILL.md"),
+            "---\nname: pdf\ndescription: d.\n---\n# PDF\n\nFill the form.\n",
+        )
+        .expect("write the skill");
+        let runner = dch_loop::Runner::builder(&sse_config(server.port), dir.path())
+            .build()
+            .await
+            .expect("offline runner construction");
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(Submission::Command {
+            command: SessionCommand::LoadSkill {
+                name: "pdf".to_owned(),
+                args: None,
+            },
+        })
+        .expect("driver channel open");
+        queue_prompt(&state, &tx, "fill the form");
+        drop(tx);
+
+        let driver = spawn_driver(runner, rx, state.clone(), shutdown_flag(false));
+        wait_until(|| claimed(&state).len() == 2).await;
+        let sent = claimed(&state);
+        assert!(
+            sent[0].contains("<skill_content name=\"pdf\">") && sent[0].contains("Fill the form."),
+            "the instructions run from the invocation's own slot, ahead of what was queued behind: {sent:?}"
+        );
+        assert_eq!(sent[1], "fill the form");
         driver.abort();
     }
 
@@ -2197,6 +2412,7 @@ mod tests {
             },
             transcript.clone(),
             session_tx,
+            None,
         )));
         queue_prompt(&state, &tx, "now chart the tides");
         for _ in 0..1800 {
@@ -2635,6 +2851,7 @@ mod tests {
             },
             parked_transcript(),
             session_tx,
+            None,
         )));
         // The rebuild's verdict says the swap already happened — the
         // cell now holds the rebuilt runner's own signal.

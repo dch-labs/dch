@@ -16,8 +16,7 @@ pub const MIN_CATALOG_CHARS: usize = 1_000;
 
 /// The floor for [`SkillsConfig::max_body_bytes`].
 ///
-/// A kilobyte is one paragraph; a cap below it truncates every real skill
-/// into a footer, which is the one outcome the budget exists to avoid.
+/// A kilobyte is one paragraph; a cap below it leaves every real skill cut to a footer or refused outright when its wrapper cannot fit — the outcomes the budget exists to avoid.
 pub const MIN_BODY_BYTES: usize = 1_024;
 
 /// The shipped catalog budget, in characters.
@@ -31,8 +30,11 @@ pub const DEFAULT_MAX_CATALOG_CHARS: usize = 8_000;
 /// The shipped body budget, in bytes: 128 kibibytes.
 ///
 /// The largest skill in the reference corpus is 115 KB, and the standard's
-/// own guidance is a fraction of that; this cap lets the whole corpus load
-/// intact and still bounds what one activation may spend.
+/// own guidance is a fraction of that, so every public skill fits under it
+/// while one activation stays bounded. This is the tool's own cut; a result
+/// is still subject to `[runner] max_tool_output_chars` like every tool
+/// result, so an activation larger than that ceiling (65,536 characters by
+/// default) is cut again downstream after the tool has made its own cut.
 pub const DEFAULT_MAX_BODY_BYTES: usize = 128 * 1_024;
 
 /// Agent Skills settings, in the `[skills]` section.
@@ -84,7 +86,10 @@ pub struct SkillsConfig {
     /// The most bytes of one skill body or bundled file the `Skill` tool returns.
     ///
     /// An activation over it keeps its wrapper and loses the tail of its
-    /// body, with a footer naming the cap. At least [`MIN_BODY_BYTES`].
+    /// body, with a footer naming the cap; a wrapper the cap cannot hold is
+    /// an error naming the figures. The dispatch's `[runner]
+    /// max_tool_output_chars` ceiling still applies to the result like every
+    /// tool result. At least [`MIN_BODY_BYTES`].
     pub max_body_bytes: usize,
 }
 

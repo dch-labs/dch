@@ -231,9 +231,13 @@ fn compose_registry(
 /// registry overwrites a same-named tool, so a server offering a tool
 /// called `Skill` would otherwise displace the builtin — registered
 /// last, the builtin stands, and a warning names each server that tried.
-/// It registers only while `skills` holds a model-invocable skill, and
-/// both legs are built from the one `Arc`, so the schema's enum and the
-/// `## Skill` fragment cannot disagree.
+/// It registers whenever the index holds a skill at all: a set of
+/// user-only skills still owes the model the `resource` reads their
+/// activations point it at, while the catalog — the tool's system prompt —
+/// renders only when a skill is model-invocable. Both legs are built from
+/// the one `Arc`, so the schema's enum and the `## Skill` fragment cannot
+/// disagree. A dispatch named `Skill` reaches the builtin exactly while
+/// this registers it, which is the fact the permission gate is told.
 pub(super) fn compose_twin_registries(
     connections: &[McpConnection],
     fs_session: &FileSession,
@@ -249,7 +253,7 @@ pub(super) fn compose_twin_registries(
         provider.register_into(&registry);
         provider.register_into(&core_registry);
     }
-    if skills.index.has_model_invocable() {
+    if !skills.index.is_empty() {
         for connection in connections
             .iter()
             .filter(|connection| connection.offers(SKILL_TOOL_NAME))
@@ -712,6 +716,85 @@ mod tests {
             assert!(
                 tool.system_prompt().is_some(),
                 "and it still carries the catalog"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn without_a_skill_to_serve_the_providers_skill_stands_and_the_gate_is_told_so() {
+        let client = loopctl::mcp::McpClient::in_process(SkillShadowServer::new())
+            .await
+            .expect("mcp handshake");
+        let provider = loopctl::mcp::McpToolProvider::connect(client, None)
+            .await
+            .expect("tool discovery");
+        let fs_session = FileSession::new(PathBuf::from("."));
+        let windows = read_windows_for(&dch_config::RunnerConfig::default());
+        let (advertised, core) = compose_twin_registries(
+            &[],
+            &fs_session,
+            windows,
+            true,
+            true,
+            &[provider],
+            no_skills(),
+        );
+        for registry in [&advertised, &core] {
+            let tool = tool_named(registry, "Skill").expect("the provider's tool stands");
+            assert!(
+                tool.schema()
+                    .input_schema
+                    .get("properties")
+                    .and_then(|properties| properties.get("skill"))
+                    .is_none(),
+                "no builtin registered it: this is the provider's schema"
+            );
+        }
+
+        let dir = TempDir::new().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join(".agents/skills/y")).expect("mkdirs");
+        std::fs::write(
+            dir.path().join(".agents/skills/y/SKILL.md"),
+            "---\nname: y\ndescription: User only.\ndisable-model-invocation: true\n---\n# Y\n",
+        )
+        .expect("write");
+        let roots = [dch_tools::skills::SkillRoot {
+            source: dch_tools::skills::SkillSource {
+                scope: dch_tools::skills::SkillScope::Project,
+                label: dch_tools::skills::RootLabel::Agents,
+                root: dir.path().join(".agents/skills"),
+                depth: 0,
+            },
+        }];
+        let report = dch_tools::skills::discover(
+            &roots,
+            &dch_tools::skills::DiscoverOptions::default(),
+            &dch_tools::skills::NoFilter,
+        );
+        let user_only = Arc::new(report.index);
+        assert!(!user_only.is_empty() && !user_only.has_model_invocable());
+        let (advertised, core) = compose_twin_registries(
+            &[],
+            &fs_session,
+            windows,
+            true,
+            true,
+            &[],
+            SkillInputs {
+                index: &user_only,
+                options: SkillToolOptions::default(),
+            },
+        );
+        for registry in [&advertised, &core] {
+            let tool = tool_named(registry, "Skill").expect("registered");
+            assert_eq!(
+                tool.schema().input_schema["properties"]["skill"]["enum"],
+                serde_json::json!(["y"]),
+                "a user-only set still registers the tool, for the resource reads its activations point at"
+            );
+            assert!(
+                tool.system_prompt().is_none(),
+                "and offers no catalog: nothing here is the model's to load on its own"
             );
         }
     }

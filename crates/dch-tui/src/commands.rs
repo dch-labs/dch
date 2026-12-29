@@ -190,7 +190,8 @@ const REGISTRY: &[Spec] = &[
         detail: "Lists every skill the session discovered — project, user, and \
                  listed roots — one line each with its scope and description; \
                  with a name, shows that skill's location, compatibility, \
-                 allowed-tools and invocation flags. Discovery's warnings are \
+                 allowed-tools and invocation flags — the name is everything \
+                 after the command, spaces included. Discovery's warnings are \
                  listed under the table. `/skill <name>` runs one.",
     },
     Spec {
@@ -202,10 +203,11 @@ const REGISTRY: &[Spec] = &[
         summary: "Run a skill: its instructions load before your task.",
         detail: "Renders the named skill the way the Skill tool does — the body \
                  with its placeholders substituted from the arguments, and its \
-                 bundled files listed — and submits it as your own prompt, so \
-                 the next turn starts with the procedure in context. Refused \
-                 for an unknown name, a skill the model alone may invoke, and \
-                 while a run is in flight.",
+                 bundled files listed — and runs it as your next turn, so the \
+                 turn starts with the procedure in context. A name with spaces \
+                 is quoted: `/skill \"my skill\" args`. Refused for an unknown \
+                 name, a skill the model alone may invoke, and while a run is \
+                 in flight.",
     },
     Spec {
         name: "clear",
@@ -760,17 +762,17 @@ pub enum Command {
     Skills {
         /// The skill to show in detail; `None` lists every skill.
         ///
-        /// The first word of the argument; an unknown name lists the names there are.
+        /// The whole argument as one name, its surrounding double quotes removed; an unknown name lists the names there are.
         name: Option<String>,
     },
 
     /// Run a skill now: its instructions load into the coming turn (`/skill`).
     ///
-    /// The display resolves the name and the flag, then sends `SessionCommand::LoadSkill`; the driver renders the body and answers with the text.
+    /// The display resolves the name and the flag, then sends `SessionCommand::LoadSkill`; the driver renders the body and runs it as the next turn, in the position this invocation holds.
     Skill {
         /// The skill's invocation name, as `/skills` lists it.
         ///
-        /// The first word of the argument; the rest is the arguments.
+        /// The first word of the argument, or the quoted name when the argument opens with a double quote; the rest is the arguments.
         name: String,
 
         /// The user's arguments after the name, when any were given.
@@ -1122,10 +1124,13 @@ fn match_rank(candidate: &str, fragment: &str) -> Option<MatchRank> {
 ///
 /// Routes by name: `/model` draws from [`CompletionSources::models`], `/theme`
 /// from [`CompletionSources::themes`], `/set` and `/unset` from
-/// [`CompletionSources::keys`]. A value already typed complete is
-/// dropped, so a repeated `Tab` offers the rest rather than repeating itself.
-/// Case-insensitive, so a differently-cased fragment still finds its
-/// candidates, while the value itself is offered in its own spelling.
+/// [`CompletionSources::keys`], `/preset` from [`CompletionSources::presets`],
+/// `/skills` from [`CompletionSources::skills`] as the names are spelled,
+/// and `/skill` from the same names with a whitespace-bearing one quoted —
+/// the spelling [`skill_invocation`] reads back. A value already typed
+/// complete is dropped, so a repeated `Tab` offers the rest rather than
+/// repeating itself. Case-insensitive, so a differently-cased fragment still
+/// finds its candidates, while the value itself is offered in its own spelling.
 fn argument_candidates(name: &str, argument: &str, sources: CompletionSources<'_>) -> Vec<String> {
     const VERBOSITY_LEVELS: &[&str] = &["quiet", "normal", "verbose"];
     if name == "verbosity" {
@@ -1173,12 +1178,22 @@ fn argument_candidates(name: &str, argument: &str, sources: CompletionSources<'_
             .map(|(_, candidate)| candidate.to_string())
             .collect();
     }
+    if name == "skills" {
+        return ranked_from_pool(sources.skills, argument.trim_start_matches('"'));
+    }
+    if name == "skill" {
+        let quoted: Vec<String> = sources
+            .skills
+            .iter()
+            .map(|skill| quoted_name(skill))
+            .collect();
+        return ranked_from_pool(&quoted, argument);
+    }
     let pool: &[String] = match name {
         "model" => sources.models,
         "theme" => sources.themes,
         "preset" => sources.presets,
         "unset" | "unsetg" => sources.keys,
-        "skill" | "skills" => sources.skills,
         _ => return Vec::new(),
     };
     ranked_from_pool(pool, argument)
@@ -1318,13 +1333,10 @@ fn build_command(spec: &Spec, argument: &str) -> Parsed {
             topic: first_word(argument),
         },
         "skills" => Command::Skills {
-            name: first_word(argument),
+            name: whole_name(argument),
         },
         "skill" => {
-            let name = first_word(argument).unwrap_or_default();
-            let rest = argument.trim_start();
-            let after = rest.get(name.len()..).unwrap_or("").trim_start();
-            let args = non_empty(after);
+            let (name, args) = skill_invocation(argument);
             Command::Skill { name, args }
         }
         "clear" => Command::Clear,
@@ -1408,6 +1420,57 @@ fn first_word(argument: &str) -> Option<String> {
 /// only whitespace after it both read as acting bare.
 fn non_empty(argument: &str) -> Option<String> {
     (!argument.is_empty()).then(|| argument.to_string())
+}
+
+/// The whole argument as one name, its surrounding double quotes removed.
+///
+/// How `/skills` and `/preset` read their argument: the name is everything after the command, so a name with internal spaces is typed as it is — and a quoted spelling is accepted too, so a name Tab quoted for `/skill` pastes into `/skills` unchanged. Empty is `None`.
+fn whole_name(argument: &str) -> Option<String> {
+    let trimmed = argument.trim();
+    let unquoted = match trimmed
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    {
+        Some(name) if !name.is_empty() && !name.contains('"') => name,
+        _ if trimmed.chars().all(|c| c == '"') => "",
+        _ => trimmed,
+    };
+    non_empty(unquoted)
+}
+
+/// The name and the argument string of a `/skill` invocation.
+///
+/// A leading double quote takes a name with internal whitespace verbatim to its closing quote — the unambiguous spelling, since a bare word ends at the first space — and everything after that quote is the argument string. Without a quote the name is the first word and the argument string is the rest, as a one-word skill has always been invoked. An unterminated quote runs to the end of the argument, so a name is never silently cut short.
+fn skill_invocation(argument: &str) -> (String, Option<String>) {
+    if let Some(quoted) = argument.strip_prefix('"') {
+        return match quoted.find('"') {
+            Some(close) => (
+                quoted.get(..close).unwrap_or(quoted).to_owned(),
+                non_empty(
+                    quoted
+                        .get(close.saturating_add(1)..)
+                        .unwrap_or("")
+                        .trim_start(),
+                ),
+            ),
+            None => (quoted.to_owned(), None),
+        };
+    }
+    let name = first_word(argument).unwrap_or_default();
+    let rest = argument.trim_start();
+    let after = rest.get(name.len()..).unwrap_or("").trim_start();
+    (name, non_empty(after))
+}
+
+/// A skill name as `/skill`'s completion spells it.
+///
+/// Quoted when it holds whitespace, so applying the candidate yields the one spelling the command can read unambiguously; bare otherwise, so the common case stays short.
+fn quoted_name(name: &str) -> String {
+    if name.chars().any(char::is_whitespace) {
+        format!("\"{name}\"")
+    } else {
+        name.to_owned()
+    }
 }
 
 /// The display spelling of an [`ArgShape`]: the argument column's placeholder.
@@ -1565,6 +1628,99 @@ mod tests {
         assert_eq!(parse("hello"), Parsed::NotACommand);
         assert_eq!(parse("type /clear in the docs"), Parsed::NotACommand);
         assert_eq!(parse("  /help"), Parsed::NotACommand);
+    }
+
+    #[test]
+    fn a_skill_name_with_spaces_is_quoted_for_skill_and_whole_for_skills() {
+        assert_eq!(
+            parse(r#"/skill "my skill" fill the form"#),
+            Parsed::Command(Command::Skill {
+                name: "my skill".to_string(),
+                args: Some("fill the form".to_string()),
+            }),
+            "the quoted name runs to its closing quote; the rest is the argument string"
+        );
+        assert_eq!(
+            parse(r#"/skill "my skill""#),
+            Parsed::Command(Command::Skill {
+                name: "my skill".to_string(),
+                args: None,
+            })
+        );
+        assert_eq!(
+            parse(r#"/skill "unterminated"#),
+            Parsed::Command(Command::Skill {
+                name: "unterminated".to_string(),
+                args: None,
+            }),
+            "an unterminated quote runs to the end rather than cutting the name"
+        );
+        assert_eq!(
+            parse("/skill pdf a b"),
+            Parsed::Command(Command::Skill {
+                name: "pdf".to_string(),
+                args: Some("a b".to_string()),
+            }),
+            "a bare name is still the first word"
+        );
+        for line in ["/skills my skill", "/skills \"my skill\""] {
+            assert_eq!(
+                parse(line),
+                Parsed::Command(Command::Skills {
+                    name: Some("my skill".to_string())
+                }),
+                "{line}: /skills takes the whole argument as the name"
+            );
+        }
+        assert_eq!(
+            parse("/skills"),
+            Parsed::Command(Command::Skills { name: None })
+        );
+        assert_eq!(
+            parse("/skills \""),
+            Parsed::Command(Command::Skills { name: None }),
+            "a lone quote is no name"
+        );
+    }
+
+    #[test]
+    fn skill_completion_offers_the_spelling_the_command_reads_back() {
+        let names = ["pdf".to_string(), "my skill".to_string()];
+        let sources = CompletionSources {
+            models: &[],
+            themes: &[],
+            keys: &[],
+            presets: &[],
+            skills: &names,
+        };
+        assert_eq!(
+            complete("/skill ", sources),
+            vec!["pdf".to_string(), "\"my skill\"".to_string()],
+            "a name with spaces is offered quoted"
+        );
+        assert_eq!(
+            complete("/skill my", sources),
+            vec!["\"my skill\"".to_string()],
+            "a bare fragment still finds the quoted spelling, so Tab writes the readable form"
+        );
+        assert_eq!(
+            complete("/skill \"my", sources),
+            vec!["\"my skill\"".to_string()]
+        );
+        assert_eq!(
+            complete("/skills my s", sources),
+            vec!["my skill".to_string()],
+            "/skills offers the plain name: its whole argument is the name"
+        );
+        assert_eq!(
+            complete("/skills \"my", sources),
+            vec!["my skill".to_string()],
+            "a quoted fragment finds the plain name too"
+        );
+        assert!(
+            complete("/skills \"my skill\"", sources).is_empty(),
+            "typed complete, nothing to offer"
+        );
     }
 
     #[test]

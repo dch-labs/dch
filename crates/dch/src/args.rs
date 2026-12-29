@@ -522,10 +522,12 @@ pub struct ConfigArgs {
     ///
     /// Each name is one `/skills` lists: its instructions are rendered the way
     /// the `Skill` tool renders them and placed before the task text in the
-    /// first turn, so the model starts with the procedure in context. A name
-    /// the session does not have, or one the user may not invoke, ends the run
-    /// on the configuration error with the available names listed — never a
-    /// run that silently proceeds without the skill.
+    /// first turn — ahead of the first task submitted in an interactive
+    /// session, exactly as in a headless run — so the model starts with the
+    /// procedure in context. A name the session does not have, or one the
+    /// user may not invoke, ends the launch on the configuration error with
+    /// the available names listed — never a session that silently proceeds
+    /// without the skill.
     #[arg(
         long = "skill",
         value_name = "NAME",

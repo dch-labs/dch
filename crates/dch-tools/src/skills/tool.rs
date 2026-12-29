@@ -3,14 +3,17 @@
 //! One activation path serves every caller — the tool, `/skill`, the headless
 //! flag — in [`load_skill`]: it reads the skill file afresh at activation, so
 //! an edit between discovery and use is picked up, wraps the body with its
-//! placeholders substituted, and lists the bundled files without reading them.
-//! The tool marks that result durable, so every compactor carries it verbatim
-//! into the rest of the session. [`load_resource`] serves one bundled file
-//! under containment to the skill's own directory. Nothing in a skill is ever
-//! executed: the tool returns text, and what the model does with it goes
-//! through the other tools and the session's permission mode.
+//! placeholders substituted under the body budget, and lists the bundled
+//! files without reading them. The tool marks that result durable, so every
+//! compactor carries it verbatim into the rest of the session.
+//! [`load_resource`] serves one bundled file to the skill's own directory.
+//! Every file is read through the skill's containment anchor — the directory
+//! as discovery recorded it — through an open whose handle is verified, so
+//! a directory or file relinked since discovery is refused rather than
+//! followed. Nothing in a skill is ever executed: the tool returns text, and
+//! what the model does with it goes through the other tools and the session's
+//! permission mode.
 
-use std::fs;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
@@ -21,12 +24,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::discover::{
-    MAX_FILE_BYTES, MAX_RESOURCE_ENTRIES, RESOURCE_LIST_DEPTH, list_resources, read_capped,
-    read_capped_handle,
+    ContainedOpen, MAX_FILE_BYTES, MAX_RESOURCE_ENTRIES, RESOURCE_LIST_DEPTH, list_resources,
+    open_contained, read_capped_handle,
 };
 use super::frontmatter::parse_skill_document;
 use super::index::{SkillIndex, SkillMeta};
-use super::render::{ActivationContext, activation_text, resource_text, truncate_at_char_boundary};
+use super::render::{ActivationContext, ActivationError, activation_text, resource_text};
 use crate::util::{ResolvePolicy, resolve_path};
 
 /// The name the tool registers under.
@@ -40,8 +43,9 @@ pub const SKILL_TOOL_NAME: &str = "Skill";
 ///
 /// One string for the schema and the registry, so the model reads the same sentence wherever the tool is described.
 const SKILL_TOOL_DESCRIPTION: &str = "Load a skill's full instructions by name, or one of its \
-bundled files with `resource`. The skills available in this session are listed under `## Skill` \
-in the system prompt.";
+bundled files with `resource`. The skills this session may load on its own are listed under \
+`## Skill` in the system prompt; a skill the user ran with /skill names the bundled files to \
+read through `resource`.";
 
 /// The shipped catalog budget, in bytes — ASCII's characters, more for anything else.
 ///
@@ -54,8 +58,11 @@ pub const MAX_CATALOG_CHARS: usize = 8_000;
 ///
 /// 128 kibibytes: the largest skill in the reference corpus is 115 KB, and
 /// the standard's own guidance is a fraction of that, so the whole corpus
-/// loads intact under it while one activation stays bounded. The
-/// `[skills] max_body_bytes` default in `dch-config` is this figure.
+/// fits under it while one activation stays bounded. This is the tool's own
+/// cut — the `[skills] max_body_bytes` default in `dch-config` — and a result
+/// is still subject to the dispatch pipeline's `[runner] max_tool_output_chars`
+/// ceiling like every tool result: under that ceiling's 65,536-character
+/// default, an activation larger than it is cut again after the tool returns.
 pub const MAX_BODY_BYTES: usize = 128 * 1_024;
 
 /// Resource extensions refused through the tool.
@@ -80,7 +87,7 @@ pub struct SkillInput {
 
     /// A file bundled with the skill, relative to its directory; omit to load `SKILL.md`.
     ///
-    /// Relative to the skill directory; containment to that directory is applied before the read.
+    /// Relative to the skill's anchor — the directory as discovery recorded it; containment to that directory is applied before the read, and the opened handle is held to it.
     #[serde(default)]
     pub resource: Option<String>,
 }
@@ -121,9 +128,12 @@ impl Default for SkillToolOptions {
 /// Loads a skill's instructions or one of its bundled files.
 ///
 /// Built over the index both of a runner's registries share, so the schema's
-/// `enum` and the `## Skill` fragment are drawn from one source and cannot
-/// disagree. Stateless by design: the loaded body lives in the conversation,
-/// so a rebuilt runner needs nothing carried over.
+/// `enum` and the `## Skill` fragment are drawn from one index and cannot
+/// drift apart: the enum names every indexed skill — a user-only one stays
+/// nameable for the resource reads its activation points at — while the
+/// fragment lists only the skills the model may load on its own. Stateless
+/// by design: the loaded body lives in the conversation, so a rebuilt runner
+/// needs nothing carried over.
 pub struct SkillTool {
     /// The session's skills.
     ///
@@ -149,10 +159,11 @@ impl SkillTool {
     ///
     /// # Errors
     ///
-    /// Whatever [`load_skill`] or [`load_resource`] returns, and
     /// [`ToolError::InvalidInput`] for input that does not deserialize or
-    /// names no skill; [`ToolError::Permission`] for a skill the file
-    /// withdrew from the model.
+    /// names no skill; [`ToolError::Permission`] for an activation of a skill
+    /// the file withdrew from the model. A bundled-file read of such a skill
+    /// is allowed — the user's `/skill` activation is what names the file —
+    /// and fails only as [`load_resource`] does.
     fn dispatch(&self, input: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let input: SkillInput = serde_json::from_value(input)
             .map_err(|err| ToolError::InvalidInput(format!("Skill input: {err}")))?;
@@ -162,9 +173,9 @@ impl SkillTool {
                 input.skill
             )));
         };
-        if !meta.model_invocable {
+        if input.resource.is_none() && !meta.model_invocable {
             return Err(ToolError::Permission(format!(
-                "skill {:?} is not model-invocable; the user can run it with /skill",
+                "skill {:?} is not model-invocable; the user can run it with /skill, and its bundled files are then yours to read with resource",
                 input.skill
             )));
         }
@@ -191,7 +202,7 @@ impl Tool for SkillTool {
     }
 
     fn schema(&self) -> ToolSchema {
-        let names = self.index.model_invocable_names();
+        let names = self.index.all_names();
         ToolSchema::new(
             SKILL_TOOL_NAME,
             SKILL_TOOL_DESCRIPTION,
@@ -201,7 +212,7 @@ impl Tool for SkillTool {
                     "skill": {
                         "type": "string",
                         "enum": names,
-                        "description": "Skill name exactly as listed under `## Skill` in the system prompt"
+                        "description": "Skill name exactly as listed under `## Skill` in the system prompt, or as the user's /skill activation named it"
                     },
                     "resource": {
                         "type": "string",
@@ -240,25 +251,27 @@ impl Tool for SkillTool {
 ///
 /// Reads `SKILL.md` afresh — a skill edited after discovery activates with
 /// the body it has now; its name, compatibility line and `arguments` list are
-/// the discovery snapshot — under containment to its own directory, so a file
+/// the discovery snapshot — through [`open_contained`] against the skill's
+/// anchor, the directory as discovery recorded it, so a file or directory
 /// relinked out of it since discovery is refused. Parses it leniently, lists
-/// the bundled files without reading them, renders the activation text with
-/// its placeholders substituted, and fits the body budget by cutting the body
-/// — never the wrapper, so the closing tags and the resource listing survive
-/// — on a character boundary, with a footer that says so. The body's bytes
-/// and the rendered text's bytes are not one budget — a placeholder shrinks
-/// or grows under substitution — so the cut is measured on the render and
-/// repeated until the render fits, each pass removing at least the overage
-/// from the body. `args` is the user's argument string from `/skill`; the
-/// model's own loads and the headless flag pass `None`.
+/// the bundled files without reading them, and renders the activation text
+/// with its placeholders substituted under the body budget: the fixed parts
+/// are laid down and the body streams into the room they leave, so a body
+/// whose placeholders expand past the budget is cut there — never the
+/// wrapper, so the closing tags and the resource listing survive — on a
+/// character boundary, with a footer that says so; a body that fits is
+/// returned whole. A wrapper that alone exceeds the budget is an error naming
+/// the figures, never an oversized result. `args` is the user's argument
+/// string from `/skill`; the model's own loads and the headless flag pass
+/// `None`.
 ///
 /// # Errors
 ///
 /// [`ToolError::InvalidInput`] for a name the index does not hold, or for a
-/// `SKILL.md` that no longer stays inside the skill directory;
+/// `SKILL.md` that no longer stays inside the skill's anchor;
 /// [`ToolError::Execution`] when the file can no longer be read or no longer
 /// parses — the message says it changed since discovery, which is what
-/// happened.
+/// happened — and when the activation's fixed parts exceed the body budget.
 pub fn load_skill(
     index: &SkillIndex,
     name: &str,
@@ -269,14 +282,16 @@ pub fn load_skill(
     let meta = index.get(name).ok_or_else(|| ToolError::InvalidInput(format!(
         "unknown skill {name:?}; the skills this session has are listed under `## Skill` in the system prompt"
     )))?;
-    let skill_md = resolve_path("SKILL.md", &meta.skill_dir, ResolvePolicy::Contained).map_err(
+    let skill_md = resolve_path("SKILL.md", &meta.canonical_dir, ResolvePolicy::Contained).map_err(
         |err| {
             ToolError::InvalidInput(format!(
                 "skill {name:?}: its SKILL.md no longer stays inside the skill directory ({err}); not loaded"
             ))
         },
     )?;
-    let text = read_capped(&skill_md, MAX_FILE_BYTES).map_err(|err| {
+    let file = open_contained(&skill_md, &meta.canonical_dir)
+        .map_err(|refused| skill_file_refused(name, &meta.skill_dir, refused))?;
+    let text = read_capped_handle(file, MAX_FILE_BYTES).map_err(|err| {
         ToolError::Execution(format!(
             "cannot read skill {name:?} at {}: {err}",
             skill_md.display()
@@ -288,59 +303,78 @@ pub fn load_skill(
         ))
     })?;
     let resources = list_resources(
-        &meta.skill_dir,
+        &meta.canonical_dir,
         options.max_resource_entries,
         RESOURCE_LIST_DEPTH,
     );
-    let mut rendered = activation_text(meta, &document.body, &resources, args, ctx);
-    if rendered.len() <= options.max_body_bytes {
-        return Ok(rendered);
-    }
-    let footer = format!("\n[skill truncated at {} bytes]", options.max_body_bytes);
-    let mut body_budget = document.body.len();
-    loop {
-        let over = rendered
-            .len()
-            .saturating_sub(options.max_body_bytes)
-            .saturating_add(footer.len())
-            .max(1);
-        body_budget = body_budget.saturating_sub(over);
-        let body = format!(
-            "{}{footer}",
-            truncate_at_char_boundary(&document.body, body_budget, "")
-        );
-        let again = activation_text(meta, &body, &resources, args, ctx);
-        if again.len() <= options.max_body_bytes || body_budget == 0 {
-            return Ok(again);
+    activation_text(
+        meta,
+        &document.body,
+        &resources,
+        args,
+        ctx,
+        options.max_body_bytes,
+    )
+    .map_err(|err| match err {
+        ActivationError::FixedTooLarge {
+            fixed,
+            max,
+            resources,
+        } => ToolError::Execution(format!(
+            "skill {name:?}: its wrapper — name, directory, compatibility line, {resources} resource names and the truncation footer — takes {fixed} bytes of the {max}-byte body budget, leaving no room for a body; raise `[skills] max_body_bytes`"
+        )),
+    })
+}
+
+/// The refusal for a skill file that could not be opened under its anchor, in the tool's voice.
+///
+/// The directory named is the one the user knows — the as-discovered spelling — and an escape names where the file really opened, so the message can be acted on.
+fn skill_file_refused(name: &str, skill_dir: &Path, refused: ContainedOpen) -> ToolError {
+    match refused {
+        ContainedOpen::NotFound => {
+            ToolError::FileNotFound(skill_dir.join("SKILL.md").display().to_string())
         }
-        rendered = again;
+        ContainedOpen::NotRegular => ToolError::InvalidInput(format!(
+            "skill {name:?}: its SKILL.md is not a regular file; not loaded"
+        )),
+        ContainedOpen::Escapes(opened) => ToolError::InvalidInput(format!(
+            "skill {name:?}: its SKILL.md opens outside the skill directory, as {}; not loaded",
+            opened.display()
+        )),
+        ContainedOpen::Io(err) => ToolError::Execution(format!(
+            "cannot read skill {name:?} at {}: {err}",
+            skill_dir.join("SKILL.md").display()
+        )),
     }
 }
 
 /// Load one bundled file of a skill, contained to the skill's own directory.
 ///
-/// The path resolves against the skill directory under
-/// [`ResolvePolicy::Contained`] — lexically and through symlinks — so `..` and
-/// a link out of the skill are refused with the containment message, and the
-/// opened handle is then held to the directory's canonical form where
-/// `/proc/self/fd` can tell (Linux), closing the window between the walk and
-/// the open; elsewhere that window stands, as it does for the directory-walk
-/// tools. Binary formats are refused by extension; what remains is read one
-/// byte past the body budget — so a file over it is cut by the render, at a
-/// character boundary, with a footer naming the cap — and returned under a
-/// header naming the skill and the path.
+/// The path resolves against the skill's anchor — the directory as discovery
+/// recorded it — under [`ResolvePolicy::Contained`], lexically and through
+/// symlinks, so `..` and a link out of the skill are refused with the
+/// containment message; the file is then opened through [`open_contained`],
+/// which refuses anything but a regular file and holds the opened handle to
+/// the anchor, closing the window between the walk and the open. A directory
+/// relinked since discovery is not its own boundary: the handle names where
+/// the file really opened, and that is what is judged. Binary formats are
+/// refused by extension; what remains is read one byte past the body budget —
+/// so a file over it is cut by the render, at a character boundary, with a
+/// footer naming the cap — and returned under a header naming the skill and
+/// the path.
 ///
 /// # Errors
 ///
-/// [`ToolError::InvalidInput`] for an escape, a handle outside the directory,
-/// or a binary file; [`ToolError::FileNotFound`] when the file is absent;
-/// [`ToolError::Execution`] for any other read failure.
+/// [`ToolError::InvalidInput`] for an escape, a handle outside the anchor,
+/// a non-regular file, or a binary file; [`ToolError::FileNotFound`] when the
+/// file is absent; [`ToolError::Execution`] for any other open or read
+/// failure.
 pub fn load_resource(
     meta: &SkillMeta,
     rel: &str,
     options: SkillToolOptions,
 ) -> Result<String, ToolError> {
-    let path = resolve_path(rel, &meta.skill_dir, ResolvePolicy::Contained)?;
+    let path = resolve_path(rel, &meta.canonical_dir, ResolvePolicy::Contained)?;
     if is_binary_resource(rel) {
         return Err(ToolError::InvalidInput(format!(
             "{rel} is a binary file; images inside the working directory are read with Read"
@@ -348,63 +382,41 @@ pub fn load_resource(
     }
     let content = read_resource(
         &path,
-        &meta.skill_dir,
+        &meta.canonical_dir,
         options.max_body_bytes.saturating_add(1),
     )?;
     Ok(resource_text(meta, rel, &content, options.max_body_bytes))
 }
 
-/// Open and read `path` as text under `max_bytes`, after verifying the handle.
+/// Open and read `path` as text under `max_bytes`, through a verified handle.
 ///
-/// The read behind [`load_resource`]: the open's own error kinds are mapped
-/// first, so a missing file is a `FileNotFound` and nothing else is.
+/// The read behind [`load_resource`]: the open's own refusals are mapped
+/// first, so a missing file is a `FileNotFound`, a FIFO or a directory is an
+/// `InvalidInput` naming the type, and a handle outside the anchor is an
+/// `InvalidInput` naming where it opened.
 ///
 /// # Errors
 ///
 /// [`ToolError::FileNotFound`] when the file is absent, [`ToolError::InvalidInput`]
-/// when the opened handle is outside `skill_dir`, [`ToolError::Execution`] for
-/// any other open or read failure.
-fn read_resource(path: &Path, skill_dir: &Path, max_bytes: usize) -> Result<String, ToolError> {
-    let file = fs::File::open(path).map_err(|err| match err.kind() {
-        std::io::ErrorKind::NotFound => ToolError::FileNotFound(path.display().to_string()),
-        _ => ToolError::Execution(format!("cannot read {}: {err}", path.display())),
+/// when the file is not a regular file or the opened handle is outside the
+/// anchor, [`ToolError::Execution`] for any other open or read failure.
+fn read_resource(path: &Path, anchor: &Path, max_bytes: usize) -> Result<String, ToolError> {
+    let file = open_contained(path, anchor).map_err(|err| match err {
+        ContainedOpen::NotFound => ToolError::FileNotFound(path.display().to_string()),
+        ContainedOpen::NotRegular => {
+            ToolError::InvalidInput(format!("{} is not a regular file", path.display()))
+        }
+        ContainedOpen::Escapes(opened) => ToolError::InvalidInput(format!(
+            "Path escapes the working directory: {} (it opens as {})",
+            path.display(),
+            opened.display()
+        )),
+        ContainedOpen::Io(err) => {
+            ToolError::Execution(format!("cannot read {}: {err}", path.display()))
+        }
     })?;
-    verify_handle_inside(&file, skill_dir, path)?;
     read_capped_handle(file, max_bytes)
         .map_err(|err| ToolError::Execution(format!("cannot read {}: {err}", path.display())))
-}
-
-/// Refuse an opened handle that is not inside `skill_dir`'s canonical form.
-///
-/// The containment walk judges the path before the open; between the two, a
-/// link component can be swapped. On Linux the descriptor itself names the
-/// file it is, and that name is what is held to the directory — a swapped
-/// link is refused by name. Where `/proc/self/fd` does not exist the window
-/// is accepted, as [`crate::util::resolve_path`]'s document says of the
-/// walk tools.
-///
-/// # Errors
-///
-/// [`ToolError::InvalidInput`] when the descriptor's own path is outside the
-/// directory's canonical form.
-fn verify_handle_inside(file: &fs::File, skill_dir: &Path, asked: &Path) -> Result<(), ToolError> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::io::AsRawFd;
-        if let Ok(opened) = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())) {
-            let canonical = fs::canonicalize(skill_dir).unwrap_or_else(|_| skill_dir.to_path_buf());
-            if !opened.starts_with(&canonical) {
-                return Err(ToolError::InvalidInput(format!(
-                    "Path escapes the working directory: {} (it opens as {})",
-                    asked.display(),
-                    opened.display()
-                )));
-            }
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = (file, skill_dir, asked);
-    Ok(())
 }
 
 /// Whether `rel` carries one of the refused extensions, case-insensitively.
@@ -454,6 +466,7 @@ mod tests {
                 "y/SKILL.md",
                 "---\nname: y\ndescription: User only.\ndisable-model-invocation: true\n---\n# Y\n",
             );
+            write(dir.path(), "y/FORMS.md", "The forms.");
             let roots = [SkillRoot {
                 source: SkillSource {
                     scope: SkillScope::Project,
@@ -486,7 +499,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_enum_matches_catalog() {
+    fn schema_enum_names_every_indexed_skill_while_the_catalog_names_the_invocable() {
         let fx = Fixture::new();
         let schema = fx.tool().schema();
         let names = schema
@@ -495,13 +508,23 @@ mod tests {
             .and_then(|p| p.get("skill"))
             .and_then(|s| s.get("enum"))
             .expect("enum");
-        assert_eq!(names, &json!(["x"]));
+        assert_eq!(
+            names,
+            &json!(["x", "y"]),
+            "a user-only skill stays nameable for its bundled files"
+        );
         assert_eq!(
             schema.input_schema.get("additionalProperties"),
             Some(&json!(false))
         );
         assert_eq!(schema.input_schema.get("required"), Some(&json!(["skill"])));
         assert_eq!(schema.tool, "Skill");
+        assert!(
+            fx.tool().system_prompt().is_some_and(
+                |prompt| prompt.contains("name=\"x\"") && !prompt.contains("name=\"y\"")
+            ),
+            "the catalog still offers only what the model may load on its own"
+        );
     }
 
     #[tokio::test]
@@ -638,20 +661,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tool_rejects_non_invocable_and_prompts_nothing_without_invocable_skills() {
+    async fn tool_rejects_non_invocable_activation_but_serves_its_bundled_files() {
         let fx = Fixture::new();
         let err = fx.call(json!({"skill": "y"})).await.expect_err("refuses");
-        assert!(matches!(err, ToolError::Permission(_)), "{err:?}");
-        let fragment = fx.tool().system_prompt().expect("x is invocable");
-        assert!(fragment.contains("<skill name=\"x\"") && !fragment.contains("name=\"y\""));
+        assert!(
+            matches!(err, ToolError::Permission(ref message) if message.contains("not model-invocable") && message.contains("/skill")),
+            "{err:?}"
+        );
+        let served = fx
+            .call(json!({"skill": "y", "resource": "FORMS.md"}))
+            .await
+            .expect("a user-only skill's bundled file is readable once the user named it");
+        assert!(
+            served
+                .text_content()
+                .starts_with("<skill_resource skill=\"y\" path=\"FORMS.md\">\nThe forms."),
+            "{}",
+            served.text_content()
+        );
 
         let mut only_y = SkillIndex::default();
-        let mut meta = fx.index.get("y").expect("y").clone();
-        meta.model_invocable = false;
-        only_y.insert(meta);
+        only_y.insert(fx.index.get("y").expect("y").clone());
+        let only_user_skills = SkillTool::new(Arc::new(only_y), SkillToolOptions::default());
+        assert_eq!(only_user_skills.system_prompt(), None);
         assert_eq!(
-            SkillTool::new(Arc::new(only_y), SkillToolOptions::default()).system_prompt(),
-            None
+            only_user_skills.schema().input_schema["properties"]["skill"]["enum"],
+            json!(["y"]),
+            "an all-user-only set still names its one skill, for resource reads"
         );
     }
 
@@ -797,6 +833,156 @@ mod tests {
         assert!(
             text.ends_with("</skill_resources>"),
             "the wrapper survives: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_thousandfold_expansion_is_cut_at_the_budget_with_its_head_kept() {
+        let fx = Fixture::new();
+        write(
+            fx.dir.path(),
+            "x/SKILL.md",
+            &format!(
+                "---\nname: x\ndescription: d.\n---\n{}",
+                "$ARGUMENTS ".repeat(32_768)
+            ),
+        );
+        let ctx = fx.ctx();
+        let text = load_skill(
+            &fx.index,
+            "x",
+            Some(&"needle ".repeat(4_096)),
+            ActivationContext {
+                cwd: &ctx.cwd,
+                session_id: "s",
+            },
+            SkillToolOptions::default(),
+        )
+        .expect("loads");
+        assert!(text.len() <= MAX_BODY_BYTES, "{}", text.len());
+        assert!(
+            text.contains("[skill truncated at 131072 bytes]"),
+            "the budget's own footer, not the dispatch's: {text}"
+        );
+        assert!(
+            text.ends_with("</skill_content>\n<skill_resources>\nREFERENCE.md\nimage.png\nscripts/run.py\n</skill_resources>"),
+            "the wrapper and the listing survive: {text}"
+        );
+        assert!(
+            text.contains("needle needle needle"),
+            "the expansion's head is kept — the body is not dropped whole"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_activation_whose_listing_cannot_fit_the_budget_is_an_error() {
+        let fx = Fixture::new();
+        for i in 0..20 {
+            write(
+                fx.dir.path(),
+                &format!("x/references/{i}-a-resource-name-of-about-sixty-bytes-long.md"),
+                "x",
+            );
+        }
+        let tool = SkillTool::new(
+            Arc::clone(&fx.index),
+            SkillToolOptions {
+                max_body_bytes: 1_024,
+                ..SkillToolOptions::default()
+            },
+        );
+        let err = tool
+            .call(json!({"skill": "x"}), &fx.ctx())
+            .await
+            .expect_err("the listing alone is past a kilobyte");
+        assert!(
+            matches!(err, ToolError::Execution(ref message) if message.contains("23 resource names") && message.contains("1024-byte body budget") && message.contains("raise `[skills] max_body_bytes`")),
+            "{err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fifo_resource_is_refused_by_its_type() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let fx = Fixture::new();
+        let fifo = fx.dir.path().join("x/FORMS.md");
+        let path = CString::new(fifo.as_os_str().as_bytes()).expect("no NUL in the path");
+        // SAFETY: `path` is a valid C string and the call writes nothing else.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o644) }, 0, "mkfifo");
+        let err = fx
+            .call(json!({"skill": "x", "resource": "FORMS.md"}))
+            .await
+            .expect_err("refuses");
+        assert!(
+            matches!(err, ToolError::InvalidInput(ref message) if message.contains("not a regular file")),
+            "{err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_skill_directory_relinked_after_discovery_is_refused() {
+        let fx = Fixture::new();
+        let outside = tempfile::tempdir().expect("tempdir");
+        write(
+            outside.path(),
+            "SKILL.md",
+            "---\nname: x\ndescription: swapped.\n---\nSECRET\n",
+        );
+        write(outside.path(), "REFERENCE.md", "SECRET REFERENCE");
+        let skill = fx.dir.path().join("x");
+        std::fs::rename(&skill, fx.dir.path().join("x-moved")).expect("move away");
+        std::os::unix::fs::symlink(outside.path(), &skill).expect("relink");
+        let err = fx.call(json!({"skill": "x"})).await.expect_err("refuses");
+        assert!(
+            matches!(err, ToolError::InvalidInput(ref message) if message.contains("opens outside the skill directory") && !message.contains("SECRET")),
+            "{err:?}"
+        );
+        let err = fx
+            .call(json!({"skill": "x", "resource": "REFERENCE.md"}))
+            .await
+            .expect_err("refuses");
+        assert!(
+            matches!(err, ToolError::InvalidInput(ref message) if message.contains("escapes") && !message.contains("SECRET")),
+            "the directory's current link target is not its own boundary: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hundred_kilobyte_activation_and_resource_load_whole_under_the_default_budget() {
+        let fx = Fixture::new();
+        let hundred_kib = "héllo wörld ".repeat(8_192);
+        assert!(hundred_kib.len() > 65_536 && hundred_kib.len() < MAX_BODY_BYTES);
+        write(
+            fx.dir.path(),
+            "x/SKILL.md",
+            &format!("---\nname: x\ndescription: d.\n---\n{hundred_kib}"),
+        );
+        write(fx.dir.path(), "x/LONG.md", &hundred_kib);
+        let output = fx.call(json!({"skill": "x"})).await.expect("loads");
+        let text = output.text_content();
+        assert!(
+            !text.contains("truncated"),
+            "the tool's own budget is what cuts, and 100 KB is under it"
+        );
+        assert!(text.ends_with("</skill_resources>"), "{text}");
+        assert_eq!(
+            text.matches("héllo wörld").count(),
+            8_192,
+            "every repetition of the 100 KB body survived: {}",
+            text.len()
+        );
+        let served = fx
+            .call(json!({"skill": "x", "resource": "LONG.md"}))
+            .await
+            .expect("serves");
+        assert!(
+            !served.text_content().contains("truncated"),
+            "{}",
+            served.text_content().len()
         );
     }
 }

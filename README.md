@@ -222,7 +222,7 @@ Common options:
 | `--theme NAME` | Override the configured theme |
 | `--config PATH` | Use an alternate config file |
 | `--unsafe-paths` | Let file tools reach paths outside the working directory |
-| `--skill NAME` | Load a skill before the task runs (repeatable); its instructions are loaded into the first turn before the task text |
+| `--skill NAME` | Load a skill before the task runs (repeatable); its instructions ride ahead of the first task's text — the headless task, or the first task submitted in the interactive session |
 | `--permissions-preset NAME` | Select a `[permissions.presets.<name>]` bundle for this run | 
 | `--reasoning-effort LEVEL` | Override the configured thinking budget for this run |
 | `--no-redact` | Disable secrets redaction for this run |
@@ -337,8 +337,8 @@ all of that on, and the startup notice names what was found.
 
 | Command | What it does |
 | --- | --- |
-| `/skills [<name>]` | List the session's skills with their scopes and descriptions, or show one in detail: location, compatibility, allowed tools, invocation flags |
-| `/skill <name> [arguments…]` | Load the skill's instructions into the coming turn before your task — the same rendering the `Skill` tool produces, placeholders substituted from the arguments |
+| `/skills [<name>]` | List the session's skills with their scopes and descriptions, or show one in detail: location, compatibility, allowed tools, invocation flags — the name is everything after the command, spaces included |
+| `/skill <name> [arguments…]` | Load the skill's instructions and run them as your next turn, in the invocation's place — the same rendering the `Skill` tool produces, placeholders substituted from the arguments; a name with spaces is quoted: `/skill "my skill" args` |
 
 **Writing a skill.** A skill is a directory named after it, holding a `SKILL.md`: YAML
 frontmatter with `name` (must match the directory) and `description` (what it does and
@@ -356,7 +356,7 @@ argument-hint: "[from] [to]"
 arguments: from, to
 ---
 # Release notes
-1. Run `git log <from>..<to> --oneline` and group by area.
+1. Run `git log $from..$to --oneline` and group by area.
 2. Draft under Added / Changed / Fixed; match references/style.md (read it with `resource`).
 EOF2
 ```
@@ -702,7 +702,7 @@ verbosity = "normal"              # quiet | normal | verbose
 # dirs = []                      # extra roots, each an absolute path
 # disable = []                   # skill names hidden from the session
 # max_catalog_chars = 8000       # the `## Skill` catalog's budget in the prompt
-# max_body_bytes = 131072        # one skill body's budget
+# max_body_bytes = 131072        # one skill body or bundled file's budget; the dispatch cap below applies too
 ```
 
 `[[models]]` entries are the models you switch between, one block each.

@@ -507,15 +507,19 @@ pub enum SessionCommand {
         compactions: u32,
     },
 
-    /// Load a skill's instructions for the conversation, rendered by the driver.
+    /// Load a skill's instructions for the conversation, run by the driver as the next turn.
     ///
     /// The display's half: the name is resolved against the session's skills
     /// and is one the user may invoke — an unknown or model-only name never
     /// reaches this lane. The driver's half: render the body through
     /// dch-tools' `load_skill` — the one substitution implementation,
-    /// the same the `Skill` tool calls — with these arguments, and answer
-    /// [`SessionUpdate::SkillPrompt`], which the display submits as the user's
-    /// own prompt. Nothing about the loop changes, so the verdict is `false`.
+    /// the same the `Skill` tool calls — with these arguments, and send the
+    /// rendered text as the very next turn, in the position this command
+    /// holds: nothing queued behind the invocation can run ahead of the
+    /// instructions. A render that fails posts a notice instead. The
+    /// conversation changes by that one turn, so the loop runs it as a turn
+    /// rather than as a between-turns act, and the boundary a correction
+    /// measures against retires with it.
     LoadSkill {
         /// The skill's invocation name, as `/skills` lists it.
         ///
@@ -944,19 +948,6 @@ pub enum SessionUpdate {
         ///
         /// Already user-facing prose from the driver; the display posts
         /// it as-is.
-        text: String,
-    },
-
-    /// A skill's rendered instructions, to submit as the user's own prompt.
-    ///
-    /// Rendered by the driver through dch-tools' `load_skill`:
-    /// `<skill_content>` with the body, placeholders substituted, and the
-    /// resource listing. The display submits it literally — never parsed as
-    /// a slash command, whatever its first character.
-    SkillPrompt {
-        /// The rendered text, submitted byte for byte.
-        ///
-        /// Already `<skill_content>`-wrapped with its placeholders substituted; the display never inspects or re-parses it.
         text: String,
     },
 

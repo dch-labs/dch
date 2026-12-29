@@ -744,8 +744,10 @@ async fn settle_naming(
 /// line and every marker name the file the follow-up continues —
 /// and a fresh run takes the id the runner minted at construction.
 /// Resolved before the run bridge is armed so the notice, the
-/// markers, and the saver all share one id.
-fn resolve_session_id(
+/// markers, and the saver all share one id. The interactive session's
+/// `--skill` render resolves the placeholders' id through here too, so a
+/// flag-named skill names the same session in either mode.
+pub(crate) fn resolve_session_id(
     control: &crate::resume::ResumeControl,
     runner: &dch_loop::Runner,
 ) -> uuid::Uuid {

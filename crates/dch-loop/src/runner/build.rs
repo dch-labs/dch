@@ -694,6 +694,7 @@ impl RunnerBuilder<'_> {
             self.permission_memory
                 .clone()
                 .unwrap_or_else(|| Arc::new(dch_permissions::empty_view)),
+            !skill_wiring.index.is_empty(),
         );
         managers.set_pipeline(build_pipeline(
             &context,
@@ -2025,6 +2026,56 @@ mod tests {
         assert!(
             requests[1].contains("denied by ReadOnly mode") && requests[1].contains("Write"),
             "the denial riding the second request must name the mode and the tool: {}",
+            requests[1]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_user_only_skills_bundled_file_reads_free_in_read_only_end_to_end() {
+        let dir = TempDir::new().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join(".agents/skills/y")).expect("mkdirs");
+        std::fs::write(
+            dir.path().join(".agents/skills/y/SKILL.md"),
+            "---\nname: y\ndescription: User only.\ndisable-model-invocation: true\n---\n# Y\n",
+        )
+        .expect("write the skill");
+        std::fs::write(
+            dir.path().join(".agents/skills/y/FORMS.md"),
+            "The forms text.",
+        )
+        .expect("write the bundled file");
+        let server = SseServer::start(vec![
+            sse_tool_call_turn(
+                "Skill",
+                &serde_json::json!({"skill": "y", "resource": "FORMS.md"}),
+            ),
+            sse_text_turn("done"),
+        ])
+        .await;
+        let mut config = wire_config(server.port, 10);
+        config.runner.permission_mode = dch_config::PermissionMode::ReadOnly;
+        let mut runner = Runner::builder(&config, dir.path())
+            .build()
+            .await
+            .expect("constructs");
+        let run = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            runner.run("read the forms"),
+        )
+        .await
+        .expect("run completes within timeout")
+        .expect("a served resource is no run failure");
+        assert_eq!(run.output.as_deref(), Some("done"));
+        let requests = recorded_requests(&server);
+        assert_eq!(requests.len(), 2, "the call, then the closing turn");
+        assert!(
+            requests[1].contains("The forms text."),
+            "the user-only skill's bundled file is served through the builtin Skill in read-only: {}",
+            requests[1]
+        );
+        assert!(
+            !requests[1].contains("denied by ReadOnly mode"),
+            "the gate classifies the registered builtin as the reader it is, even with no model-invocable skill: {}",
             requests[1]
         );
     }

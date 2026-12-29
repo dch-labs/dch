@@ -119,18 +119,18 @@ pub struct SkillMeta {
 
     /// Absolute path of the skill directory (the parent of `SKILL.md`), as discovered.
     ///
-    /// The base every bundled-file path resolves against, and the value of `${CLAUDE_SKILL_DIR}`.
+    /// The spelling a user reads and types — `/skills` shows it, and `${CLAUDE_SKILL_DIR}` carries it into the body; the files themselves resolve against [`canonical_dir`](Self::canonical_dir).
     pub skill_dir: PathBuf,
 
-    /// The `SKILL.md` to read at activation: `skill_dir/SKILL.md` as discovered.
-    ///
-    /// Through a symlinked directory when that is how the root reached it; opened under containment to `skill_dir` at activation, so a link that moved since discovery is refused rather than read.
-    pub skill_md: PathBuf,
-
-    /// Canonical path of `SKILL.md`; the dedupe key for symlinked directories.
+    /// Canonical path of `SKILL.md` at discovery; the dedupe key for symlinked directories.
     ///
     /// Two roots reaching one skill through a symlink index it once; the location the catalog shows.
     pub canonical_md: PathBuf,
+
+    /// The skill directory's canonical path at discovery: the containment anchor.
+    ///
+    /// Every bundled-file path resolves against this directory and every opened skill file's handle is verified to lie inside it, so a directory relinked elsewhere since discovery is refused rather than followed. Recorded once, at discovery, and never recomputed: the anchor is where the skill was when it was read, not where a link may point now.
+    pub canonical_dir: PathBuf,
 
     /// Scope and root this skill was discovered under.
     ///
@@ -214,6 +214,13 @@ impl SkillIndex {
         self.skills.get(name)
     }
 
+    /// Take `name` out of the index, returning the skill it held.
+    ///
+    /// Discovery's undo when a file it indexed through a lower-precedence alias is reached again under a higher one: the alias's entry goes, whatever name the directory fallback gave it, and the higher-precedence reading takes its place.
+    pub fn remove(&mut self, name: &str) -> Option<SkillMeta> {
+        self.skills.remove(name)
+    }
+
     /// Every skill in alphabetical order by name.
     ///
     /// Hidden ones included; the catalog filters, this does not.
@@ -232,12 +239,20 @@ impl SkillIndex {
             .collect()
     }
 
-    /// Whether any skill is model-invocable; gates the tool's registration.
+    /// Whether any skill is model-invocable.
     ///
-    /// An index with nothing to offer the model registers no tool and renders no section.
+    /// Gates the catalog: an index with nothing to offer the model renders no section. The tool's registration is wider — any indexed skill may have its bundled files read — so it keys on whether the index is empty at all.
     #[must_use]
     pub fn has_model_invocable(&self) -> bool {
         self.iter().any(|skill| skill.model_invocable)
+    }
+
+    /// Every indexed name, sorted — the schema's enum order.
+    ///
+    /// The user-only skills included: a skill the user activated with `/skill` may have its bundled files read through `resource`, so the model must be able to name it, while the catalog — [`model_invocable_names`](Self::model_invocable_names) — keeps offering only what the model may load on its own initiative.
+    #[must_use]
+    pub fn all_names(&self) -> Vec<String> {
+        self.iter().map(|skill| skill.name.clone()).collect()
     }
 
     /// How many skills the index holds, hidden ones included.
@@ -282,8 +297,8 @@ mod tests {
             name: name.to_owned(),
             description: String::new(),
             skill_dir: source.root.clone(),
-            skill_md: source.root.join("SKILL.md"),
             canonical_md: source.root.join("SKILL.md"),
+            canonical_dir: source.root.clone(),
             source,
             license: None,
             compatibility: None,
@@ -412,6 +427,20 @@ mod tests {
         assert!(index.has_model_invocable());
         let catalog = index.render_catalog(8_000).expect("one invocable skill");
         assert!(catalog.contains("shown") && !catalog.contains("hidden"));
+    }
+
+    #[test]
+    fn every_indexed_name_is_offered_to_the_schema_in_alphabetical_order() {
+        let mut index = SkillIndex::default();
+        let mut hidden = meta("user-only", source(SkillScope::User, RootLabel::Dch, 0));
+        hidden.model_invocable = false;
+        index.insert(hidden);
+        index.insert(meta("alpha", source(SkillScope::User, RootLabel::Dch, 0)));
+        assert_eq!(
+            index.all_names(),
+            vec!["alpha".to_owned(), "user-only".to_owned()],
+            "the schema's enum names every skill a resource read may name, hidden ones included"
+        );
     }
 
     #[test]

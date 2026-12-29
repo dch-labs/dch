@@ -1138,7 +1138,6 @@ impl TuiApp {
     /// `Resumed`'s re-seed, a switch's count, a restore's figure.
     pub fn apply_session_update(&mut self, update: SessionUpdate) {
         match update {
-            SessionUpdate::SkillPrompt { text } => self.submit_literal(text),
             SessionUpdate::Skills { notice } => self.refresh_skills(notice),
             SessionUpdate::SessionId {
                 id,

@@ -5,7 +5,10 @@
 //! and a description shortens in passes before any skill drops to a name —
 //! and the activation text is the one body the model ever sees, so its shape
 //! is fixed here for every caller alike: the tool, `/skill`, and the headless
-//! flag. A body's placeholders are substituted in one implementation; a
+//! flag. An activation is budgeted the same way, in one pass: its fixed parts
+//! are laid down and the body streams into the room they leave, so a body
+//! whose placeholders expand past the budget is cut there rather than built.
+//! A body's placeholders are substituted in one implementation; a
 //! `` !`cmd` `` line passes through as text, because nothing in a skill is
 //! ever executed by dch itself.
 
@@ -203,6 +206,32 @@ fn scope_name(scope: SkillScope) -> &'static str {
     }
 }
 
+/// Why an activation could not be rendered under its budget.
+///
+/// Returned instead of an oversized render: the fixed parts are never cut, so a budget they alone exceed leaves nothing to render into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivationError {
+    /// The render's fixed parts exceed the budget, so no body could fit beside them.
+    ///
+    /// `fixed` counts the header, the compatibility line, the resource listing, the closing tags and the truncation footer a cut body would owe; `resources` is how many bundled files the listing names. The skill loads under a larger `[skills] max_body_bytes`, or with fewer bundled files.
+    FixedTooLarge {
+        /// The bytes the fixed parts take, the footer included.
+        ///
+        /// The count the error message prints, so a user can see how far past the budget the skill runs.
+        fixed: usize,
+
+        /// The budget they had to fit.
+        ///
+        /// The `[skills] max_body_bytes` figure in effect when the activation was rendered.
+        max: usize,
+
+        /// The bundled files the listing carries.
+        ///
+        /// One line per file in the listing; twenty long names are enough to outgrow a kilobyte.
+        resources: usize,
+    },
+}
+
 /// The text an activation returns: the body, wrapped and substituted, and the resources listed.
 ///
 /// The shape is the standard's implementor guide's: a `<skill_content>` element
@@ -212,14 +241,52 @@ fn scope_name(scope: SkillScope) -> &'static str {
 /// arguments were supplied and no placeholder consumed them — an
 /// `ARGUMENTS:` line after the body. Then `<skill_resources>`, the bundled
 /// paths one per line in sorted order, or `(none)`.
-#[must_use]
+///
+/// The whole render is bounded by `max_bytes`, in one pass: the fixed parts are
+/// laid down first and the body streams into the room they leave, so a body
+/// whose placeholders expand a thousandfold never materializes at that size —
+/// the expansion is cut where the budget ends, on a character boundary, with a
+/// footer naming the budget. A body that fits is returned whole. The fixed
+/// parts are never cut: when they alone, with the footer, exceed the budget,
+/// the activation is refused rather than returned oversized.
+///
+/// # Errors
+///
+/// [`ActivationError::FixedTooLarge`] when the fixed parts leave no room for a body.
 pub fn activation_text(
     meta: &SkillMeta,
     body: &str,
     resources: &[String],
     args: Option<&str>,
     ctx: ActivationContext<'_>,
-) -> String {
+    max_bytes: usize,
+) -> Result<String, ActivationError> {
+    let consumed = consumes_arguments(body, meta, args);
+    let owed = args.filter(|_| !consumed);
+    let fixed = wrap(meta, resources, owed, "");
+    let footer = format!("\n[skill truncated at {max_bytes} bytes]");
+    let fixed_len = fixed.len().saturating_add(footer.len());
+    if fixed_len > max_bytes {
+        return Err(ActivationError::FixedTooLarge {
+            fixed: fixed_len,
+            max: max_bytes,
+            resources: resources.len(),
+        });
+    }
+    let room = max_bytes.saturating_sub(fixed_len);
+    let rendered = substitute(body, meta, args, ctx, room.saturating_add(footer.len()));
+    let body_text = if rendered.cut {
+        truncate_at_char_boundary(&rendered.text, room, &footer)
+    } else {
+        rendered.text
+    };
+    Ok(wrap(meta, resources, owed, &body_text))
+}
+
+/// The activation around `body`: everything but the body itself.
+///
+/// The fixed parts of [`activation_text`], assembled in their final order, so the body's room is measured against the render as it will stand — header, compatibility line, the body, the `ARGUMENTS:` line when one is owed, the closing tag, and the listing.
+fn wrap(meta: &SkillMeta, resources: &[String], owed: Option<&str>, body: &str) -> String {
     let mut out = format!("<skill_content name=\"{}\">\n", attribute(&meta.name));
     writeln!(out, "Skill directory: {}", meta.skill_dir.display()).ok();
     out.push_str(
@@ -230,9 +297,8 @@ pub fn activation_text(
         writeln!(out, "compatibility: {compatibility}").ok();
     }
     out.push('\n');
-    let (rendered, consumed) = substitute(body, meta, args, ctx);
-    out.push_str(&rendered);
-    if let Some(args) = args.filter(|_| !consumed) {
+    out.push_str(body);
+    if let Some(args) = owed {
         out.push_str("\n\nARGUMENTS: ");
         out.push_str(args);
     }
@@ -283,7 +349,28 @@ pub fn truncate_at_char_boundary(text: &str, max_bytes: usize, footer: &str) -> 
     format!("{head}{footer}")
 }
 
-/// Substitute a body's placeholders; returns the text and whether an argument was consumed.
+/// A body's substitution: the rendered text, and what became of it.
+///
+/// The whole answer to what a body would render to under a bound: the text itself, whether argument placeholders took the arguments, and whether the bound ended the render early.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Substitution {
+    /// The body with its placeholders replaced, never longer than the bound it was given.
+    ///
+    /// A cut render ends at a character boundary where the bound fell.
+    pub text: String,
+
+    /// Whether an argument placeholder was replaced anywhere in the body.
+    ///
+    /// Decided over the whole body, past a cut too, so the `ARGUMENTS:` line a wrap owes is judged by what the body would have taken, not by what the budget kept.
+    pub consumed: bool,
+
+    /// Whether the bound ended the render before the body did.
+    ///
+    /// True whenever any text was left out; the caller owes such a render a footer.
+    pub cut: bool,
+}
+
+/// Substitute a body's placeholders into at most `max_bytes`; returns the render and what became of it.
 ///
 /// Always substituted: `${CLAUDE_SKILL_DIR}`, `${CLAUDE_PROJECT_DIR}`,
 /// `${CLAUDE_SESSION_ID}`. Only when `args` is `Some`: `$ARGUMENTS` and `$0`
@@ -292,48 +379,227 @@ pub fn truncate_at_char_boundary(text: &str, max_bytes: usize, footer: &str) -> 
 /// outside that list is left as written — a shell snippet in a skill must
 /// survive — and with no arguments every argument placeholder is left as
 /// written too. A backslash before any placeholder makes it literal.
-fn substitute(
+///
+/// The render is streamed under `max_bytes`: no replacement is ever built into
+/// a string longer than the bound, so a body of repeated `$ARGUMENTS` with
+/// long arguments expands only as far as the bound and then stops, whatever
+/// its full size would have been. `consumed` is still decided over the whole
+/// body — the scan for argument placeholders runs to the end even after the
+/// bound falls — so the render's fixed parts are judged exactly.
+#[must_use]
+pub fn substitute(
     text: &str,
     meta: &SkillMeta,
     args: Option<&str>,
     ctx: ActivationContext<'_>,
-) -> (String, bool) {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
+    max_bytes: usize,
+) -> Substitution {
+    let mut out = Bounded::new(max_bytes);
     let mut consumed = false;
-    while let Some(dollar) = rest.find('$') {
-        let (before, at) = rest.split_at(dollar);
-        if before.ends_with('\\') {
-            out.push_str(
-                before
-                    .get(..before.len().saturating_sub(1))
-                    .unwrap_or(before),
-            );
-            out.push('$');
-            let skip = placeholder(at, meta, args, ctx).map_or(1, |(len, _)| len);
-            out.push_str(at.get(1..skip).unwrap_or(""));
-            rest = at.get(skip..).unwrap_or("");
-            continue;
+    let mut cut = false;
+    for piece in pieces(text, meta, args, ctx) {
+        match piece {
+            Piece::Verbatim(part) => out.push(part),
+            Piece::Replaced(part, is_argument) => {
+                consumed = consumed || is_argument;
+                out.push(&part);
+            }
         }
-        out.push_str(before);
-        match placeholder(at, meta, args, ctx) {
-            Some((len, Placement::Fixed(replacement))) => {
-                out.push_str(&replacement);
-                rest = at.get(len..).unwrap_or("");
+        cut = cut || out.cut;
+    }
+    Substitution {
+        text: out.finish(),
+        consumed,
+        cut,
+    }
+}
+
+/// Whether any argument placeholder in `text` would be replaced under `args`.
+///
+/// The whole-body question [`activation_text`] asks before it lays down the `ARGUMENTS:` line; a body that takes its arguments anywhere is a body that took them, wherever the budget later cuts.
+fn consumes_arguments(text: &str, meta: &SkillMeta, args: Option<&str>) -> bool {
+    pieces(
+        text,
+        meta,
+        args,
+        ActivationContext {
+            cwd: "",
+            session_id: "",
+        },
+    )
+    .any(|piece| matches!(piece, Piece::Replaced(_, true)))
+}
+
+/// One stretch of a body as the substitution sees it.
+///
+/// The body decomposed into what is copied and what is replaced, in the order the render writes them.
+enum Piece<'a> {
+    /// Body text copied as it stands.
+    ///
+    /// A stretch between placeholders, or the marker of one a backslash made literal; the slice borrows the body.
+    Verbatim(&'a str),
+
+    /// A placeholder's replacement; the flag says whether it came from the user's arguments.
+    ///
+    /// Owned, because the replacement may be a substituted session fact or argument word; the flag is what the `ARGUMENTS:` line is decided by.
+    Replaced(String, bool),
+}
+
+/// The body as pieces: verbatim stretches and replacements, in order.
+///
+/// The scan behind [`substitute`] and [`consumes_arguments`], so the two cannot disagree about what a placeholder is worth. A backslash before a placeholder ends the verbatim stretch before the backslash and the marker itself follows as its own verbatim piece, marker intact.
+fn pieces<'a>(
+    text: &'a str,
+    meta: &'a SkillMeta,
+    args: Option<&'a str>,
+    ctx: ActivationContext<'a>,
+) -> impl Iterator<Item = Piece<'a>> + 'a {
+    Scan {
+        rest: text,
+        meta,
+        args,
+        ctx,
+        queued: None,
+    }
+}
+
+/// The cursor of [`pieces`]: what is left of the body, and a piece waiting to be yielded.
+///
+/// Each step takes one `$` at a time: the verbatim stretch before it, and then either the replacement or the literal marker.
+struct Scan<'a> {
+    /// The body not yet scanned.
+    ///
+    /// From the start of the body at first, and from each placeholder's end as the scan advances.
+    rest: &'a str,
+
+    /// The skill the placeholders read.
+    ///
+    /// Supplies the skill directory, the `arguments` list, and the name the replacement belongs to.
+    meta: &'a SkillMeta,
+
+    /// The user's argument string, when supplied.
+    ///
+    /// `None` leaves every argument placeholder literal.
+    args: Option<&'a str>,
+
+    /// The session facts the fixed placeholders read.
+    ///
+    /// The working directory and the session id, for the always-substituted three.
+    ctx: ActivationContext<'a>,
+
+    /// A piece the last step produced ahead of its turn.
+    ///
+    /// A step can produce two pieces — the verbatim stretch before a replacement, or the kept text before an escaped marker — and the second waits here.
+    queued: Option<Piece<'a>>,
+}
+
+impl<'a> Iterator for Scan<'a> {
+    type Item = Piece<'a>;
+
+    fn next(&mut self) -> Option<Piece<'a>> {
+        if let Some(piece) = self.queued.take() {
+            return Some(piece);
+        }
+        if self.rest.is_empty() {
+            return None;
+        }
+        let Some(dollar) = self.rest.find('$') else {
+            let verbatim = self.rest;
+            self.rest = "";
+            return Some(Piece::Verbatim(verbatim));
+        };
+        let (before, at) = self.rest.split_at(dollar);
+        let escaped = before.ends_with('\\');
+        let found = placeholder(at, self.meta, self.args, self.ctx);
+        if !escaped && let Some((len, placement)) = found {
+            let (is_argument, part) = match placement {
+                Placement::Fixed(part) => (false, part),
+                Placement::Argument(part) => (true, part),
+            };
+            let replaced = Piece::Replaced(part, is_argument);
+            self.rest = at.get(len..).unwrap_or("");
+            if before.is_empty() {
+                return Some(replaced);
             }
-            Some((len, Placement::Argument(replacement))) => {
-                out.push_str(&replacement);
-                consumed = true;
-                rest = at.get(len..).unwrap_or("");
-            }
-            None => {
-                out.push('$');
-                rest = at.get(1..).unwrap_or("");
-            }
+            self.queued = Some(replaced);
+            return Some(Piece::Verbatim(before));
+        }
+        let skip = if escaped {
+            found.map_or(1, |(len, _)| len)
+        } else {
+            1
+        };
+        let kept = if escaped {
+            before
+                .get(..before.len().saturating_sub(1))
+                .unwrap_or(before)
+        } else {
+            before
+        };
+        let marker = at.get(..skip).unwrap_or("");
+        self.rest = at.get(skip..).unwrap_or("");
+        if kept.is_empty() {
+            return Some(Piece::Verbatim(marker));
+        }
+        self.queued = Some(Piece::Verbatim(marker));
+        Some(Piece::Verbatim(kept))
+    }
+}
+
+/// A string under construction that never grows past its bound.
+///
+/// The writer behind [`substitute`]: every push is clipped to the room left, on a character boundary, so the expansion a hostile placeholder pattern would produce is never allocated.
+struct Bounded {
+    /// What has been written.
+    ///
+    /// The render so far, never longer than the bound.
+    out: String,
+
+    /// Bytes still unwritten.
+    ///
+    /// Shrinks with every push; once zero, nothing more fits.
+    room: usize,
+
+    /// Whether a push was clipped.
+    ///
+    /// Set the first time text did not fit whole; after that every push is dropped.
+    cut: bool,
+}
+
+impl Bounded {
+    /// A writer with room for `max_bytes`.
+    ///
+    /// Nothing is written until a push arrives; the bound is the whole budget this writer may spend.
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            out: String::new(),
+            room: max_bytes,
+            cut: false,
         }
     }
-    out.push_str(rest);
-    (out, consumed)
+
+    /// Append `text`, or as much of it as the room holds on a character boundary.
+    ///
+    /// A clipped push sets `cut`; later pushes are dropped, since nothing of them could fit.
+    fn push(&mut self, text: &str) {
+        if self.cut || text.is_empty() {
+            if !text.is_empty() {
+                self.cut = true;
+            }
+            return;
+        }
+        let kept = truncate_at_char_boundary(text, self.room, "");
+        self.cut = kept.len() < text.len();
+        self.room = self.room.saturating_sub(kept.len());
+        self.out.push_str(&kept);
+    }
+
+    /// The written text.
+    ///
+    /// What survived the bound, in push order.
+    fn finish(self) -> String {
+        self.out
+    }
 }
 
 /// What a placeholder is replaced by.
@@ -414,9 +680,67 @@ fn word_at(args: &str, n: usize) -> Option<String> {
     if n == 0 {
         return Some(args.to_owned());
     }
-    args.split_whitespace()
-        .nth(n.saturating_sub(1))
-        .map(ToOwned::to_owned)
+    shell_words(args).get(n.saturating_sub(1)).cloned()
+}
+
+/// The shell-style words of `args`: whitespace-separated, with quotes grouping.
+///
+/// How `$1`… and `$name` read the argument string, so `/skill pdf "my file.pdf" out.pdf` gives `$1` the whole `my file.pdf` and `$2` `out.pdf`. Single quotes keep everything literal; double quotes keep everything but a backslash, which there escapes a quote or another backslash; an unquoted backslash escapes the next character; an unterminated quote runs to the end of the string. Empty quoted words count as words. `$0` and `$ARGUMENTS` never come through here — they take the string as the user typed it.
+fn shell_words(args: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut started = false;
+    let mut chars = args.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                started = true;
+                for c in chars.by_ref() {
+                    if c == '\'' {
+                        break;
+                    }
+                    word.push(c);
+                }
+            }
+            '"' => {
+                started = true;
+                while let Some(c) = chars.next() {
+                    match c {
+                        '"' => break,
+                        '\\' if chars
+                            .peek()
+                            .is_some_and(|next| *next == '"' || *next == '\\') =>
+                        {
+                            if let Some(next) = chars.next() {
+                                word.push(next);
+                            }
+                        }
+                        other => word.push(other),
+                    }
+                }
+            }
+            '\\' => {
+                started = true;
+                if let Some(next) = chars.next() {
+                    word.push(next);
+                }
+            }
+            c if c.is_whitespace() => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            c => {
+                started = true;
+                word.push(c);
+            }
+        }
+    }
+    if started {
+        words.push(word);
+    }
+    words
 }
 
 #[cfg(test)]
@@ -430,8 +754,8 @@ mod tests {
             name: name.to_owned(),
             description: description.to_owned(),
             skill_dir: PathBuf::from(format!("/skills/{name}")),
-            skill_md: PathBuf::from(format!("/skills/{name}/SKILL.md")),
             canonical_md: PathBuf::from(format!("/skills/{name}/SKILL.md")),
+            canonical_dir: PathBuf::from(format!("/skills/{name}")),
             source: SkillSource {
                 scope: SkillScope::User,
                 label: RootLabel::Dch,
@@ -535,66 +859,142 @@ mod tests {
         assert!(a.starts_with(CATALOG_GUIDANCE));
     }
 
+    /// The bound every unbounded-looking test renders under: larger than any body here.
+    ///
+    /// A mebibyte, so a fixture that fits its own budget renders whole and the bound never decides a test's outcome.
+    const ROOMY: usize = 1 << 20;
+
     #[test]
     fn substitute_claude_vars_and_arguments() {
         let mut m = meta("x", "d");
         m.arguments = vec!["issue".to_owned()];
         let body = "dir=${CLAUDE_SKILL_DIR} project=${CLAUDE_PROJECT_DIR} sid=${CLAUDE_SESSION_ID}\nall=$ARGUMENTS zero=$0 one=$1 issue=$issue";
-        let (text, consumed) = substitute(body, &m, Some("fix the login"), ctx());
-        assert!(text.contains("dir=/skills/x"));
-        assert!(text.contains("project=/work/repo"));
-        assert!(text.contains("sid=sess-1"));
-        assert!(text.contains("all=fix the login"));
-        assert!(text.contains("zero=fix the login"));
-        assert!(text.contains("one=fix"));
-        assert!(text.contains("issue=fix"));
-        assert!(consumed);
+        let done = substitute(body, &m, Some("fix the login"), ctx(), ROOMY);
+        assert!(done.text.contains("dir=/skills/x"));
+        assert!(done.text.contains("project=/work/repo"));
+        assert!(done.text.contains("sid=sess-1"));
+        assert!(done.text.contains("all=fix the login"));
+        assert!(done.text.contains("zero=fix the login"));
+        assert!(done.text.contains("one=fix"));
+        assert!(done.text.contains("issue=fix"));
+        assert!(done.consumed);
+        assert!(!done.cut);
 
-        let (text, consumed) = substitute(body, &m, None, ctx());
+        let done = substitute(body, &m, None, ctx(), ROOMY);
         assert!(
-            text.contains("dir=/skills/x"),
+            done.text.contains("dir=/skills/x"),
             "the braced three substitute always"
         );
-        assert!(text.contains("all=$ARGUMENTS zero=$0 one=$1 issue=$issue"));
-        assert!(!consumed);
+        assert!(
+            done.text
+                .contains("all=$ARGUMENTS zero=$0 one=$1 issue=$issue")
+        );
+        assert!(!done.consumed);
+    }
+
+    #[test]
+    fn positional_and_named_placeholders_read_quoted_words() {
+        let mut m = meta("x", "d");
+        m.arguments = vec!["from".to_owned(), "to".to_owned()];
+        let done = substitute(
+            "one=[$1] two=[$2] three=[$3] from=[$from] to=[$to] all=[$ARGUMENTS]",
+            &m,
+            Some("\"my file.pdf\" out' put.pdf'"),
+            ctx(),
+            ROOMY,
+        );
+        assert_eq!(
+            done.text,
+            "one=[my file.pdf] two=[out put.pdf] three=[] from=[my file.pdf] to=[out put.pdf] all=[\"my file.pdf\" out' put.pdf']",
+            "quotes group a word and never survive into it; the whole string stays as typed"
+        );
+        assert_eq!(
+            shell_words("a \"b c\" '' \"d\\\"e\" f\\ g"),
+            vec![
+                "a".to_owned(),
+                "b c".to_owned(),
+                String::new(),
+                "d\"e".to_owned(),
+                "f g".to_owned()
+            ],
+            "an empty quoted word is a word; a backslash escapes inside double quotes and out"
+        );
+        assert_eq!(
+            shell_words("  spaced\tout  "),
+            vec!["spaced".to_owned(), "out".to_owned()]
+        );
+        assert_eq!(
+            shell_words("\"unterminated"),
+            vec!["unterminated".to_owned()]
+        );
+        assert_eq!(shell_words(""), Vec::<String>::new());
     }
 
     #[test]
     fn substitute_leaves_backslash_escaped_placeholders() {
         let m = meta("x", "d");
-        let (text, consumed) = substitute(
+        let done = substitute(
             "\\$1.00 costs \\$ARGUMENTS and \\${CLAUDE_SKILL_DIR}",
             &m,
             Some("a b"),
             ctx(),
+            ROOMY,
         );
-        assert_eq!(text, "$1.00 costs $ARGUMENTS and ${CLAUDE_SKILL_DIR}");
-        assert!(!consumed);
+        assert_eq!(done.text, "$1.00 costs $ARGUMENTS and ${CLAUDE_SKILL_DIR}");
+        assert!(!done.consumed);
+        let done = substitute(
+            "price \\$5 and \\\\$1 and a lone $",
+            &m,
+            Some("a"),
+            ctx(),
+            ROOMY,
+        );
+        assert_eq!(done.text, "price $5 and \\$1 and a lone $");
     }
 
     #[test]
     fn substitute_leaves_unknown_names_and_shell_variables_alone() {
         let m = meta("x", "d");
-        let (text, _) = substitute(
+        let done = substitute(
             "export PATH=$PATH; see $HOME and $1",
             &m,
             Some("word"),
             ctx(),
+            ROOMY,
         );
-        assert_eq!(text, "export PATH=$PATH; see $HOME and word");
+        assert_eq!(done.text, "export PATH=$PATH; see $HOME and word");
     }
 
     #[test]
     fn named_placeholders_resolve_against_the_arguments_list_positionally() {
         let mut m = meta("x", "d");
         m.arguments = vec!["first".to_owned(), "second".to_owned()];
-        let (text, _) = substitute(
+        let done = substitute(
             "$second then $first then $missing",
             &m,
             Some("alpha beta"),
             ctx(),
+            ROOMY,
         );
-        assert_eq!(text, "beta then alpha then $missing");
+        assert_eq!(done.text, "beta then alpha then $missing");
+    }
+
+    #[test]
+    fn substitute_streams_under_its_bound_whatever_the_expansion() {
+        let m = meta("x", "d");
+        let body = "$ARGUMENTS ".repeat(32_768);
+        let arguments = "a".repeat(32 * 1_024);
+        let done = substitute(&body, &m, Some(&arguments), ctx(), 8_000);
+        assert!(
+            done.cut,
+            "a body that would expand a thousand times over is cut at the bound"
+        );
+        assert!(done.text.len() <= 8_000, "{}", done.text.len());
+        assert!(done.consumed, "the whole-body verdict stands past the cut");
+        assert!(
+            !done.text.contains('\u{fffd}'),
+            "the cut lands on a character"
+        );
     }
 
     #[test]
@@ -607,7 +1007,9 @@ mod tests {
             &["scripts/fill.py".to_owned(), "FORMS.md".to_owned()],
             None,
             ctx(),
-        );
+            ROOMY,
+        )
+        .expect("renders");
         assert!(text.starts_with("<skill_content name=\"pdf\">\n"));
         assert!(text.contains("Skill directory: /skills/pdf\n"));
         assert!(text.contains("compatibility: Requires qpdf\n"));
@@ -619,14 +1021,110 @@ mod tests {
     #[test]
     fn activation_appends_arguments_when_no_placeholder_took_them() {
         let m = meta("x", "d");
-        let text = activation_text(&m, "Just a body.", &[], Some("do it now"), ctx());
+        let text = activation_text(&m, "Just a body.", &[], Some("do it now"), ctx(), ROOMY)
+            .expect("renders");
         assert!(text.contains("Just a body.\n\nARGUMENTS: do it now\n</skill_content>"));
-        let taken = activation_text(&m, "Use $ARGUMENTS here.", &[], Some("do it now"), ctx());
+        let taken = activation_text(
+            &m,
+            "Use $ARGUMENTS here.",
+            &[],
+            Some("do it now"),
+            ctx(),
+            ROOMY,
+        )
+        .expect("renders");
         assert!(
             !taken.contains("ARGUMENTS: do"),
             "the placeholder consumed them"
         );
         assert!(taken.contains("(none)"), "an empty resource list says so");
+    }
+
+    #[test]
+    fn an_expanding_body_is_cut_to_the_budget_with_its_wrapper_whole() {
+        let m = meta("x", "d");
+        let body = "$ARGUMENTS ".repeat(32_768);
+        let arguments = "needle ".repeat(6_000);
+        let text = activation_text(
+            &m,
+            &body,
+            &["REFERENCE.md".to_owned()],
+            Some(&arguments),
+            ctx(),
+            4_096,
+        )
+        .expect("renders");
+        assert!(text.len() <= 4_096, "{}", text.len());
+        assert!(text.contains("[skill truncated at 4096 bytes]"), "{text}");
+        assert!(
+            text.ends_with("</skill_content>\n<skill_resources>\nREFERENCE.md\n</skill_resources>"),
+            "{text}"
+        );
+        assert!(
+            text.contains("needle needle"),
+            "the head of the expansion survives the cut: the body is not dropped whole"
+        );
+        assert!(
+            !text.contains("ARGUMENTS:"),
+            "the expansion took the arguments"
+        );
+        assert!(!text.contains('\u{fffd}'), "the cut lands on a character");
+    }
+
+    #[test]
+    fn an_activation_whose_fixed_parts_cannot_fit_is_refused() {
+        let mut m = meta("x", "d");
+        m.compatibility = Some("Requires qpdf".to_owned());
+        let resources: Vec<String> = (0..20)
+            .map(|i| format!("references/{i}-a-resource-name-of-about-sixty-bytes-long.md"))
+            .collect();
+        let refused = activation_text(&m, "Body.", &resources, None, ctx(), 1_024)
+            .expect_err("the listing alone is past a kilobyte");
+        let ActivationError::FixedTooLarge {
+            fixed,
+            max,
+            resources: listed,
+        } = refused;
+        assert_eq!((max, listed), (1_024, 20));
+        assert!(fixed > max, "the fixed parts outgrow the budget: {fixed}");
+        assert_eq!(
+            activation_text(
+                &m,
+                "A body twice as long does not move the figure.",
+                &resources,
+                None,
+                ctx(),
+                1_024,
+            )
+            .expect_err("still refused"),
+            refused,
+            "the figure counts the fixed parts alone, the body is not in it"
+        );
+        assert!(
+            activation_text(&m, "Body.", &resources, None, ctx(), 2_048).is_ok(),
+            "the same skill fits under twice the budget"
+        );
+        let whole = activation_text(&m, "Body.", &resources, None, ctx(), 1_500).expect("renders");
+        assert!(
+            whole.contains("\n\nBody.\n</skill_content>") && !whole.contains("truncated"),
+            "a body that fits the room the listing leaves is returned whole: {whole}"
+        );
+        assert!(whole.len() <= 1_500);
+        let cut = activation_text(
+            &m,
+            "A body that is longer than the room the listing leaves.",
+            &resources,
+            None,
+            ctx(),
+            1_498,
+        )
+        .expect("renders");
+        assert!(cut.contains("[skill truncated at 1498 bytes]"), "{cut}");
+        assert!(
+            !cut.contains("A body"),
+            "no body survived the listing — and the footer says so"
+        );
+        assert!(cut.len() <= 1_498);
     }
 
     #[test]

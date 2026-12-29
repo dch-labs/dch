@@ -3,12 +3,17 @@
 //! This is where the skills module touches the filesystem, and it touches
 //! only what it is given: a root the host built, or — through the tool — a
 //! skill directory discovery recorded. Every path a skill names is contained
-//! against the skill's own directory, `SKILL.md` included: a skill directory
-//! reached through a symlink is followed, a `SKILL.md` that is itself a link
-//! out of its directory is skipped with an `Error`. Nothing here executes
-//! anything or fails a session: a missing root is empty, a malformed skill is
-//! a diagnostic, and the report always comes back.
+//! against the skill's own directory as it stood at discovery, `SKILL.md`
+//! included: a skill directory reached through a symlink is followed and its
+//! canonical form becomes the anchor, a `SKILL.md` that is itself a link out
+//! of its directory is skipped with an `Error`, and every file the module
+//! reads is opened through [`open_contained`], which judges the opened handle
+//! itself against that anchor — so a component swapped between the check and
+//! the open is refused rather than read. Nothing here executes anything or
+//! fails a session: a missing root is empty, a malformed skill is a
+//! diagnostic, and the report always comes back.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
@@ -200,19 +205,31 @@ impl DescriptionFilter for NoFilter {
 ///
 /// Each root's direct children are candidates: a directory holding a
 /// `SKILL.md` is a skill, reached through a symlinked directory when that is
-/// how the root names it, and indexed once by the canonical path of that file.
-/// Dot entries, `node_modules`, and the reserved `synced` are not entered. A
-/// file is read under [`DiscoverOptions::max_file_bytes`], parsed leniently,
-/// and named by [`resolve_invocation_name`]; an unusable name, an unparseable
-/// frontmatter, or nothing to describe the skill by skips it with an
-/// `Error`; every lesser irregularity is a `Warning` and the skill loads. A
-/// `disable`d name is left out and recorded; a name that collides keeps the
-/// higher-precedence skill, or the first read among equals, and reports the
-/// other. The skill's own file is held to its directory before it is read: a
-/// `SKILL.md` that is a link to a file elsewhere is skipped with an `Error`,
-/// so a repository cannot put another file's text — a process's whole
-/// environment, say — into every system prompt with no tool call for the
-/// permission mode to judge. Reading stops at
+/// how the root names it. Dot entries, `node_modules`, and the reserved
+/// `synced` are not entered. A candidate's `SKILL.md` and directory are each
+/// resolved to a real path first, and a candidate that cannot be is skipped
+/// with an `Error`: the directory's real path is the skill's containment
+/// anchor, recorded here and never recomputed, so a skill whose anchor could
+/// not be verified is not one the session can safely read later. A file is
+/// read under [`DiscoverOptions::max_file_bytes`] through [`open_contained`]
+/// — the handle itself held to the anchor, so a component swapped between the
+/// check and the open is refused — parsed leniently, and named by
+/// [`resolve_invocation_name`]; an unusable name, an unparseable frontmatter,
+/// or nothing to describe the skill by skips it with an `Error`, and a
+/// skipped candidate reserves nothing: the same file reached again under
+/// another root is read on its own merits. Every lesser irregularity is a
+/// `Warning` and the skill loads. A `disable`d name is left out and recorded;
+/// a name that collides keeps the higher-precedence skill, or the first read
+/// among equals, and reports the other. The skill's own file is held to its
+/// directory before it is read: a `SKILL.md` that is a link to a file
+/// elsewhere is skipped with an `Error`, so a repository cannot put another
+/// file's text — a process's whole environment, say — into every system
+/// prompt with no tool call for the permission mode to judge. One file is
+/// indexed once: a root reaching a file already indexed reads it again only
+/// when its source outranks the one the file was first accepted under, and
+/// the higher-precedence reading replaces the earlier entry — quietly where
+/// the earlier entry was that same file, while a different skill that held
+/// the name is reported shadowed by the replacement. Reading stops at
 /// [`DiscoverOptions::max_entries`] skill directories with one `Warning`.
 /// The result depends only on the filesystem: the same roots scanned twice
 /// yield the same report.
@@ -223,7 +240,7 @@ pub fn discover(
     filter: &dyn DescriptionFilter,
 ) -> DiscoveryReport {
     let mut report = DiscoveryReport::default();
-    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut accepted: BTreeMap<PathBuf, Accepted> = BTreeMap::new();
     let mut disabled_hit: BTreeSet<String> = BTreeSet::new();
     let mut read = 0usize;
     'roots: for root in roots {
@@ -245,8 +262,22 @@ pub fn discover(
             if !skill_md.is_file() {
                 continue;
             }
-            let canonical = fs::canonicalize(&skill_md).unwrap_or_else(|_| skill_md.clone());
-            if !seen.insert(canonical.clone()) {
+            let canonical = match fs::canonicalize(&skill_md) {
+                Ok(canonical) => canonical,
+                Err(err) => {
+                    report.diagnostics.push(SkillDiagnostic {
+                        severity: Severity::Error,
+                        path: path.clone(),
+                        message: format!("cannot resolve SKILL.md to a real path ({err}); skipped"),
+                    });
+                    continue;
+                }
+            };
+            let precedence = root.source.precedence();
+            if accepted
+                .get(&canonical)
+                .is_some_and(|held| held.precedence >= precedence)
+            {
                 continue;
             }
             if read >= options.max_entries {
@@ -275,9 +306,23 @@ pub fn discover(
                 });
                 continue;
             }
+            let anchor = match fs::canonicalize(&path) {
+                Ok(anchor) => anchor,
+                Err(err) => {
+                    report.diagnostics.push(SkillDiagnostic {
+                        severity: Severity::Error,
+                        path: path.clone(),
+                        message: format!(
+                            "cannot resolve the skill directory to a real path ({err}); skipped"
+                        ),
+                    });
+                    continue;
+                }
+            };
             let candidate = Candidate {
                 skill_md: &skill_md,
                 canonical: &canonical,
+                anchor: &anchor,
                 skill_dir: &path,
                 directory: &name,
                 source: &root.source,
@@ -291,6 +336,30 @@ pub fn discover(
                 .any(|disabled| disabled == &skill.name)
             {
                 disabled_hit.insert(skill.name);
+                continue;
+            }
+            let earlier = accepted.insert(
+                canonical.clone(),
+                Accepted {
+                    name: skill.name.clone(),
+                    precedence,
+                },
+            );
+            if let Some(earlier) = earlier {
+                if let Some(displaced) = report.index.remove(&earlier.name)
+                    && displaced.canonical_md != canonical
+                {
+                    report.diagnostics.push(SkillDiagnostic {
+                        severity: Severity::Warning,
+                        path: displaced.skill_dir,
+                        message: format!(
+                            "shadowed by the {} skill at {}: higher precedence",
+                            skill.name,
+                            skill.skill_dir.display()
+                        ),
+                    });
+                }
+                report.index.insert(skill);
                 continue;
             }
             if let Some(shadowed) = report.index.insert(skill) {
@@ -313,13 +382,28 @@ pub fn discover(
     report
 }
 
+/// A file the index already holds, and the source it was accepted under.
+///
+/// The dedupe record: one entry per canonical `SKILL.md`, naming the skill it was indexed as and the precedence of that reading, so a later root reaching the same file knows whether its reading outranks the one standing.
+struct Accepted {
+    /// The invocation name the file was indexed under.
+    ///
+    /// What to take out of the index when a higher-precedence reading replaces it under another name.
+    name: String,
+
+    /// The precedence of the source the file was accepted under.
+    ///
+    /// A later reading of the same file replaces this one only by outranking it.
+    precedence: (u8, u8, u8),
+}
+
 /// One directory under a root that holds a `SKILL.md`, with what discovery knows about it.
 ///
 /// The paths and the name discovery knows before it reads a file, bundled so the reading takes one argument.
 struct Candidate<'a> {
-    /// The `SKILL.md` to read.
+    /// The `SKILL.md` to read, as discovered.
     ///
-    /// Read under containment to `skill_dir`, so a link out of the directory is refused before any byte is taken.
+    /// Opened through [`open_contained`] against `anchor`, so a link out of the directory — or a component swapped since the check — is refused before any byte is taken.
     skill_md: &'a Path,
 
     /// The file's canonical path.
@@ -327,9 +411,14 @@ struct Candidate<'a> {
     /// The dedupe key: two roots reaching one skill through a symlinked directory read it once.
     canonical: &'a Path,
 
-    /// The skill's directory.
+    /// The directory's canonical path: the containment anchor.
     ///
-    /// The containment base for every bundled file and the value of `${CLAUDE_SKILL_DIR}` at activation.
+    /// Recorded on the skill; every file it names is held to it from here on.
+    anchor: &'a Path,
+
+    /// The skill's directory, as discovered.
+    ///
+    /// The spelling `/skills` shows and `${CLAUDE_SKILL_DIR}` carries; the files resolve against the anchor.
     skill_dir: &'a Path,
 
     /// The directory's name.
@@ -357,11 +446,32 @@ fn scan_skill(
     let Candidate {
         skill_md,
         canonical,
+        anchor,
         skill_dir,
         directory,
         source,
     } = *candidate;
-    let text = match read_capped(skill_md, options.max_file_bytes) {
+    let file = match open_contained(skill_md, anchor) {
+        Ok(file) => file,
+        Err(refused) => {
+            report.diagnostics.push(SkillDiagnostic {
+                severity: Severity::Error,
+                path: skill_dir.to_path_buf(),
+                message: match refused {
+                    ContainedOpen::Escapes(_) => {
+                        "SKILL.md opened outside the skill directory; skipped".to_owned()
+                    }
+                    ContainedOpen::NotRegular => {
+                        "SKILL.md is not a regular file; skipped".to_owned()
+                    }
+                    ContainedOpen::NotFound => "SKILL.md is gone; skipped".to_owned(),
+                    ContainedOpen::Io(err) => format!("cannot read SKILL.md: {err}; skipped"),
+                },
+            });
+            return None;
+        }
+    };
+    let text = match read_capped_handle(file, options.max_file_bytes) {
         Ok(text) => text,
         Err(err) => {
             report.diagnostics.push(SkillDiagnostic {
@@ -415,8 +525,8 @@ fn scan_skill(
         name: resolved.name,
         description,
         skill_dir: skill_dir.to_path_buf(),
-        skill_md: skill_md.to_path_buf(),
         canonical_md: canonical.to_path_buf(),
+        canonical_dir: anchor.to_path_buf(),
         source: source.clone(),
         license: frontmatter.license.clone(),
         compatibility: frontmatter
@@ -485,24 +595,114 @@ fn first_body_line(body: &str) -> Option<&str> {
         .find(|line| !line.is_empty())
 }
 
-/// Read at most `max_bytes` of `path` as text, lossily.
+/// Why a contained open was refused.
 ///
-/// A file longer than the cap is cut at the cap, and any byte sequence that is
-/// not UTF-8 becomes its replacement character: a skill file is untrusted
-/// input in an unknown encoding, and neither case is worth failing over.
+/// The callers map each case onto their own voice — a diagnostic for discovery, a `ToolError` for the tool — so the enum names the fact and says nothing about who reads it.
+#[derive(Debug)]
+pub enum ContainedOpen {
+    /// The path does not exist.
+    ///
+    /// Mapped to a missing-file answer by the tool and to a diagnostic by discovery.
+    NotFound,
+
+    /// The path is not a regular file: a directory, a FIFO, a device.
+    ///
+    /// Refused by type before any read, so a FIFO with no writer never blocks and no device is ever read.
+    NotRegular,
+
+    /// The opened handle lies outside the anchor; the handle's own path, as the kernel reports it.
+    ///
+    /// A link component swapped between the containment walk and the open lands here, whatever the path spelled.
+    Escapes(PathBuf),
+
+    /// The open, the type check, or the containment check failed for another reason.
+    ///
+    /// Carries the operating system's own error, so the message names what failed; a check that cannot be performed lands here too — fail closed, never a pass.
+    Io(std::io::Error),
+}
+
+/// Open `path` for reading and prove the opened handle lies inside `anchor`.
+///
+/// The one open the skills module reads through, on discovery's path and the tool's alike. On unix the open carries `O_NONBLOCK`, so a FIFO or a device entry — which a plain open would wait on — is opened and then refused by type; only a regular file proceeds. The handle is then judged against `anchor` — by the kernel's own name for the file it opened, not by the path that was asked for — so a link component swapped since the containment walk is caught here rather than read. A check that cannot be made is a refusal, never a pass.
+///
+/// The caller is expected to have run [`resolve_path`] under `Contained` on the path first; this verifies what that walk judged and does not replace it.
 ///
 /// # Errors
 ///
-/// The open or read error, when the file cannot be opened or read at all.
-pub fn read_capped(path: &Path, max_bytes: usize) -> Result<String, std::io::Error> {
-    read_capped_handle(fs::File::open(path)?, max_bytes)
+/// [`ContainedOpen::NotFound`] when the path is absent, [`ContainedOpen::Io`] when the open fails otherwise, [`ContainedOpen::NotRegular`] for anything but a regular file, and [`ContainedOpen::Escapes`] when the handle's file is outside the anchor or its location cannot be verified.
+pub fn open_contained(path: &Path, anchor: &Path) -> Result<fs::File, ContainedOpen> {
+    #[cfg(unix)]
+    let opened = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+    };
+    #[cfg(not(unix))]
+    let opened = fs::File::open(path);
+    let file = opened.map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound => ContainedOpen::NotFound,
+        _ => ContainedOpen::Io(err),
+    })?;
+    let is_file = file
+        .metadata()
+        .map(|meta| meta.is_file())
+        .map_err(ContainedOpen::Io)?;
+    if !is_file {
+        return Err(ContainedOpen::NotRegular);
+    }
+    verify_handle_inside(&file, path, anchor)?;
+    Ok(file)
 }
 
-/// [`read_capped`] over an already-opened file.
+/// Refuse an opened handle whose file the kernel places outside `anchor`.
 ///
-/// For a caller that verifies the handle before reading — see
-/// [`crate::skills::tool::load_resource`] — and the implementation of
-/// [`read_capped`] itself.
+/// The containment walk judges a path before the open; between the two, a link component can be swapped, and the open follows the swap. On Linux the descriptor itself names the file it is, through `/proc/self/fd`, and that name is what is judged — against the anchor recorded at discovery, never a form recomputed now, so a directory relinked since discovery cannot become its own boundary. Where the kernel's name for the handle cannot be read, the check is a refusal: a read the session cannot verify does not proceed. Elsewhere the opened path is canonicalized after the open and judged the same way, which catches a swap that stands but not one undone before the check — the window the platform leaves.
+///
+/// # Errors
+///
+/// [`ContainedOpen::Escapes`] when the handle's file is outside the anchor; [`ContainedOpen::Io`] when its location cannot be established.
+fn verify_handle_inside(file: &fs::File, path: &Path, anchor: &Path) -> Result<(), ContainedOpen> {
+    #[cfg(target_os = "linux")]
+    let located = {
+        use std::os::unix::io::AsRawFd as _;
+        let _ = path;
+        fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+    };
+    #[cfg(not(target_os = "linux"))]
+    let located = {
+        let _ = file;
+        fs::canonicalize(path)
+    };
+    judge_opened(located, anchor)
+}
+
+/// Judge where a handle really opened against the anchor: inside, or refused.
+///
+/// The pure half of [`verify_handle_inside`], over the kernel's answer. A location that cannot be read is a refusal — the session cannot verify what it cannot see — and a location outside the anchor is returned by name, so the message can say where the handle opened.
+///
+/// # Errors
+///
+/// [`ContainedOpen::Io`] when the location could not be read, and [`ContainedOpen::Escapes`] when it lies outside the anchor.
+fn judge_opened(located: std::io::Result<PathBuf>, anchor: &Path) -> Result<(), ContainedOpen> {
+    let located = located.map_err(|err| {
+        ContainedOpen::Io(std::io::Error::other(format!(
+            "cannot verify path containment: {err}"
+        )))
+    })?;
+    if located.starts_with(anchor) {
+        Ok(())
+    } else {
+        Err(ContainedOpen::Escapes(located))
+    }
+}
+
+/// Read at most `max_bytes` of an already-opened file as text, lossily.
+///
+/// For a caller that opened the file through [`open_contained`] and holds the verified handle; the implementation of every skill-file read.
+///
+/// A file longer than the cap is cut at the cap, and any byte sequence that is not UTF-8 becomes its replacement character: a skill file is untrusted input in an unknown encoding, and neither case is worth failing over.
 ///
 /// # Errors
 ///
@@ -1057,22 +1257,204 @@ mod tests {
     }
 
     #[test]
-    fn read_capped_cuts_and_tolerates_bad_utf8() {
+    fn read_capped_handle_cuts_and_tolerates_bad_utf8() {
         let tmp = tempfile::tempdir().expect("tempdir");
+        let anchor = fs::canonicalize(tmp.path()).expect("canonical");
         write(tmp.path(), "bytes", "héllo wörld");
-        assert_eq!(
-            read_capped(&tmp.path().join("bytes"), 100).expect("reads"),
-            "héllo wörld"
-        );
-        assert_eq!(
-            read_capped(&tmp.path().join("bytes"), 5).expect("reads"),
-            "héll"
-        );
+        let file = open_contained(&tmp.path().join("bytes"), &anchor).expect("opens");
+        assert_eq!(read_capped_handle(file, 100).expect("reads"), "héllo wörld");
+        let file = open_contained(&tmp.path().join("bytes"), &anchor).expect("opens");
+        assert_eq!(read_capped_handle(file, 5).expect("reads"), "héll");
         std::fs::write(tmp.path().join("bad"), [0xff, 0xfe, b'o']).expect("write");
+        let file = open_contained(&tmp.path().join("bad"), &anchor).expect("opens");
         assert_eq!(
-            read_capped(&tmp.path().join("bad"), 100).expect("reads"),
+            read_capped_handle(file, 100).expect("reads"),
             "\u{fffd}\u{fffd}o"
         );
-        assert!(read_capped(&tmp.path().join("missing"), 10).is_err());
+        assert!(matches!(
+            open_contained(&tmp.path().join("missing"), &anchor),
+            Err(ContainedOpen::NotFound)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_contained_refuses_a_fifo_and_a_directory_by_type() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let anchor = fs::canonicalize(tmp.path()).expect("canonical");
+        let fifo = tmp.path().join("FORMS.md");
+        let path = CString::new(fifo.as_os_str().as_bytes()).expect("no NUL in the path");
+        // SAFETY: `path` is a valid C string and the call writes nothing else.
+        let made = unsafe { libc::mkfifo(path.as_ptr(), 0o644) };
+        assert_eq!(made, 0, "mkfifo");
+        assert!(
+            matches!(
+                open_contained(&fifo, &anchor),
+                Err(ContainedOpen::NotRegular)
+            ),
+            "a FIFO with no writer is refused by its type, never waited on"
+        );
+        assert!(matches!(
+            open_contained(tmp.path(), &anchor),
+            Err(ContainedOpen::NotRegular)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_contained_judges_the_handle_against_the_anchor_not_the_current_link() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("tempdir");
+        write(outside.path(), "SKILL.md", "swapped");
+        let skill = tmp.path().join("x");
+        write(&skill, "SKILL.md", "original");
+        let anchor = fs::canonicalize(&skill).expect("canonical");
+        assert!(
+            open_contained(&skill.join("SKILL.md"), &anchor).is_ok(),
+            "the anchor admits its own file"
+        );
+        std::fs::rename(&skill, tmp.path().join("x-moved")).expect("move away");
+        std::os::unix::fs::symlink(outside.path(), &skill).expect("relink");
+        let refused = open_contained(&skill.join("SKILL.md"), &anchor)
+            .expect_err("a directory relinked since discovery is not its own anchor");
+        let swapped = fs::canonicalize(outside.path().join("SKILL.md")).expect("canonical");
+        assert!(
+            matches!(&refused, ContainedOpen::Escapes(opened) if *opened == swapped),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn an_unverifiable_handle_is_refused() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("tempdir");
+        let anchor = fs::canonicalize(tmp.path()).expect("canonical");
+        assert!(
+            matches!(
+                judge_opened(Err(std::io::Error::other("no proc")), &anchor),
+                Err(ContainedOpen::Io(err)) if err.to_string().contains("cannot verify path containment")
+            ),
+            "a check that cannot be made never passes"
+        );
+        assert!(judge_opened(Ok(anchor.join("REFERENCE.md")), &anchor).is_ok());
+        assert!(matches!(
+            judge_opened(
+                Ok(fs::canonicalize(outside.path()).expect("canonical")),
+                &anchor
+            ),
+            Err(ContainedOpen::Escapes(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rejected_alias_reserves_nothing_for_the_file_it_points_at() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let user = tempfile::tempdir().expect("tempdir");
+        write(
+            user.path(),
+            "x/SKILL.md",
+            "---\ndescription: No declared name.\n---\n# X\n",
+        );
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&project).expect("mkdir");
+        std::os::unix::fs::symlink(user.path().join("x"), project.join("<>")).expect("symlink");
+        let report = run(&[
+            root(&project, SkillScope::Project, RootLabel::Agents),
+            root(user.path(), SkillScope::User, RootLabel::Claude),
+        ]);
+        assert_eq!(
+            report.index.get("x").map(|s| s.source.scope),
+            Some(SkillScope::User),
+            "the unusable alias reserved nothing, so the user's own x is indexed: {:?}",
+            report.diagnostics
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Error && d.message.contains("cannot be used")),
+            "{:?}",
+            report.diagnostics
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_higher_precedence_reading_replaces_the_alias_that_reached_the_file_first() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let user = tempfile::tempdir().expect("tempdir");
+        skill(user.path(), "x");
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&project).expect("mkdir");
+        std::os::unix::fs::symlink(user.path().join("x"), project.join("alias")).expect("symlink");
+        write(
+            &project,
+            "x/SKILL.md",
+            "---\nname: x\ndescription: A different project skill.\n---\n",
+        );
+        let report = run(&[
+            root(&project, SkillScope::Project, RootLabel::Agents),
+            root(user.path(), SkillScope::User, RootLabel::Claude),
+        ]);
+        let x = report.index.get("x").expect("indexed");
+        assert_eq!(x.source.scope, SkillScope::User);
+        assert_eq!(
+            x.skill_dir,
+            user.path().join("x"),
+            "the reading that stands is the user's own, not the alias's project path"
+        );
+        let shadows: Vec<&SkillDiagnostic> = report
+            .diagnostics
+            .iter()
+            .filter(|d| d.message.contains("shadowed"))
+            .collect();
+        assert_eq!(shadows.len(), 1, "{:?}", report.diagnostics);
+        assert_eq!(
+            shadows[0].path,
+            project.join("x"),
+            "the project's own x is the one shadowed; the alias, the same file as the user's x, is replaced without a report"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_higher_precedence_alias_reports_the_skill_whose_name_it_took() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let project = tmp.path().join("project");
+        write(
+            &project,
+            "a/SKILL.md",
+            "---\nname: x\ndescription: From a.\n---\n",
+        );
+        write(
+            &project,
+            "b/SKILL.md",
+            "---\nname: x\ndescription: From b.\n---\n",
+        );
+        let user = tempfile::tempdir().expect("tempdir");
+        std::os::unix::fs::symlink(project.join("b"), user.path().join("alias")).expect("symlink");
+        let report = run(&[
+            root(&project, SkillScope::Project, RootLabel::Agents),
+            root(user.path(), SkillScope::User, RootLabel::Claude),
+        ]);
+        let x = report.index.get("x").expect("indexed");
+        assert_eq!(
+            x.source.scope,
+            SkillScope::User,
+            "the user-scope reading of b outranks the project one"
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.path == project.join("a")
+                    && d.message.contains("shadowed by the x skill")),
+            "a, which held the name, is reported shadowed by the replacement: {:?}",
+            report.diagnostics
+        );
     }
 }
