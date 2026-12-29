@@ -164,6 +164,28 @@ pub(crate) async fn apply_session_command(
             ))
             .await
         }
+        SessionCommand::LoadSkill { name, args } => {
+            let session_id = runner.session_id().to_string();
+            let cwd = runner.context().cwd.display().to_string();
+            let rendered = dch_tools::skills::load_skill(
+                runner.skills(),
+                &name,
+                args.as_deref(),
+                dch_tools::skills::ActivationContext {
+                    cwd: &cwd,
+                    session_id: &session_id,
+                },
+                runner.skill_options(),
+            );
+            let update = match rendered {
+                Ok(text) => SessionUpdate::SkillPrompt { text },
+                Err(err) => SessionUpdate::Notice {
+                    text: format!("skill {name:?} was not loaded: {err}"),
+                },
+            };
+            let _sent = session_tx.send(update);
+            false
+        }
         SessionCommand::ListSessions => {
             match crate::session::list_sessions_in(&context.sessions_root) {
                 Ok(summaries) => {
@@ -3339,10 +3361,7 @@ mod tests {
             handle.clone(),
             session_tx,
         )));
-        let update = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
-            .await
-            .expect("a resumed update is published")
-            .expect("the session channel is open when the resume lands");
+        let update = crate::tui::test_support::next_update(&mut session_rx).await;
         let SessionUpdate::Resumed {
             id: resumed_id,
             transcript,
@@ -3449,10 +3468,7 @@ mod tests {
             handle.clone(),
             session_tx,
         )));
-        let update = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
-            .await
-            .expect("a resumed update is published")
-            .expect("the session channel is open when the resume lands");
+        let update = crate::tui::test_support::next_update(&mut session_rx).await;
         assert!(
             matches!(update, SessionUpdate::Resumed { .. }),
             "the resume lands, got {update:?}"
@@ -4934,16 +4950,10 @@ mod tests {
             handle.clone(),
             session_tx,
         )));
-        let first = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
-            .await
-            .expect("the rename is published")
-            .expect("the session channel is open");
+        let first = crate::tui::test_support::next_update(&mut session_rx).await;
         let first = match first {
             SessionUpdate::Notice { .. } => {
-                tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
-                    .await
-                    .expect("the verdict follows the receipt")
-                    .expect("the session channel is open")
+                crate::tui::test_support::next_update(&mut session_rx).await
             }
             verdict => verdict,
         };
@@ -5028,5 +5038,81 @@ mod tests {
             !rewind_earned_fresh_session(&refused),
             "a refused rewind keeps the ended session standing"
         );
+    }
+
+    #[tokio::test]
+    async fn driver_load_skill_renders_through_dch_tools() {
+        let dir = tempfile::tempdir().expect("workdir");
+        std::fs::create_dir_all(dir.path().join(".agents/skills/pdf")).expect("mkdirs");
+        std::fs::write(
+            dir.path().join(".agents/skills/pdf/SKILL.md"),
+            "---\nname: pdf\ndescription: d.\n---\n# PDF\n\nFill forms in ${CLAUDE_PROJECT_DIR}.\n",
+        )
+        .expect("write the skill");
+        let mut runner = dch_loop::Runner::builder(&unreachable_config(), dir.path())
+            .build()
+            .await
+            .expect("constructs offline");
+        let sessions = tempfile::tempdir().expect("sessions");
+        let (_, state) = TuiObserverState::new().into_observer();
+        let lanes = InteractiveLanes::detached();
+        let (mut context, transcript) = layered_context(sessions.path(), state, lanes);
+        let (session_tx, mut session_rx) = mpsc::unbounded_channel();
+        let landed = apply_session_command(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            SessionCommand::LoadSkill {
+                name: "pdf".to_owned(),
+                args: Some("extract a.pdf".to_owned()),
+            },
+            &mut context,
+        )
+        .await;
+        assert!(
+            !landed,
+            "the loop is untouched, so there is no boundary to retire"
+        );
+        let update = session_rx.try_recv().expect("a SkillPrompt");
+        let SessionUpdate::SkillPrompt { text } = update else {
+            panic!("expected SkillPrompt, got {update:?}");
+        };
+        assert!(text.contains("<skill_content name=\"pdf\">"), "{text}");
+        assert!(
+            text.contains(&format!("Fill forms in {}.", dir.path().display())),
+            "${{CLAUDE_PROJECT_DIR}} is the runner's cwd: {text}"
+        );
+        assert!(text.contains("ARGUMENTS: extract a.pdf"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn driver_load_skill_unknown_is_a_notice() {
+        let dir = tempfile::tempdir().expect("workdir");
+        let mut runner = dch_loop::Runner::builder(&unreachable_config(), dir.path())
+            .build()
+            .await
+            .expect("constructs offline");
+        let sessions = tempfile::tempdir().expect("sessions");
+        let (_, state) = TuiObserverState::new().into_observer();
+        let lanes = InteractiveLanes::detached();
+        let (mut context, transcript) = layered_context(sessions.path(), state, lanes);
+        let (session_tx, mut session_rx) = mpsc::unbounded_channel();
+        apply_session_command(
+            &mut runner,
+            &transcript,
+            &session_tx,
+            SessionCommand::LoadSkill {
+                name: "nope".to_owned(),
+                args: None,
+            },
+            &mut context,
+        )
+        .await;
+        let update = session_rx.try_recv().expect("a Notice");
+        let SessionUpdate::Notice { text } = update else {
+            panic!("expected Notice, got {update:?}");
+        };
+        assert!(text.contains("\"nope\""), "{text}");
+        assert!(text.contains("## Skill"), "{text}");
     }
 }

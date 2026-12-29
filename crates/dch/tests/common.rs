@@ -69,6 +69,7 @@ struct CannedResponse {
 #[derive(Clone, Default)]
 pub struct Latch {
     taken: Arc<(Mutex<usize>, std::sync::Condvar)>,
+
     gate: Arc<(Mutex<Gate>, std::sync::Condvar)>,
 }
 
@@ -76,6 +77,7 @@ pub struct Latch {
 #[derive(Default)]
 struct Gate {
     permits: usize,
+
     open: bool,
 }
 
@@ -1255,6 +1257,17 @@ impl Sandbox {
                 delay,
             },
         );
+        Self::configured(server, api_extra, runner_extra)
+    }
+
+    /// A sandbox over a server that decides per request, under extra `[api]` and
+    /// `[runner]` lines — a small context window or a chosen compactor, for the
+    /// pins that need a run to compact mid-flight.
+    pub fn with_server_configured(
+        server: CannedServer,
+        api_extra: &str,
+        runner_extra: &str,
+    ) -> Self {
         Self::configured(server, api_extra, runner_extra)
     }
 

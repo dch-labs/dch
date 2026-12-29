@@ -835,6 +835,72 @@ pub(crate) async fn run_tui_session(
     outcome
 }
 
+/// The skills notice the display takes after a runner build: rows, diagnostics, matched `disable` names.
+///
+/// One `format!` per skill; the description's first line only (already
+/// sanitised by discovery), the scope as the word the listing prints, and a
+/// `detail` line carrying compatibility, allowed tools, and the two
+/// invocation flags. Built at launch for [`TuiApp::set_skills`] and after
+/// every rebuild — the rows must be the runner's that holds them now.
+pub(crate) fn skills_notice(runner: &dch_loop::Runner) -> dch_tui::app::skills::SkillsNotice {
+    use dch_tools::skills::SkillMeta;
+    use dch_tools::skills::SkillScope;
+
+    fn detail(skill: &SkillMeta) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(compatibility) = &skill.compatibility {
+            parts.push(format!("compatibility: {compatibility}"));
+        }
+        if let Some(tools) = &skill.allowed_tools {
+            parts.push(format!("allowed-tools: {tools} (shown, not enforced)"));
+        }
+        parts.push(if skill.model_invocable {
+            "model-invocable: yes".to_owned()
+        } else {
+            "model-invocable: no — the user runs it with /skill".to_owned()
+        });
+        parts.push(if skill.user_invocable {
+            "user-invocable: yes".to_owned()
+        } else {
+            "user-invocable: no — the model loads it on a match".to_owned()
+        });
+        parts.join(" · ")
+    }
+
+    let rows = runner
+        .skills()
+        .iter()
+        .map(|skill| dch_tui::app::skills::SkillRow {
+            name: skill.name.clone(),
+            description: skill
+                .description
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_owned(),
+            scope: match skill.source.scope {
+                SkillScope::Project => "project",
+                SkillScope::User => "user",
+                SkillScope::Extra => "extra",
+            },
+            location: skill.skill_dir.display().to_string(),
+            detail: detail(skill),
+            argument_hint: skill.argument_hint.clone(),
+            user_invocable: skill.user_invocable,
+        })
+        .collect();
+    let diagnostics = runner
+        .skill_diagnostics()
+        .iter()
+        .map(|diagnostic| format!("{}: {}", diagnostic.path.display(), diagnostic.message))
+        .collect();
+    dch_tui::app::skills::SkillsNotice {
+        rows,
+        diagnostics,
+        disabled: runner.skill_disabled().to_vec(),
+    }
+}
+
 /// The session, under a recorder that stands.
 ///
 /// Everything from the cwd on: the display state, the runner, the signal
@@ -871,6 +937,8 @@ async fn session_under_recorder(
     let composer_history = dch_tui::input::ComposerHistory::new();
     let mut app = TuiApp::from_observer_state(config, state.clone());
     app.set_guidance(guidance);
+    app.set_skills(skills_notice(&runner));
+
     seed_resumed_recall(&control, &composer_history, &mut app);
     let (submit_rx, session_tx) = wire_display_app(
         &mut app,
@@ -1892,6 +1960,7 @@ async fn adopt_resumed_runner(
     match built {
         Ok(built) => {
             context.lanes.attach(&built);
+            super::rebuilds::refresh_skills_rows(session_tx, &built);
             Some(built)
         }
         Err(err) => {

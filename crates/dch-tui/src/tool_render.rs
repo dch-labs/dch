@@ -149,6 +149,7 @@ pub fn humanize_tool_summary(name: &str, input: &str) -> String {
         "Grep" => format!("Grep {value}"),
         "CodeSearch" => format!("Searching {value}"),
         "Tree" => format!("Tree {value}"),
+        "Skill" => skill_summary(input, &value),
         "TodoWrite" => {
             let count = if value.is_empty() {
                 "several items"
@@ -162,6 +163,32 @@ pub fn humanize_tool_summary(name: &str, input: &str) -> String {
                 name.to_string()
             } else {
                 format!("{name}: {value}")
+            }
+        }
+    }
+}
+
+/// The summary of a `Skill` tool call: loading a skill, or reading one of its files.
+///
+/// A call without `resource` loads the body — `Loading skill pdf…`; one with
+/// it reads a bundled file — `Reading FORMS.md of pdf`. The generic
+/// `Skill: pdf` would hide which of the two a row was.
+fn skill_summary(input: &str, value: &str) -> String {
+    let resource = serde_json::from_str::<serde_json::Value>(input)
+        .ok()
+        .and_then(|parsed| {
+            parsed
+                .get("resource")
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned)
+        });
+    match resource {
+        Some(resource) => format!("Reading {resource} of {value}"),
+        None => {
+            if value.ends_with('…') {
+                format!("Loading skill {value}")
+            } else {
+                format!("Loading skill {value}…")
             }
         }
     }
@@ -183,6 +210,7 @@ fn extract_primary_value(name: &str, input: &str) -> String {
         }
         "Bash" => &["command"],
         "Glob" | "Grep" | "CodeSearch" => &["pattern", "query"],
+        "Skill" => &["skill"],
         _ => &[],
     };
     let Ok(parsed) = serde_json::from_str::<serde_json::Value>(input) else {
@@ -470,6 +498,18 @@ mod tests {
             elapsed.style.fg,
             Some(theme.ui.assistant_message_fg),
             "the elapsed keeps the reply register"
+        );
+    }
+
+    #[test]
+    fn tool_render_summarises_skill_loads() {
+        assert_eq!(
+            humanize_tool_summary("Skill", "{\"skill\": \"pdf\"}"),
+            "Loading skill pdf…"
+        );
+        assert_eq!(
+            humanize_tool_summary("Skill", "{\"skill\": \"pdf\", \"resource\": \"FORMS.md\"}"),
+            "Reading FORMS.md of pdf"
         );
     }
 }

@@ -2638,16 +2638,10 @@ mod tests {
         )));
         // The rebuild's verdict says the swap already happened — the
         // cell now holds the rebuilt runner's own signal.
-        let update = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
-            .await
-            .expect("a model update is published")
-            .expect("the session channel is open when the command lands");
+        let update = crate::tui::test_support::next_update(&mut session_rx).await;
         let verdict = match update {
             SessionUpdate::Notice { .. } => {
-                tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
-                    .await
-                    .expect("the verdict follows the receipt")
-                    .expect("the session channel is open")
+                crate::tui::test_support::next_update(&mut session_rx).await
             }
             verdict => verdict,
         };

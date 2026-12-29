@@ -47,6 +47,7 @@ use super::display::{
 use super::permissions::PermissionMode;
 use super::runner::CompactorSelection;
 use super::runner::TURN_TIMEOUT_FLOOR_SECS;
+use super::skills::{MIN_BODY_BYTES, MIN_CATALOG_CHARS};
 use super::telemetry::{DetailConfig, LOG_LEVEL_NAMES, is_log_level};
 
 /// How a changed value takes effect, so the command can tell the user
@@ -132,6 +133,11 @@ pub const KEYS: &[&str] = &[
     "json_logs",
     "telemetry_detail",
     "redact_secrets",
+    "skills_enabled",
+    "skills_project",
+    "skills_user",
+    "skills_max_catalog_chars",
+    "skills_max_body_bytes",
 ];
 
 /// The value keys a saved session may not carry: the operator's alone, whatever wrote them.
@@ -282,6 +288,11 @@ pub fn path(key: &str) -> Option<&'static str> {
         "json_logs" => "telemetry.json_logs",
         "telemetry_detail" => "telemetry.detail",
         "redact_secrets" => "security.redact_secrets",
+        "skills_enabled" => "skills.enabled",
+        "skills_project" => "skills.project",
+        "skills_user" => "skills.user",
+        "skills_max_catalog_chars" => "skills.max_catalog_chars",
+        "skills_max_body_bytes" => "skills.max_body_bytes",
         _ => return None,
     })
 }
@@ -402,7 +413,10 @@ pub fn value_candidates(key: &str) -> Option<&'static [&'static str]> {
         | "prompt_cache"
         | "parallel_tool_dispatch"
         | "json_logs"
-        | "redact_secrets" => &["true", "false"],
+        | "redact_secrets"
+        | "skills_enabled"
+        | "skills_project"
+        | "skills_user" => &["true", "false"],
         _ => return None,
     })
 }
@@ -453,6 +467,11 @@ pub fn get(config: &DchConfig, key: &str) -> Option<String> {
         "telemetry_detail" => name_of(&config.telemetry.detail),
         "json_logs" => config.telemetry.json_logs.to_string(),
         "redact_secrets" => config.security.redact_secrets.to_string(),
+        "skills_enabled" => config.skills.enabled.to_string(),
+        "skills_project" => config.skills.project.to_string(),
+        "skills_user" => config.skills.user.to_string(),
+        "skills_max_catalog_chars" => config.skills.max_catalog_chars.to_string(),
+        "skills_max_body_bytes" => config.skills.max_body_bytes.to_string(),
         _ => return None,
     };
     Some(rendered)
@@ -684,7 +703,28 @@ fn parse_value_with(
         | "auto_compact"
         | "parallel_tool_dispatch"
         | "json_logs"
-        | "redact_secrets" => Ok(toml::Value::Boolean(parse::<bool>(key, value)?)),
+        | "redact_secrets"
+        | "skills_enabled"
+        | "skills_project"
+        | "skills_user" => Ok(toml::Value::Boolean(parse::<bool>(key, value)?)),
+        "skills_max_catalog_chars" => {
+            let chars = whole(key)?;
+            if chars < u64::try_from(MIN_CATALOG_CHARS).unwrap_or(u64::MAX) {
+                return Err(format!(
+                    "skills_max_catalog_chars must be at least {MIN_CATALOG_CHARS}, not {chars}"
+                ));
+            }
+            integer(chars, key)
+        }
+        "skills_max_body_bytes" => {
+            let bytes = whole(key)?;
+            if bytes < u64::try_from(MIN_BODY_BYTES).unwrap_or(u64::MAX) {
+                return Err(format!(
+                    "skills_max_body_bytes must be at least {MIN_BODY_BYTES}, not {bytes}"
+                ));
+            }
+            integer(bytes, key)
+        }
         "verbosity" => parsed_enum::<Verbosity>(key, value),
         "strip_position" => parsed_enum::<StripPosition>(key, value),
         "strip_style" => parsed_enum::<StripStyle>(key, value),
@@ -1217,6 +1257,45 @@ mod tests {
     }
 
     #[test]
+    fn settable_keys_include_the_skills_scalars() {
+        for key in [
+            "skills_enabled",
+            "skills_project",
+            "skills_user",
+            "skills_max_catalog_chars",
+            "skills_max_body_bytes",
+        ] {
+            assert!(is_key(key), "{key} is settable");
+            assert!(path(key).is_some(), "{key} names a path");
+        }
+        assert!(!is_key("skills_dirs"), "the lists are read-only");
+        assert!(!is_key("skills_disable"), "the lists are read-only");
+
+        let config = DchConfig::default();
+        assert_eq!(get(&config, "skills_enabled").as_deref(), Some("true"));
+        assert_eq!(
+            get(&config, "skills_max_body_bytes").as_deref(),
+            Some("131072")
+        );
+        assert_eq!(
+            parse_value(&config, "skills_enabled", "false").expect("a bool"),
+            toml::Value::Boolean(false)
+        );
+        assert_eq!(
+            parse_value(&config, "skills_max_catalog_chars", "4096").expect("a whole number"),
+            toml::Value::Integer(4096)
+        );
+        let refused =
+            parse_value(&config, "skills_max_catalog_chars", "abc").expect_err("not a number");
+        assert!(refused.contains("skills_max_catalog_chars"), "{refused}");
+        let low =
+            parse_value(&config, "skills_max_body_bytes", "1023").expect_err("under the floor");
+        assert!(low.contains("1024"), "{low}");
+        let high = parse_value(&config, "skills_max_body_bytes", "1024").expect("the floor itself");
+        assert_eq!(high, toml::Value::Integer(1024));
+    }
+
+    #[test]
     fn every_boolean_key_offers_its_two_words() {
         // The keys whose parse arm reads a bool: a completion for any of
         // them offers exactly the two spellings the arm accepts, so the
@@ -1229,6 +1308,9 @@ mod tests {
             "parallel_tool_dispatch",
             "json_logs",
             "redact_secrets",
+            "skills_enabled",
+            "skills_project",
+            "skills_user",
         ] {
             assert!(KEYS.contains(&key), "{key} is a settable key");
             assert_eq!(

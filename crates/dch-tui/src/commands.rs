@@ -181,6 +181,33 @@ const REGISTRY: &[Spec] = &[
                  (`/help model`) shows that command's detail and aliases.",
     },
     Spec {
+        name: "skills",
+        aliases: &[],
+        category: Category::Help,
+        arg: ArgShape::Optional,
+        usage: "/skills [<name>]",
+        summary: "List the skills, or show one in detail.",
+        detail: "Lists every skill the session discovered — project, user, and \
+                 listed roots — one line each with its scope and description; \
+                 with a name, shows that skill's location, compatibility, \
+                 allowed-tools and invocation flags. Discovery's warnings are \
+                 listed under the table. `/skill <name>` runs one.",
+    },
+    Spec {
+        name: "skill",
+        aliases: &[],
+        category: Category::Help,
+        arg: ArgShape::One,
+        usage: "/skill <name> [arguments…]",
+        summary: "Run a skill: its instructions load before your task.",
+        detail: "Renders the named skill the way the Skill tool does — the body \
+                 with its placeholders substituted from the arguments, and its \
+                 bundled files listed — and submits it as your own prompt, so \
+                 the next turn starts with the procedure in context. Refused \
+                 for an unknown name, a skill the model alone may invoke, and \
+                 while a run is in flight.",
+    },
+    Spec {
         name: "clear",
         aliases: &["new"],
         category: Category::Sessions,
@@ -726,6 +753,31 @@ pub enum Command {
         /// An unrecognised word is refused with the accepted levels.
         level: Option<String>,
     },
+
+    /// List the session's skills, or show one in detail (the `/skills` command).
+    ///
+    /// The display's half only: the listing is local — the rows came from the binary — and nothing rides the command lane.
+    Skills {
+        /// The skill to show in detail; `None` lists every skill.
+        ///
+        /// The first word of the argument; an unknown name lists the names there are.
+        name: Option<String>,
+    },
+
+    /// Run a skill now: its instructions load into the coming turn (`/skill`).
+    ///
+    /// The display resolves the name and the flag, then sends `SessionCommand::LoadSkill`; the driver renders the body and answers with the text.
+    Skill {
+        /// The skill's invocation name, as `/skills` lists it.
+        ///
+        /// The first word of the argument; the rest is the arguments.
+        name: String,
+
+        /// The user's arguments after the name, when any were given.
+        ///
+        /// `None` when nothing followed the name; otherwise the remaining text, trimmed of its leading spaces.
+        args: Option<String>,
+    },
 }
 
 /// What a submitted line parsed as.
@@ -870,6 +922,12 @@ pub struct CompletionSources<'a> {
     /// a bare `/preset` lists — so what Tab offers is what the command
     /// accepts, nothing else.
     pub presets: &'a [String],
+
+    /// The user-invocable skill names, for `/skill`'s and `/skills`' argument.
+    ///
+    /// The session's own index, filtered the way `/skill` filters it — a
+    /// skill the user may not invoke is not offered.
+    pub skills: &'a [String],
 }
 
 /// Parse one submitted line into what it asks for.
@@ -1120,6 +1178,7 @@ fn argument_candidates(name: &str, argument: &str, sources: CompletionSources<'_
         "theme" => sources.themes,
         "preset" => sources.presets,
         "unset" | "unsetg" => sources.keys,
+        "skill" | "skills" => sources.skills,
         _ => return Vec::new(),
     };
     ranked_from_pool(pool, argument)
@@ -1258,6 +1317,16 @@ fn build_command(spec: &Spec, argument: &str) -> Parsed {
         "help" => Command::Help {
             topic: first_word(argument),
         },
+        "skills" => Command::Skills {
+            name: first_word(argument),
+        },
+        "skill" => {
+            let name = first_word(argument).unwrap_or_default();
+            let rest = argument.trim_start();
+            let after = rest.get(name.len()..).unwrap_or("").trim_start();
+            let args = non_empty(after);
+            Command::Skill { name, args }
+        }
         "clear" => Command::Clear,
         "resume" => Command::Resume {
             target: first_word(argument),
@@ -1423,6 +1492,7 @@ mod tests {
             themes,
             keys,
             presets,
+            skills: &[],
         }
     }
 
@@ -1840,6 +1910,7 @@ mod tests {
             themes: &themes,
             keys: &[],
             presets: &[],
+            skills: &[],
         };
         assert_eq!(
             complete("/theme li", sources),
@@ -1899,6 +1970,7 @@ mod tests {
             themes: &[],
             keys: &keys,
             presets: &[],
+            skills: &[],
         };
         let out = complete("/set dif", sources);
         assert!(out.contains(&"diff_layout".to_string()), "{out:?}");

@@ -98,9 +98,8 @@ impl ToolCategory {
 #[must_use]
 pub fn tool_category(name: &str) -> ToolCategory {
     match name {
-        "Read" | "ReadFiles" | "Glob" | "Grep" | "CodeSearch" | "Tree" | "FileViewer" | "LSP" => {
-            ToolCategory::FileRead
-        }
+        "Read" | "ReadFiles" | "Glob" | "Grep" | "CodeSearch" | "Tree" | "FileViewer" | "LSP"
+        | "Skill" => ToolCategory::FileRead,
         "Write" | "Edit" | "MultiEdit" => ToolCategory::FileWrite,
         "Bash" => ToolCategory::ShellExecute,
         "WebFetch" => ToolCategory::Network,
@@ -201,6 +200,7 @@ mod tests {
         ("WebFetch", ToolCategory::Network),
         ("AskUserQuestion", ToolCategory::Meta),
         ("LSP", ToolCategory::FileRead),
+        ("Skill", ToolCategory::FileRead),
     ];
 
     #[test]

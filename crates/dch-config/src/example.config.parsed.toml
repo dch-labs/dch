@@ -65,3 +65,12 @@ redact_secrets = true
 servers = []
 
 [permissions]
+
+[skills]
+enabled = true
+project = true
+user = true
+dirs = []
+disable = []
+max_catalog_chars = 8000
+max_body_bytes = 131072

@@ -35,6 +35,7 @@ pub mod provider;
 pub mod question_bridge;
 pub mod redaction_guard;
 pub mod runner;
+mod skills;
 pub mod title;
 pub(crate) mod todo_nudge;
 #[cfg(test)]

@@ -21,6 +21,7 @@ mod queue;
 mod run;
 mod selection;
 pub mod session_commands;
+pub mod skills;
 mod stream;
 mod test_support;
 mod todos;
@@ -503,6 +504,7 @@ pub(crate) enum PendingRecall {
         /// the id of the queue's own slot, so a reworded prompt keeps one
         /// entry and the list never carries the draft it replaced.
         id: u64,
+
         /// The prompt's wording as the run will receive it.
         ///
         /// The queued text rather than the composer's: an edit rewrites it
@@ -623,6 +625,23 @@ pub struct TuiApp {
     /// See [`PlanState`] for the fields and the section's scroll
     /// and posture helpers.
     plan: PlanState,
+
+    /// The session's skills, as the binary built the rows after the runner build.
+    ///
+    /// Listed by `/skills`, offered by completion, sent by `/skill`; the display
+    /// never renders a skill body itself — the driver answers with the text.
+    skills: Vec<skills::SkillRow>,
+
+    /// Discovery's warnings and errors, one line each, shown under `/skills`.
+    ///
+    /// The binary's report, kept for the `/skills` listing; the startup notice already showed it once.
+    skill_diagnostics: Vec<String>,
+
+    /// The `[skills] disable` names that matched a real skill, for `/skills` to name.
+    ///
+    /// Kept beside the diagnostics because both are the report's: what the
+    /// user asked to hide, and what was irregular about what stayed.
+    skill_disabled: Vec<String>,
 
     /// Which transcript blocks render expanded, and the
     /// thinking-display preference.
@@ -941,6 +960,9 @@ impl TuiApp {
             Arc::clone(&state.render_notify),
         );
         Self {
+            skills: Vec::new(),
+            skill_diagnostics: Vec::new(),
+            skill_disabled: Vec::new(),
             theme,
             conversation: Vec::new(),
             state,
@@ -1116,6 +1138,8 @@ impl TuiApp {
     /// `Resumed`'s re-seed, a switch's count, a restore's figure.
     pub fn apply_session_update(&mut self, update: SessionUpdate) {
         match update {
+            SessionUpdate::SkillPrompt { text } => self.submit_literal(text),
+            SessionUpdate::Skills { notice } => self.refresh_skills(notice),
             SessionUpdate::SessionId {
                 id,
                 cleared,

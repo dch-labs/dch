@@ -19,6 +19,7 @@ pub(crate) mod resolve;
 pub(crate) mod runner;
 pub(crate) mod save;
 pub(crate) mod security;
+pub(crate) mod skills;
 pub(crate) mod telemetry;
 pub(crate) mod test_support;
 
@@ -32,6 +33,7 @@ use self::permissions::PermissionsConfig;
 use self::project::ProjectConfig;
 use self::runner::{RunnerConfig, TURN_TIMEOUT_FLOOR_SECS};
 use self::security::SecurityConfig;
+use self::skills::SkillsConfig;
 use self::telemetry::TelemetryConfig;
 
 /// Errors arising while loading or saving configuration.
@@ -227,6 +229,14 @@ pub struct DchConfig {
     /// [`PermissionsConfig`].
     #[serde(default)]
     pub permissions: PermissionsConfig,
+
+    /// Agent Skills settings.
+    ///
+    /// The `[skills]` section: where `SKILL.md` files are discovered, whether
+    /// at all, which names are hidden, and the catalog and body budgets. See
+    /// [`SkillsConfig`].
+    #[serde(default)]
+    pub skills: SkillsConfig,
 }
 
 impl DchConfig {
@@ -475,6 +485,7 @@ impl DchConfig {
         }
         self.validate_models()?;
         self.validate_permissions()?;
+        self.skills.validate()?;
         self.telemetry.validate()?;
         Ok(())
     }
@@ -609,6 +620,18 @@ pub fn config_dir() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".dch")
+}
+
+/// The user's home directory, when the platform names one.
+///
+/// The directory [`config_dir`] joins `.dch` onto, returned on its own for
+/// the features that read other conventional directories under it — a
+/// session's user-level skills live under `.dch/skills`, `.agents/skills`,
+/// and `.claude/skills` beside the configuration. `None` when the platform
+/// names no home; [`config_dir`] falls back to `.` where this returns `None`.
+#[must_use]
+pub fn home_dir() -> Option<PathBuf> {
+    dirs::home_dir()
 }
 
 #[cfg(test)]

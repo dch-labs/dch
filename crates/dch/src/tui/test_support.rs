@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+use dch_tui::SessionUpdate;
 use dch_tui::Submission;
 use dch_tui::TuiMessage;
 use dch_tui::TuiObserverState;
@@ -29,6 +30,27 @@ use crate::tui::transcript::TranscriptWorker;
 /// a shutdown flag the session never raises — and the decline
 /// lane's own pins raise their flags through
 /// [`with_gated_nudge`].
+/// The next session update past the skills rows a rebuild posts first.
+///
+/// Every rebuild hands the display its re-discovered skills before its own
+/// verdict; a pin on that verdict takes the update after the rows.
+pub(crate) async fn next_update(rx: &mut mpsc::UnboundedReceiver<SessionUpdate>) -> SessionUpdate {
+    loop {
+        let update = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("an update lands")
+            .expect("the session channel is open");
+        if !matches!(update, SessionUpdate::Skills { .. }) {
+            return update;
+        }
+    }
+}
+
+/// Register the todo nudge with the leave to extend never granted.
+///
+/// The common case for the pins that need the nudge present but never
+/// offering an extension; a test that must control that answer takes
+/// [`with_gated_nudge`] instead.
 pub(crate) fn with_nudge<'a>(
     builder: dch_loop::RunnerBuilder<'a>,
     state: &TuiObserverState,
@@ -140,16 +162,16 @@ pub(crate) fn spawn_driver(
     ))
 }
 
-/// A config whose provider endpoint refuses connections on the
-/// loopback interface.
+/// A config whose provider endpoint refuses connections on the loopback interface.
 ///
-/// A real run then fails fast without touching the network.
+/// A real run then fails fast without touching the network; the user-level skill roots are off as well, because an in-process test builds a real runner and none may read the user's home.
 pub(crate) fn unreachable_config() -> dch_config::DchConfig {
     let mut config = dch_config::DchConfig::default();
     config.api.api_type = ApiType::OpenAi;
     config.api.base_url = "http://127.0.0.1:1".to_string();
     config.api.api_key = Some("dummy".to_string());
     config.api.model = "test-model".to_string();
+    config.skills.user = false;
     config
 }
 
@@ -232,12 +254,32 @@ pub(crate) fn saved_tokens(dir: &std::path::Path, id: uuid::Uuid) -> crate::sess
 /// predicate check and its wait — the state a lost notification
 /// lives in — for exactly as long as the test needs.
 pub(crate) struct Gate {
+    /// Whether a held thread may go.
+    ///
+    /// `false` until [`release`](Self::release) flips it, and re-read on
+    /// every wake — the flag and the wait share one lock, so a release
+    /// that lands before the wait is never lost.
     open: std::sync::Mutex<bool>,
+
+    /// The wake-up a held thread waits on.
+    ///
+    /// Signalled only after `open` is set and the lock let go, so no
+    /// waiter wakes to find the flag still closed.
     signal: std::sync::Condvar,
+
+    /// Whether a thread sits on the gate right now.
+    ///
+    /// Raised just before the wait and cleared just after, so
+    /// [`wait_parked`](Self::wait_parked) can tell a test that the writer
+    /// has reached the gate and not merely been scheduled.
     parked: std::sync::atomic::AtomicBool,
 }
 
 impl Gate {
+    /// A gate that holds every thread that reaches it.
+    ///
+    /// Closed from the first moment, so a writer spawned against it parks
+    /// on its first [`hold`](Self::hold).
     pub(crate) fn closed() -> Self {
         Self {
             open: std::sync::Mutex::new(false),
@@ -246,6 +288,10 @@ impl Gate {
         }
     }
 
+    /// Park the calling thread until the gate is released.
+    ///
+    /// Raises `parked` first, so a watcher sees the thread arrive, then
+    /// waits until `open` stands; clears `parked` on the way out.
     pub(crate) fn hold(&self) {
         self.parked.store(true, Ordering::SeqCst);
         let mut open = self.open.lock().expect("the gate lock");
@@ -255,6 +301,10 @@ impl Gate {
         self.parked.store(false, Ordering::SeqCst);
     }
 
+    /// Let every held thread go.
+    ///
+    /// Opens the flag under the lock and notifies every waiter once the
+    /// lock is dropped — the order a condvar requires.
     pub(crate) fn release(&self) {
         let mut open = self.open.lock().expect("the gate lock");
         *open = true;
@@ -262,6 +312,11 @@ impl Gate {
         self.signal.notify_all();
     }
 
+    /// Spin until some thread is parked on the gate.
+    ///
+    /// Yields between reads of `parked`; the test that called it then
+    /// knows the held thread sits between its predicate check and its
+    /// wait — the state a lost notification lives in.
     pub(crate) fn wait_parked(&self) {
         while !self.parked.load(Ordering::SeqCst) {
             std::thread::yield_now();
@@ -353,6 +408,11 @@ impl SseServer {
         Self::start_shared(responses, std::time::Duration::ZERO).await
     }
 
+    /// Start the endpoint where every response waits the same delay.
+    ///
+    /// One hold for all turns — the shape a pin needs when the run's
+    /// timing, not its interleaving, is under test; a per-turn schedule
+    /// takes [`start_timed`](Self::start_timed).
     pub(crate) async fn start_with_delay(
         responses: Vec<String>,
         delay: std::time::Duration,
@@ -608,6 +668,10 @@ pub(crate) fn sse_config(port: u16) -> dch_config::DchConfig {
             model: "test-model".to_string(),
             request_timeout_secs: 10,
             ..dch_config::ApiConfig::default()
+        },
+        skills: dch_config::SkillsConfig {
+            user: false,
+            ..dch_config::SkillsConfig::default()
         },
         ..dch_config::DchConfig::default()
     }

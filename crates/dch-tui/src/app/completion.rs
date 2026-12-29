@@ -443,11 +443,13 @@ impl TuiApp {
             .map(str::to_string)
             .collect();
         let presets: Vec<String> = self.config.permissions.presets.keys().cloned().collect();
+        let skills = self.user_invocable_skill_names();
         let sources = CompletionSources {
             models: &models,
             themes: &themes,
             keys: &keys,
             presets: &presets,
+            skills: &skills,
         };
         (
             completion_prefix(line),

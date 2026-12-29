@@ -214,6 +214,8 @@ fn finish_pipeline(result: Result<HeadlessOutcome, HeadlessOutcome>) -> u8 {
 ///
 /// Returns the exit code for any failure: 1 for construction-phase errors,
 /// 2 for run-level failures, 130 for cancellation.
+///
+/// The pipeline is boxed at the call: its future carries the skill preloads' rendering and is large, and the pin puts it on the heap without changing the run.
 pub async fn run_headless(
     args: &Args,
     startup_bridge: crate::signals::CancelBridge,
@@ -222,14 +224,14 @@ pub async fn run_headless(
 ) -> u8 {
     let inherited_mode = capture_marker_mode(args.done_file.as_ref());
     finish_pipeline(
-        run_headless_inner(
+        Box::pin(run_headless_inner(
             args,
             startup_bridge,
             inherited_mode,
             None,
             control,
             &install,
-        )
+        ))
         .await,
     )
 }
@@ -249,14 +251,14 @@ pub(crate) async fn run_headless_rooted(
     let inherited_mode = capture_marker_mode(args.done_file.as_ref());
     let install = std::sync::Arc::new(crate::telemetry::detached_install());
     finish_pipeline(
-        run_headless_inner(
+        Box::pin(run_headless_inner(
             args,
             startup_bridge,
             inherited_mode,
             Some(saver_root),
             control,
             &install,
-        )
+        ))
         .await,
     )
 }
@@ -1261,6 +1263,18 @@ async fn construct_run(
             let _recorded = runner.record_resumed_read(&path).await;
         }
     }
+    let prompt = match load_requested_skills(&runner, control, &args.config.skill) {
+        Ok(prefix) if prefix.is_empty() => prompt,
+        Ok(prefix) => format!("{prefix}\n\n{prompt}"),
+        Err(message) => {
+            return Err(abandon_construction(
+                install,
+                telemetry,
+                construction_failure(args, message, inherited_mode),
+            )
+            .await);
+        }
+    };
     let model = config.api.model.clone();
     Ok(ConstructedRun {
         prompt,
@@ -1296,6 +1310,66 @@ pub(crate) fn write_startup_done_file(args: &Args, inherited_mode: Option<&std::
         &HeadlessOutcome::failure(130, STARTUP_CANCEL_MESSAGE),
         inherited_mode,
     );
+}
+
+/// The `--skill` preloads: each named skill, rendered as the `Skill` tool renders it.
+///
+/// Loads in the order given through [`dch_tools::skills::load_skill`] with the
+/// runner's own options and the run's session id, so a user's load is cut and
+/// budgeted exactly like the model's. An unknown name, or one the index hides
+/// from users (`user-invocable: false`), is an error naming the skill and
+/// listing the names available — the configuration error the caller turns into
+/// the run's exit. Each load is logged beside the discovery lines. Returns the
+/// texts joined with a blank line between them; empty when no flag was given.
+///
+/// # Errors
+///
+/// A message naming the skill for a name the session cannot run or a file
+/// that cannot be read or parsed; the caller turns it into the run's exit.
+fn load_requested_skills(
+    runner: &dch_loop::Runner,
+    control: &crate::resume::ResumeControl,
+    names: &[String],
+) -> Result<String, String> {
+    if names.is_empty() {
+        return Ok(String::new());
+    }
+    let session_id = resolve_session_id(control, runner).to_string();
+    let cwd = runner.context().cwd.display().to_string();
+    let options = runner.skill_options();
+    let mut texts = Vec::with_capacity(names.len());
+    for name in names {
+        if runner
+            .skills()
+            .get(name)
+            .is_none_or(|skill| !skill.user_invocable)
+        {
+            let available = runner
+                .skills()
+                .iter()
+                .filter(|skill| skill.user_invocable)
+                .map(|skill| skill.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "--skill {name:?} is not a skill this session can run; the names available are: {available}"
+            ));
+        }
+        let text = dch_tools::skills::load_skill(
+            runner.skills(),
+            name,
+            None,
+            dch_tools::skills::ActivationContext {
+                cwd: &cwd,
+                session_id: &session_id,
+            },
+            options,
+        )
+        .map_err(|err| format!("--skill {name:?}: {err}"))?;
+        tracing::info!(target: "dch::skills", skill = %name, "loaded before the task");
+        texts.push(text);
+    }
+    Ok(texts.join("\n\n"))
 }
 
 /// Build a construction-phase failure outcome and write the done-file.
@@ -3131,11 +3205,13 @@ mod tests {
         /// Read by the pin once the close has been forced through the
         /// recorder, in the order the sink saw them.
         kept: Arc<std::sync::Mutex<Vec<dch_telemetry::Record>>>,
+
         /// The done-file whose existence is noted as the close arrives.
         ///
         /// `None` leaves the fact unrecorded: a recorder watching no file
         /// reports `marker_at_close` as `None`.
         marker: Option<std::path::PathBuf>,
+
         /// Whether the marker stood when the close arrived.
         ///
         /// Shared with the pin once it has: the sink notes it as the close
@@ -3196,16 +3272,19 @@ mod tests {
         /// The close is forced through it, so the pin drives the production entry
         /// point rather than the sink directly.
         handle: dch_telemetry::TelemetryHandle,
+
         /// Every record the sink was handed.
         ///
         /// The sink's own list, shared with it: what the forced close reached is
         /// read from here after the join.
         kept: Arc<std::sync::Mutex<Vec<dch_telemetry::Record>>>,
+
         /// The recorder's thread.
         ///
         /// Joined once the pin is done reading, so the thread's exit cannot race
         /// the assertions over `kept`.
         join: Option<std::thread::JoinHandle<()>>,
+
         /// Whether the done-file stood when the close arrived.
         ///
         /// `None` until the close has noted it; the pin reads it after the join.
@@ -4259,7 +4338,8 @@ mod tests {
     async fn sigint_mid_run_resolves_cancelled_with_exit_130_and_cooperative_marker() {
         let tmp = tempfile::tempdir().unwrap();
         let done_path = tmp.path().join("done.json");
-        let code = run_signaled_mid_stream(libc::SIGINT, Some(&done_path)).await;
+        // Boxed: the run's future is large, and clippy's `large_futures` holds test code to it.
+        let code = Box::pin(run_signaled_mid_stream(libc::SIGINT, Some(&done_path))).await;
         assert_eq!(code, 130, "SIGINT must cancel the run and map to exit 130");
         let written: DoneStatus =
             serde_json::from_str(&std::fs::read_to_string(&done_path).unwrap()).unwrap();
@@ -4279,7 +4359,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn sigterm_mid_run_resolves_cancelled_with_exit_130_like_sigint() {
-        let code = run_signaled_mid_stream(libc::SIGTERM, None).await;
+        // Boxed: the run's future is large, and clippy's `large_futures` holds test code to it.
+        let code = Box::pin(run_signaled_mid_stream(libc::SIGTERM, None)).await;
         assert_eq!(
             code, 130,
             "SIGTERM must take the same cooperative path as SIGINT, not a default kill"

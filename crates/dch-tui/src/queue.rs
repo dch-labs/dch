@@ -507,6 +507,29 @@ pub enum SessionCommand {
         compactions: u32,
     },
 
+    /// Load a skill's instructions for the conversation, rendered by the driver.
+    ///
+    /// The display's half: the name is resolved against the session's skills
+    /// and is one the user may invoke — an unknown or model-only name never
+    /// reaches this lane. The driver's half: render the body through
+    /// dch-tools' `load_skill` — the one substitution implementation,
+    /// the same the `Skill` tool calls — with these arguments, and answer
+    /// [`SessionUpdate::SkillPrompt`], which the display submits as the user's
+    /// own prompt. Nothing about the loop changes, so the verdict is `false`.
+    LoadSkill {
+        /// The skill's invocation name, as `/skills` lists it.
+        ///
+        /// The index's key; the driver looks it up in the runner's own index.
+        name: String,
+
+        /// The user's arguments after the name, when any were given.
+        ///
+        /// Substituted for `$ARGUMENTS`, `$N`, and the skill's named
+        /// placeholders; `None` leaves every argument placeholder as written
+        /// and appends no `ARGUMENTS:` line.
+        args: Option<String>,
+    },
+
     /// Apply the session's authoritative config overlay, or replace the
     /// defaults under it.
     ///
@@ -922,6 +945,33 @@ pub enum SessionUpdate {
         /// Already user-facing prose from the driver; the display posts
         /// it as-is.
         text: String,
+    },
+
+    /// A skill's rendered instructions, to submit as the user's own prompt.
+    ///
+    /// Rendered by the driver through dch-tools' `load_skill`:
+    /// `<skill_content>` with the body, placeholders substituted, and the
+    /// resource listing. The display submits it literally — never parsed as
+    /// a slash command, whatever its first character.
+    SkillPrompt {
+        /// The rendered text, submitted byte for byte.
+        ///
+        /// Already `<skill_content>`-wrapped with its placeholders substituted; the display never inspects or re-parses it.
+        text: String,
+    },
+
+    /// The session's skills as a rebuilt runner discovered them.
+    ///
+    /// Posted after every rebuild — a model, mode, provider or configuration
+    /// switch, a resume — because each rebuild discovers afresh and the
+    /// display's rows, completion and `/skill` name check must resolve
+    /// against the index the driver now holds. Taken silently: the report
+    /// joined the transcript at launch.
+    Skills {
+        /// The rebuilt runner's skills as the binary maps them.
+        ///
+        /// The rows, the diagnostics and the matched `disable` names — everything the launch notice carried, taken silently this time.
+        notice: crate::app::skills::SkillsNotice,
     },
 
     /// The saved sessions under the root, newest first, for a picker.

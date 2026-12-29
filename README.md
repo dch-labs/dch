@@ -33,7 +33,13 @@ A terminal-based agentic coding assistant written in Rust, built on the
   a conflicting entry aborts the rest with a durable receipt naming
   what landed), writes behind a linter gate, `bash` with
   timeouts and background jobs, `glob` / `grep` / `tree` /
-  code-search, and per-session todos.
+  code-search, per-session todos, and the `Skill` loader for Agent Skills.
+- **Agent Skills** — reads the open `SKILL.md` standard from
+  `.agents/skills`, `.claude/skills` and `.dch/skills` under the project
+  (up to its git root) and the home directory; the user's own skills
+  outrank a repository's. A `Skill` tool loads a skill's instructions on
+  demand and serves its bundled files; nothing a skill says is ever
+  executed by dch itself. See `[skills]` under Configuration.
 - **Providers** — Ollama (local, the default), OpenAI, Anthropic,
   Google Gemini, AWS Bedrock, DeepSeek, Grok, Azure OpenAI,
   Moonshot, Z.AI; any OpenAI-compatible endpoint works via
@@ -50,7 +56,9 @@ A terminal-based agentic coding assistant written in Rust, built on the
   created when its first prompt is sent: a window closed before then
   leaves nothing in the store.
 - **Containment** — file tools are confined to the working directory
-  unless `--unsafe-paths` is given for the run.
+  unless `--unsafe-paths` is given for the run. A skill's bundled files
+  are served through the `Skill` tool under containment to the skill's
+  own directory, never by widening that boundary.
 
 ## Workspace layout
 
@@ -103,6 +111,7 @@ Single task, non-interactive — the result goes to stdout:
 ```bash
 dch "fix the failing test in crates/dch-tools"
 echo "summarize this repo" | dch
+dch --skill pdf "extract the text from sample.pdf"
 ```
 
 A single run is quiet by default: stdout carries only the final
@@ -213,6 +222,7 @@ Common options:
 | `--theme NAME` | Override the configured theme |
 | `--config PATH` | Use an alternate config file |
 | `--unsafe-paths` | Let file tools reach paths outside the working directory |
+| `--skill NAME` | Load a skill before the task runs (repeatable); its instructions are loaded into the first turn before the task text |
 | `--permissions-preset NAME` | Select a `[permissions.presets.<name>]` bundle for this run | 
 | `--reasoning-effort LEVEL` | Override the configured thinking budget for this run |
 | `--no-redact` | Disable secrets redaction for this run |
@@ -317,6 +327,48 @@ While a permission prompt is on screen (see
 | `n` / `Esc` | Deny it |
 | `e` | Expand the command preview to its whole wrap (tail kept — the destructive suffix a three-row head can hide), and back; the hints name the press when the wrap truncates |
 | `Ctrl-C` | Denies the pending ask, exactly as `Esc` — the hint's "esc or ctrl+c cancels" is this press, not the exit ladder, which stands down while the sheet owns the keyboard; the run's own cancel chord (Esc, Esc) cannot be served here either, for the same reason |
+
+### Agent Skills
+
+Skills are `SKILL.md` directories discovered from `.dch/skills`, `.agents/skills` and
+`.claude/skills` under the working directory and its ancestors up to the git root, and the
+same three under your home directory; `[skills] dirs` adds roots. An absent section leaves
+all of that on, and the startup notice names what was found.
+
+| Command | What it does |
+| --- | --- |
+| `/skills [<name>]` | List the session's skills with their scopes and descriptions, or show one in detail: location, compatibility, allowed tools, invocation flags |
+| `/skill <name> [arguments…]` | Load the skill's instructions into the coming turn before your task — the same rendering the `Skill` tool produces, placeholders substituted from the arguments |
+
+**Writing a skill.** A skill is a directory named after it, holding a `SKILL.md`: YAML
+frontmatter with `name` (must match the directory) and `description` (what it does and
+when to use it — the model matches on it), then Markdown instructions for the model.
+Bundled files (`references/`, `scripts/`) are read on demand through the `Skill` tool's
+`resource` field, contained to the skill's directory; nothing in a skill runs by itself.
+
+```bash
+mkdir -p ~/.dch/skills/release-notes
+cat > ~/.dch/skills/release-notes/SKILL.md <<'EOF2'
+---
+name: release-notes
+description: Use when the user asks for release notes or what changed between two refs.
+argument-hint: "[from] [to]"
+arguments: from, to
+---
+# Release notes
+1. Run `git log <from>..<to> --oneline` and group by area.
+2. Draft under Added / Changed / Fixed; match references/style.md (read it with `resource`).
+EOF2
+```
+
+Restart dch, then `/skills` lists it, `/skill release-notes v1.2 v1.3` runs it with
+`$from`/`$to` filled, and the model loads it on a matching task. Placeholders:
+`${CLAUDE_SKILL_DIR}`, `${CLAUDE_PROJECT_DIR}`, `${CLAUDE_SESSION_ID}`, and with
+arguments `$ARGUMENTS`, `$1`…, `$name`. Optional frontmatter: `user-invocable: false`
+(model-only), `disable-model-invocation: true` (user-only), `allowed-tools` (shown, not
+enforced). Hide one with `[skills] disable = ["name"]`, or `[skills] project = false` to
+ignore a repository's skills. Skills from the public ecosystem work as-is — copy the
+folder into `~/.agents/skills/`.
 
 ### Waiting prompts
 
@@ -642,6 +694,15 @@ verbosity = "normal"              # quiet | normal | verbose
 # name = "docs"
 # command = "npx"                 # executable (resolved on PATH or absolute)
 # args = ["-y", "@example/docs-server"]
+
+# [skills]                       # Agent Skills, the open SKILL.md standard
+# enabled = true                 # master switch; false removes the Skill tool
+# project = true                 # .dch/.agents/.claude skills under the repo
+# user = true                    # the same three names under the home directory
+# dirs = []                      # extra roots, each an absolute path
+# disable = []                   # skill names hidden from the session
+# max_catalog_chars = 8000       # the `## Skill` catalog's budget in the prompt
+# max_body_bytes = 131072        # one skill body's budget
 ```
 
 `[[models]]` entries are the models you switch between, one block each.

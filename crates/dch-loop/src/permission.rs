@@ -247,6 +247,21 @@ pub fn config_rules(config: &dch_config::DchConfig) -> Vec<EngineRule> {
     config.permissions.engine_rules()
 }
 
+/// Whether a `[permissions]` rule denies the `Skill` tool outright.
+///
+/// Hide, don't block: a rule whose matcher is exactly `tool = "Skill"` with a
+/// deny outcome means the user wants no skills in the session, so the runner
+/// withholds the catalog as well as the tool rather than listing skills the
+/// model may not load. An allow or ask rule, or a deny of any other tool,
+/// leaves the catalog alone.
+#[must_use]
+pub fn skill_tool_denied(rules: &[EngineRule]) -> bool {
+    rules.iter().any(|rule| {
+        matches!(&rule.matcher, dch_permissions::Matcher::Tool(name) if name == dch_tools::skills::SKILL_TOOL_NAME)
+            && rule.outcome == PermissionOutcome::Block
+    })
+}
+
 /// The config's `[permissions]` rules under a live preset selection,
 /// compiled into engine rules.
 ///
@@ -327,6 +342,7 @@ fn ask_prompt(mode: PermissionMode, tool_name: &str, category: ToolCategory) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dch_config::DchConfig;
     use dch_permissions::MemoryView;
 
     fn dispatch(tool: &str, input: serde_json::Value) -> ToolDispatchContext {
@@ -502,6 +518,36 @@ mod tests {
                  category table"
             );
         }
+        assert_eq!(
+            tool_category(dch_tools::skills::SKILL_TOOL_NAME),
+            ToolCategory::FileRead,
+            "the Skill tool registers from dch-loop's composition, not the builtin registry, so it is asked for by name: it reads files and classifies with the readers, which run unprompted in every mode"
+        );
+    }
+
+    #[test]
+    fn skill_tool_denied_detects_a_deny_rule() {
+        let denied = DchConfig::from_toml_str(
+            "[[permissions.rules]]\ntool = \"Skill\"\noutcome = \"deny\"\n",
+        )
+        .expect("loads");
+        assert!(skill_tool_denied(&config_rules(&denied)));
+        let allowed = DchConfig::from_toml_str(
+            "[[permissions.rules]]\ntool = \"Skill\"\noutcome = \"allow\"\n",
+        )
+        .expect("loads");
+        assert!(!skill_tool_denied(&config_rules(&allowed)));
+        let asked = DchConfig::from_toml_str(
+            "[[permissions.rules]]\ntool = \"Skill\"\noutcome = \"ask\"\n",
+        )
+        .expect("loads");
+        assert!(!skill_tool_denied(&config_rules(&asked)));
+        let other = DchConfig::from_toml_str(
+            "[[permissions.rules]]\ntool = \"Bash\"\noutcome = \"deny\"\n",
+        )
+        .expect("loads");
+        assert!(!skill_tool_denied(&config_rules(&other)));
+        assert!(!skill_tool_denied(&config_rules(&DchConfig::default())));
     }
 
     #[test]

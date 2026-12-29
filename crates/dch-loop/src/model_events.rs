@@ -228,7 +228,7 @@ mod tests {
     /// is named, with the window stated so the builder asks nothing.
     fn config_with(endpoint: &str) -> dch_config::DchConfig {
         dch_config::DchConfig::from_toml_str(&format!(
-            "[api]\nmodel = \"test-model\"\napi_type = \"openai\"\napi_key = \"dummy\"\nbase_url = \"{endpoint}\"\ncontext_window = 90_000\n"
+            "[api]\nmodel = \"test-model\"\napi_type = \"openai\"\napi_key = \"dummy\"\nbase_url = \"{endpoint}\"\ncontext_window = 90_000\n[skills]\nuser = false\n"
         ))
         .expect("the configuration parses")
     }

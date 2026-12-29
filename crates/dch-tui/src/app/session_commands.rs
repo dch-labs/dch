@@ -68,6 +68,8 @@ impl TuiApp {
             Command::Set { key, value } => self.set_config_command(&key, &value),
             Command::SetGlobal { key, value } => self.set_global_config_command(&key, &value),
             Command::UnsetGlobal { key } => self.unset_global_config_command(&key),
+            Command::Skills { name } => self.skills_command(name.as_deref()),
+            Command::Skill { name, args } => self.skill_command(&name, args.as_deref()),
             Command::Mode { name } => self.mode_command(name.as_deref()),
             Command::Permissions { forget } => self.permissions_command(forget.as_deref()),
             Command::Preset { name } => self.preset_command(name.as_deref()),
