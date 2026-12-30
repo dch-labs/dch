@@ -14,6 +14,7 @@
 //! what the model does with it goes through the other tools and the session's
 //! permission mode.
 
+use std::fs;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
@@ -25,7 +26,7 @@ use serde_json::{Value, json};
 
 use super::discover::{
     ContainedOpen, MAX_FILE_BYTES, MAX_RESOURCE_ENTRIES, RESOURCE_LIST_DEPTH, list_resources,
-    open_contained, read_capped_handle,
+    open_contained, opened_location, read_capped_handle,
 };
 use super::frontmatter::parse_skill_document;
 use super::index::{SkillIndex, SkillMeta};
@@ -161,9 +162,10 @@ impl SkillTool {
     ///
     /// [`ToolError::InvalidInput`] for input that does not deserialize or
     /// names no skill; [`ToolError::Permission`] for an activation of a skill
-    /// the file withdrew from the model. A bundled-file read of such a skill
-    /// is allowed — the user's `/skill` activation is what names the file —
-    /// and fails only as [`load_resource`] does.
+    /// the file withdrew from the model, and for a resource read that
+    /// resolves to that skill's own instructions. A bundled-file read of
+    /// such a skill is allowed — the user's `/skill` activation is what
+    /// names the file — and fails only as [`load_resource`] does.
     fn dispatch(&self, input: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let input: SkillInput = serde_json::from_value(input)
             .map_err(|err| ToolError::InvalidInput(format!("Skill input: {err}")))?;
@@ -358,17 +360,22 @@ fn skill_file_refused(name: &str, skill_dir: &Path, refused: ContainedOpen) -> T
 /// the anchor, closing the window between the walk and the open. A directory
 /// relinked since discovery is not its own boundary: the handle names where
 /// the file really opened, and that is what is judged. Binary formats are
-/// refused by extension; what remains is read one byte past the body budget —
-/// so a file over it is cut by the render, at a character boundary, with a
-/// footer naming the cap — and returned under a header naming the skill and
-/// the path.
+/// refused by extension. For a skill the model may not invoke on its own,
+/// the instructions file is refused too, by the opened handle's own identity
+/// — `SKILL.md`, a `./`-spelled path, an in-directory symlink and a hard
+/// link all read as the instructions, which only `/skill` loads — while the
+/// skill's other bundled files stay readable. What remains is read one byte
+/// past the body budget — so a file over it is cut by the render, at a
+/// character boundary, with a footer naming the cap — and returned under a
+/// header naming the skill and the path.
 ///
 /// # Errors
 ///
 /// [`ToolError::InvalidInput`] for an escape, a handle outside the anchor,
-/// a non-regular file, or a binary file; [`ToolError::FileNotFound`] when the
-/// file is absent; [`ToolError::Execution`] for any other open or read
-/// failure.
+/// a non-regular file, or a binary file; [`ToolError::Permission`] for a
+/// user-only skill's instructions read through `resource`;
+/// [`ToolError::FileNotFound`] when the file is absent;
+/// [`ToolError::Execution`] for any other open or read failure.
 pub fn load_resource(
     meta: &SkillMeta,
     rel: &str,
@@ -380,28 +387,41 @@ pub fn load_resource(
             "{rel} is a binary file; images inside the working directory are read with Read"
         )));
     }
-    let content = read_resource(
-        &path,
-        &meta.canonical_dir,
-        options.max_body_bytes.saturating_add(1),
-    )?;
+    let file =
+        open_contained(&path, &meta.canonical_dir).map_err(|err| resource_refused(&path, err))?;
+    if !meta.model_invocable && is_instructions(&file, &path, &meta.canonical_md) {
+        return Err(ToolError::Permission(format!(
+            "skill {:?} is not model-invocable; its instructions load only through /skill — its bundled files are yours to read with resource",
+            meta.name
+        )));
+    }
+    let content = read_capped_handle(file, options.max_body_bytes.saturating_add(1))
+        .map_err(|err| ToolError::Execution(format!("cannot read {}: {err}", path.display())))?;
     Ok(resource_text(meta, rel, &content, options.max_body_bytes))
 }
 
-/// Open and read `path` as text under `max_bytes`, through a verified handle.
+/// Whether an opened resource handle is the skill's own instructions file.
 ///
-/// The read behind [`load_resource`]: the open's own refusals are mapped
-/// first, so a missing file is a `FileNotFound`, a FIFO or a directory is an
-/// `InvalidInput` naming the type, and a handle outside the anchor is an
-/// `InvalidInput` naming where it opened.
+/// Judged by the file itself where unix identity tells: the opened handle's device and inode against the recorded `SKILL.md`'s, taken fresh so a rewritten file is still recognised — `SKILL.md`, a `./`-spelled path, an in-directory symlink and a hard link all read as the instructions. Elsewhere, and when either stat fails, the handle's real location against the canonical `SKILL.md` path discovery recorded; a location that cannot be read counts as the instructions: fail closed.
+fn is_instructions(file: &fs::File, path: &Path, canonical_md: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let (Ok(opened), Ok(recorded)) = (file.metadata(), fs::metadata(canonical_md)) {
+            return opened.dev() == recorded.dev() && opened.ino() == recorded.ino();
+        }
+    }
+    match opened_location(file, path) {
+        Ok(located) => located == canonical_md,
+        Err(_) => true,
+    }
+}
+
+/// The refusal for a resource file that could not be opened under its anchor, in the tool's voice.
 ///
-/// # Errors
-///
-/// [`ToolError::FileNotFound`] when the file is absent, [`ToolError::InvalidInput`]
-/// when the file is not a regular file or the opened handle is outside the
-/// anchor, [`ToolError::Execution`] for any other open or read failure.
-fn read_resource(path: &Path, anchor: &Path, max_bytes: usize) -> Result<String, ToolError> {
-    let file = open_contained(path, anchor).map_err(|err| match err {
+/// A missing file is a `FileNotFound`, a FIFO or a directory is an `InvalidInput` naming the type, and a handle outside the anchor is an `InvalidInput` naming where it opened.
+fn resource_refused(path: &Path, refused: ContainedOpen) -> ToolError {
+    match refused {
         ContainedOpen::NotFound => ToolError::FileNotFound(path.display().to_string()),
         ContainedOpen::NotRegular => {
             ToolError::InvalidInput(format!("{} is not a regular file", path.display()))
@@ -414,9 +434,7 @@ fn read_resource(path: &Path, anchor: &Path, max_bytes: usize) -> Result<String,
         ContainedOpen::Io(err) => {
             ToolError::Execution(format!("cannot read {}: {err}", path.display()))
         }
-    })?;
-    read_capped_handle(file, max_bytes)
-        .map_err(|err| ToolError::Execution(format!("cannot read {}: {err}", path.display())))
+    }
 }
 
 /// Whether `rel` carries one of the refused extensions, case-insensitively.
@@ -919,6 +937,66 @@ mod tests {
         assert!(
             matches!(err, ToolError::InvalidInput(ref message) if message.contains("not a regular file")),
             "{err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_user_only_skills_instructions_stay_out_of_reach_of_resource() {
+        let fx = Fixture::new();
+        for rel in ["SKILL.md", "./SKILL.md"] {
+            let err = fx
+                .call(json!({"skill": "y", "resource": rel}))
+                .await
+                .expect_err("refuses");
+            let rendered = format!("{err:?}");
+            assert!(
+                matches!(err, ToolError::Permission(ref message) if message.contains("not model-invocable") && message.contains("/skill")),
+                "{rel}: {rendered}"
+            );
+            assert!(
+                !rendered.contains("User only"),
+                "{rel}: no instructions ride the refusal: {rendered}"
+            );
+        }
+        std::os::unix::fs::symlink(
+            fx.dir.path().join("y/SKILL.md"),
+            fx.dir.path().join("y/alias.md"),
+        )
+        .expect("symlink");
+        let err = fx
+            .call(json!({"skill": "y", "resource": "alias.md"}))
+            .await
+            .expect_err("refuses an in-directory alias of the instructions");
+        assert!(matches!(err, ToolError::Permission(_)), "{err:?}");
+        std::fs::hard_link(
+            fx.dir.path().join("y/SKILL.md"),
+            fx.dir.path().join("y/hard.md"),
+        )
+        .expect("hard link");
+        let err = fx
+            .call(json!({"skill": "y", "resource": "hard.md"}))
+            .await
+            .expect_err("refuses a hard link to the instructions");
+        assert!(matches!(err, ToolError::Permission(_)), "{err:?}");
+        let served = fx
+            .call(json!({"skill": "y", "resource": "FORMS.md"}))
+            .await
+            .expect("the other bundled files stay readable");
+        assert!(
+            served.text_content().contains("The forms."),
+            "{}",
+            served.text_content()
+        );
+        let own = fx
+            .call(json!({"skill": "x", "resource": "SKILL.md"}))
+            .await
+            .expect("a model-invocable skill's own file is no secret");
+        assert!(
+            own.text_content()
+                .starts_with("<skill_resource skill=\"x\" path=\"SKILL.md\">\n---\nname: x"),
+            "{}",
+            own.text_content()
         );
     }
 

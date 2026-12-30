@@ -844,4 +844,35 @@ mod tests {
             "for /skill the name is offered in the quoted spelling the command reads back"
         );
     }
+
+    #[test]
+    fn tab_replaces_the_whole_typed_skill_name_in_both_commands() {
+        let mut app = super::super::test_support::app();
+        feed(
+            &mut app,
+            vec![row("my skill", "project", "d")],
+            Vec::new(),
+            Vec::new(),
+        );
+        for (typed, applied) in [
+            ("/skill my s", "/skill \"my skill\""),
+            ("/skill \"my s", "/skill \"my skill\""),
+            ("/skills my s", "/skills my skill"),
+        ] {
+            app.composer.input.set_text(typed.to_string());
+            tab(&mut app);
+            assert_eq!(
+                app.composer.input.text(),
+                applied,
+                "{typed}: the whole typed name is replaced, never appended to"
+            );
+        }
+        app.composer.input.set_text("/skill ".to_string());
+        tab(&mut app);
+        assert_eq!(
+            app.composer.input.text(),
+            "/skill \"my skill\"",
+            "a bare prefix applies the quoted name whole"
+        );
+    }
 }

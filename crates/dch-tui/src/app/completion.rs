@@ -564,8 +564,15 @@ pub(crate) struct CompletionCycle {
 
 /// The commands whose argument is one name that may carry spaces.
 ///
-/// Their completion span runs from the command word, not the final token: `/preset rust d` completes to `/preset rust dev`, where the final-token rule would keep the typed `rust` and give `/preset rust rust dev`; `/skills` reads its name the same way.
-const WHOLE_NAME_COMMANDS: [&str; 2] = ["/preset", "/skills"];
+/// Their completion span runs from the command word, not the final token:
+/// `/preset rust d` completes to `/preset rust dev`, where the final-token
+/// rule would keep the typed `rust` and give `/preset rust rust dev`; `/skills`
+/// reads its name the same way, and `/skill`'s quoted name is one candidate
+/// the whole typed wording has to be replaced by. A span matches only where
+/// the command word ends there — the character after it is whitespace — so
+/// the shorter `/skill` never takes a `/skills` line (it is tried first for
+/// exactly that reason).
+const WHOLE_NAME_COMMANDS: [&str; 3] = ["/preset", "/skill", "/skills"];
 
 /// The part of a `/`-command line that completion leaves untouched.
 ///
@@ -578,6 +585,7 @@ const WHOLE_NAME_COMMANDS: [&str; 2] = ["/preset", "/skills"];
 fn completion_prefix(line: &str) -> String {
     for command in WHOLE_NAME_COMMANDS {
         if let Some(rest) = line.strip_prefix(command)
+            && rest.starts_with(char::is_whitespace)
             && let Some(argument_at) = rest
                 .char_indices()
                 .find_map(|(index, ch)| (!ch.is_whitespace()).then_some(index))

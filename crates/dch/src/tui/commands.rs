@@ -29,11 +29,15 @@ use super::transcript::{TranscriptHandle, snapshot_tokens};
 /// loop under the rotated id, so the native routes file the runs after
 /// the clear under the session they belong to, at once and not at the
 /// next rebuild. The history is empty here, and no retirement latch is
-/// owed — a cleared session carries no finished plan. `running` is the
-/// configuration the engine still in place was built on: a rebuild that
-/// cannot stand leaves that runner running and hands its configuration
-/// back to the context — the two travel together, so a later `/mode`
-/// clones what the loop runs rather than the configuration it refused.
+/// owed — a cleared session carries no finished plan. The rebuilt
+/// runner discovered skills afresh, so its rows are handed to the
+/// display as every other rebuild hands its own: `/skills` and `/skill`
+/// resolve against the runner that runs, not the one the clear
+/// replaced. `running` is the configuration the engine still in place
+/// was built on: a rebuild that cannot stand leaves that runner running
+/// and hands its configuration back to the context — the two travel
+/// together, so a later `/mode` clones what the loop runs rather than
+/// the configuration it refused.
 async fn rebuild_engine_under_the_fresh_id(
     runner: &mut dch_loop::Runner,
     transcript: &TranscriptHandle,
@@ -61,6 +65,7 @@ async fn rebuild_engine_under_the_fresh_id(
             let window = built.context_window();
             context.state.context_window.store(window, Ordering::SeqCst);
             *runner = built;
+            super::rebuilds::refresh_skills_rows(session_tx, runner);
             context.state.adopt_runner_handles(
                 runner.cancel_signal(),
                 Some(Arc::new(LoopGuidance {
@@ -822,6 +827,53 @@ mod tests {
             context.config.api.fallback_model, None,
             "the failed rebuild's rollback re-resolved nothing: the context still names the \
              engine's configuration"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_clear_rebuild_publishes_the_rebuilt_runners_skill_rows() {
+        let workdir = tempfile::tempdir().expect("workdir");
+        std::fs::create_dir_all(workdir.path().join(".agents/skills/zeta")).expect("mkdirs");
+        std::fs::write(
+            workdir.path().join(".agents/skills/zeta/SKILL.md"),
+            "---\nname: zeta\ndescription: d.\n---\n# Z\n",
+        )
+        .expect("write the skill");
+        let sessions = tempfile::tempdir().expect("sessions tempdir");
+        let mut runner = unreachable_runner().await;
+        let (session_tx, mut session_rx) = mpsc::unbounded_channel();
+        let (_, state) = TuiObserverState::new().into_observer();
+        let lanes = InteractiveLanes::detached();
+        let (mut context, transcript) = layered_context(sessions.path(), state, lanes);
+        context.workdir = workdir.path().to_path_buf();
+        context.defaults = Arc::new(unreachable_config());
+        assert!(
+            apply_session_command(
+                &mut runner,
+                &transcript,
+                &session_tx,
+                SessionCommand::Clear,
+                &mut context,
+            )
+            .await,
+            "the rotation landed and rebuilt the loop"
+        );
+        let mut rows = None;
+        while let Ok(update) = session_rx.try_recv() {
+            if let SessionUpdate::Skills { notice } = update {
+                rows = Some(
+                    notice
+                        .rows
+                        .iter()
+                        .map(|row| row.name.clone())
+                        .collect::<Vec<_>>(),
+                );
+            }
+        }
+        assert_eq!(
+            rows,
+            Some(vec!["zeta".to_owned()]),
+            "the clear rebuild hands the display the rows of the runner it built, as every other rebuild does"
         );
     }
 

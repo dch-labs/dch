@@ -226,10 +226,13 @@ impl DescriptionFilter for NoFilter {
 /// file's text — a process's whole environment, say — into every system
 /// prompt with no tool call for the permission mode to judge. One file is
 /// indexed once: a root reaching a file already indexed reads it again only
-/// when its source outranks the one the file was first accepted under, and
-/// the higher-precedence reading replaces the earlier entry — quietly where
-/// the earlier entry was that same file, while a different skill that held
-/// the name is reported shadowed by the replacement. Reading stops at
+/// when its source outranks the one the file was first accepted under. The
+/// higher-precedence reading takes out the entry the file itself holds —
+/// quietly, since it is that same file — and only while the index still
+/// holds that very file under the recorded name: a name some other skill
+/// took over in the meantime is left standing, and the reading enters the
+/// index through the ordinary collision rules, which report a skill it
+/// displaces there. Reading stops at
 /// [`DiscoverOptions::max_entries`] skill directories with one `Warning`.
 /// The result depends only on the filesystem: the same roots scanned twice
 /// yield the same report.
@@ -345,22 +348,13 @@ pub fn discover(
                     precedence,
                 },
             );
-            if let Some(earlier) = earlier {
-                if let Some(displaced) = report.index.remove(&earlier.name)
-                    && displaced.canonical_md != canonical
-                {
-                    report.diagnostics.push(SkillDiagnostic {
-                        severity: Severity::Warning,
-                        path: displaced.skill_dir,
-                        message: format!(
-                            "shadowed by the {} skill at {}: higher precedence",
-                            skill.name,
-                            skill.skill_dir.display()
-                        ),
-                    });
-                }
-                report.index.insert(skill);
-                continue;
+            if let Some(earlier) = earlier
+                && report
+                    .index
+                    .get(&earlier.name)
+                    .is_some_and(|held| held.canonical_md == canonical)
+            {
+                report.index.remove(&earlier.name);
             }
             if let Some(shadowed) = report.index.insert(skill) {
                 let winner = report.index.get(&shadowed.name).map_or_else(
@@ -664,18 +658,28 @@ pub fn open_contained(path: &Path, anchor: &Path) -> Result<fs::File, ContainedO
 ///
 /// [`ContainedOpen::Escapes`] when the handle's file is outside the anchor; [`ContainedOpen::Io`] when its location cannot be established.
 fn verify_handle_inside(file: &fs::File, path: &Path, anchor: &Path) -> Result<(), ContainedOpen> {
+    judge_opened(opened_location(file, path), anchor)
+}
+
+/// Where an opened handle really is: the kernel's own name for the file (Linux) or the opened path's canonical form.
+///
+/// The fact the handle containment check judges, and the fallback identity check the tool applies to a user-only skill's instructions file where unix device and inode cannot tell. An unreadable location is the error, never a guess.
+///
+/// # Errors
+///
+/// The platform's own error when the kernel's name for the handle cannot be read, or the path cannot be canonicalized.
+pub fn opened_location(file: &fs::File, path: &Path) -> std::io::Result<PathBuf> {
     #[cfg(target_os = "linux")]
-    let located = {
+    {
         use std::os::unix::io::AsRawFd as _;
         let _ = path;
         fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
-    };
+    }
     #[cfg(not(target_os = "linux"))]
-    let located = {
+    {
         let _ = file;
         fs::canonicalize(path)
-    };
-    judge_opened(located, anchor)
+    }
 }
 
 /// Judge where a handle really opened against the anchor: inside, or refused.
@@ -1417,6 +1421,46 @@ mod tests {
             shadows[0].path,
             project.join("x"),
             "the project's own x is the one shadowed; the alias, the same file as the user's x, is replaced without a report"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_taken_by_another_skill_survives_the_higher_precedence_reading() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&project).expect("mkdir");
+        let agents = project.join(".agents/skills");
+        let dch = project.join(".dch/skills");
+        let user = project.join("user/.agents/skills");
+        write(
+            &user,
+            "z/SKILL.md",
+            "---\ndescription: No declared name.\n---\n# Z\n",
+        );
+        std::fs::create_dir_all(&agents).expect("mkdir");
+        std::os::unix::fs::symlink(user.join("z"), agents.join("a")).expect("symlink");
+        write(
+            &dch,
+            "a/SKILL.md",
+            "---\nname: a\ndescription: The native a.\n---\n# A\n",
+        );
+        let report = run(&[
+            root(&agents, SkillScope::Project, RootLabel::Agents),
+            root(&dch, SkillScope::Project, RootLabel::Dch),
+            root(&user, SkillScope::User, RootLabel::Agents),
+        ]);
+        let z = report.index.get("z").expect("the user's z is indexed");
+        assert_eq!(z.source.scope, SkillScope::User);
+        let a = report
+            .index
+            .get("a")
+            .expect("the native project a took the name and must keep it");
+        assert_eq!(
+            a.canonical_md,
+            std::fs::canonicalize(dch.join("a/SKILL.md")).expect("canonical"),
+            "removing the alias's entry must not take the different skill that now holds the name: {:?}",
+            report.diagnostics
         );
     }
 

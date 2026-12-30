@@ -410,7 +410,10 @@ fn attach_skill_prefix(
 /// still names it; a command either acts between turns and yields nothing, or
 /// — a `/skill` invocation — renders its instructions here, in the command's
 /// own position, so nothing queued behind the invocation can run ahead of
-/// them. A refusal or a render failure posts its notice and yields nothing.
+/// them. A rendered skill turn becomes the latest turn and retires the claim
+/// with it: a correction naming the prompt that ran before it must not
+/// rewind across the instructions it does not name. A refusal or a render
+/// failure posts its notice, leaves the claim standing, and yields nothing.
 /// The second half of the pair is the queued entry the turn came from, when
 /// one was claimed, which the `--skill` prefix is remembered against.
 async fn submission_turn(
@@ -441,7 +444,11 @@ async fn submission_turn(
         Submission::Command { command } => match command {
             SessionCommand::LoadSkill { name, args } => {
                 match render_skill_turn(runner, &name, args.as_deref()) {
-                    Ok(text) => Some((text, None)),
+                    Ok(text) => {
+                        *last_claim = None;
+                        *interrupted_for = None;
+                        Some((text, None))
+                    }
                     Err(reason) => {
                         post_session_notice(
                             session_tx,
@@ -1694,7 +1701,9 @@ mod tests {
         ])
         .await;
         let dir = tempfile::tempdir().expect("workdir");
-        let runner = dch_loop::Runner::builder(&sse_config(server.port), dir.path())
+        let mut config = sse_config(server.port);
+        config.api.context_window = Some(200_000);
+        let runner = dch_loop::Runner::builder(&config, dir.path())
             .build()
             .await
             .expect("offline runner construction");
@@ -1736,7 +1745,9 @@ mod tests {
             "---\nname: pdf\ndescription: d.\n---\n# PDF\n\nFill the form.\n",
         )
         .expect("write the skill");
-        let runner = dch_loop::Runner::builder(&sse_config(server.port), dir.path())
+        let mut config = sse_config(server.port);
+        config.api.context_window = Some(200_000);
+        let runner = dch_loop::Runner::builder(&config, dir.path())
             .build()
             .await
             .expect("offline runner construction");
@@ -1761,6 +1772,137 @@ mod tests {
         );
         assert_eq!(sent[1], "fill the form");
         driver.abort();
+    }
+
+    #[tokio::test]
+    async fn a_correction_for_the_prompt_before_a_skill_turn_cuts_nothing() {
+        let server = SseServer::start_timed(vec![
+            (sse_text_turn("one"), std::time::Duration::ZERO),
+            (sse_text_turn("two"), std::time::Duration::ZERO),
+            (sse_text_turn("three"), std::time::Duration::ZERO),
+        ])
+        .await;
+        let dir = tempfile::tempdir().expect("workdir");
+        std::fs::create_dir_all(dir.path().join(".agents/skills/pdf")).expect("mkdirs");
+        std::fs::write(
+            dir.path().join(".agents/skills/pdf/SKILL.md"),
+            "---\nname: pdf\ndescription: d.\n---\n# PDF\n\nFill the form.\n",
+        )
+        .expect("write the skill");
+        let mut config = sse_config(server.port);
+        config.api.context_window = Some(200_000);
+        let runner = dch_loop::Runner::builder(&config, dir.path())
+            .build()
+            .await
+            .expect("offline runner construction");
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let claim = queue_prompt(&state, &tx, "first");
+        tx.send(Submission::Command {
+            command: SessionCommand::LoadSkill {
+                name: "pdf".to_owned(),
+                args: None,
+            },
+        })
+        .expect("driver channel open");
+        correct_prompt(&tx, claim, "first corrected");
+        drop(tx);
+
+        let driver = spawn_driver(runner, rx, state.clone(), shutdown_flag(false));
+        wait_until(|| {
+            claimed(&state).len() == 3
+                && server
+                    .bodies()
+                    .iter()
+                    .filter(|body| body.contains("\"messages\""))
+                    .count()
+                    == 3
+        })
+        .await;
+        driver.abort();
+        let errors: Vec<String> = state.errors.lock().map_or_else(
+            |_| Vec::new(),
+            |errors| errors.iter().map(|failure| failure.text.clone()).collect(),
+        );
+        assert!(errors.is_empty(), "every turn succeeded: {errors:?}");
+        let bodies: Vec<String> = server
+            .bodies()
+            .into_iter()
+            .filter(|body| body.contains("\"messages\""))
+            .collect();
+        assert_eq!(
+            bodies.len(),
+            3,
+            "the prompt, the skill turn, the correction"
+        );
+        assert!(
+            bodies[1].contains("Fill the form."),
+            "the skill turn ran between the prompt and its correction: {}",
+            bodies[1]
+        );
+        assert!(
+            bodies[2].contains("Fill the form."),
+            "the correction for the prompt before the skill turn rewinds as an ordinary turn — \
+             the instructions it does not name stay in the conversation: {}",
+            bodies[2]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_skill_render_leaves_the_correction_boundary_standing() {
+        let server = SseServer::start_timed(vec![
+            (sse_text_turn("alpha-answer"), std::time::Duration::ZERO),
+            (sse_text_turn("beta-answer"), std::time::Duration::ZERO),
+        ])
+        .await;
+        let dir = tempfile::tempdir().expect("workdir");
+        let mut config = sse_config(server.port);
+        config.api.context_window = Some(200_000);
+        let runner = dch_loop::Runner::builder(&config, dir.path())
+            .build()
+            .await
+            .expect("offline runner construction");
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let claim = queue_prompt(&state, &tx, "first");
+        tx.send(Submission::Command {
+            command: SessionCommand::LoadSkill {
+                name: "nope".to_owned(),
+                args: None,
+            },
+        })
+        .expect("driver channel open");
+        correct_prompt(&tx, claim, "first rewritten");
+        drop(tx);
+
+        let driver = spawn_driver(runner, rx, state.clone(), shutdown_flag(false));
+        wait_until(|| {
+            claimed(&state).len() == 2
+                && server
+                    .bodies()
+                    .iter()
+                    .filter(|body| body.contains("\"messages\""))
+                    .count()
+                    == 2
+        })
+        .await;
+        driver.abort();
+        let bodies: Vec<String> = server
+            .bodies()
+            .into_iter()
+            .filter(|body| body.contains("\"messages\""))
+            .collect();
+        assert_eq!(
+            bodies.len(),
+            2,
+            "the prompt, then the correction — no turn for the refusal"
+        );
+        assert!(
+            bodies[1].contains("first rewritten") && !bodies[1].contains("alpha-answer"),
+            "a refused /skill renders nothing and retires nothing: the correction still rewinds the \
+             prompt it names, as it would have without the invocation: {}",
+            bodies[1]
+        );
     }
 
     #[tokio::test]

@@ -383,9 +383,13 @@ pub struct Substitution {
 /// The render is streamed under `max_bytes`: no replacement is ever built into
 /// a string longer than the bound, so a body of repeated `$ARGUMENTS` with
 /// long arguments expands only as far as the bound and then stops, whatever
-/// its full size would have been. `consumed` is still decided over the whole
-/// body — the scan for argument placeholders runs to the end even after the
-/// bound falls — so the render's fixed parts are judged exactly.
+/// its full size would have been. The argument string is tokenized at most
+/// once per render, on the first word placeholder that is actually written;
+/// once the bound has fallen, the scan is marker-only — it keeps counting
+/// argument placeholders for `consumed`, and builds no word and no
+/// replacement, so a body of hundreds of thousands of placeholders costs the
+/// scan and nothing else. `consumed` is decided over the whole body, past the
+/// cut too, so the render's fixed parts are judged exactly.
 #[must_use]
 pub fn substitute(
     text: &str,
@@ -396,17 +400,32 @@ pub fn substitute(
 ) -> Substitution {
     let mut out = Bounded::new(max_bytes);
     let mut consumed = false;
-    let mut cut = false;
-    for piece in pieces(text, meta, args, ctx) {
+    let mut words: Option<Vec<String>> = None;
+    for piece in pieces(text, meta, args) {
         match piece {
             Piece::Verbatim(part) => out.push(part),
-            Piece::Replaced(part, is_argument) => {
-                consumed = consumed || is_argument;
-                out.push(&part);
+            Piece::Slot(slot) => {
+                consumed = consumed || slot.is_argument();
+                if out.cut {
+                    continue;
+                }
+                match slot {
+                    Slot::SkillDir => out.push(&meta.skill_dir.display().to_string()),
+                    Slot::ProjectDir => out.push(ctx.cwd),
+                    Slot::SessionId => out.push(ctx.session_id),
+                    Slot::WholeArguments => out.push(args.unwrap_or_default()),
+                    Slot::Word(index) => {
+                        let words =
+                            words.get_or_insert_with(|| args.map_or_else(Vec::new, shell_words));
+                        if let Some(word) = words.get(index) {
+                            out.push(word);
+                        }
+                    }
+                }
             }
         }
-        cut = cut || out.cut;
     }
+    let cut = out.cut;
     Substitution {
         text: out.finish(),
         consumed,
@@ -418,54 +437,43 @@ pub fn substitute(
 ///
 /// The whole-body question [`activation_text`] asks before it lays down the `ARGUMENTS:` line; a body that takes its arguments anywhere is a body that took them, wherever the budget later cuts.
 fn consumes_arguments(text: &str, meta: &SkillMeta, args: Option<&str>) -> bool {
-    pieces(
-        text,
-        meta,
-        args,
-        ActivationContext {
-            cwd: "",
-            session_id: "",
-        },
-    )
-    .any(|piece| matches!(piece, Piece::Replaced(_, true)))
+    pieces(text, meta, args).any(|piece| matches!(piece, Piece::Slot(slot) if slot.is_argument()))
 }
 
 /// One stretch of a body as the substitution sees it.
 ///
-/// The body decomposed into what is copied and what is replaced, in the order the render writes them.
+/// The body decomposed into what is copied and what is a recognised placeholder, in the order the render writes them.
 enum Piece<'a> {
     /// Body text copied as it stands.
     ///
     /// A stretch between placeholders, or the marker of one a backslash made literal; the slice borrows the body.
     Verbatim(&'a str),
 
-    /// A placeholder's replacement; the flag says whether it came from the user's arguments.
+    /// A recognised placeholder, by marker only.
     ///
-    /// Owned, because the replacement may be a substituted session fact or argument word; the flag is what the `ARGUMENTS:` line is decided by.
-    Replaced(String, bool),
+    /// What it stands for is written by [`substitute`]; nothing is materialized here, so a marker past the bound costs nothing to carry.
+    Slot(Slot),
 }
 
-/// The body as pieces: verbatim stretches and replacements, in order.
+/// The body as pieces: verbatim stretches and placeholder markers, in order.
 ///
 /// The scan behind [`substitute`] and [`consumes_arguments`], so the two cannot disagree about what a placeholder is worth. A backslash before a placeholder ends the verbatim stretch before the backslash and the marker itself follows as its own verbatim piece, marker intact.
 fn pieces<'a>(
     text: &'a str,
     meta: &'a SkillMeta,
     args: Option<&'a str>,
-    ctx: ActivationContext<'a>,
 ) -> impl Iterator<Item = Piece<'a>> + 'a {
     Scan {
         rest: text,
         meta,
         args,
-        ctx,
         queued: None,
     }
 }
 
 /// The cursor of [`pieces`]: what is left of the body, and a piece waiting to be yielded.
 ///
-/// Each step takes one `$` at a time: the verbatim stretch before it, and then either the replacement or the literal marker.
+/// Each step takes one `$` at a time: the verbatim stretch before it, and then either the placeholder's marker or the literal marker.
 struct Scan<'a> {
     /// The body not yet scanned.
     ///
@@ -474,7 +482,7 @@ struct Scan<'a> {
 
     /// The skill the placeholders read.
     ///
-    /// Supplies the skill directory, the `arguments` list, and the name the replacement belongs to.
+    /// Supplies the `arguments` list the named placeholders resolve against.
     meta: &'a SkillMeta,
 
     /// The user's argument string, when supplied.
@@ -482,14 +490,9 @@ struct Scan<'a> {
     /// `None` leaves every argument placeholder literal.
     args: Option<&'a str>,
 
-    /// The session facts the fixed placeholders read.
-    ///
-    /// The working directory and the session id, for the always-substituted three.
-    ctx: ActivationContext<'a>,
-
     /// A piece the last step produced ahead of its turn.
     ///
-    /// A step can produce two pieces — the verbatim stretch before a replacement, or the kept text before an escaped marker — and the second waits here.
+    /// A step can produce two pieces — the verbatim stretch before a marker, or the kept text before an escaped one — and the second waits here.
     queued: Option<Piece<'a>>,
 }
 
@@ -510,13 +513,9 @@ impl<'a> Iterator for Scan<'a> {
         };
         let (before, at) = self.rest.split_at(dollar);
         let escaped = before.ends_with('\\');
-        let found = placeholder(at, self.meta, self.args, self.ctx);
-        if !escaped && let Some((len, placement)) = found {
-            let (is_argument, part) = match placement {
-                Placement::Fixed(part) => (false, part),
-                Placement::Argument(part) => (true, part),
-            };
-            let replaced = Piece::Replaced(part, is_argument);
+        let found = placeholder(at, self.meta, self.args);
+        if !escaped && let Some((len, slot)) = found {
+            let replaced = Piece::Slot(slot);
             self.rest = at.get(len..).unwrap_or("");
             if before.is_empty() {
                 return Some(replaced);
@@ -602,60 +601,82 @@ impl Bounded {
     }
 }
 
-/// What a placeholder is replaced by.
+/// What a recognised placeholder stands for, by name only.
 ///
-/// Fixed values come from the session; arguments only when the user supplied some — the distinction decides whether an `ARGUMENTS:` line is still owed.
-enum Placement {
-    /// A session fact: the skill directory, the working directory, or the session id.
+/// Nothing is materialized until [`substitute`] writes the slot, so a marker past the bound — or in a [`consumes_arguments`] scan — costs no allocation. Fixed slots come from the session and are always written; argument slots only exist when the user supplied arguments, which is what marks them consumed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    /// `${CLAUDE_SKILL_DIR}`: the skill directory, as discovered.
     ///
-    /// Always substituted.
-    Fixed(String),
+    /// Written as `skill_dir` carries it — the spelling the user reads, never the anchor.
+    SkillDir,
 
-    /// A part of the user's arguments: the whole string, a positional word, or a named one.
+    /// `${CLAUDE_PROJECT_DIR}`: the session's working directory.
     ///
-    /// Substituted only with arguments; marks them consumed.
-    Argument(String),
+    /// Written as the activation context carries it.
+    ProjectDir,
+
+    /// `${CLAUDE_SESSION_ID}`: the session's id.
+    ///
+    /// Written as the host spells it.
+    SessionId,
+
+    /// `$ARGUMENTS` and `$0`: the whole argument string, as the user typed it.
+    ///
+    /// Never tokenized: quotes and all, the string stands as given.
+    WholeArguments,
+
+    /// `$N` or `$name`: the zero-based word of the argument string's shell-style split.
+    ///
+    /// The word the shell would hand `$N`; an index past the words writes nothing.
+    Word(usize),
 }
 
-/// The placeholder at the start of `at`, if there is one: its length and replacement.
+impl Slot {
+    /// Whether the slot stands for the user's arguments.
+    ///
+    /// The flag the `ARGUMENTS:` line is decided by.
+    fn is_argument(self) -> bool {
+        matches!(self, Self::WholeArguments | Self::Word(_))
+    }
+}
+
+/// The placeholder at the start of `at`, if there is one: its length and what it stands for.
 ///
 /// `None` when `at` does not open a placeholder dch substitutes — no marker
 /// at all, an unknown `$word`, or any argument placeholder while no arguments
 /// were supplied — and the caller copies the text verbatim. A recognised
-/// placeholder whose word is missing from the arguments substitutes to the
-/// empty string, so `$3` of a two-word invocation leaves nothing behind.
-fn placeholder(
-    at: &str,
-    meta: &SkillMeta,
-    args: Option<&str>,
-    ctx: ActivationContext<'_>,
-) -> Option<(usize, Placement)> {
-    for (name, value) in [
-        ("${CLAUDE_SKILL_DIR}", meta.skill_dir.display().to_string()),
-        ("${CLAUDE_PROJECT_DIR}", ctx.cwd.to_owned()),
-        ("${CLAUDE_SESSION_ID}", ctx.session_id.to_owned()),
+/// word whose index is past the arguments writes nothing, so `$3` of a
+/// two-word invocation leaves nothing behind.
+fn placeholder(at: &str, meta: &SkillMeta, args: Option<&str>) -> Option<(usize, Slot)> {
+    for (name, slot) in [
+        ("${CLAUDE_SKILL_DIR}", Slot::SkillDir),
+        ("${CLAUDE_PROJECT_DIR}", Slot::ProjectDir),
+        ("${CLAUDE_SESSION_ID}", Slot::SessionId),
     ] {
         if at.starts_with(name) {
-            return Some((name.len(), Placement::Fixed(value)));
+            return Some((name.len(), slot));
         }
     }
     let after = at.get(1..)?;
     let word_len = ident_len(after);
     let word = after.get(..word_len).filter(|w| !w.is_empty())?;
-    let args = args?;
+    args?;
     let len = word_len.saturating_add(1);
-    let replacement = match word {
-        "ARGUMENTS" => Some(args.to_owned()),
+    let slot = match word {
+        "ARGUMENTS" => Slot::WholeArguments,
         digits if digits.chars().all(|c| c.is_ascii_digit()) => {
-            word_at(args, digits.parse::<usize>().ok()?)
+            match digits.parse::<usize>().ok()? {
+                0 => Slot::WholeArguments,
+                word => Slot::Word(word.saturating_sub(1)),
+            }
         }
         named if meta.arguments.iter().any(|a| a == named) => {
-            let position = meta.arguments.iter().position(|a| a == named)?;
-            word_at(args, position.saturating_add(1))
+            Slot::Word(meta.arguments.iter().position(|a| a == named)?)
         }
         _ => return None,
     };
-    Some((len, Placement::Argument(replacement.unwrap_or_default())))
+    Some((len, slot))
 }
 
 /// The length of the identifier at the start of `text`: letters, digits, underscores.
@@ -671,16 +692,6 @@ fn ident_len(text: &str) -> usize {
         }
     }
     len
-}
-
-/// The `n`th word of `args` by shell-style splitting: the whole string for 0, the first word for 1.
-///
-/// `None` past the end, which the caller renders as the empty string.
-fn word_at(args: &str, n: usize) -> Option<String> {
-    if n == 0 {
-        return Some(args.to_owned());
-    }
-    shell_words(args).get(n.saturating_sub(1)).cloned()
 }
 
 /// The shell-style words of `args`: whitespace-separated, with quotes grouping.
@@ -977,6 +988,50 @@ mod tests {
             ROOMY,
         );
         assert_eq!(done.text, "beta then alpha then $missing");
+    }
+
+    #[test]
+    fn placeholders_past_the_cap_cost_the_scan_and_nothing_else() {
+        let mut m = meta("x", "d");
+        m.arguments = vec!["first".to_owned()];
+        let words: Vec<String> = (0..8_192).map(|index| format!("w{index}")).collect();
+        let arguments = words.join(" ");
+        let body = "$1 ".repeat(4_000);
+        let started = std::time::Instant::now();
+        let whole = substitute(&body, &m, Some(&arguments), ctx(), 50_000);
+        let elapsed = started.elapsed();
+        assert!(!whole.cut && whole.consumed);
+        assert_eq!(whole.text.len(), 12_000, "every placeholder was written");
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "four thousand `$1` placeholders against eight thousand words, re-tokenized per placeholder, cost {elapsed:?}"
+        );
+        let started = std::time::Instant::now();
+        let done = substitute(&body, &m, Some(&arguments), ctx(), 100);
+        let elapsed = started.elapsed();
+        assert!(done.cut && done.consumed);
+        assert!(done.text.starts_with("w0 w0 "), "{:?}", done.text);
+        assert_eq!(done.text.len(), 100);
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "the same placeholders past a 100-byte cap cost {elapsed:?}"
+        );
+
+        let long = "y".repeat(64 * 1_024);
+        let body = "$ARGUMENTS ".repeat(65_536);
+        let started = std::time::Instant::now();
+        let done = substitute(&body, &m, Some(&long), ctx(), 100);
+        let elapsed = started.elapsed();
+        assert!(done.cut && done.consumed);
+        assert_eq!(
+            done.text,
+            "y".repeat(100),
+            "the head of one replacement fills the cap"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "sixty-five thousand whole-argument placeholders past the cap cost {elapsed:?}"
+        );
     }
 
     #[test]
