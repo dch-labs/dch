@@ -2420,7 +2420,7 @@ mod tests {
             },
             parked_transcript(),
             session_tx,
-            None,
+            Vec::new(),
         )));
         let update = crate::tui::test_support::next_update(&mut session_rx).await;
         let update = match update {
@@ -2494,7 +2494,7 @@ mod tests {
             },
             parked_transcript(),
             session_tx,
-            None,
+            Vec::new(),
         )));
         let mut notice = None;
         for _ in 0..3 {
@@ -2572,7 +2572,7 @@ mod tests {
             },
             parked_transcript(),
             session_tx,
-            None,
+            Vec::new(),
         )));
         let notice = loop {
             let update = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
@@ -2742,7 +2742,7 @@ mod tests {
             },
             parked_transcript(),
             session_tx,
-            None,
+            Vec::new(),
         )));
         let standing = Some(toml::Value::String("read_only".to_string()));
 
@@ -3022,7 +3022,7 @@ mod tests {
             },
             transcript.clone(),
             session_tx,
-            None,
+            Vec::new(),
         )));
         let mut display = dch_config::SessionOverlay::new();
         display.set(
@@ -3216,7 +3216,7 @@ mod tests {
             },
             parked_transcript(),
             session_tx,
-            None,
+            Vec::new(),
         )));
         let mut notice = None;
         let mut restored = None;
@@ -3371,7 +3371,7 @@ mod tests {
             },
             parked_transcript(),
             session_tx,
-            None,
+            Vec::new(),
         )));
         let mut notice = None;
         for _ in 0..6 {
@@ -5681,7 +5681,7 @@ mod tests {
             },
             parked_transcript(),
             session_tx,
-            None,
+            Vec::new(),
         )));
         let mut receipt = None;
         for _ in 0..3 {
@@ -5779,7 +5779,7 @@ mod tests {
             },
             transcript.clone(),
             session_tx,
-            None,
+            Vec::new(),
         )));
         let update = crate::tui::test_support::next_update(&mut session_rx).await;
         // The switch posts its receipt first (the notice naming what
@@ -5946,7 +5946,7 @@ mod tests {
             },
             transcript,
             session_tx,
-            None,
+            Vec::new(),
         )));
 
         // Type the command the way a user does: key by key, then Enter.
@@ -6047,7 +6047,7 @@ mod tests {
             },
             parked_transcript(),
             session_tx,
-            None,
+            Vec::new(),
         )));
         let update = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
             .await
@@ -6393,7 +6393,7 @@ mod tests {
             },
             parked_transcript(),
             session_tx,
-            None,
+            Vec::new(),
         )));
         let update = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
             .await

@@ -673,20 +673,21 @@ fn open_session_terminal(
     Ok((guard, terminal))
 }
 
-/// Spawn the driver loop that owns the runner for the session's
-/// life.
+/// Spawn the driver loop that owns the runner for the session's life.
 ///
 /// The engine enters on the boxed future the session runs it
 /// through, holding the runner, both channel halves, and the
 /// context it drives under; the handle comes back for the exit's
-/// bounded join — nothing else waits on the run.
+/// bounded join — nothing else waits on the run. The `--skill` names
+/// travel with it, for the loop to render against whichever runner's
+/// first task runs ([`run_driver_loop`]).
 fn spawn_session_driver(
     runner: dch_loop::Runner,
     submit_rx: mpsc::UnboundedReceiver<dch_tui::Submission>,
     driver_context: DriverContext,
     initial_transcript: TranscriptHandle,
     session_tx: mpsc::UnboundedSender<SessionUpdate>,
-    skill_prefix: Option<String>,
+    requested_skills: Vec<String>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(Box::pin(run_driver_loop(
         runner,
@@ -694,44 +695,84 @@ fn spawn_session_driver(
         driver_context,
         initial_transcript,
         session_tx,
-        skill_prefix,
+        requested_skills,
     )))
 }
 
-/// The `--skill` preloads rendered as the first turn's prefix, if the flag named any.
+/// Why `name` is not a skill the user may run from `runner`'s index, if it is not.
 ///
-/// Each name is checked against the runner's own index — the one the session runs on — and must be one the user may invoke, under the rule the headless flag holds: an unknown or model-only name is the configuration error that ends the launch rather than a session that silently proceeds without the skill, its message listing the names there are. The bodies render through [`dch_tools::skills::load_skill`] with the session's id, resolved the way the headless run resolves its own, joined with a blank line between them. `None` when no flag was given.
+/// The rule the headless flag holds: an unknown name and a model-only one
+/// are alike refused, and the message lists the names there are to run —
+/// user-invocable ones only, since the listing is what the user may pick
+/// from.
+fn skill_unavailable(runner: &dch_loop::Runner, name: &str) -> Option<String> {
+    if runner
+        .skills()
+        .get(name)
+        .is_some_and(|skill| skill.user_invocable)
+    {
+        return None;
+    }
+    let available = runner
+        .skills()
+        .iter()
+        .filter(|skill| skill.user_invocable)
+        .map(|skill| skill.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "--skill {name:?} is not a skill this session can run; the names available are: {available}"
+    ))
+}
+
+/// Check the `--skill` flag's names against the launch runner, or name the ones there are.
+///
+/// The launch half of the flag: each name must be one the user may invoke,
+/// under the rule the headless flag holds — an unknown or model-only name is
+/// the configuration error that ends the launch rather than a session that
+/// silently proceeds without the skill. The bodies render later, against the
+/// runner whose first task runs ([`render_requested_skills`]), so a
+/// `/resume` before the first task fills the placeholders for the session
+/// that runs it.
 ///
 /// # Errors
 ///
-/// The message naming the skill for a name the session cannot run or a file that cannot be read or rendered.
-fn requested_skill_prefix(
-    runner: &dch_loop::Runner,
-    control: &ResumeControl,
-    names: &[String],
-) -> Result<Option<String>, String> {
-    if names.is_empty() {
-        return Ok(None);
+/// The message naming the skill for a name the session cannot run.
+fn validate_requested_skills(runner: &dch_loop::Runner, names: &[String]) -> Result<(), String> {
+    for name in names {
+        if let Some(reason) = skill_unavailable(runner, name) {
+            return Err(reason);
+        }
     }
-    let session_id = crate::headless::resolve_session_id(control, runner).to_string();
+    Ok(())
+}
+
+/// The `--skill` preloads rendered for the turn about to run.
+///
+/// Each name renders through [`dch_tools::skills::load_skill`] against the
+/// runner whose turn it precedes — its session id and working directory
+/// fill the placeholders — joined with a blank line between them, so an
+/// interactive session started with the flag begins its first task with the
+/// instructions in context, exactly as a headless run does. Rendering at the
+/// first task is what keeps `${CLAUDE_SESSION_ID}` and
+/// `${CLAUDE_PROJECT_DIR}` true across a `/resume`: the adopted runner
+/// answers with the resumed session's own figures.
+///
+/// # Errors
+///
+/// The message naming the skill for a name the runner does not hold or the
+/// user may not run, or a file that cannot be read or rendered.
+pub(super) fn render_requested_skills(
+    runner: &dch_loop::Runner,
+    names: &[String],
+) -> Result<String, String> {
+    let session_id = runner.session_id().to_string();
     let cwd = runner.context().cwd.display().to_string();
+    let options = runner.skill_options();
     let mut texts = Vec::with_capacity(names.len());
     for name in names {
-        if runner
-            .skills()
-            .get(name)
-            .is_none_or(|skill| !skill.user_invocable)
-        {
-            let available = runner
-                .skills()
-                .iter()
-                .filter(|skill| skill.user_invocable)
-                .map(|skill| skill.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(format!(
-                "--skill {name:?} is not a skill this session can run; the names available are: {available}"
-            ));
+        if let Some(reason) = skill_unavailable(runner, name) {
+            return Err(reason);
         }
         let text = dch_tools::skills::load_skill(
             runner.skills(),
@@ -741,13 +782,13 @@ fn requested_skill_prefix(
                 cwd: &cwd,
                 session_id: &session_id,
             },
-            runner.skill_options(),
+            options,
         )
         .map_err(|err| format!("--skill {name:?}: {err}"))?;
         tracing::info!(target: "dch::skills", skill = %name, "loaded for the session's first turn");
         texts.push(text);
     }
-    Ok(Some(texts.join("\n\n")))
+    Ok(texts.join("\n\n"))
 }
 
 /// Wire the display's own stop onto the live runner's signal.
@@ -962,18 +1003,19 @@ pub(crate) fn skills_notice(runner: &dch_loop::Runner) -> dch_tui::app::skills::
 /// bridge, the driver and the terminal, to the exit lines. The recorder's
 /// flush and drop are the caller's, [`run_tui_session`]'s, so an error
 /// here is reported as soon as it is known. `requested_skills` are the
-/// `--skill` names: rendered against the runner once the session's identity
-/// has settled and handed to the driver as the first turn's prefix, so an
-/// interactive session started with the flag begins its first task with the
-/// instructions in context, exactly as a headless run does — and a name the
-/// session cannot run is the same configuration error, raised before the
-/// terminal is entered.
+/// `--skill` names: checked against the launch runner before the terminal is
+/// entered, and handed to the driver to render for the first turn — against
+/// the runner that runs it, so a `/resume` before the first task fills the
+/// placeholders for the session it runs — so an interactive session started
+/// with the flag begins its first task with the instructions in context,
+/// exactly as a headless run does — and a name the session cannot run is the
+/// same configuration error, raised before the terminal is entered.
 ///
 /// # Errors
 ///
 /// A human-readable message when the cwd cannot be read, the session's
-/// runner cannot be constructed, a `--skill` name cannot be loaded, or the
-/// terminal fails.
+/// runner cannot be constructed, a `--skill` name is not one the session can
+/// run, or the terminal fails.
 async fn session_under_recorder(
     control: ResumeControl,
     launch: &mut LaunchConfig,
@@ -1023,7 +1065,7 @@ async fn session_under_recorder(
         post_session_notice(&notice_lane, text.to_owned());
     });
     let resumed = matches!(control, ResumeControl::Resumed(_));
-    let skill_prefix = requested_skill_prefix(&runner, &control, requested_skills)?;
+    validate_requested_skills(&runner, requested_skills)?;
     let (saver, _session_id, resumed_machine) = launch_identity(
         (&mut app, &state),
         control,
@@ -1078,7 +1120,7 @@ async fn session_under_recorder(
         driver_context,
         initial_transcript,
         session_tx,
-        skill_prefix,
+        requested_skills.to_vec(),
     );
 
     let session = close_the_session_run(
@@ -5810,8 +5852,8 @@ mod notice_tests {
     }
 
     #[tokio::test]
-    async fn the_skill_flag_prefix_renders_its_names_or_names_the_ones_there_are() {
-        use super::requested_skill_prefix;
+    async fn the_skill_flag_names_check_at_launch_and_render_for_the_first_turn() {
+        use super::{render_requested_skills, validate_requested_skills};
         let dir = tempfile::tempdir().expect("workdir");
         for (name, extra) in [("pdf", ""), ("secret", "user-invocable: false\n")] {
             std::fs::create_dir_all(dir.path().join(".agents/skills").join(name)).expect("mkdirs");
@@ -5820,7 +5862,9 @@ mod notice_tests {
                     .join(".agents/skills")
                     .join(name)
                     .join("SKILL.md"),
-                format!("---\nname: {name}\ndescription: d.\n{extra}---\n# {name}\n\nBody.\n"),
+                format!(
+                    "---\nname: {name}\ndescription: d.\n{extra}---\n# {name}\n\nBody at ${{CLAUDE_SESSION_ID}}.\n"
+                ),
             )
             .expect("write the skill");
         }
@@ -5829,41 +5873,48 @@ mod notice_tests {
                 .build()
                 .await
                 .expect("constructs offline");
-        let control = crate::tui::ResumeControl::Fresh {
-            session_id: None,
-            warn: None,
-        };
-        assert_eq!(
-            requested_skill_prefix(&runner, &control, &[]).expect("no flag"),
-            None,
-            "no flag, no prefix"
+        assert!(
+            validate_requested_skills(&runner, &[]).is_ok(),
+            "no flag, nothing to check"
         );
-        let prefix =
-            requested_skill_prefix(&runner, &control, &["pdf".to_owned(), "pdf".to_owned()])
-                .expect("renders")
-                .expect("a prefix");
+        assert!(
+            validate_requested_skills(&runner, &["pdf".to_owned(), "pdf".to_owned()]).is_ok(),
+            "each flag name is one the user may run"
+        );
+        let prefix = render_requested_skills(&runner, &["pdf".to_owned(), "pdf".to_owned()])
+            .expect("renders");
         assert_eq!(
             prefix.matches("<skill_content name=\"pdf\">").count(),
             2,
             "each flag renders once, joined with a blank line: {prefix}"
         );
         assert!(
-            prefix.contains("Body.") && prefix.ends_with("</skill_resources>"),
+            prefix.contains("Body at ") && prefix.ends_with("</skill_resources>"),
             "{prefix}"
         );
+        assert!(
+            prefix.contains(&format!("Body at {}.", runner.session_id())),
+            "the placeholders fill from the runner whose turn the preload precedes: {prefix}"
+        );
 
-        let unknown = requested_skill_prefix(&runner, &control, &["nope".to_owned()])
+        let unknown = validate_requested_skills(&runner, &["nope".to_owned()])
             .expect_err("an unknown name ends the launch");
         assert!(
             unknown.contains("--skill \"nope\"")
                 && unknown.contains("the names available are: pdf"),
             "{unknown}"
         );
-        let model_only = requested_skill_prefix(&runner, &control, &["secret".to_owned()])
+        let model_only = validate_requested_skills(&runner, &["secret".to_owned()])
             .expect_err("a model-only name ends the launch");
         assert!(
             model_only.contains("\"secret\"") && model_only.contains("names available are: pdf"),
             "the listing offers only what the user may run: {model_only}"
+        );
+        let gone = render_requested_skills(&runner, &["nope".to_owned()])
+            .expect_err("a name the runner cannot run does not render");
+        assert!(
+            gone.contains("--skill \"nope\"") && gone.contains("names available are: pdf"),
+            "the render refuses by the same rule the launch check holds: {gone}"
         );
     }
 

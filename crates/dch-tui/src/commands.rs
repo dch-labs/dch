@@ -1126,11 +1126,12 @@ fn match_rank(candidate: &str, fragment: &str) -> Option<MatchRank> {
 /// from [`CompletionSources::themes`], `/set` and `/unset` from
 /// [`CompletionSources::keys`], `/preset` from [`CompletionSources::presets`],
 /// `/skills` from [`CompletionSources::skills`] as the names are spelled,
-/// and `/skill` from the same names with a whitespace-bearing one quoted —
-/// the spelling [`skill_invocation`] reads back. A value already typed
-/// complete is dropped, so a repeated `Tab` offers the rest rather than
-/// repeating itself. Case-insensitive, so a differently-cased fragment still
-/// finds its candidates, while the value itself is offered in its own spelling.
+/// and `/skill` from the same names matched raw and offered in the spelling
+/// [`skill_invocation`] reads back ([`ranked_skill_candidates`]). A value
+/// already typed complete is dropped, so a repeated `Tab` offers the rest
+/// rather than repeating itself. Case-insensitive, so a differently-cased
+/// fragment still finds its candidates, while the value itself is offered in
+/// its own spelling.
 fn argument_candidates(name: &str, argument: &str, sources: CompletionSources<'_>) -> Vec<String> {
     const VERBOSITY_LEVELS: &[&str] = &["quiet", "normal", "verbose"];
     if name == "verbosity" {
@@ -1179,15 +1180,11 @@ fn argument_candidates(name: &str, argument: &str, sources: CompletionSources<'_
             .collect();
     }
     if name == "skills" {
-        return ranked_from_pool(sources.skills, argument.trim_start_matches('"'));
+        let fragment = name_fragment(argument).unwrap_or_else(|| argument.to_owned());
+        return ranked_from_pool(sources.skills, &fragment);
     }
     if name == "skill" {
-        let quoted: Vec<String> = sources
-            .skills
-            .iter()
-            .map(|skill| quoted_name(skill))
-            .collect();
-        return ranked_from_pool(&quoted, argument);
+        return ranked_skill_candidates(sources.skills, argument);
     }
     let pool: &[String] = match name {
         "model" => sources.models,
@@ -1254,6 +1251,33 @@ fn ranked_from_pool(pool: &[String], argument: &str) -> Vec<String> {
     ranked
         .into_iter()
         .map(|(_, candidate)| candidate.clone())
+        .collect()
+}
+
+/// The `/skill` candidates: every raw name matching the fragment, offered in the spelling `/skill` reads back.
+///
+/// The typed fragment matches the names the index holds, before
+/// [`quoted_name`] escapes them — a name carrying a backslash or a space is
+/// reached by what the user actually types: `a\b` finds `a\bc`, and `"my s`
+/// finds `my skill` ([`name_fragment`] reads the quoted spelling's escapes
+/// back first). The candidate is offered quoted where the name needs it,
+/// since that is the spelling [`skill_invocation`] reads back, and a name
+/// already typed complete in that spelling is dropped, as in every other
+/// value position. A finished quoted name with argument words behind it
+/// offers nothing: a candidate would replace the arguments with the name.
+fn ranked_skill_candidates(skills: &[String], argument: &str) -> Vec<String> {
+    let Some(fragment) = name_fragment(argument) else {
+        return Vec::new();
+    };
+    let mut ranked: Vec<(MatchRank, &String)> = skills
+        .iter()
+        .filter(|skill| quoted_name(skill) != argument)
+        .filter_map(|skill| match_rank(skill, &fragment).map(|rank| (rank, skill)))
+        .collect();
+    ranked.sort_by_key(|&(rank, _)| rank);
+    ranked
+        .into_iter()
+        .map(|(_, skill)| quoted_name(skill))
         .collect()
 }
 
@@ -1492,13 +1516,31 @@ fn quoted_name(name: &str) -> String {
 /// The escape rule [`quoted_name`] writes: inside the quotes `\"` and `\\`
 /// stand for the character itself, and a backslash before anything else is
 /// literal. `None` when the quote never closes, so the caller keeps its
-/// lenient reading of an unterminated quote.
+/// lenient reading of an unterminated quote; [`read_quoted_prefix`] is the
+/// same read without the closing requirement, for a name still being typed.
 fn read_quoted_name(text: &str) -> Option<(String, &str)> {
+    let (name, rest) = read_quoted_prefix(text);
+    rest.map(|rest| (name, rest))
+}
+
+/// The quoted name at the start of `text` read as far as the text goes, and the rest once the quote closes.
+///
+/// The one reader of the escape rule [`quoted_name`] writes: inside the
+/// quotes `\"` and `\\` stand for the character itself, and a backslash
+/// before anything else is literal. The rest is `None` while the quote is
+/// still open — a name the user has typed only halfway — so completion can
+/// match what the finished quote will spell.
+fn read_quoted_prefix(text: &str) -> (String, Option<&str>) {
     let mut name = String::new();
     let mut chars = text.char_indices().peekable();
     while let Some((index, c)) = chars.next() {
         match c {
-            '"' => return Some((name, text.get(index.saturating_add(1)..).unwrap_or(""))),
+            '"' => {
+                return (
+                    name,
+                    Some(text.get(index.saturating_add(1)..).unwrap_or("")),
+                );
+            }
             '\\' => match chars.peek() {
                 Some(&(_, next)) if next == '"' || next == '\\' => {
                     if let Some((_, escaped)) = chars.next() {
@@ -1510,7 +1552,28 @@ fn read_quoted_name(text: &str) -> Option<(String, &str)> {
             other => name.push(other),
         }
     }
-    None
+    (name, None)
+}
+
+/// The name fragment a `/skill` or `/skills` argument stands for, its quoting decoded.
+///
+/// A leading double quote takes the text in the spelling [`quoted_name`]
+/// writes: the escapes read back through [`read_quoted_prefix`], and while
+/// the quote is still open the fragment is what has been typed so far, so
+/// completion matches a name against the characters the finished quote will
+/// spell — `/skill "my s` reaches `my skill`. Without a leading quote the
+/// argument is its own fragment. `None` once the quote closed and argument
+/// words follow the name: the name is finished, and a candidate would
+/// rewrite the arguments behind it.
+fn name_fragment(argument: &str) -> Option<String> {
+    let Some(quoted) = argument.strip_prefix('"') else {
+        return Some(argument.to_owned());
+    };
+    let (name, rest) = read_quoted_prefix(quoted);
+    match rest {
+        Some(rest) if !rest.trim().is_empty() => None,
+        _ => Some(name),
+    }
 }
 
 /// The display spelling of an [`ArgShape`]: the argument column's placeholder.
@@ -1812,6 +1875,55 @@ mod tests {
         assert!(
             complete("/skills \"my skill\"", sources).is_empty(),
             "typed complete, nothing to offer"
+        );
+    }
+
+    #[test]
+    fn skill_completion_matches_the_raw_name_and_reads_the_quoted_fragment_back() {
+        let names = [
+            "a\\bc".to_string(),
+            "my skill".to_string(),
+            "pdf".to_string(),
+        ];
+        let sources = CompletionSources {
+            models: &[],
+            themes: &[],
+            keys: &[],
+            presets: &[],
+            skills: &names,
+        };
+        assert_eq!(
+            complete("/skill a\\b", sources),
+            vec!["\"a\\\\bc\"".to_string()],
+            "a fragment carrying a backslash reaches the raw name the quoted spelling escaped"
+        );
+        assert_eq!(
+            complete("/skill \"my s", sources),
+            vec!["\"my skill\"".to_string()],
+            "an open quote decodes to the fragment it will spell"
+        );
+        assert_eq!(
+            complete("/skill \"pd", sources),
+            vec!["pdf".to_string()],
+            "a plain name stays bare under the open quote"
+        );
+        assert_eq!(
+            complete("/skill \"a\\\\b", sources),
+            vec!["\"a\\\\bc\"".to_string()],
+            "the escapes inside an open quote read back to the characters they stand for"
+        );
+        assert!(
+            complete("/skill \"my skill\"", sources).is_empty(),
+            "typed complete in the quoted spelling, nothing to offer"
+        );
+        assert!(
+            complete("/skill \"my skill\" done", sources).is_empty(),
+            "a finished name with argument words behind it is not completed again"
+        );
+        assert_eq!(
+            complete("/skills \"a\\\\b", sources),
+            vec!["a\\bc".to_string()],
+            "/skills reads the same quoted fragment and offers the plain name"
         );
     }
 

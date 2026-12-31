@@ -629,7 +629,7 @@ mod tests {
             },
             transcript.clone(),
             session_tx,
-            None,
+            Vec::new(),
         )));
         let update = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
             .await
@@ -1195,7 +1195,7 @@ mod tests {
             },
             transcript.clone(),
             session_tx,
-            None,
+            Vec::new(),
         )));
         let update = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
             .await
@@ -3364,7 +3364,7 @@ mod tests {
             )))
             .0,
             session_tx,
-            None,
+            Vec::new(),
         )));
         let update = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
             .await
@@ -3448,7 +3448,7 @@ mod tests {
             },
             handle.clone(),
             session_tx,
-            None,
+            Vec::new(),
         )));
         let update = crate::tui::test_support::next_update(&mut session_rx).await;
         let SessionUpdate::Resumed {
@@ -3556,7 +3556,7 @@ mod tests {
             },
             handle.clone(),
             session_tx,
-            None,
+            Vec::new(),
         )));
         let update = crate::tui::test_support::next_update(&mut session_rx).await;
         assert!(
@@ -3631,7 +3631,7 @@ mod tests {
             },
             parked_transcript(),
             session_tx,
-            None,
+            Vec::new(),
         )));
         let update = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
             .await
@@ -5040,7 +5040,7 @@ mod tests {
             },
             handle.clone(),
             session_tx,
-            None,
+            Vec::new(),
         )));
         let first = crate::tui::test_support::next_update(&mut session_rx).await;
         let first = match first {

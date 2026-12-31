@@ -12278,7 +12278,7 @@ mod tests {
             },
             transcript.clone(),
             session_tx,
-            None,
+            Vec::new(),
         )));
         let mut first_done = false;
         for _ in 0..1800 {
