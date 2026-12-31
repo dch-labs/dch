@@ -11662,8 +11662,12 @@ mod tests {
             "outbox",
             Behaviour::Dropped("http_outbox"),
         ));
+        // A flush interval longer than the clock ever advances: the periodic
+        // flush must not fire before the sink is switched back, so the drop
+        // report is emitted at shutdown alone and its delivery never races
+        // the switch.
         let options = TelemetryOptions {
-            flush_ms: 1,
+            flush_ms: 50,
             ..on_options()
         };
         let (handle, join) = Recorder::spawn_for_test(
@@ -11734,8 +11738,12 @@ mod tests {
             "outbox",
             Behaviour::Dropped("a_word_no_table_holds"),
         ));
+        // A flush interval longer than the clock ever advances: the periodic
+        // flush must not fire before the sink is switched back, so the drop
+        // report is emitted at shutdown alone and its delivery never races
+        // the switch.
         let options = TelemetryOptions {
-            flush_ms: 1,
+            flush_ms: 50,
             ..on_options()
         };
         let (handle, join) = Recorder::spawn_for_test(
