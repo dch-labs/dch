@@ -73,7 +73,10 @@ pub struct ActivationContext<'a> {
 /// characters — and only when even the short form does not fit are skills
 /// listed by name alone in a trailing line; every name appears for as long as
 /// the names alone fit the budget, and past even that the names line is cut.
-/// The fragment never exceeds the budget.
+/// The fragment never exceeds the budget. Past the whole-render passes each
+/// short-pass entry is rendered once and measured, the count of whole entries
+/// chosen by arithmetic over those lengths, and the catalog assembled once —
+/// no count is ever rendered that is not returned.
 #[must_use]
 pub fn catalog_fragment(skills: &[&SkillMeta], max_chars: usize) -> Option<String> {
     if skills.is_empty() {
@@ -83,32 +86,98 @@ pub fn catalog_fragment(skills: &[&SkillMeta], max_chars: usize) -> Option<Strin
     sorted.sort_by(|a, b| a.name.cmp(&b.name));
     let skills = sorted.as_slice();
     for pass in 0..DESCRIPTION_PASSES {
-        let text = render_catalog(skills, pass, skills.len());
+        let text = render_catalog(skills, pass);
         if text.len() <= max_chars {
             return Some(text);
         }
     }
-    let last = DESCRIPTION_PASSES.saturating_sub(1);
-    let mut kept = skills.len();
-    while kept > 0 {
-        let text = render_catalog(skills, last, kept);
-        if text.len() <= max_chars {
-            return Some(text);
-        }
-        kept = kept.saturating_sub(1);
+    if let Some(text) = short_catalog_within(skills, max_chars) {
+        return Some(text);
     }
     let names = overflow_line(skills, 0);
     Some(truncate_at_char_boundary(&names, max_chars, ""))
 }
 
-/// Render the catalog with descriptions at `pass`, listing the first `kept` skills in full.
+/// The catalog whole, at `pass`: every skill's entry, no overflow line.
 ///
-/// The rest are named in the overflow line; the budget loop chooses `kept`.
-fn render_catalog(skills: &[&SkillMeta], pass: u8, kept: usize) -> String {
+/// The three description passes each render the full list; a pass that does not fit is followed by the next.
+fn render_catalog(skills: &[&SkillMeta], pass: u8) -> String {
+    let entries: Vec<String> = skills
+        .iter()
+        .map(|skill| render_entry(skill, pass))
+        .collect();
+    assemble_catalog(skills, skills.len(), &entries)
+}
+
+/// The largest whole-entry count whose catalog fits `max_chars`, each entry rendered once.
+///
+/// The fallback past the whole-render passes: every entry is rendered at the
+/// short pass once — a long compatibility line is what outruns the budget —
+/// and the lengths cached, prefix sums over the entries and the names the
+/// overflow line would carry. The fitting `kept` is then found by arithmetic
+/// alone, and the one catalog returned is the one built.
+fn short_catalog_within(skills: &[&SkillMeta], max_chars: usize) -> Option<String> {
+    let pass = DESCRIPTION_PASSES.saturating_sub(1);
+    let entries: Vec<String> = skills
+        .iter()
+        .map(|skill| render_entry(skill, pass))
+        .collect();
+    let fixed = CATALOG_GUIDANCE
+        .len()
+        .saturating_add("\n\n<available_skills>\n".len())
+        .saturating_add("</available_skills>".len());
+    let mut prefixes: Vec<usize> = Vec::with_capacity(entries.len().saturating_add(1));
+    prefixes.push(fixed);
+    for entry in &entries {
+        let next = prefixes
+            .last()
+            .copied()
+            .unwrap_or(fixed)
+            .saturating_add(entry.len());
+        prefixes.push(next);
+    }
+    let mut joined_names: Vec<usize> = vec![0; skills.len().saturating_add(1)];
+    for index in (0..skills.len()).rev() {
+        let after = joined_names
+            .get(index.saturating_add(1))
+            .copied()
+            .unwrap_or(0);
+        let name = skills.get(index).map_or(0, |skill| skill.name.len());
+        let separator = if index.saturating_add(1) < skills.len() {
+            2
+        } else {
+            0
+        };
+        if let Some(slot) = joined_names.get_mut(index) {
+            *slot = name.saturating_add(separator).saturating_add(after);
+        }
+    }
+    let mut kept = skills.len().saturating_sub(1);
+    while kept > 0 {
+        let entries_len = prefixes.get(kept).copied().unwrap_or(fixed);
+        let more = skills.len().saturating_sub(kept);
+        let names_after = joined_names.get(kept).copied().unwrap_or(0);
+        let overflow = 1usize
+            .saturating_add(more.to_string().len())
+            .saturating_add(" more skills: ".len())
+            .saturating_add(names_after)
+            .saturating_add(1);
+        if entries_len.saturating_add(overflow) <= max_chars {
+            return Some(assemble_catalog(skills, kept, &entries));
+        }
+        kept = kept.saturating_sub(1);
+    }
+    None
+}
+
+/// The catalog around `kept` rendered entries: the guidance, the entries, the overflow line for the rest, the closing tag.
+///
+/// `entries` carry every rendered entry in index order; only the first `kept` are written whole, the rest named by [`overflow_line`].
+fn assemble_catalog(skills: &[&SkillMeta], kept: usize, entries: &[String]) -> String {
     let mut out = String::from(CATALOG_GUIDANCE);
     out.push_str("\n\n<available_skills>\n");
-    for skill in skills.iter().take(kept) {
-        out.push_str(&render_entry(skill, pass));
+    for entry in entries.iter().take(kept) {
+        out.push_str(entry);
     }
     if kept < skills.len() {
         out.push_str(&overflow_line(skills, kept));
@@ -835,6 +904,31 @@ mod tests {
 
         let tiny = catalog_fragment(&refs, 300).expect("a catalog");
         assert!(tiny.len() <= 300);
+    }
+
+    #[test]
+    fn a_catalog_whose_entries_cannot_fit_is_measured_once_not_rendered_per_count() {
+        let skills: Vec<SkillMeta> = (0..2_000)
+            .map(|index| {
+                let mut skill = meta(&format!("skill-{index:04}"), "Does a thing.");
+                skill.compatibility = Some("x".repeat(8 * 1_024));
+                skill
+            })
+            .collect();
+        let refs: Vec<&SkillMeta> = skills.iter().collect();
+        let started = std::time::Instant::now();
+        let catalog = catalog_fragment(&refs, 8_000).expect("a catalog");
+        let elapsed = started.elapsed();
+        assert!(catalog.len() <= 8_000, "{}", catalog.len());
+        assert!(
+            catalog.contains("+2000 more skills: skill-0000, skill-0001"),
+            "no entry fits an 8 KiB compatibility, so every name lands in the overflow line: {catalog}"
+        );
+        assert!(!catalog.contains("<skill name="), "no whole entry survived");
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "two thousand entries whose short form cannot fit were rendered once per kept count: {elapsed:?}"
+        );
     }
 
     #[test]

@@ -401,6 +401,62 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn read_still_refuses_user_skill_dir_under_containment() {
+        let skills_root = TempDir::new().expect("skills root");
+        std::fs::create_dir_all(skills_root.path().join("yard")).expect("mkdirs");
+        std::fs::write(
+            skills_root.path().join("yard/SKILL.md"),
+            "---\nname: yard\ndescription: Does the yard.\n---\n# Yard\n",
+        )
+        .expect("write the skill");
+        std::fs::write(skills_root.path().join("yard/FORMS.md"), "The yard forms.")
+            .expect("write the bundled file");
+        let server = SseServer::start(vec![
+            sse_tool_call_turn(
+                "Skill",
+                &serde_json::json!({"skill": "yard", "resource": "FORMS.md"}),
+            ),
+            sse_tool_call_turn(
+                "Read",
+                &serde_json::json!({"path": skills_root.path().join("yard/FORMS.md")}),
+            ),
+            sse_text_turn("done"),
+        ])
+        .await;
+        let dir = TempDir::new().expect("workdir");
+        let mut config = wire_config(server.port, 10);
+        config.skills.dirs = vec![skills_root.path().to_path_buf()];
+        let mut runner = Runner::builder(&config, dir.path())
+            .build()
+            .await
+            .expect("constructs");
+        assert!(
+            runner.skills().get("yard").is_some(),
+            "a `[skills] dirs` root stands in for the user's own skill directories — outside the workdir, as theirs are — so this test never reads the developer's home; its skill was discovered"
+        );
+        let run = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            runner.run("read the forms"),
+        )
+        .await
+        .expect("run settles within timeout")
+        .expect("a refused tool is a soft error, not a run failure");
+        assert_eq!(run.output.as_deref(), Some("done"));
+        let requests = recorded_requests(&server);
+        assert_eq!(requests.len(), 3, "the call pair, then the closing turn");
+        assert!(
+            requests[1].contains("The yard forms."),
+            "the same bundled file the next call asks `Read` for is served through `Skill {{ resource }}` — the one route a skill directory outside the workdir has: {}",
+            requests[1]
+        );
+        assert!(
+            requests[2].contains("escapes the working directory"),
+            "and `Read` under containment still refuses a path inside that skill directory: the skills feature never widens `Read` (PRD R18): {}",
+            requests[2]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_advertised_and_executable_registries_carry_the_same_tools() {
         // The engine's registry and the pipeline's core registry are
         // one seam's two hands — [`compose_twin_registries`], the

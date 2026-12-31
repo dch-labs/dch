@@ -640,6 +640,29 @@ mod tests {
     use std::sync::Mutex;
     use tempfile::TempDir;
 
+    #[tokio::test]
+    async fn the_offline_config_reads_no_user_skills() {
+        assert!(
+            !offline_config().skills.user,
+            "offline_config must keep the user-level skill roots off — `build` discovers skills, and on a developer machine a runner built from it would read `~/.dch|.agents|.claude/skills`, making a test's prompt the developer's installed skills; CI has no user skills and cannot see that, so the flag is asserted beside the runner-level check"
+        );
+        let dir = TempDir::new().expect("tempdir");
+        let runner = Runner::builder(&offline_config(), dir.path())
+            .build()
+            .await
+            .expect("constructs offline");
+        let user_skilled: Vec<String> = runner
+            .skills()
+            .iter()
+            .filter(|skill| skill.source.scope == dch_tools::skills::SkillScope::User)
+            .map(|skill| skill.name.clone())
+            .collect();
+        assert!(
+            user_skilled.is_empty(),
+            "a runner built from the offline config indexes no user-scope skill: {user_skilled:?}"
+        );
+    }
+
     #[test]
     fn the_compaction_notice_carries_only_measured_figures() {
         // Both arms pinned at the wording level: a compacted pass names

@@ -5866,4 +5866,66 @@ mod notice_tests {
             "the listing offers only what the user may run: {model_only}"
         );
     }
+
+    #[tokio::test]
+    async fn adopting_a_resumed_runner_publishes_its_skill_rows() {
+        use super::adopt_resumed_runner;
+        use crate::tui::driver::{DriverContext, RunOverrides};
+        use dch_tui::SessionUpdate;
+        use std::sync::Arc;
+        use tokio::sync::mpsc;
+        let workdir = tempfile::tempdir().expect("workdir");
+        std::fs::create_dir_all(workdir.path().join(".agents/skills/zeta")).expect("mkdirs");
+        std::fs::write(
+            workdir.path().join(".agents/skills/zeta/SKILL.md"),
+            "---\nname: zeta\ndescription: d.\n---\n# Z\n",
+        )
+        .expect("write the skill");
+        let config = crate::tui::test_support::unreachable_config();
+        let (_, state) = dch_tui::TuiObserverState::new().into_observer();
+        let context = DriverContext {
+            settled_mode: config.runner.permission_mode,
+            config: config.clone(),
+            defaults: Arc::new(config.clone()),
+            defaults_hash: None,
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
+            workdir: workdir.path().to_path_buf(),
+            sessions_root: workdir.path().to_path_buf(),
+            state,
+            shutting_down: crate::tui::test_support::shutdown_flag(false),
+            lanes: crate::tui::permissions_bridge::InteractiveLanes::detached(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
+        };
+        let (session_tx, mut session_rx) = mpsc::unbounded_channel();
+        let adopted = adopt_resumed_runner(
+            &context,
+            &config,
+            &[],
+            "board",
+            uuid::Uuid::new_v4(),
+            &session_tx,
+        )
+        .await;
+        assert!(adopted.is_some(), "the resumed runner was built");
+        let mut rows = None;
+        while let Ok(update) = session_rx.try_recv() {
+            if let SessionUpdate::Skills { notice } = update {
+                rows = Some(
+                    notice
+                        .rows
+                        .iter()
+                        .map(|row| row.name.clone())
+                        .collect::<Vec<_>>(),
+                );
+            }
+        }
+        assert_eq!(
+            rows,
+            Some(vec!["zeta".to_owned()]),
+            "the adopted runner's rows are handed to the display"
+        );
+    }
 }

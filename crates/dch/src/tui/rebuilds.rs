@@ -4967,6 +4967,120 @@ mod tests {
         );
     }
 
+    /// A context whose defaults and workdir carry one planted skill, for the rebuild row pins.
+    ///
+    /// The planted skill lives under the workdir's conventional `.agents/skills` root; every rebuild resolves its config from `defaults` and builds over `workdir`, so a switch that lands posts rows naming the planted skill.
+    fn planted_skills_context(
+        workdir: &std::path::Path,
+        models: Vec<dch_config::ModelProfile>,
+    ) -> DriverContext {
+        let (_, state) = TuiObserverState::new().into_observer();
+        let mut base = unreachable_config();
+        base.models = models;
+        DriverContext {
+            settled_mode: base.runner.permission_mode,
+            config: base.clone(),
+            defaults: Arc::new(base),
+            defaults_hash: None,
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
+            workdir: workdir.to_path_buf(),
+            sessions_root: crate::session::sessions_dir(),
+            state,
+            shutting_down: shutdown_flag(false),
+            lanes: InteractiveLanes::detached(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
+        }
+    }
+
+    /// The skill rows the session channel received, if the rebuild posted them.
+    ///
+    /// Drains everything the command sent: the rows are the update a rebuild hands the display first, and `None` is the pin failing.
+    fn posted_skill_rows(
+        session_rx: &mut mpsc::UnboundedReceiver<SessionUpdate>,
+    ) -> Option<Vec<String>> {
+        let mut rows = None;
+        while let Ok(update) = session_rx.try_recv() {
+            if let SessionUpdate::Skills { notice } = update {
+                rows = Some(notice.rows.iter().map(|row| row.name.clone()).collect());
+            }
+        }
+        rows
+    }
+
+    #[tokio::test]
+    async fn every_switch_publishes_the_rebuilt_runners_skill_rows() {
+        let workdir = tempfile::tempdir().expect("workdir");
+        std::fs::create_dir_all(workdir.path().join(".agents/skills/zeta")).expect("mkdirs");
+        std::fs::write(
+            workdir.path().join(".agents/skills/zeta/SKILL.md"),
+            "---\nname: zeta\ndescription: d.\n---\n# Z\n",
+        )
+        .expect("write the skill");
+        let elsewhere = dch_config::ModelProfile {
+            model: "elsewhere".to_string(),
+            ..dch_config::ModelProfile::default()
+        };
+        let commands = [
+            (
+                "a model switch",
+                SessionCommand::Model {
+                    name: "elsewhere".to_string(),
+                },
+            ),
+            (
+                "a mode move",
+                SessionCommand::Mode {
+                    mode: dch_config::PermissionMode::ReadOnly,
+                    stated: true,
+                    generation: 0,
+                    defaults: None,
+                    defaults_hash: None,
+                    defaults_written: true,
+                    deferred: None,
+                },
+            ),
+            (
+                "a provider switch",
+                SessionCommand::SwitchProvider {
+                    model: "elsewhere".to_string(),
+                    api_type: "openai".to_string(),
+                },
+            ),
+            (
+                "a reconfigure",
+                SessionCommand::Reconfigure {
+                    overlay: dch_config::SessionOverlay::new(),
+                    defaults: None,
+                    defaults_hash: None,
+                    rebuild: true,
+                    generation: 0,
+                    defaults_written: true,
+                },
+            ),
+        ];
+        for (what, command) in commands {
+            let mut runner = unreachable_runner().await;
+            let mut context = planted_skills_context(workdir.path(), vec![elsewhere.clone()]);
+            let (session_tx, mut session_rx) = mpsc::unbounded_channel();
+            apply_session_command(
+                &mut runner,
+                &parked_transcript(),
+                &session_tx,
+                command,
+                &mut context,
+            )
+            .await;
+            assert_eq!(
+                posted_skill_rows(&mut session_rx),
+                Some(vec!["zeta".to_owned()]),
+                "{what}: the rebuilt runner's rows are handed to the display — a silent rebuild leaves /skills and /skill resolving against the rows of the runner it replaced"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_provider_verdict_then_reconfigure_then_model_switch_keeps_the_entrys_endpoint() {
         // The credential-to-endpoint rule across three commands: the

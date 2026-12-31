@@ -845,6 +845,56 @@ mod tests {
         );
     }
 
+    /// A Down-arrow key, as the terminal delivers it: steps the standing completion cycle.
+    ///
+    /// The key handler's own path into [`super::super::completion`]'s arrow step, so the position a test walks is the one a user's arrow walks.
+    fn down(app: &mut TuiApp) {
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Down,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+    }
+
+    #[test]
+    fn the_arrows_step_past_an_applied_multiword_skill_name() {
+        let mut app = super::super::test_support::app();
+        feed(
+            &mut app,
+            vec![
+                row("alpha skill", "project", "d"),
+                row("beta gamma", "project", "d"),
+                row("zeta", "project", "d"),
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        for (prefix, expected) in [
+            (
+                "/skill ",
+                vec![
+                    "/skill \"beta gamma\"",
+                    "/skill zeta",
+                    "/skill \"alpha skill\"",
+                ],
+            ),
+            (
+                "/skills ",
+                vec!["/skills beta gamma", "/skills zeta", "/skills alpha skill"],
+            ),
+        ] {
+            app.composer.input.set_text(prefix.to_string());
+            let mut seen = Vec::new();
+            for _ in 0..3 {
+                down(&mut app);
+                seen.push(app.composer.input.text().to_string());
+            }
+            assert_eq!(
+                seen, expected,
+                "{prefix}: a Down steps past an applied multiword name instead of sticking: {seen:?}"
+            );
+        }
+    }
+
     #[test]
     fn tab_replaces_the_whole_typed_skill_name_in_both_commands() {
         let mut app = super::super::test_support::app();

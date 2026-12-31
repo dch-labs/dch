@@ -234,6 +234,14 @@ mod tests {
     }
 
     #[test]
+    fn the_event_test_config_keeps_the_user_skill_roots_off() {
+        assert!(
+            !config_with("http://example.invalid").skills.user,
+            "config_with must keep the user-level skill roots off: a runner built over this config discovers skills and must never read the developer's user-level roots"
+        );
+    }
+
+    #[test]
     fn the_host_of_a_base_url_drops_its_scheme_credentials_and_path() {
         assert_eq!(
             base_url_host("https://user:swordfish@api.example.test/v1?x=1").as_deref(),

@@ -177,8 +177,7 @@ impl TuiApp {
         }
     }
 
-    /// Move the popup's highlight one row, wrapping at the ends, and
-    /// apply the row it lands on.
+    /// Move the popup's highlight one row, wrapping at the ends, and apply that row.
     ///
     /// An arrow is a selection in every popup: the composer takes the
     /// landed row — the command menu writes the command word, a value
@@ -186,12 +185,14 @@ impl TuiApp {
     /// composer, the highlight, and the palette never disagree about
     /// what is selected; the palette previews the theme the landed
     /// row names. Tab and Shift+Tab continue from the row the arrows
-    /// landed on; the keys share one position. Typing replaces the
-    /// applied row and restarts the filter from the prefix, and a
-    /// stale cycle position is clamped into whatever list the line now
-    /// filters to — a paste or an edit that shortened the candidates
-    /// can never leave the walk on an index that no longer exists,
-    /// the shape that swallowed the key.
+    /// landed on; the keys share one position. A cycle that still
+    /// holds the line — an applied row, a multiword skill name included
+    /// — keeps its position, the same test Tab's own path reads.
+    /// Typing replaces the applied row and restarts the filter from
+    /// the prefix, and a stale cycle position is clamped into whatever
+    /// list the line now filters to — a paste or an edit that
+    /// shortened the candidates can never leave the walk on an index
+    /// that no longer exists, the shape that swallowed the key.
     fn step_completion(&mut self, up: bool) -> bool {
         let Some((prefix, candidates)) = self.popup_candidates() else {
             return false;
@@ -201,9 +202,10 @@ impl TuiApp {
         let current = match &self.completion.completion {
             Some(cycle)
                 if cycle.prefix == prefix
-                    && line
-                        .strip_prefix(&cycle.prefix)
-                        .is_some_and(|rest| !rest.contains(char::is_whitespace)) =>
+                    && (CompletionState::cycle_holds_the_line(cycle, &line)
+                        || line
+                            .strip_prefix(&cycle.prefix)
+                            .is_some_and(|rest| !rest.contains(char::is_whitespace))) =>
             {
                 cycle.index.min(len.saturating_sub(1))
             }

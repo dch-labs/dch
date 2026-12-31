@@ -1424,35 +1424,41 @@ fn non_empty(argument: &str) -> Option<String> {
 
 /// The whole argument as one name, its surrounding double quotes removed.
 ///
-/// How `/skills` and `/preset` read their argument: the name is everything after the command, so a name with internal spaces is typed as it is — and a quoted spelling is accepted too, so a name Tab quoted for `/skill` pastes into `/skills` unchanged. Empty is `None`.
+/// How `/skills` and `/preset` read their argument: the name is everything
+/// after the command, so a name with internal spaces is typed as it is —
+/// and the quoted spelling is accepted too, its escapes read exactly as
+/// [`quoted_name`] wrote them, so a name Tab quoted for `/skill` pastes into
+/// `/skills` unchanged. Empty, and a value that is nothing but quotes, are
+/// `None`.
 fn whole_name(argument: &str) -> Option<String> {
     let trimmed = argument.trim();
-    let unquoted = match trimmed
-        .strip_prefix('"')
-        .and_then(|rest| rest.strip_suffix('"'))
+    if trimmed.chars().all(|c| c == '"') {
+        return None;
+    }
+    if let Some(quoted) = trimmed.strip_prefix('"')
+        && let Some((name, rest)) = read_quoted_name(quoted)
+        && rest.trim().is_empty()
+        && !name.is_empty()
     {
-        Some(name) if !name.is_empty() && !name.contains('"') => name,
-        _ if trimmed.chars().all(|c| c == '"') => "",
-        _ => trimmed,
-    };
-    non_empty(unquoted)
+        return Some(name);
+    }
+    non_empty(trimmed)
 }
 
 /// The name and the argument string of a `/skill` invocation.
 ///
-/// A leading double quote takes a name with internal whitespace verbatim to its closing quote — the unambiguous spelling, since a bare word ends at the first space — and everything after that quote is the argument string. Without a quote the name is the first word and the argument string is the rest, as a one-word skill has always been invoked. An unterminated quote runs to the end of the argument, so a name is never silently cut short.
+/// A leading double quote takes a name in the spelling [`quoted_name`]
+/// writes — internal whitespace, quotes and backslashes and all — to its
+/// closing quote, and everything after that quote is the argument string:
+/// the one reading that tells `my skill` apart from `my` followed by
+/// arguments. Without a quote the name is the first word and the argument
+/// string is the rest, as a one-word skill has always been invoked. An
+/// unterminated quote runs to the end of the argument, so a name is never
+/// silently cut short.
 fn skill_invocation(argument: &str) -> (String, Option<String>) {
     if let Some(quoted) = argument.strip_prefix('"') {
-        return match quoted.find('"') {
-            Some(close) => (
-                quoted.get(..close).unwrap_or(quoted).to_owned(),
-                non_empty(
-                    quoted
-                        .get(close.saturating_add(1)..)
-                        .unwrap_or("")
-                        .trim_start(),
-                ),
-            ),
+        return match read_quoted_name(quoted) {
+            Some((name, rest)) => (name, non_empty(rest.trim_start())),
             None => (quoted.to_owned(), None),
         };
     }
@@ -1462,15 +1468,49 @@ fn skill_invocation(argument: &str) -> (String, Option<String>) {
     (name, non_empty(after))
 }
 
-/// A skill name as `/skill`'s completion spells it.
+/// A skill name in the spelling `/skill` and `/skills` read back for it.
 ///
-/// Quoted when it holds whitespace, so applying the candidate yields the one spelling the command can read unambiguously; bare otherwise, so the common case stays short.
+/// Quoted — with `"` and `\` backslash-escaped inside — when the name holds
+/// whitespace, a double quote or a backslash, the characters a bare spelling
+/// would split on or misread; bare otherwise, so the common case stays
+/// short. [`read_quoted_name`] is the one reader of the escape rule, and
+/// [`skill_invocation`] and [`whole_name`] both go through it.
 fn quoted_name(name: &str) -> String {
-    if name.chars().any(char::is_whitespace) {
-        format!("\"{name}\"")
+    if name
+        .chars()
+        .any(|c| c.is_whitespace() || c == '"' || c == '\\')
+    {
+        let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
     } else {
         name.to_owned()
     }
+}
+
+/// The quoted skill name at the start of `text` — what sits after the opening quote — and the rest once it closes.
+///
+/// The escape rule [`quoted_name`] writes: inside the quotes `\"` and `\\`
+/// stand for the character itself, and a backslash before anything else is
+/// literal. `None` when the quote never closes, so the caller keeps its
+/// lenient reading of an unterminated quote.
+fn read_quoted_name(text: &str) -> Option<(String, &str)> {
+    let mut name = String::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some((index, c)) = chars.next() {
+        match c {
+            '"' => return Some((name, text.get(index.saturating_add(1)..).unwrap_or(""))),
+            '\\' => match chars.peek() {
+                Some(&(_, next)) if next == '"' || next == '\\' => {
+                    if let Some((_, escaped)) = chars.next() {
+                        name.push(escaped);
+                    }
+                }
+                _ => name.push('\\'),
+            },
+            other => name.push(other),
+        }
+    }
+    None
 }
 
 /// The display spelling of an [`ArgShape`]: the argument column's placeholder.
@@ -1680,6 +1720,58 @@ mod tests {
             parse("/skills \""),
             Parsed::Command(Command::Skills { name: None }),
             "a lone quote is no name"
+        );
+    }
+
+    #[test]
+    fn a_name_carrying_quotes_or_backslashes_round_trips_through_the_quoted_spelling() {
+        for name in [
+            "my \"skill\"",
+            "\"leading quote",
+            "a\\b",
+            "trailing \\",
+            "my skill",
+        ] {
+            let spelled = quoted_name(name);
+            assert_eq!(
+                parse(&format!("/skill {spelled} an arg")),
+                Parsed::Command(Command::Skill {
+                    name: name.to_owned(),
+                    args: Some("an arg".to_owned()),
+                }),
+                "{name}: via {spelled}"
+            );
+            assert_eq!(
+                parse(&format!("/skill {spelled}")),
+                Parsed::Command(Command::Skill {
+                    name: name.to_owned(),
+                    args: None,
+                }),
+                "{name}: via {spelled}"
+            );
+            assert_eq!(
+                parse(&format!("/skills {spelled}")),
+                Parsed::Command(Command::Skills {
+                    name: Some(name.to_owned()),
+                }),
+                "{name}: via {spelled}"
+            );
+        }
+        assert_eq!(quoted_name("pdf"), "pdf", "a plain name stays bare");
+        assert_eq!(quoted_name("my \"skill\""), "\"my \\\"skill\\\"\"");
+        assert_eq!(quoted_name("a\\b"), "\"a\\\\b\"");
+        let names = ["my \"skill\"".to_string()];
+        let sources = CompletionSources {
+            models: &[],
+            themes: &[],
+            keys: &[],
+            presets: &[],
+            skills: &names,
+        };
+        assert_eq!(
+            complete("/skill ", sources),
+            vec!["\"my \\\"skill\\\"\"".to_string()],
+            "completion emits the escaped spelling"
         );
     }
 

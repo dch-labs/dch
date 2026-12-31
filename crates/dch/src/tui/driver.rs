@@ -379,14 +379,18 @@ async fn apply_command_and_retire_boundary(
 ///
 /// The prefix is spent on the first turn the loop sends, whatever submitted
 /// it — a queued prompt, a correction, or a `/skill` invocation's own
-/// instructions — and remembered against the queued entry it rode, so a
-/// correction of that very turn carries it again: a rewording of the first
-/// task never drops the skill the session was started with. A later turn, or
-/// a correction of any other, goes out as written.
+/// instructions — and remembered against the queued entry it rode. A
+/// correction of that very turn gets it again only when `replay` says so —
+/// the turn that carried it no longer stands in the history, cut away by the
+/// correction itself or never sent — so a rewording of the first task never
+/// drops the skill the session was started with. While a committed turn
+/// still carries the preload, or for any other turn, the text goes out as
+/// written: one preload per model request, never two.
 fn attach_skill_prefix(
     prefix: &mut Option<String>,
     spent_on: &mut Option<(u64, String)>,
     claimed: Option<u64>,
+    replay: bool,
     text: String,
 ) -> String {
     if let Some(prefix) = prefix.take() {
@@ -395,12 +399,45 @@ fn attach_skill_prefix(
         }
         return format!("{prefix}\n\n{text}");
     }
-    if let Some((id, held)) = spent_on.as_ref()
-        && Some(*id) == claimed
-    {
+    if replay && let Some((_, held)) = spent_on.as_ref() {
         return format!("{held}\n\n{text}");
     }
     text
+}
+
+/// Whether the preload's replay is owed on `claimed`'s turn.
+///
+/// Owed when the entry is the one the preload rode and no committed user
+/// message carries the preload any more — the correction cut its superseded
+/// turn out of the history. A standing copy means a request built on this
+/// history already carries the preload, so a replay beside it would put two
+/// copies before the model.
+fn preload_replay_due(
+    runner: &dch_loop::Runner,
+    spent_on: Option<&(u64, String)>,
+    claimed: Option<u64>,
+) -> bool {
+    let Some((id, held)) = spent_on else {
+        return false;
+    };
+    Some(*id) == claimed && !history_carries_preload(&runner.committed_history(), held)
+}
+
+/// Whether a committed user message already carries the `--skill` preload.
+///
+/// The history check [`preload_replay_due`] reads: a turn sent with the
+/// preload ahead of its text opens with the preload and a blank line, so any
+/// user message beginning that way means the preload stands in the
+/// conversation already.
+fn history_carries_preload(history: &[loopctl::message::Message], preload: &str) -> bool {
+    let opening = format!("{preload}\n\n");
+    history.iter().any(|message| {
+        matches!(message.role, loopctl::message::Role::User)
+            && message.parts.iter().any(|part| match part {
+                loopctl::message::MessagePart::Text { text } => text.starts_with(&opening),
+                _ => false,
+            })
+    })
 }
 
 /// Take one submission and produce the turn it asks the loop to send, if any.
@@ -615,7 +652,14 @@ pub(crate) async fn run_driver_loop(
         else {
             continue;
         };
-        let text = attach_skill_prefix(&mut skill_prefix, &mut prefix_spent_on, claimed, text);
+        let replay = preload_replay_due(&runner, prefix_spent_on.as_ref(), claimed);
+        let text = attach_skill_prefix(
+            &mut skill_prefix,
+            &mut prefix_spent_on,
+            claimed,
+            replay,
+            text,
+        );
         let naming_prompt = crate::messages::naming_subject(&runner.committed_history(), &text);
         name_session_if_owed(&transcript, &context, &naming_prompt);
         context.state.mark_run_started();
@@ -1663,6 +1707,7 @@ mod tests {
                 &mut prefix,
                 &mut spent_on,
                 Some(7),
+                false,
                 "fill the form".to_owned()
             ),
             "# PDF\n\nfill the form"
@@ -1678,18 +1723,61 @@ mod tests {
                 &mut prefix,
                 &mut spent_on,
                 Some(7),
+                true,
                 "fill it again".to_owned()
             ),
             "# PDF\n\nfill it again",
-            "a correction of the first turn carries the skill again"
+            "a correction that cut the carrying turn away carries the skill again"
         );
         assert_eq!(
-            attach_skill_prefix(&mut prefix, &mut spent_on, Some(8), "next task".to_owned()),
+            attach_skill_prefix(
+                &mut prefix,
+                &mut spent_on,
+                Some(7),
+                false,
+                "rewritten beside it".to_owned()
+            ),
+            "rewritten beside it",
+            "a correction beside a standing preload does not replay it"
+        );
+        assert_eq!(
+            attach_skill_prefix(
+                &mut prefix,
+                &mut spent_on,
+                Some(8),
+                false,
+                "next task".to_owned()
+            ),
             "next task"
         );
         assert_eq!(
-            attach_skill_prefix(&mut prefix, &mut spent_on, None, "a /skill turn".to_owned()),
+            attach_skill_prefix(
+                &mut prefix,
+                &mut spent_on,
+                None,
+                false,
+                "a /skill turn".to_owned()
+            ),
             "a /skill turn"
+        );
+    }
+
+    #[test]
+    fn the_history_check_reads_only_a_user_turn_opening_with_the_preload() {
+        let preload = "# PRELOAD-MARKER";
+        let carrying = loopctl::message::Message::user(format!("{preload}\n\nfill the form"));
+        let plain = loopctl::message::Message::user("something else");
+        let talking = loopctl::message::Message::assistant(format!("{preload}\n\nquoted back"));
+        let abutting = loopctl::message::Message::user(format!("{preload}fill the form"));
+        assert!(history_carries_preload(&[plain.clone(), carrying], preload));
+        assert!(!history_carries_preload(&[plain], preload));
+        assert!(
+            !history_carries_preload(&[talking], preload),
+            "an assistant message naming the preload is not the preload standing in the conversation"
+        );
+        assert!(
+            !history_carries_preload(&[abutting], preload),
+            "the preload is carried only ahead of a blank line, as attach_skill_prefix writes it"
         );
     }
 
@@ -1772,6 +1860,150 @@ mod tests {
         );
         assert_eq!(sent[1], "fill the form");
         driver.abort();
+    }
+
+    #[tokio::test]
+    async fn a_correction_that_cut_its_preloaded_turn_replays_the_preload_once() {
+        let server = SseServer::start_timed(vec![
+            (sse_text_turn("alpha-answer"), std::time::Duration::ZERO),
+            (sse_text_turn("beta-answer"), std::time::Duration::ZERO),
+        ])
+        .await;
+        let dir = tempfile::tempdir().expect("workdir");
+        let mut config = sse_config(server.port);
+        config.api.context_window = Some(200_000);
+        let runner = dch_loop::Runner::builder(&config, dir.path())
+            .build()
+            .await
+            .expect("offline runner construction");
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let claim = queue_prompt(&state, &tx, "first");
+        correct_prompt(&tx, claim, "first rewritten");
+        drop(tx);
+
+        let driver = tokio::spawn(drive_submissions_with(
+            runner,
+            rx,
+            state.clone(),
+            shutdown_flag(false),
+            parked_transcript(),
+            Some("# PRELOAD-MARKER".to_owned()),
+        ));
+        wait_until(|| {
+            claimed(&state).len() == 2
+                && server
+                    .bodies()
+                    .iter()
+                    .filter(|body| body.contains("\"messages\""))
+                    .count()
+                    == 2
+        })
+        .await;
+        driver.abort();
+        let bodies: Vec<String> = server
+            .bodies()
+            .into_iter()
+            .filter(|body| body.contains("\"messages\""))
+            .collect();
+        assert_eq!(bodies.len(), 2, "the prompt, then its correction");
+        assert_eq!(
+            bodies[1].matches("PRELOAD-MARKER").count(),
+            1,
+            "the correction cut the preloaded turn away, so it carries the preload itself — once: {}",
+            bodies[1]
+        );
+        assert!(
+            bodies[1].contains("first rewritten") && !bodies[1].contains("alpha-answer"),
+            "the superseded turn is gone and the rewording stands: {}",
+            bodies[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_correction_after_a_skill_turn_does_not_replay_the_skill_flag_preload() {
+        let server = SseServer::start_timed(vec![
+            (sse_text_turn("alpha-answer"), std::time::Duration::ZERO),
+            (sse_text_turn("beta-answer"), std::time::Duration::ZERO),
+            (sse_text_turn("gamma-answer"), std::time::Duration::ZERO),
+        ])
+        .await;
+        let dir = tempfile::tempdir().expect("workdir");
+        std::fs::create_dir_all(dir.path().join(".agents/skills/pdf")).expect("mkdirs");
+        std::fs::write(
+            dir.path().join(".agents/skills/pdf/SKILL.md"),
+            "---\nname: pdf\ndescription: d.\n---\n# PDF\n\nFill the form.\n",
+        )
+        .expect("write the skill");
+        let mut config = sse_config(server.port);
+        config.api.context_window = Some(200_000);
+        let runner = dch_loop::Runner::builder(&config, dir.path())
+            .build()
+            .await
+            .expect("offline runner construction");
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let claim = queue_prompt(&state, &tx, "first");
+        tx.send(Submission::Command {
+            command: SessionCommand::LoadSkill {
+                name: "pdf".to_owned(),
+                args: None,
+            },
+        })
+        .expect("driver channel open");
+        correct_prompt(&tx, claim, "first rewritten");
+        drop(tx);
+
+        let driver = tokio::spawn(drive_submissions_with(
+            runner,
+            rx,
+            state.clone(),
+            shutdown_flag(false),
+            parked_transcript(),
+            Some("# PRELOAD-MARKER".to_owned()),
+        ));
+        wait_until(|| {
+            claimed(&state).len() == 3
+                && server
+                    .bodies()
+                    .iter()
+                    .filter(|body| body.contains("\"messages\""))
+                    .count()
+                    == 3
+        })
+        .await;
+        driver.abort();
+        let bodies: Vec<String> = server
+            .bodies()
+            .into_iter()
+            .filter(|body| body.contains("\"messages\""))
+            .collect();
+        assert_eq!(
+            bodies.len(),
+            3,
+            "the prompt, the skill turn, the correction"
+        );
+        assert_eq!(
+            bodies[0].matches("PRELOAD-MARKER").count(),
+            1,
+            "the first turn carries the flag's preload once"
+        );
+        assert!(
+            bodies[1].contains("Fill the form."),
+            "the /skill turn ran between the prompt and its correction: {}",
+            bodies[1]
+        );
+        assert!(
+            bodies[2].contains("first rewritten"),
+            "the correction ran as an ordinary turn: {}",
+            bodies[2]
+        );
+        assert_eq!(
+            bodies[2].matches("PRELOAD-MARKER").count(),
+            1,
+            "one preload before the model: the standing preloaded turn is never doubled by a replay: {}",
+            bodies[2]
+        );
     }
 
     #[tokio::test]
