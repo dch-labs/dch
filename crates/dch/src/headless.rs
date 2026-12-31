@@ -603,6 +603,7 @@ async fn run_headless_inner(
     say_dropped_overlay(&built.dropped_overlay);
     let ConstructedRun {
         prompt,
+        skill_preload,
         mut runner,
         api,
         streams_answer,
@@ -628,14 +629,14 @@ async fn run_headless_inner(
         crate::resume::ResumeControl::Resumed(outcome) => outcome.messages.clone(),
         crate::resume::ResumeControl::Fresh { .. } => Vec::new(),
     };
-    let naming = saver.title().is_none().then(|| {
-        arm_naming_task(
-            &api,
-            &runner.committed_history(),
-            &prompt,
-            crate::telemetry::wire_tap(&telemetry.handle),
-        )
-    });
+    let naming = arm_run_naming(
+        &saver,
+        &api,
+        &runner,
+        &prompt,
+        skill_preload.as_deref(),
+        crate::telemetry::wire_tap(&telemetry.handle),
+    );
     let result = runner.run(&prompt).await;
     let turn_outputs = runner.session_turn_outputs();
     let outcome = match &result {
@@ -694,6 +695,26 @@ async fn run_headless_inner(
 /// timeout.
 const NAMING_SETTLE_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Arm the run's naming side-call when the session still stands untitled.
+///
+/// The run's half of the title bookkeeping: an untitled saver arms
+/// [`arm_naming_task`] with the run's prompt — the `--skill` preload cut
+/// off its subject — and the wire tap the recorder's handle builds; a
+/// session that already carries a title arms nothing.
+fn arm_run_naming(
+    saver: &crate::session::SessionSaver,
+    api: &dch_config::ApiConfig,
+    runner: &dch_loop::Runner,
+    prompt: &str,
+    preload: Option<&str>,
+    tap: Option<std::sync::Arc<dyn loopctl::provider::wire::WireTap>>,
+) -> Option<tokio::task::JoinHandle<Option<String>>> {
+    saver
+        .title()
+        .is_none()
+        .then(|| arm_naming_task(api, &runner.committed_history(), prompt, preload, tap))
+}
+
 /// Arm the session's one-shot naming side call.
 ///
 /// Fires beside the run — the session's own provider, its thinking
@@ -701,15 +722,19 @@ const NAMING_SETTLE_BUDGET: std::time::Duration = std::time::Duration::from_secs
 /// works, bounded by the spawn's own request timeout;
 /// [`settle_naming`] decides how long the outcome waits on it. The
 /// subject coins from the conversation's first user prompt, the arming
-/// prompt standing in for the fresh session that has no history yet.
+/// prompt standing in for the fresh session that has no history yet; the
+/// `--skill` preload the arming prompt carries is cut off the subject, so
+/// the title names the user's ask rather than the skill
+/// ([`crate::messages::naming_subject`]).
 fn arm_naming_task(
     api: &dch_config::ApiConfig,
     history: &[loopctl::message::Message],
     prompt: &str,
+    preload: Option<&str>,
     tap: Option<std::sync::Arc<dyn loopctl::provider::wire::WireTap>>,
 ) -> tokio::task::JoinHandle<Option<String>> {
     let naming_api = api.clone();
-    let naming_prompt = crate::messages::naming_subject(history, prompt);
+    let naming_prompt = crate::messages::naming_subject(history, prompt, preload);
     tokio::spawn(async move {
         tokio::time::timeout(
             std::time::Duration::from_secs(30),
@@ -1022,8 +1047,18 @@ struct ConstructedRun {
     /// The resolved task text for the run.
     ///
     /// Fixed before any config or agent work begins, and handed to the
-    /// runner unchanged once construction has succeeded.
+    /// runner unchanged once construction has succeeded — with the `--skill`
+    /// preload riding ahead of it when the flag named any
+    /// ([`ConstructedRun::skill_preload`]).
     prompt: String,
+
+    /// The `--skill` preload the run's prompt carries, when the flag named any.
+    ///
+    /// The rendered instructions riding ahead of the prompt; the session's
+    /// naming call cuts them off its subject, so the title describes the
+    /// user's ask rather than the skill the turn carried
+    /// ([`crate::messages::naming_subject`]).
+    skill_preload: Option<String>,
 
     /// The built agent.
     ///
@@ -1265,9 +1300,8 @@ async fn construct_run(
             let _recorded = runner.record_resumed_read(&path).await;
         }
     }
-    let prompt = match load_requested_skills(&runner, control, &args.config.skill) {
-        Ok(prefix) if prefix.is_empty() => prompt,
-        Ok(prefix) => format!("{prefix}\n\n{prompt}"),
+    let skill_preload = match load_requested_skills(&runner, control, &args.config.skill) {
+        Ok(prefix) => (!prefix.is_empty()).then_some(prefix),
         Err(message) => {
             return Err(abandon_construction(
                 install,
@@ -1277,9 +1311,14 @@ async fn construct_run(
             .await);
         }
     };
+    let prompt = match &skill_preload {
+        Some(prefix) => format!("{prefix}\n\n{prompt}"),
+        None => prompt,
+    };
     let model = config.api.model.clone();
     Ok(ConstructedRun {
         prompt,
+        skill_preload,
         runner,
         workdir,
         model,

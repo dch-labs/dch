@@ -191,6 +191,42 @@ fn headless_skill_flag_prepends_the_body() {
 }
 
 #[test]
+fn headless_skill_flag_names_the_session_from_the_task_not_the_preload() {
+    let sb = Sandbox::sse(vec![sse_text_turn("ok")]);
+    let dir = sb.workdir().join(".agents/skills/bulk");
+    std::fs::create_dir_all(&dir).expect("the skill directory");
+    std::fs::write(
+        dir.join("SKILL.md"),
+        format!(
+            "---\nname: bulk\ndescription: Use when a form is filled.\n---\n# Bulk work\n\n{}\n",
+            "SKILLBODY".repeat(400)
+        ),
+    )
+    .expect("the skill file");
+    let out = sb.dch(&["--skill", "bulk", "fill the tax form"]);
+    assert!(
+        out.status.success(),
+        "the run completes: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let namings = sb.naming_requests();
+    assert_eq!(
+        namings.len(),
+        1,
+        "the untitled run fires one naming call: {namings:?}"
+    );
+    let body = namings.first().expect("the naming call went out");
+    assert!(
+        body.contains("fill the tax form"),
+        "the title coins from the user's own task, not the skill the turn carried: {body}"
+    );
+    assert!(
+        !body.contains("SKILLBODY"),
+        "the skill's body stays out of the naming call — past the cap it would fill the whole prompt: {body}"
+    );
+}
+
+#[test]
 fn headless_unknown_skill_exits_with_the_config_error() {
     let sb = Sandbox::sse(vec![sse_text_turn("ok")]);
     plant_skill(sb.workdir(), ".agents/skills", "pdf");
