@@ -367,13 +367,14 @@ fn headless_saver(
     control: &crate::resume::ResumeControl,
     defaults_hash: u64,
 ) -> crate::session::SessionSaver {
-    let (resumed_history, document_model, resumed_mode) = match control {
+    let (resumed_history, document_model, resumed_mode, resumed_subject) = match control {
         crate::resume::ResumeControl::Resumed(outcome) => (
             outcome.history.clone(),
             Some(outcome.model.clone()),
             outcome.permission_mode,
+            outcome.naming_subject.clone(),
         ),
-        crate::resume::ResumeControl::Fresh { .. } => (Vec::new(), None, None),
+        crate::resume::ResumeControl::Fresh { .. } => (Vec::new(), None, None, None),
     };
     let permission_mode = flags.mode.or(resumed_mode);
     let saver = match saver_root {
@@ -389,6 +390,7 @@ fn headless_saver(
     };
     let saver = saver
         .with_title(title)
+        .with_naming_subject(resumed_subject)
         .with_permission_mode(permission_mode)
         .with_overlay(facts.overlay.clone())
         .with_history(resumed_history)
@@ -629,8 +631,8 @@ async fn run_headless_inner(
         crate::resume::ResumeControl::Resumed(outcome) => outcome.messages.clone(),
         crate::resume::ResumeControl::Fresh { .. } => Vec::new(),
     };
-    let naming = arm_run_naming(
-        &saver,
+    let (saver, naming) = arm_run_naming(
+        saver,
         &api,
         &runner,
         &prompt,
@@ -695,24 +697,54 @@ async fn run_headless_inner(
 /// timeout.
 const NAMING_SETTLE_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// The task-only subject a session's naming call coins from.
+///
+/// The subject saved with the session when one was recorded — a resumed
+/// untitled session names from the ask its opening turn carried, the
+/// `--skill` preload the run that coined it may have wrapped round it cut
+/// away already — else the conversation's own reading, the first user
+/// prompt with the `--skill` preload this run carries cut off it
+/// ([`crate::messages::naming_subject`]).
+fn naming_subject_of(
+    saver: &crate::session::SessionSaver,
+    history: &[loopctl::message::Message],
+    prompt: &str,
+    preload: Option<&str>,
+) -> String {
+    saver.naming_subject().map_or_else(
+        || crate::messages::naming_subject(history, prompt, preload),
+        str::to_owned,
+    )
+}
+
 /// Arm the run's naming side-call when the session still stands untitled.
 ///
 /// The run's half of the title bookkeeping: an untitled saver arms
-/// [`arm_naming_task`] with the run's prompt — the `--skill` preload cut
-/// off its subject — and the wire tap the recorder's handle builds; a
-/// session that already carries a title arms nothing.
+/// [`arm_naming_task`] with the task-only subject ([`naming_subject_of`])
+/// and the wire tap the recorder's handle builds; a session that already
+/// carries a title arms nothing. The subject is recorded on the saver
+/// before the call is armed — whether or not it answers — so a naming
+/// call that fails leaves it on disk, and the retry a resumed session
+/// makes names from the same ask. The saver comes back beside the handle,
+/// carrying the mark.
 fn arm_run_naming(
-    saver: &crate::session::SessionSaver,
+    saver: crate::session::SessionSaver,
     api: &dch_config::ApiConfig,
     runner: &dch_loop::Runner,
     prompt: &str,
     preload: Option<&str>,
     tap: Option<std::sync::Arc<dyn loopctl::provider::wire::WireTap>>,
-) -> Option<tokio::task::JoinHandle<Option<String>>> {
-    saver
+) -> (
+    crate::session::SessionSaver,
+    Option<tokio::task::JoinHandle<Option<String>>>,
+) {
+    let subject = naming_subject_of(&saver, &runner.committed_history(), prompt, preload);
+    let saver = saver.with_naming_subject(Some(subject.clone()));
+    let naming = saver
         .title()
         .is_none()
-        .then(|| arm_naming_task(api, &runner.committed_history(), prompt, preload, tap))
+        .then(|| arm_naming_task(api, &subject, tap));
+    (saver, naming)
 }
 
 /// Arm the session's one-shot naming side call.
@@ -720,21 +752,17 @@ fn arm_run_naming(
 /// Fires beside the run — the session's own provider, its thinking
 /// budget stripped, no tools — so the title can land while the run
 /// works, bounded by the spawn's own request timeout;
-/// [`settle_naming`] decides how long the outcome waits on it. The
-/// subject coins from the conversation's first user prompt, the arming
-/// prompt standing in for the fresh session that has no history yet; the
-/// `--skill` preload the arming prompt carries is cut off the subject, so
-/// the title names the user's ask rather than the skill
-/// ([`crate::messages::naming_subject`]).
+/// [`settle_naming`] decides how long the outcome waits on it. `subject`
+/// is the prompt the title coins from — the task-only subject
+/// [`naming_subject_of`] settled, the `--skill` preload already cut off
+/// it — handed to the naming call as written.
 fn arm_naming_task(
     api: &dch_config::ApiConfig,
-    history: &[loopctl::message::Message],
-    prompt: &str,
-    preload: Option<&str>,
+    subject: &str,
     tap: Option<std::sync::Arc<dyn loopctl::provider::wire::WireTap>>,
 ) -> tokio::task::JoinHandle<Option<String>> {
     let naming_api = api.clone();
-    let naming_prompt = crate::messages::naming_subject(history, prompt, preload);
+    let naming_prompt = subject.to_string();
     tokio::spawn(async move {
         tokio::time::timeout(
             std::time::Duration::from_secs(30),
@@ -2210,20 +2238,22 @@ mod tests {
             },
             redact: false,
         };
-        let control = crate::resume::ResumeControl::Resumed(crate::resume::ResumeOutcome {
-            session_id: id,
-            model: "test-model".to_string(),
-            permission_mode: None,
-            overlay: adopted.clone(),
-            history: Vec::new(),
-            defaults_hash: None,
-            saved_at: chrono::Utc::now(),
-            messages: Vec::new(),
-            tokens: crate::session::SessionTokens::default(),
-            machine: None,
-            machine_compactions: 0,
-            title: None,
-        });
+        let control =
+            crate::resume::ResumeControl::Resumed(Box::new(crate::resume::ResumeOutcome {
+                session_id: id,
+                model: "test-model".to_string(),
+                permission_mode: None,
+                overlay: adopted.clone(),
+                history: Vec::new(),
+                defaults_hash: None,
+                saved_at: chrono::Utc::now(),
+                messages: Vec::new(),
+                tokens: crate::session::SessionTokens::default(),
+                machine: None,
+                machine_compactions: 0,
+                title: None,
+                naming_subject: None,
+            }));
         let saver = headless_saver(
             &facts,
             id,
@@ -2314,20 +2344,22 @@ mod tests {
             },
             redact: false,
         };
-        let control = crate::resume::ResumeControl::Resumed(crate::resume::ResumeOutcome {
-            session_id: id,
-            model: "m-saved".to_string(),
-            permission_mode: None,
-            overlay: layer.clone(),
-            history: Vec::new(),
-            defaults_hash: None,
-            saved_at: chrono::Utc::now(),
-            messages: Vec::new(),
-            tokens: crate::session::SessionTokens::default(),
-            machine: None,
-            machine_compactions: 0,
-            title: None,
-        });
+        let control =
+            crate::resume::ResumeControl::Resumed(Box::new(crate::resume::ResumeOutcome {
+                session_id: id,
+                model: "m-saved".to_string(),
+                permission_mode: None,
+                overlay: layer.clone(),
+                history: Vec::new(),
+                defaults_hash: None,
+                saved_at: chrono::Utc::now(),
+                messages: Vec::new(),
+                tokens: crate::session::SessionTokens::default(),
+                machine: None,
+                machine_compactions: 0,
+                title: None,
+                naming_subject: None,
+            }));
         let saver = headless_saver(
             &facts,
             id,
@@ -2395,20 +2427,22 @@ mod tests {
             },
             redact: false,
         };
-        let control = crate::resume::ResumeControl::Resumed(crate::resume::ResumeOutcome {
-            session_id: id,
-            model: "test-model".to_string(),
-            permission_mode: None,
-            overlay: adopted.clone(),
-            history: Vec::new(),
-            defaults_hash: None,
-            saved_at: chrono::Utc::now(),
-            messages: Vec::new(),
-            tokens: crate::session::SessionTokens::default(),
-            machine: None,
-            machine_compactions: 0,
-            title: None,
-        });
+        let control =
+            crate::resume::ResumeControl::Resumed(Box::new(crate::resume::ResumeOutcome {
+                session_id: id,
+                model: "test-model".to_string(),
+                permission_mode: None,
+                overlay: adopted.clone(),
+                history: Vec::new(),
+                defaults_hash: None,
+                saved_at: chrono::Utc::now(),
+                messages: Vec::new(),
+                tokens: crate::session::SessionTokens::default(),
+                machine: None,
+                machine_compactions: 0,
+                title: None,
+                naming_subject: None,
+            }));
         let saver = headless_saver(
             &facts,
             id,
@@ -2763,20 +2797,22 @@ mod tests {
             "--config",
             config_path.to_str().unwrap(),
         ]);
-        let control = crate::resume::ResumeControl::Resumed(crate::resume::ResumeOutcome {
-            session_id: id,
-            model: "test-model".to_string(),
-            permission_mode: None,
-            overlay: dch_config::SessionOverlay::new(),
-            history: Vec::new(),
-            defaults_hash: None,
-            saved_at: chrono::Utc::now(),
-            messages: Vec::new(),
-            tokens: crate::session::SessionTokens::default(),
-            machine: None,
-            machine_compactions: 0,
-            title: None,
-        });
+        let control =
+            crate::resume::ResumeControl::Resumed(Box::new(crate::resume::ResumeOutcome {
+                session_id: id,
+                model: "test-model".to_string(),
+                permission_mode: None,
+                overlay: dch_config::SessionOverlay::new(),
+                history: Vec::new(),
+                defaults_hash: None,
+                saved_at: chrono::Utc::now(),
+                messages: Vec::new(),
+                tokens: crate::session::SessionTokens::default(),
+                machine: None,
+                machine_compactions: 0,
+                title: None,
+                naming_subject: None,
+            }));
         let code = run_headless_rooted(
             &args,
             crate::signals::install_construction_handler(|| {}),
@@ -2846,20 +2882,22 @@ mod tests {
             "--done-file",
             done.to_str().unwrap(),
         ]);
-        let control = crate::resume::ResumeControl::Resumed(crate::resume::ResumeOutcome {
-            session_id: id,
-            model: "test-model".to_string(),
-            permission_mode: None,
-            overlay: dch_config::SessionOverlay::new(),
-            history: Vec::new(),
-            defaults_hash: None,
-            saved_at: chrono::Utc::now(),
-            messages: Vec::new(),
-            tokens: crate::session::SessionTokens::default(),
-            machine: None,
-            machine_compactions: 0,
-            title: None,
-        });
+        let control =
+            crate::resume::ResumeControl::Resumed(Box::new(crate::resume::ResumeOutcome {
+                session_id: id,
+                model: "test-model".to_string(),
+                permission_mode: None,
+                overlay: dch_config::SessionOverlay::new(),
+                history: Vec::new(),
+                defaults_hash: None,
+                saved_at: chrono::Utc::now(),
+                messages: Vec::new(),
+                tokens: crate::session::SessionTokens::default(),
+                machine: None,
+                machine_compactions: 0,
+                title: None,
+                naming_subject: None,
+            }));
         let code = run_headless_rooted(
             &args,
             crate::signals::install_construction_handler(|| {}),
@@ -2915,20 +2953,22 @@ mod tests {
         )
         .expect("the healthy pair saves");
         let args = parse(&["continue", "--config", config_path.to_str().unwrap()]);
-        let control = crate::resume::ResumeControl::Resumed(crate::resume::ResumeOutcome {
-            session_id: id,
-            model: "test-model".to_string(),
-            permission_mode: None,
-            overlay: dch_config::SessionOverlay::new(),
-            history: Vec::new(),
-            defaults_hash: None,
-            saved_at: chrono::Utc::now(),
-            messages: Vec::new(),
-            tokens: crate::session::SessionTokens::default(),
-            machine: None,
-            machine_compactions: 0,
-            title: None,
-        });
+        let control =
+            crate::resume::ResumeControl::Resumed(Box::new(crate::resume::ResumeOutcome {
+                session_id: id,
+                model: "test-model".to_string(),
+                permission_mode: None,
+                overlay: dch_config::SessionOverlay::new(),
+                history: Vec::new(),
+                defaults_hash: None,
+                saved_at: chrono::Utc::now(),
+                messages: Vec::new(),
+                tokens: crate::session::SessionTokens::default(),
+                machine: None,
+                machine_compactions: 0,
+                title: None,
+                naming_subject: None,
+            }));
         let code = run_headless_rooted(
             &args,
             crate::signals::install_construction_handler(|| {}),
@@ -3626,20 +3666,22 @@ mod tests {
                 server
             })]),
         );
-        let control = crate::resume::ResumeControl::Resumed(crate::resume::ResumeOutcome {
-            session_id: uuid::Uuid::new_v4(),
-            model: "the session's model".to_string(),
-            permission_mode: None,
-            overlay,
-            history: Vec::new(),
-            defaults_hash: None,
-            saved_at: chrono::Utc::now(),
-            messages: Vec::new(),
-            tokens: crate::session::SessionTokens::default(),
-            machine: None,
-            machine_compactions: 0,
-            title: None,
-        });
+        let control =
+            crate::resume::ResumeControl::Resumed(Box::new(crate::resume::ResumeOutcome {
+                session_id: uuid::Uuid::new_v4(),
+                model: "the session's model".to_string(),
+                permission_mode: None,
+                overlay,
+                history: Vec::new(),
+                defaults_hash: None,
+                saved_at: chrono::Utc::now(),
+                messages: Vec::new(),
+                tokens: crate::session::SessionTokens::default(),
+                machine: None,
+                machine_compactions: 0,
+                title: None,
+                naming_subject: None,
+            }));
         let launch = resolve_launch(&args, &control).expect("the resume resolves without them");
         let refused_paths = |entries: &[(Vec<String>, toml::Value)]| {
             entries
@@ -4126,20 +4168,22 @@ mod tests {
         std::fs::write(&path, "[api]\nmodel = \"qwen\"\n").unwrap();
         let config_path = path.display().to_string();
 
-        let resumed = crate::resume::ResumeControl::Resumed(crate::resume::ResumeOutcome {
-            session_id: uuid::Uuid::nil(),
-            model: "qwen".to_string(),
-            permission_mode: Some(dch_config::PermissionMode::Interactive),
-            overlay: dch_config::SessionOverlay::new(),
-            history: Vec::new(),
-            defaults_hash: None,
-            saved_at: chrono::Utc::now(),
-            messages: Vec::new(),
-            tokens: crate::session::SessionTokens::default(),
-            machine: None,
-            machine_compactions: 0,
-            title: None,
-        });
+        let resumed =
+            crate::resume::ResumeControl::Resumed(Box::new(crate::resume::ResumeOutcome {
+                session_id: uuid::Uuid::nil(),
+                model: "qwen".to_string(),
+                permission_mode: Some(dch_config::PermissionMode::Interactive),
+                overlay: dch_config::SessionOverlay::new(),
+                history: Vec::new(),
+                defaults_hash: None,
+                saved_at: chrono::Utc::now(),
+                messages: Vec::new(),
+                tokens: crate::session::SessionTokens::default(),
+                machine: None,
+                machine_compactions: 0,
+                title: None,
+                naming_subject: None,
+            }));
         let bare = parse(&["--config", &config_path]);
         let config = resolve_launch(&bare, &resumed).unwrap().effective;
         assert_eq!(
@@ -4189,20 +4233,22 @@ mod tests {
             "a fresh run: the flag beats the selected entry's own dial"
         );
 
-        let resumed = crate::resume::ResumeControl::Resumed(crate::resume::ResumeOutcome {
-            session_id: uuid::Uuid::nil(),
-            model: "glm".to_string(),
-            permission_mode: None,
-            overlay: dch_config::SessionOverlay::new(),
-            history: Vec::new(),
-            defaults_hash: None,
-            saved_at: chrono::Utc::now(),
-            messages: Vec::new(),
-            tokens: crate::session::SessionTokens::default(),
-            machine: None,
-            machine_compactions: 0,
-            title: None,
-        });
+        let resumed =
+            crate::resume::ResumeControl::Resumed(Box::new(crate::resume::ResumeOutcome {
+                session_id: uuid::Uuid::nil(),
+                model: "glm".to_string(),
+                permission_mode: None,
+                overlay: dch_config::SessionOverlay::new(),
+                history: Vec::new(),
+                defaults_hash: None,
+                saved_at: chrono::Utc::now(),
+                messages: Vec::new(),
+                tokens: crate::session::SessionTokens::default(),
+                machine: None,
+                machine_compactions: 0,
+                title: None,
+                naming_subject: None,
+            }));
         let resumed_config = resolve_launch(&args, &resumed).unwrap().effective;
         assert_eq!(
             resumed_config.api.reasoning_effort.as_deref(),
@@ -5083,6 +5129,7 @@ mod tests {
             tokens: crate::session::SessionTokens::default(),
             machine_compactions: 0,
             title: None,
+            naming_subject: None,
             permission_mode: None,
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
@@ -5100,7 +5147,7 @@ mod tests {
             &args,
             crate::signals::install_construction_handler(|| {}),
             sessions.path().to_path_buf(),
-            crate::resume::ResumeControl::Resumed(outcome),
+            crate::resume::ResumeControl::Resumed(Box::new(outcome)),
         )
         .await;
         assert_eq!(code, 0, "the resumed run itself succeeds");
@@ -5134,6 +5181,117 @@ mod tests {
             meta.title,
             Some("Canned Session Title".to_string()),
             "the retry's answer titles the session"
+        );
+    }
+
+    /// A resumed untitled session whose first run carried a `--skill`
+    /// preload names its retry from the task alone.
+    ///
+    /// Run 1 is `--skill bulk` with the naming call stalled past its
+    /// budget: the run settles untitled, and the task-only subject is
+    /// recorded beside the title — the opening prompt with the preload cut
+    /// away. Run 2 resumes without `--skill` and lets the naming call
+    /// answer: the ask must carry the user's task, never the skill body
+    /// the saved opening turn starts with.
+    #[tokio::test]
+    async fn a_resumed_untitled_session_names_from_the_task_a_skill_preload_wrapped() {
+        #[cfg(unix)]
+        let _hush = hush_stderr();
+        let _signal_lock = SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let skills = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(skills.path().join("bulk")).unwrap();
+        std::fs::write(
+            skills.path().join("bulk/SKILL.md"),
+            format!(
+                "---\nname: bulk\ndescription: d.\n---\n# Bulk\n\n{}\n",
+                "SKILLBODY ".repeat(300)
+            ),
+        )
+        .unwrap();
+        let config_path = dir.path().join("config.toml");
+        let config_for = |server: &TurnServer| {
+            format!(
+                "{}[skills]\nproject = false\nuser = false\ndirs = [\"{}\"]\n",
+                server.config_toml(),
+                skills.path().display()
+            )
+        };
+        let stalling = TurnServer::start_stalling_title().await;
+        std::fs::write(&config_path, config_for(&stalling)).unwrap();
+        let sessions = tempfile::tempdir().unwrap();
+        let done = dir.path().join("done.json");
+        let args = parse(&[
+            "fill the tax form",
+            "--config",
+            config_path.to_str().unwrap(),
+            "--done-file",
+            done.to_str().unwrap(),
+            "--skill",
+            "bulk",
+        ]);
+        let code = run_headless_rooted(
+            &args,
+            crate::signals::install_construction_handler(|| {}),
+            sessions.path().to_path_buf(),
+            fresh_control(),
+        )
+        .await;
+        assert_eq!(code, 0, "the first run settles untitled at its budget");
+        assert_eq!(
+            stalling.naming_bodies().len(),
+            1,
+            "the untitled first run armed its naming call"
+        );
+        let saved = session_ids(sessions.path());
+        assert_eq!(saved.len(), 1, "the first run saved one session");
+        let meta =
+            crate::session::load_with_meta_in(*saved.first().unwrap(), sessions.path()).unwrap();
+        assert_eq!(
+            meta.title, None,
+            "the stalled naming call left the session untitled"
+        );
+        assert_eq!(
+            meta.naming_subject.as_deref(),
+            Some("fill the tax form"),
+            "the task-only subject was recorded beside the title, the preload cut away"
+        );
+
+        let answering = TurnServer::start().await;
+        std::fs::write(&config_path, config_for(&answering)).unwrap();
+        let outcome = crate::resume::load_for_resume_in(*saved.first().unwrap(), sessions.path())
+            .expect("the saved session loads");
+        let args = parse(&[
+            "continue",
+            "--config",
+            config_path.to_str().unwrap(),
+            "--done-file",
+            done.to_str().unwrap(),
+        ]);
+        let code = run_headless_rooted(
+            &args,
+            crate::signals::install_construction_handler(|| {}),
+            sessions.path().to_path_buf(),
+            crate::resume::ResumeControl::Resumed(Box::new(outcome)),
+        )
+        .await;
+        assert_eq!(code, 0, "the resumed run succeeds");
+        let naming = answering.naming_bodies();
+        assert_eq!(
+            naming.len(),
+            1,
+            "the resumed untitled session fires its naming retry"
+        );
+        let body = naming.first().expect("the naming call went out");
+        assert!(
+            body.contains("fill the tax form"),
+            "the retry names from the user's own task: {body}"
+        );
+        assert!(
+            !body.contains("SKILLBODY"),
+            "the saved skill body stays out of the naming retry: {body}"
         );
     }
 

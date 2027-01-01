@@ -988,4 +988,165 @@ mod tests {
             "the error must name the server and the missing tool: {msg}"
         );
     }
+
+    /// One `bulk` skill whose body and bundled `LONG.md` are `chars` ASCII
+    /// characters long, discovered from a tempdir root.
+    ///
+    /// The fixture the dispatch-cap boundary pins share: an activation and
+    /// a resource read of the same length, so the two halves of the
+    /// boundary measure the same corpus.
+    fn a_skill_past_the_dispatch_cap(chars: usize) -> (TempDir, Arc<SkillIndex>) {
+        let dir = TempDir::new().expect("tempdir");
+        let skill_dir = dir.path().join(".agents/skills/bulk");
+        std::fs::create_dir_all(&skill_dir).expect("mkdirs");
+        let body = "a".repeat(chars);
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            format!("---\nname: bulk\ndescription: Does bulk.\n---\n{body}\n"),
+        )
+        .expect("write SKILL.md");
+        std::fs::write(skill_dir.join("LONG.md"), &body).expect("write LONG.md");
+        let roots = [dch_tools::skills::SkillRoot {
+            source: dch_tools::skills::SkillSource {
+                scope: dch_tools::skills::SkillScope::Project,
+                label: dch_tools::skills::RootLabel::Agents,
+                root: dir.path().join(".agents/skills"),
+                depth: 0,
+            },
+        }];
+        let report = dch_tools::skills::discover(
+            &roots,
+            &dch_tools::skills::DiscoverOptions::default(),
+            &dch_tools::skills::NoFilter,
+        );
+        (dir, Arc::new(report.index))
+    }
+
+    /// Dispatch the `Skill` tool through the runner's own pipeline — the
+    /// `[runner] max_tool_output_chars` cap layer included — and return the
+    /// text the model is handed and the cap that cut it.
+    async fn dispatch_skill_through_the_pipeline(
+        skills: &Arc<SkillIndex>,
+        input: Value,
+    ) -> (String, usize) {
+        let fs_session = FileSession::new(PathBuf::from("."));
+        let windows = read_windows_for(&dch_config::RunnerConfig::default());
+        let (_advertised, core) = compose_twin_registries(
+            &[],
+            &fs_session,
+            windows,
+            true,
+            true,
+            &[],
+            SkillInputs {
+                index: skills,
+                options: SkillToolOptions::default(),
+            },
+        );
+        let cap = dch_config::RunnerConfig::default().max_tool_output_chars;
+        let pipeline = crate::runner::pipeline::build_pipeline(
+            &crate::runner::test_support::sample_context("/tmp/skill-cap-cwd"),
+            &fs_session,
+            &[],
+            crate::permission::permission_layer(dch_permissions::PermissionMode::Auto, None, false),
+            false,
+            cap,
+            core,
+        )
+        .expect("the dispatch pipeline builds");
+        let mut ctx = loopctl::middleware::ToolDispatchContext {
+            tool_name: "Skill".to_string(),
+            input,
+            call_id: "call_bulk".to_string(),
+            turn_number: 0,
+            cancel: Arc::new(loopctl::cancel::CancelSignal::new()),
+            permission: loopctl::tool::PermissionCheck::Allow,
+            tool_context: loopctl::tool::ToolContext::default(),
+        };
+        let result = pipeline.dispatch(&mut ctx).await;
+        assert!(!result.is_error, "the skill dispatches: {result:?}");
+        (result.output.to_string(), cap)
+    }
+
+    #[tokio::test]
+    async fn a_skill_body_past_the_dispatch_cap_is_cut_at_the_cap() {
+        // The boundary the two budgets disagree on: a body between the
+        // dispatch cap (65,536 characters by default) and the tool's own
+        // `[skills] max_body_bytes` default (131,072) loads whole from the
+        // `Skill` tool and is then cut by the runner's output limiter —
+        // the disagreement whose exemption is deferred as Change 23. This
+        // pin holds the behaviour the docs promise until then, so either
+        // decision — reconcile the defaults or exempt the tool — meets it.
+        let chars = 100_000;
+        let (cap, tool_budget) = (
+            dch_config::RunnerConfig::default().max_tool_output_chars,
+            dch_tools::skills::SkillToolOptions::default().max_body_bytes,
+        );
+        assert!(
+            chars > cap && chars < tool_budget,
+            "the fixture sits between the dispatch cap ({cap}) and the tool's own budget ({tool_budget})"
+        );
+        let (_dir, skills) = a_skill_past_the_dispatch_cap(chars);
+        let (text, dispatched_cap) =
+            dispatch_skill_through_the_pipeline(&skills, serde_json::json!({"skill": "bulk"}))
+                .await;
+        assert_eq!(
+            text.chars().count(),
+            dispatched_cap,
+            "the dispatch limiter cuts the activation at its own cap, markers counted"
+        );
+        assert!(
+            text.ends_with("\n[truncated]"),
+            "the limiter's marker names the cut: {}",
+            &text[text.len().saturating_sub(40)..]
+        );
+        assert!(
+            text.starts_with("<skill_content name=\"bulk\">"),
+            "the wrapper survives the cut; the tail of the body is what went"
+        );
+        assert!(
+            !text.contains("[skill truncated at"),
+            "the tool's own budget did not fire — the body fits max_body_bytes whole"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_skill_resource_past_the_dispatch_cap_is_cut_at_the_cap() {
+        // The resource half of the same boundary: a bundled file between
+        // the dispatch cap and the tool's budget is served whole by the
+        // `Skill` tool and cut by the runner's output limiter.
+        let chars = 100_000;
+        let (cap, tool_budget) = (
+            dch_config::RunnerConfig::default().max_tool_output_chars,
+            dch_tools::skills::SkillToolOptions::default().max_body_bytes,
+        );
+        assert!(
+            chars > cap && chars < tool_budget,
+            "the fixture sits between the dispatch cap ({cap}) and the tool's own budget ({tool_budget})"
+        );
+        let (_dir, skills) = a_skill_past_the_dispatch_cap(chars);
+        let (text, dispatched_cap) = dispatch_skill_through_the_pipeline(
+            &skills,
+            serde_json::json!({"skill": "bulk", "resource": "LONG.md"}),
+        )
+        .await;
+        assert_eq!(
+            text.chars().count(),
+            dispatched_cap,
+            "the dispatch limiter cuts the resource read at its own cap, markers counted"
+        );
+        assert!(
+            text.ends_with("\n[truncated]"),
+            "the limiter's marker names the cut: {}",
+            &text[text.len().saturating_sub(40)..]
+        );
+        assert!(
+            text.starts_with("<skill_resource skill=\"bulk\" path=\"LONG.md\">"),
+            "the resource's header survives the cut"
+        );
+        assert!(
+            !text.contains("[resource truncated at"),
+            "the tool's own budget did not fire — the file fits max_body_bytes whole"
+        );
+    }
 }

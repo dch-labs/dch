@@ -5025,6 +5025,51 @@ fn a_steer_act_refuses_to_duplicate_a_claimed_prompt() {
 }
 
 #[test]
+fn a_retry_press_sends_the_waiting_prompts_run_again() {
+    // The retry of a task the driver handed back to the queue: the press
+    // sends the very `Run` an ordinary submission sends, for the prompt on
+    // screen — the id its row shows — and the press with the view past the
+    // end clamps and sends nothing. A bare app with no driver says so.
+    let mut subject = app();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    subject.set_submit_tx(tx);
+    let _first = subject.push_queued("first".to_string());
+    let second = subject.push_queued("second".to_string());
+    subject.queue.queue_mode = QueueMode::Focused;
+    subject.queue.queue_view = 1;
+    assert!(
+        subject.queue_focused_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)),
+        "the press is swallowed by the section"
+    );
+    let crate::queue::Submission::Run { id } = rx.try_recv().expect("the retry sends the run")
+    else {
+        panic!("the retry travels as a run");
+    };
+    assert_eq!(id, second, "the run names the prompt on screen");
+    assert_eq!(
+        subject.queued_len(),
+        2,
+        "the press sends; the prompt stays until the driver claims it"
+    );
+    subject.queue.queue_view = 9;
+    assert!(subject.queue_focused_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)));
+    assert!(
+        rx.try_recv().is_err(),
+        "a view past the end retries nothing"
+    );
+
+    let mut bare = app();
+    bare.push_queued("only".to_string());
+    bare.queue.queue_mode = QueueMode::Focused;
+    assert!(bare.queue_focused_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)));
+    assert_eq!(
+        bare.notice_text().as_deref(),
+        Some("the driver has gone — nothing more can be sent"),
+        "no driver to take the retry, the notice says so"
+    );
+}
+
+#[test]
 fn an_ask_never_arms_against_a_stale_view() {
     // The arming rule: an ask needs a prompt on screen. A view left
     // pointing past the end — a claim landed since the last frame

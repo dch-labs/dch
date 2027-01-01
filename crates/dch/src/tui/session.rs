@@ -207,12 +207,14 @@ pub(crate) fn launch_saver(
         flag_model,
         coupling,
         redact,
+        naming_subject,
     } = resumed;
     let built = crate::session::SessionSaver::with_model(
         session_id,
         document_model.unwrap_or_else(|| model.clone()),
     )
     .with_title(title)
+    .with_naming_subject(naming_subject)
     .with_permission_mode(permission_mode)
     .with_overlay(overlay.clone())
     .with_history(history)
@@ -308,6 +310,15 @@ pub(crate) struct ResumedFacts {
     /// flag's name, so the layer, the envelope and the next resume agree on
     /// the model the session last ran.
     pub(crate) flag_model: Option<String>,
+
+    /// The task-only subject the resumed session's naming call coins from.
+    ///
+    /// The subject the run that coined it recorded, any `--skill` preload
+    /// cut away: carried onto the saver so a naming retry on a restarted
+    /// session names from the user's ask rather than the preloaded opening
+    /// turn its history holds. `None` for a fresh start and for sessions
+    /// saved before the record existed.
+    pub(crate) naming_subject: Option<String>,
 }
 
 /// The launch identity and the save target it writes through.
@@ -351,6 +362,7 @@ pub(crate) fn launch_identity(
     let mut resumed_permission_mode: Option<dch_config::PermissionMode> = None;
     let mut resumed_history: Vec<String> = Vec::new();
     let mut resumed_model: Option<String> = None;
+    let mut resumed_subject: Option<String> = None;
     let session_id = match control {
         ResumeControl::Resumed(outcome) => {
             resumed_machine = outcome.machine;
@@ -358,6 +370,7 @@ pub(crate) fn launch_identity(
             resumed_permission_mode = outcome.permission_mode;
             resumed_history = outcome.history;
             resumed_model = Some(outcome.model);
+            resumed_subject = outcome.naming_subject;
             app.seed_messages(outcome.messages);
             outcome.session_id
         }
@@ -401,6 +414,7 @@ pub(crate) fn launch_identity(
                     .map(str::to_string),
                 coupling: launch.coupling,
                 redact: launch.redacts_recall(),
+                naming_subject: resumed_subject,
             },
         ),
         session_id,
@@ -2324,6 +2338,9 @@ pub(crate) async fn resume_into_session(
         },
     );
     report_set_aside(session_tx, &set_aside);
+    if let Some(subject) = outcome.naming_subject.clone() {
+        transcript.set_naming_subject_for(target, subject);
+    }
     if let Some(model) = context
         .flags
         .get("api.model")
@@ -2456,6 +2473,7 @@ mod tests {
             tokens: crate::session::SessionTokens::default(),
             machine_compactions: 0,
             title: Some("the file's title".to_string()),
+            naming_subject: None,
             permission_mode: None,
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
@@ -3473,6 +3491,7 @@ mod tests {
             tokens: crate::session::SessionTokens::default(),
             machine_compactions: 0,
             title: None,
+            naming_subject: None,
             permission_mode: None,
             overlay,
             history: Vec::new(),
@@ -3496,7 +3515,7 @@ mod tests {
         let (telemetry, _join) = recorder_over(&kept);
         let (saver, _, _) = launch_identity(
             (&mut app, &state),
-            ResumeControl::Resumed(outcome),
+            ResumeControl::Resumed(Box::new(outcome)),
             (&runner, &telemetry),
             &launch,
             dch_config::PermissionMode::Interactive,
@@ -3569,6 +3588,7 @@ mod tests {
             tokens: crate::session::SessionTokens::default(),
             machine_compactions: 0,
             title: None,
+            naming_subject: None,
             permission_mode: None,
             overlay: stored,
             history: Vec::new(),
@@ -3602,7 +3622,7 @@ mod tests {
         let (telemetry, _join) = recorder_over(&kept);
         let (saver, _, _) = launch_identity(
             (&mut app, &state),
-            ResumeControl::Resumed(outcome),
+            ResumeControl::Resumed(Box::new(outcome)),
             (&runner, &telemetry),
             &launch,
             dch_config::PermissionMode::Interactive,
@@ -3692,6 +3712,7 @@ mod tests {
             tokens: crate::session::SessionTokens::default(),
             machine_compactions: 0,
             title: None,
+            naming_subject: None,
             permission_mode: None,
             overlay: stored.clone(),
             history: Vec::new(),
@@ -3717,7 +3738,7 @@ mod tests {
         let (telemetry, _join) = recorder_over(&kept);
         let (saver, _, _) = launch_identity(
             (&mut app, &state),
-            ResumeControl::Resumed(outcome),
+            ResumeControl::Resumed(Box::new(outcome)),
             (&runner, &telemetry),
             &launch,
             dch_config::PermissionMode::Interactive,
@@ -3806,6 +3827,7 @@ mod tests {
             tokens: crate::session::SessionTokens::default(),
             machine_compactions: 0,
             title: Some("the saved title".to_string()),
+            naming_subject: None,
             permission_mode: Some(dch_config::PermissionMode::Auto),
             overlay: stored,
             history: Vec::new(),
@@ -3829,7 +3851,7 @@ mod tests {
         let (telemetry, _join) = recorder_over(&kept);
         let (saver, _, _) = launch_identity(
             (&mut app, &state),
-            ResumeControl::Resumed(outcome),
+            ResumeControl::Resumed(Box::new(outcome)),
             (&runner, &telemetry),
             &launch,
             dch_config::PermissionMode::ReadOnly,
@@ -3910,6 +3932,7 @@ mod tests {
             tokens: crate::session::SessionTokens::default(),
             machine_compactions: 0,
             title: None,
+            naming_subject: None,
             permission_mode: None,
             overlay: stored.clone(),
             history: Vec::new(),
@@ -3934,7 +3957,7 @@ mod tests {
         };
         let (saver, id, _machine) = launch_identity(
             (&mut app, &state),
-            ResumeControl::Resumed(outcome()),
+            ResumeControl::Resumed(Box::new(outcome())),
             (&runner, &telemetry),
             &launch,
             dch_config::PermissionMode::Interactive,
@@ -3984,7 +4007,7 @@ mod tests {
         let (telemetry, _join) = recorder_over(&kept);
         let (saver, _, _) = launch_identity(
             (&mut app, &state),
-            ResumeControl::Resumed(outcome()),
+            ResumeControl::Resumed(Box::new(outcome())),
             (&runner, &telemetry),
             &launch,
             dch_config::PermissionMode::Interactive,
@@ -5477,13 +5500,14 @@ mod tests {
             machine: None,
             machine_compactions: 0,
             title: None,
+            naming_subject: None,
             permission_mode: None,
             overlay: dch_config::SessionOverlay::new(),
             history: vec!["first".to_string(), "second".to_string()],
             defaults_hash: None,
             saved_at: chrono::Utc::now(),
         };
-        seed_resumed_recall(&ResumeControl::Resumed(outcome), &cell, &mut app);
+        seed_resumed_recall(&ResumeControl::Resumed(Box::new(outcome)), &cell, &mut app);
         assert_eq!(
             cell.snapshot(),
             vec!["first".to_string(), "second".to_string()],
@@ -5528,13 +5552,14 @@ mod tests {
             machine: Some(Vec::new()),
             machine_compactions: 0,
             title: None,
+            naming_subject: None,
             permission_mode: None,
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
             defaults_hash: None,
             saved_at: chrono::Utc::now(),
         };
-        let history = resume_history_for_launch(&ResumeControl::Resumed(outcome), false);
+        let history = resume_history_for_launch(&ResumeControl::Resumed(Box::new(outcome)), false);
         assert!(
             history.is_some_and(|history| history.is_empty()),
             "a resumed control mounts its own machine record, whatever it holds"
@@ -5606,6 +5631,7 @@ mod tests {
             machine: None,
             machine_compactions: 0,
             title: None,
+            naming_subject: None,
             permission_mode: None,
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),

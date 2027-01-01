@@ -39,18 +39,29 @@ use crate::session::SessionSummary;
 /// warning) and a resume that degraded — the warning, when present,
 /// is the mode's to render (stderr in headless; in the TUI, a stderr
 /// line at startup — which survives a construction failure — plus a
-/// system note in the conversation).
+/// system note in the conversation). The outcome rides boxed: it is the
+/// enum's bulk, and a pointer keeps the control — and every place it is
+/// handed through — the size of a `Fresh`, whatever fields the outcome
+/// grows.
 #[derive(Debug)]
 pub(crate) enum ResumeControl {
     /// `--resume <id>` was given and the session loaded.
     ///
     /// Carries everything the run modes continue from: the restored
     /// transcript, the model the session ran, and the id further
-    /// auto-saves must keep writing under.
-    Resumed(ResumeOutcome),
+    /// auto-saves must keep writing under. The outcome rides boxed — the
+    /// enum's bulk behind a pointer, so the control stays `Fresh`-sized
+    /// wherever it is handed through.
+    Resumed(Box<ResumeOutcome>),
 
     /// No resume happened — nothing was asked, or the ask failed
     /// degrade-able ways.
+    ///
+    /// The flag's absence and a degraded ask land here alike; what tells
+    /// them apart is `warn` — the reason a degraded ask carries for the
+    /// mode to render, `None` on a plain invocation — while `session_id`
+    /// names the identity further auto-saves write under, the runner's
+    /// minted one when absent.
     Fresh {
         /// The session id further auto-saves write under.
         ///
@@ -119,7 +130,6 @@ pub(crate) struct ResumeOutcome {
     ///
     /// Seeding a runner from this continues the session exactly where
     /// the process left off; `None` — an old session without a
-    /// snapshot, or a stale or unreadable pair — falls back to the
     /// lossy derive walk over the display transcript.
     pub(crate) machine: Option<Vec<Message>>,
 
@@ -145,6 +155,15 @@ pub(crate) struct ResumeOutcome {
     /// resume never renames. A title-less old session stays
     /// title-less until a later prompt names it.
     pub(crate) title: Option<String>,
+
+    /// The task-only subject the session's naming call coins from.
+    ///
+    /// Carried out of the envelope so a resumed untitled session's naming
+    /// retry names from the ask its opening turn carried — the subject
+    /// the run that coined it recorded, any `--skill` preload cut away —
+    /// rather than from the preloaded message the saved history holds.
+    /// `None` on sessions saved before the field existed.
+    pub(crate) naming_subject: Option<String>,
 
     /// The session's permission-mode override, from the envelope.
     ///
@@ -271,7 +290,7 @@ pub(crate) fn resolve_resume_in(args: &Args, base: &Path) -> ResumeControl {
         }
     };
     match load_for_resume_in(id, base) {
-        Ok(outcome) => ResumeControl::Resumed(checked_resume_outcome(id, outcome)),
+        Ok(outcome) => ResumeControl::Resumed(Box::new(checked_resume_outcome(id, outcome))),
         Err(ResumeError::NotFound(missing)) => ResumeControl::Fresh {
             session_id: None,
             warn: Some(format!(
@@ -642,6 +661,7 @@ pub(crate) fn load_for_resume_in_with_floor(
             machine,
             machine_compactions,
             title: loaded.title,
+            naming_subject: loaded.naming_subject,
             permission_mode: loaded.permission_mode,
             overlay: loaded.overlay,
             history: loaded.history,
@@ -1184,20 +1204,22 @@ mod tests {
         .unwrap();
         let config_path = path.display().to_string();
 
-        let resumed = crate::resume::ResumeControl::Resumed(crate::resume::ResumeOutcome {
-            session_id: Uuid::nil(),
-            model: "glm-5.3".to_string(),
-            permission_mode: None,
-            messages: Vec::new(),
-            tokens: crate::session::SessionTokens::default(),
-            machine: None,
-            machine_compactions: 0,
-            title: None,
-            overlay: dch_config::SessionOverlay::new(),
-            history: Vec::new(),
-            defaults_hash: None,
-            saved_at: chrono::Utc::now(),
-        });
+        let resumed =
+            crate::resume::ResumeControl::Resumed(Box::new(crate::resume::ResumeOutcome {
+                session_id: Uuid::nil(),
+                model: "glm-5.3".to_string(),
+                permission_mode: None,
+                messages: Vec::new(),
+                tokens: crate::session::SessionTokens::default(),
+                machine: None,
+                machine_compactions: 0,
+                title: None,
+                naming_subject: None,
+                overlay: dch_config::SessionOverlay::new(),
+                history: Vec::new(),
+                defaults_hash: None,
+                saved_at: chrono::Utc::now(),
+            }));
         let bare =
             crate::args::Args::try_parse_from(["dch", "--config", config_path.as_str()]).unwrap();
         let effective = crate::headless::resolve_launch(&bare, &resumed)
@@ -1284,20 +1306,22 @@ mod tests {
         std::fs::write(&path, "[api]\nmodel = \"qwen\"\n").unwrap();
         let config_path = path.display().to_string();
 
-        let resumed = crate::resume::ResumeControl::Resumed(crate::resume::ResumeOutcome {
-            session_id: Uuid::nil(),
-            model: String::new(),
-            permission_mode: Some(dch_config::PermissionMode::Interactive),
-            messages: Vec::new(),
-            tokens: crate::session::SessionTokens::default(),
-            machine: None,
-            machine_compactions: 0,
-            title: None,
-            overlay: dch_config::SessionOverlay::new(),
-            history: Vec::new(),
-            defaults_hash: None,
-            saved_at: chrono::Utc::now(),
-        });
+        let resumed =
+            crate::resume::ResumeControl::Resumed(Box::new(crate::resume::ResumeOutcome {
+                session_id: Uuid::nil(),
+                model: String::new(),
+                permission_mode: Some(dch_config::PermissionMode::Interactive),
+                messages: Vec::new(),
+                tokens: crate::session::SessionTokens::default(),
+                machine: None,
+                machine_compactions: 0,
+                title: None,
+                naming_subject: None,
+                overlay: dch_config::SessionOverlay::new(),
+                history: Vec::new(),
+                defaults_hash: None,
+                saved_at: chrono::Utc::now(),
+            }));
         let bare =
             crate::args::Args::try_parse_from(["dch", "--config", config_path.as_str()]).unwrap();
         assert_eq!(
@@ -1328,20 +1352,22 @@ mod tests {
             "the CLI flag outranks the session file's own record"
         );
 
-        let plain_outcome = crate::resume::ResumeControl::Resumed(crate::resume::ResumeOutcome {
-            session_id: Uuid::nil(),
-            model: String::new(),
-            permission_mode: None,
-            messages: Vec::new(),
-            tokens: crate::session::SessionTokens::default(),
-            machine: None,
-            machine_compactions: 0,
-            title: None,
-            overlay: dch_config::SessionOverlay::new(),
-            history: Vec::new(),
-            defaults_hash: None,
-            saved_at: chrono::Utc::now(),
-        });
+        let plain_outcome =
+            crate::resume::ResumeControl::Resumed(Box::new(crate::resume::ResumeOutcome {
+                session_id: Uuid::nil(),
+                model: String::new(),
+                permission_mode: None,
+                messages: Vec::new(),
+                tokens: crate::session::SessionTokens::default(),
+                machine: None,
+                machine_compactions: 0,
+                title: None,
+                naming_subject: None,
+                overlay: dch_config::SessionOverlay::new(),
+                history: Vec::new(),
+                defaults_hash: None,
+                saved_at: chrono::Utc::now(),
+            }));
         assert_eq!(
             crate::headless::resolve_launch(&bare, &plain_outcome)
                 .expect("resolves")
@@ -1377,7 +1403,7 @@ mod tests {
                 path.display().to_string().as_str(),
             ])
             .unwrap();
-            let control = ResumeControl::Resumed(ResumeOutcome {
+            let control = ResumeControl::Resumed(Box::new(ResumeOutcome {
                 session_id: Uuid::nil(),
                 model: blank.to_string(),
                 permission_mode: None,
@@ -1386,11 +1412,12 @@ mod tests {
                 machine: None,
                 machine_compactions: 0,
                 title: None,
+                naming_subject: None,
                 overlay: dch_config::SessionOverlay::new(),
                 history: Vec::new(),
                 defaults_hash: None,
                 saved_at: chrono::Utc::now(),
-            });
+            }));
             let effective = crate::headless::resolve_launch(&args, &control)
                 .expect("resolves")
                 .effective;
@@ -2458,7 +2485,7 @@ mod tests {
             path.display().to_string().as_str(),
         ])
         .unwrap();
-        let control = ResumeControl::Resumed(ResumeOutcome {
+        let control = ResumeControl::Resumed(Box::new(ResumeOutcome {
             session_id: Uuid::nil(),
             model: "plain".to_string(),
             permission_mode: None,
@@ -2467,11 +2494,12 @@ mod tests {
             machine: None,
             machine_compactions: 0,
             title: None,
+            naming_subject: None,
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
             defaults_hash: None,
             saved_at: chrono::Utc::now(),
-        });
+        }));
         let effective = crate::headless::resolve_launch(&args, &control)
             .expect("resolves")
             .effective;
@@ -2520,6 +2548,7 @@ mod tests {
             tokens: crate::session::SessionTokens::default(),
             machine_compactions: 0,
             title: None,
+            naming_subject: None,
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
             defaults_hash: None,
@@ -2579,6 +2608,7 @@ mod tests {
             tokens: crate::session::SessionTokens::default(),
             machine_compactions: 0,
             title: None,
+            naming_subject: None,
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
             defaults_hash: None,
@@ -2631,6 +2661,7 @@ mod tests {
             tokens: crate::session::SessionTokens::default(),
             machine_compactions: 0,
             title: None,
+            naming_subject: None,
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
             defaults_hash: None,

@@ -284,7 +284,13 @@ pub(crate) struct DriverContext {
 /// its subject, and the caller hands that subject over — the claimed
 /// prompt for a fresh session, the restored history's first user
 /// prompt for a resumed one whose naming never answered (see
-/// [`crate::messages::naming_subject`]). A prompt still waiting —
+/// [`crate::messages::naming_subject`]). The subject a session already
+/// recorded on its saver wins over the one handed in: a restarted
+/// session's file carries the task-only ask the run that coined it
+/// saved, so its retry never feeds the naming call the `--skill`
+/// preload the saved opening turn still carries — and the subject is
+/// recorded on the saver as the call arms, so a call that fails still
+/// leaves it on disk for the retry. A prompt still waiting —
 /// queued behind a run, or dropped — has not opened anything. A
 /// session that already carries a title (a resume, or an earlier
 /// answer that landed) is never renamed; a call already in flight for
@@ -305,11 +311,15 @@ pub(crate) fn name_session_if_owed(
     if transcript.has_title() || !transcript.arm_naming(id) {
         return;
     }
+    let subject = transcript
+        .naming_subject()
+        .unwrap_or_else(|| naming_prompt.to_string());
+    transcript.set_naming_subject_for(id, subject.clone());
     let transcript = transcript.clone();
     let holder = transcript.clone();
     let api = context.config.api.clone();
     let tap = crate::telemetry::wire_tap(&context.lanes.telemetry);
-    let prompt = naming_prompt.to_string();
+    let prompt = subject;
     let task = tokio::spawn(async move {
         let title = tokio::time::timeout(
             std::time::Duration::from_secs(30),
@@ -792,20 +802,27 @@ pub(crate) async fn run_driver_loop(
             continue;
         };
         let replay = preload_replay_due(&runner, preload.as_ref(), claimed);
-        let (text, carried) =
-            match carry_skill_preload(&mut preload, claimed, replay, &runner, &text) {
-                Ok(carried) => carried,
-                Err(reason) => {
-                    post_session_notice(
-                        &session_tx,
-                        format!("the --skill preload was not rendered: {reason}"),
-                    );
-                    push_queued(&context.state, text);
-                    context.state.live_claim.store(u64::MAX, Ordering::SeqCst);
-                    last_claim = None;
-                    continue;
-                }
-            };
+        let (text, carried) = match carry_skill_preload(
+            &mut preload,
+            claimed,
+            replay,
+            &runner,
+            &text,
+        ) {
+            Ok(carried) => carried,
+            Err(reason) => {
+                post_session_notice(
+                    &session_tx,
+                    format!(
+                        "the --skill preload was not rendered: {reason} — the task waits in the queue; r on its row retries it"
+                    ),
+                );
+                push_queued(&context.state, text);
+                context.state.live_claim.store(u64::MAX, Ordering::SeqCst);
+                last_claim = None;
+                continue;
+            }
+        };
         let held = match &preload {
             Some(SkillPreload::Spent { text, .. }) => Some(text.as_str()),
             _ => None,
@@ -2382,16 +2399,32 @@ mod tests {
         std::fs::remove_file(&skill_md).expect("the skill file is gone before the first task");
         let (_, state) = TuiObserverState::new().into_observer();
         let (tx, rx) = mpsc::unbounded_channel();
+        let (session_tx, mut session_rx) = mpsc::unbounded_channel();
         let first = queue_prompt(&state, &tx, "fill the form");
 
-        let driver = tokio::spawn(drive_submissions_with(
+        let driver = tokio::spawn(Box::pin(run_driver_loop(
             runner,
             rx,
-            state.clone(),
-            shutdown_flag(false),
+            DriverContext {
+                settled_mode: config.runner.permission_mode,
+                config: config.clone(),
+                defaults: Arc::new(config.clone()),
+                defaults_hash: None,
+                overlay: dch_config::SessionOverlay::new(),
+                flags: Arc::new(dch_config::SessionOverlay::new()),
+                workdir: dir.path().to_path_buf(),
+                sessions_root: crate::session::sessions_dir(),
+                state: state.clone(),
+                shutting_down: shutdown_flag(false),
+                lanes: InteractiveLanes::detached(),
+                overrides: RunOverrides {
+                    permission_named: false,
+                },
+            },
             parked_transcript(),
+            session_tx,
             names,
-        ));
+        )));
         wait_until(|| {
             queued_prompts(&state)
                 .iter()
@@ -2415,6 +2448,15 @@ mod tests {
                 "the refusal is a notice, not a run's error row: {errors:?}"
             );
         }
+        let notice = session_rx.try_recv().expect("the refusal posts its notice");
+        let SessionUpdate::Notice { text } = notice else {
+            panic!("the refusal's update is a notice, got {notice:?}");
+        };
+        assert!(
+            text.contains("the --skill preload was not rendered")
+                && text.contains("r on its row retries it"),
+            "the notice says what refused and how the waiting task is retried — the queue's own key sends the `Run` this test hands the driver below: {text}"
+        );
 
         std::fs::write(
             &skill_md,
@@ -3529,6 +3571,99 @@ mod tests {
                 .iter()
                 .any(|body| body.contains("now chart the tides")),
             "the run itself rode the claimed prompt"
+        );
+        drop(tx);
+        let _ = driver.await;
+    }
+
+    #[tokio::test]
+    async fn a_restarted_session_names_from_the_recorded_subject_not_the_preload() {
+        // The TUI half of the resumed-subject record: a session whose
+        // first run carried `--skill bulk` saved its task-only subject
+        // beside the title, and a restart without the flag resumes it
+        // untitled. The naming retry coins from the recorded subject, not
+        // from the saved opening turn the history still carries with the
+        // skill body at its head.
+        let server = SseServer::start_timed(vec![(
+            sse_text_turn("the answer"),
+            std::time::Duration::ZERO,
+        )])
+        .await;
+        let workdir = tempfile::tempdir().expect("workdir tempdir");
+        let mut config = sse_config(server.port);
+        config.api.context_window = Some(200_000);
+        let runner = dch_loop::Runner::builder(&config, workdir.path())
+            .with_history(vec![
+                loopctl::message::Message::user(
+                    "<skill_content name=\"bulk\">\nSKILLBODY SKILLBODY\n</skill_content>\n\nfill the tax form",
+                ),
+                loopctl::message::Message::assistant("the form is filled"),
+            ])
+            .build()
+            .await
+            .expect("runner over the restored history");
+        let sessions = tempfile::tempdir().expect("sessions tempdir");
+        let root = sessions.keep();
+        let saver = Arc::new(
+            crate::session::SessionSaver::with_base_dir(
+                uuid::Uuid::new_v4(),
+                "test-model".to_string(),
+                root.clone(),
+            )
+            .with_naming_subject(Some("fill the tax form".to_string())),
+        );
+        let (transcript, _worker) = TranscriptWorker::spawn(saver);
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        let driver = tokio::spawn(Box::pin(run_driver_loop(
+            runner,
+            rx,
+            DriverContext {
+                settled_mode: config.clone().runner.permission_mode,
+                config: config.clone(),
+                defaults: Arc::new(config),
+                defaults_hash: None,
+                overlay: dch_config::SessionOverlay::new(),
+                flags: Arc::new(dch_config::SessionOverlay::new()),
+                workdir: workdir.path().to_path_buf(),
+                sessions_root: root.clone(),
+                state: state.clone(),
+                shutting_down: shutdown_flag(false),
+                lanes: InteractiveLanes::detached(),
+                overrides: RunOverrides {
+                    permission_named: false,
+                },
+            },
+            transcript.clone(),
+            session_tx,
+            Vec::new(),
+        )));
+        queue_prompt(&state, &tx, "and the receipts too");
+        for _ in 0..1800 {
+            if transcript.has_title() && server.request_count() >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            transcript.has_title(),
+            "the retry's answer lands on the session it armed for"
+        );
+        let naming = server.naming_bodies();
+        assert_eq!(
+            naming.len(),
+            1,
+            "the untitled restarted session fires exactly one naming call"
+        );
+        let naming_body = naming.first().expect("the one naming request");
+        assert!(
+            naming_body.contains("fill the tax form"),
+            "the naming call coins from the recorded subject: {naming_body}"
+        );
+        assert!(
+            !naming_body.contains("SKILLBODY"),
+            "the saved skill body stays out of the naming retry: {naming_body}"
         );
         drop(tx);
         let _ = driver.await;
