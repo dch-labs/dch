@@ -69,6 +69,28 @@ fn push_queued(state: &TuiObserverState, text: String) -> u64 {
         .push(text)
 }
 
+/// Put a claimed prompt back where the waiting section shows it, under its own id.
+///
+/// The [`push_queued`] of a prompt the driver had already claimed: a turn the
+/// `--skill` preload refused returns its words to the waiting queue, and the
+/// entry keeps the id it was claimed with, so whatever already names that
+/// row — an edit the user has open on it, the retry `r` sends — still finds
+/// this prompt. A fresh id would leave the open edit with nothing to save
+/// into and send its words as a correction instead, the obsolete text
+/// staying queued behind the retry. A turn no queued entry submitted has no
+/// id to keep and waits the [`push_queued`] way.
+fn restore_queued(state: &TuiObserverState, claimed: Option<u64>, text: String) {
+    let Some(id) = claimed else {
+        push_queued(state, text);
+        return;
+    };
+    state
+        .queued
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .restore(id, text);
+}
+
 /// Post a run's failure as the transcript's error row.
 ///
 /// The row is the session's record that the turn died and why: it
@@ -406,8 +428,8 @@ enum SkillPreload {
     /// The rendered instructions a turn carried, spent on the queued entry `claimed` names.
     ///
     /// `claimed` is `None` for a turn no entry queued, a `/skill`
-    /// invocation's own instructions. A correction of that entry carries
-    /// the same text again while the history has lost it
+    /// invocation's own instructions. A correction that cut this entry's
+    /// turn away carries the same text again while the history has lost it
     /// ([`preload_replay_due`]); a turn the engine refused before
     /// committing anything puts the names back in waiting
     /// ([`restore_unspent_preload`]).
@@ -442,14 +464,13 @@ enum SkillPreload {
 /// the names stay waiting for the retry, and the turn does not go out.
 /// Rendered instructions are spent on `claimed`'s entry and remembered
 /// there; a correction of that very entry gets them again only when
-/// `replay` says so — the turn that carried them no longer stands in the
-/// history, cut away by the correction itself or never sent — so a
-/// rewording of the first task never drops the skill the session was
-/// started with. While a committed turn still carries the preload, or for
-/// any other turn, the text goes out as written: one preload per model
-/// request, never two. The pair carries the turn's text and whether it
-/// rode the preload, which [`restore_unspent_preload`] reads back after the
-/// run.
+/// `replay` says so — the correction cut the turn that carried them out of
+/// the history, or the turn never committed — so a rewording of the first
+/// task never drops the skill the session was started with. While a
+/// committed turn still carries the preload, or for any other turn, the
+/// text goes out as written: one preload per model request, never two. The
+/// pair carries the turn's text and whether it rode the preload, which
+/// [`restore_unspent_preload`] reads back after the run.
 ///
 /// # Errors
 ///
@@ -507,17 +528,25 @@ fn carry_skill_preload(
 
 /// Whether the preload's replay is owed on `claimed`'s turn.
 ///
-/// Owed when the entry is the one the preload rode and no committed user
-/// message carries the preload any more — the correction cut its superseded
-/// turn out of the history. A standing copy means a request built on this
-/// history already carries the preload, so a replay beside it would put two
-/// copies before the model; a turn no entry queued rode the preload once
-/// and owes nothing back.
+/// Owed when the correction cut the turn the preload rode out of the
+/// committed history (`cut`) and the entry is the one the preload was spent
+/// on: the rewording stands where the skill did, so the skill rides it. A
+/// correction that cut nothing — the claim retired by a replacing command,
+/// another turn claimed since — owes nothing back however the ids line up:
+/// the stored text was rendered for a turn that is not this one, and its
+/// placeholders name a session this turn is not running in. A standing copy
+/// in the history means a request built on it already carries the preload,
+/// so a replay beside it would put two copies before the model; a turn no
+/// entry queued rode the preload once and owes nothing back.
 fn preload_replay_due(
     runner: &dch_loop::Runner,
     preload: Option<&SkillPreload>,
     claimed: Option<u64>,
+    cut: bool,
 ) -> bool {
+    if !cut {
+        return false;
+    }
     let Some(SkillPreload::Spent {
         claimed: rode,
         text: held,
@@ -597,8 +626,10 @@ fn restore_unspent_preload(
 /// with it: a correction naming the prompt that ran before it must not
 /// rewind across the instructions it does not name. A refusal or a render
 /// failure posts its notice, leaves the claim standing, and yields nothing.
-/// The second half of the pair is the queued entry the turn came from, when
-/// one was claimed, which the `--skill` prefix is remembered against.
+/// The turn comes back with the queued entry it was taken from, when one was
+/// claimed — what the `--skill` prefix is remembered against — and with
+/// whether the submission cut a superseded turn out of the history, the one
+/// fact the preload's replay is owed to ([`preload_replay_due`]).
 async fn submission_turn(
     runner: &mut dch_loop::Runner,
     submission: Submission,
@@ -607,7 +638,7 @@ async fn submission_turn(
     session_tx: &mpsc::UnboundedSender<SessionUpdate>,
     last_claim: &mut Option<crate::tui::corrections::ClaimBoundary>,
     interrupted_for: &mut Option<u64>,
-) -> Option<(String, Option<u64>)> {
+) -> Option<(String, Option<u64>, bool)> {
     match submission {
         Submission::Run { id } => {
             let text = take_queued(&context.state, id, &context.shutting_down)?;
@@ -615,14 +646,14 @@ async fn submission_turn(
             *last_claim = Some((id, history.len(), history));
             context.state.live_claim.store(id, Ordering::SeqCst);
             *interrupted_for = None;
-            Some((text, Some(id)))
+            Some((text, Some(id), false))
         }
         Submission::Correct { id, text } => {
             let interrupted = interrupted_for
                 .take()
                 .is_some_and(|cancelled| cancelled == id);
-            cut_superseded_turn(runner, &context.state, last_claim, id, interrupted);
-            Some((text, Some(id)))
+            let cut = cut_superseded_turn(runner, &context.state, last_claim, id, interrupted);
+            Some((text, Some(id), cut))
         }
         Submission::Command { command } => match command {
             SessionCommand::LoadSkill { name, args } => {
@@ -630,7 +661,7 @@ async fn submission_turn(
                     Ok(text) => {
                         *last_claim = None;
                         *interrupted_for = None;
-                        Some((text, None))
+                        Some((text, None, false))
                     }
                     Err(reason) => {
                         post_session_notice(
@@ -674,14 +705,17 @@ fn publish_claim_echo(context: &DriverContext, transcript: &TranscriptHandle, te
 /// The claim taken here is the driver's whole correction state: a
 /// claim for another turn is left untouched, so an older correction
 /// runs as an ordinary turn, and the claimed prefix rides beside the
-/// length for the boundary check the cut performs.
+/// length for the boundary check the cut performs. The answer is whether
+/// the cut landed: only a cut leaves the history without the superseded
+/// turn, and the `--skill` preload's replay hangs on exactly that
+/// ([`preload_replay_due`]).
 fn cut_superseded_turn(
     runner: &mut dch_loop::Runner,
     state: &TuiObserverState,
     last_claim: &mut Option<crate::tui::corrections::ClaimBoundary>,
     id: u64,
     interrupted: bool,
-) {
+) -> bool {
     let superseded = if last_claim
         .as_ref()
         .is_some_and(|(claimed, _, _)| *claimed == id)
@@ -694,6 +728,9 @@ fn cut_superseded_turn(
         superseded.map(|(_, before, claimed)| (before, std::sync::Arc::clone(&claimed)))
     {
         apply_correction_cut(runner, state, before, interrupted, &claimed);
+        true
+    } else {
+        false
     }
 }
 
@@ -749,9 +786,10 @@ fn cut_superseded_turn(
 /// `requested_skills` are the session's `--skill` names — the flag's
 /// skills, checked before the terminal opened — rendered for the first turn
 /// the loop sends, against the runner whose turn it is, and attached again
-/// to a correction of that turn ([`carry_skill_preload`]). A turn whose
-/// preload cannot render never goes out: its words return to the waiting
-/// queue and the names stay for the retry.
+/// to a correction that cuts that turn away ([`carry_skill_preload`]), never
+/// to a turn another session runs. A turn whose preload cannot render never
+/// goes out: its words return to the waiting queue under the entry they
+/// were claimed with, and the names stay for the retry.
 pub(crate) async fn run_driver_loop(
     mut runner: dch_loop::Runner,
     mut receiver: mpsc::UnboundedReceiver<Submission>,
@@ -788,7 +826,7 @@ pub(crate) async fn run_driver_loop(
             revived.push_front(submission);
             break;
         }
-        let Some((text, claimed)) = submission_turn(
+        let Some((text, claimed, cut)) = submission_turn(
             &mut runner,
             submission,
             &mut context,
@@ -801,7 +839,7 @@ pub(crate) async fn run_driver_loop(
         else {
             continue;
         };
-        let replay = preload_replay_due(&runner, preload.as_ref(), claimed);
+        let replay = preload_replay_due(&runner, preload.as_ref(), claimed, cut);
         let (text, carried) = match carry_skill_preload(
             &mut preload,
             claimed,
@@ -817,7 +855,7 @@ pub(crate) async fn run_driver_loop(
                         "the --skill preload was not rendered: {reason} — the task waits in the queue; r on its row retries it"
                     ),
                 );
-                push_queued(&context.state, text);
+                restore_queued(&context.state, claimed, text);
                 context.state.live_claim.store(u64::MAX, Ordering::SeqCst);
                 last_claim = None;
                 continue;
@@ -2253,6 +2291,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_correction_after_a_resume_does_not_replay_the_previous_sessions_preload() {
+        let server = SseServer::start_timed(vec![
+            (sse_text_turn("alpha-answer"), std::time::Duration::ZERO),
+            (sse_text_turn("beta-answer"), std::time::Duration::ZERO),
+        ])
+        .await;
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(root.join(".agents/skills/marker")).expect("mkdirs");
+        std::fs::write(
+            root.join(".agents/skills/marker/SKILL.md"),
+            "---\nname: marker\ndescription: d.\n---\n# PRELOAD-MARKER\n\nsid=${CLAUDE_SESSION_ID}\n",
+        )
+        .expect("write the skill");
+        let target = uuid::Uuid::new_v4();
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            target,
+            "test-model".to_string(),
+            root.clone(),
+        ));
+        saver
+            .save_at(
+                &[dch_tui::TuiMessage::User {
+                    text: "the resumed turn".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    steered: false,
+                    unsent: false,
+                }],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the resumed session lands");
+        let mut config = sse_config(server.port);
+        config.api.context_window = Some(200_000);
+        let runner = dch_loop::Runner::builder(&config, &root)
+            .build()
+            .await
+            .expect("offline runner construction");
+        let launch_id = runner.session_id();
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        let claim = queue_prompt(&state, &tx, "first");
+        tx.send(Submission::Command {
+            command: SessionCommand::Resume {
+                id: target.to_string(),
+            },
+        })
+        .expect("driver channel open");
+        correct_prompt(&tx, claim, "first rewritten");
+        drop(tx);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            run_driver_loop(
+                runner,
+                rx,
+                DriverContext {
+                    settled_mode: config.runner.permission_mode,
+                    config: config.clone(),
+                    defaults: Arc::new(config.clone()),
+                    defaults_hash: None,
+                    overlay: dch_config::SessionOverlay::new(),
+                    flags: Arc::new(dch_config::SessionOverlay::new()),
+                    workdir: root.clone(),
+                    sessions_root: root.clone(),
+                    state: state.clone(),
+                    shutting_down: shutdown_flag(false),
+                    lanes: InteractiveLanes::detached(),
+                    overrides: RunOverrides {
+                        permission_named: false,
+                    },
+                },
+                parked_transcript(),
+                session_tx,
+                vec!["marker".to_owned()],
+            ),
+        )
+        .await
+        .expect("the loop ends once the channel closes");
+        let bodies: Vec<String> = server
+            .bodies()
+            .into_iter()
+            .filter(|body| body.contains("\"messages\""))
+            .collect();
+        assert_eq!(
+            bodies.len(),
+            2,
+            "the task, then its correction in the resumed session: {}",
+            bodies.len()
+        );
+        assert_eq!(
+            bodies[0].matches("PRELOAD-MARKER").count(),
+            1,
+            "the task in the first session carried the flag's preload once: {}",
+            bodies[0]
+        );
+        assert!(
+            bodies[1].contains("first rewritten"),
+            "the correction ran as the resumed session's own turn: {}",
+            bodies[1]
+        );
+        assert!(
+            !bodies[1].contains("PRELOAD-MARKER"),
+            "the correction replays no stored preload text — the /resume retired the claim from the session the text was rendered for, so nothing cut the carrying turn and nothing is owed back: {}",
+            bodies[1]
+        );
+        assert!(
+            !bodies[1].contains(&format!("sid={launch_id}")),
+            "nor the placeholders the text was filled in under: {}",
+            bodies[1]
+        );
+    }
+
+    #[tokio::test]
     async fn a_resume_after_a_refused_first_turn_renders_the_preload_for_the_resumed_session() {
         let server =
             SseServer::start_timed(vec![(sse_text_turn("settled"), std::time::Duration::ZERO)])
@@ -2425,12 +2577,26 @@ mod tests {
             session_tx,
             names,
         )));
-        wait_until(|| {
-            queued_prompts(&state)
-                .iter()
-                .any(|(id, text)| *id > first && text == "fill the form")
-        })
-        .await;
+        // The refusal lands as a notice on the session channel: waiting for
+        // it is what proves the turn was refused rather than still queued.
+        let notice = tokio::time::timeout(std::time::Duration::from_secs(10), session_rx.recv())
+            .await
+            .expect("the refusal posts its notice")
+            .expect("the session channel is open");
+        let SessionUpdate::Notice { text } = notice else {
+            panic!("the refusal's update is a notice, got {notice:?}");
+        };
+        assert!(
+            text.contains("the --skill preload was not rendered")
+                && text.contains("r on its row retries it"),
+            "the notice says what refused and how the waiting task is retried — the queue's own key sends the `Run` this test hands the driver below: {text}"
+        );
+        wait_until(|| !queued_prompts(&state).is_empty()).await;
+        assert_eq!(
+            queued_prompts(&state),
+            vec![(first, "fill the form".to_string())],
+            "the refused task waits again under the id it was claimed with — the row an open edit and the retry both name is the one that came back"
+        );
         assert!(
             claimed(&state).is_empty(),
             "the refused task never went out — the flag's skill is owed to the task, not best-effort: a preload that cannot render refuses the turn, and the `--skill` names wait for the retry the user's next claim makes: {:?}",
@@ -2448,15 +2614,6 @@ mod tests {
                 "the refusal is a notice, not a run's error row: {errors:?}"
             );
         }
-        let notice = session_rx.try_recv().expect("the refusal posts its notice");
-        let SessionUpdate::Notice { text } = notice else {
-            panic!("the refusal's update is a notice, got {notice:?}");
-        };
-        assert!(
-            text.contains("the --skill preload was not rendered")
-                && text.contains("r on its row retries it"),
-            "the notice says what refused and how the waiting task is retried — the queue's own key sends the `Run` this test hands the driver below: {text}"
-        );
 
         std::fs::write(
             &skill_md,
@@ -2465,7 +2622,7 @@ mod tests {
         .expect("the skill file is back for the retry");
         let retry = queued_prompts(&state)
             .into_iter()
-            .find(|(id, _)| *id > first)
+            .find(|(id, _)| *id == first)
             .map(|(id, _)| id)
             .expect("the refused task waits in the queue");
         tx.send(Submission::Run { id: retry })

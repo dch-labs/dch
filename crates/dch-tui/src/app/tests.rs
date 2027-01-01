@@ -5296,6 +5296,53 @@ fn a_correction_the_refused_channel_hands_back_to_the_composer() {
 }
 
 #[test]
+fn an_edit_open_on_a_returned_task_saves_into_the_waiting_entry() {
+    // The driver hands a task back to the queue when the `--skill` preload
+    // cannot render, under the id it was claimed with. An edit opened on that
+    // row before the refusal still names it afterwards, so the save rewrites
+    // the returned entry: no correction goes out, and no obsolete copy of the
+    // task stays queued behind a retry.
+    let mut subject = app();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    subject.host.submit_tx = Some(tx);
+    let id = subject.push_queued("fill the form".to_string());
+    subject.queue.queue_mode = QueueMode::Focused;
+    subject.queue.queue_view = 0;
+    assert!(subject.queue_focused_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE)));
+    subject
+        .composer
+        .input
+        .set_text("the fixed wording".to_string());
+    // The claim takes the entry out; the refused render hands it back under
+    // the same id, which is what the driver's own return does.
+    let claimed = subject
+        .remove_queued(id)
+        .expect("the claim takes the entry");
+    assert_eq!(claimed, "fill the form");
+    subject
+        .state
+        .queued
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .restore(id, claimed);
+    assert_eq!(
+        subject.queue_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        Some(true),
+        "the save chord reaches the open edit"
+    );
+    assert_eq!(
+        subject.queued_at(0),
+        Some((id, "the fixed wording".to_string())),
+        "the returned task is the entry the save rewrote, under the id the edit named"
+    );
+    assert_eq!(subject.queued_len(), 1, "no obsolete copy stays queued");
+    assert!(
+        rx.try_recv().is_err(),
+        "the save landed in the waiting entry — no correction went out"
+    );
+}
+
+#[test]
 fn the_cost_command_agrees_with_the_bar_at_an_odd_window() {
     // `/cost` reads the same snapshot the context bar draws from and
     // rounds it the same way, so the two figures a user can see side by

@@ -158,6 +158,26 @@ impl PromptQueue {
         found.is_some()
     }
 
+    /// Put a claimed prompt back under the id it was claimed with.
+    ///
+    /// The other direction of [`remove`](PromptQueue::remove) for a task
+    /// whose turn was refused before it went out: the driver hands the text
+    /// back so the user can retry it, and the entry keeps the id it carried
+    /// when it was claimed — so whatever already names that row, an edit
+    /// standing open on it or the retry the focused list sends, finds this
+    /// prompt and not one issued after it. `next_id` has moved past the id
+    /// and stays there: the same prompt is returning, not a new one, so the
+    /// promise that an id never names another prompt holds. A prompt
+    /// already waiting under that id takes the text in place rather than
+    /// gaining a second row.
+    pub fn restore(&mut self, id: u64, text: String) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+            entry.text = text;
+            return;
+        }
+        self.entries.push_back(QueuedPrompt { id, text });
+    }
+
     /// The prompt at position `index` in the waiting order.
     ///
     /// Position is a display coordinate — the panel counts rows, and so
@@ -1144,6 +1164,56 @@ mod tests {
         assert_eq!(
             queue.get(0).map(|entry| entry.text.as_str()),
             Some("waiting")
+        );
+    }
+
+    #[test]
+    fn a_restored_prompt_keeps_its_id_and_waits_at_the_back() {
+        // The driver hands a refused task back: the entry returns under the
+        // id it was claimed with, so an edit standing open on that row still
+        // finds it, and no fresh id is spent on the same prompt.
+        let mut queue = PromptQueue::default();
+        let first = queue.push("fill the form".to_string());
+        let second = queue.push("the second".to_string());
+        let claimed = queue.remove(first).expect("the claim takes the entry");
+
+        queue.restore(first, claimed);
+
+        assert_eq!(
+            queue.get(1).map(|entry| (entry.id, entry.text.as_str())),
+            Some((first, "fill the form")),
+            "the returned prompt waits at the back under its own id"
+        );
+        assert_eq!(queue.index_of(first), Some(1));
+        assert!(queue.replace(first, "fill the form, reworded".to_string()));
+        assert_eq!(
+            queue.remove(first).as_deref(),
+            Some("fill the form, reworded"),
+            "a save into the returned row is what the next claim reads"
+        );
+        assert_eq!(
+            queue.push("issued after".to_string()),
+            second + 1,
+            "the id already issued is never handed out again"
+        );
+    }
+
+    #[test]
+    fn restoring_an_id_already_waiting_rewrites_it_in_place() {
+        let mut queue = PromptQueue::default();
+        let id = queue.push("the first wording".to_string());
+        queue.push("behind it".to_string());
+
+        queue.restore(id, "the returned wording".to_string());
+
+        assert_eq!(queue.len(), 2, "no second row appears for the same id");
+        assert_eq!(
+            queue.get(0).map(|entry| (entry.id, entry.text.as_str())),
+            Some((id, "the returned wording"))
+        );
+        assert_eq!(
+            queue.get(1).map(|entry| entry.text.as_str()),
+            Some("behind it")
         );
     }
 

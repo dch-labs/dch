@@ -773,10 +773,10 @@ impl TuiApp {
     /// driver handed back to the queue.
     ///
     /// A task whose `--skill` preload could not render returns to the
-    /// waiting queue under an id no `Run` names — the driver refused the
-    /// turn before it went out, and nothing schedules that entry again on
-    /// its own, since a render that keeps failing would spin. This is the
-    /// user's own retry: the very [`crate::queue::Submission::Run`] an
+    /// waiting queue under the id it was claimed with — the driver refused
+    /// the turn before it went out, and nothing schedules that entry again
+    /// on its own, since a render that keeps failing would spin. This is
+    /// the user's own retry: the very [`crate::queue::Submission::Run`] an
     /// ordinary submission sends, so the driver claims the entry, renders
     /// the flag's skills again against the runner alive then, and runs the
     /// task — or hands it back with a fresh notice while the render still

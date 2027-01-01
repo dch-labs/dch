@@ -5202,9 +5202,20 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let skills = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(skills.path().join("bulk")).unwrap();
+        // The skills root's name carries a quote and a backslash, so the
+        // config below can only name it as a serialized TOML string: written
+        // raw into a basic string, the quote would end it and the backslash
+        // start an escape the parser refuses, failing the run before it reads
+        // the naming this pin is about. A Windows temporary directory's own
+        // backslashes are the same hazard without the staged name.
+        let skills_root = if cfg!(unix) {
+            skills.path().join("q\"uote\\slash")
+        } else {
+            skills.path().to_path_buf()
+        };
+        std::fs::create_dir_all(skills_root.join("bulk")).unwrap();
         std::fs::write(
-            skills.path().join("bulk/SKILL.md"),
+            skills_root.join("bulk/SKILL.md"),
             format!(
                 "---\nname: bulk\ndescription: d.\n---\n# Bulk\n\n{}\n",
                 "SKILLBODY ".repeat(300)
@@ -5213,10 +5224,10 @@ mod tests {
         .unwrap();
         let config_path = dir.path().join("config.toml");
         let config_for = |server: &TurnServer| {
+            let skills_dir = toml::Value::String(skills_root.display().to_string()).to_string();
             format!(
-                "{}[skills]\nproject = false\nuser = false\ndirs = [\"{}\"]\n",
+                "{}[skills]\nproject = false\nuser = false\ndirs = [{skills_dir}]\n",
                 server.config_toml(),
-                skills.path().display()
             )
         };
         let stalling = TurnServer::start_stalling_title().await;
