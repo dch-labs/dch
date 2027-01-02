@@ -228,9 +228,17 @@ mod tests {
     /// is named, with the window stated so the builder asks nothing.
     fn config_with(endpoint: &str) -> dch_config::DchConfig {
         dch_config::DchConfig::from_toml_str(&format!(
-            "[api]\nmodel = \"test-model\"\napi_type = \"openai\"\napi_key = \"dummy\"\nbase_url = \"{endpoint}\"\ncontext_window = 90_000\n"
+            "[api]\nmodel = \"test-model\"\napi_type = \"openai\"\napi_key = \"dummy\"\nbase_url = \"{endpoint}\"\ncontext_window = 90_000\n[skills]\nuser = false\n"
         ))
         .expect("the configuration parses")
+    }
+
+    #[test]
+    fn the_event_test_config_keeps_the_user_skill_roots_off() {
+        assert!(
+            !config_with("http://example.invalid").skills.user,
+            "config_with must keep the user-level skill roots off: a runner built over this config discovers skills and must never read the developer's user-level roots"
+        );
     }
 
     #[test]

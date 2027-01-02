@@ -5025,6 +5025,71 @@ fn a_steer_act_refuses_to_duplicate_a_claimed_prompt() {
 }
 
 #[test]
+fn a_task_returned_by_the_driver_has_the_hide_that_named_it_lifted() {
+    let mut subject = app();
+    let id = subject.push_queued("waiting".to_string());
+    subject.queue.handed = Some(id);
+    subject.apply_session_update(crate::queue::SessionUpdate::TaskReturned { id });
+    assert!(
+        subject.queue.handed.is_none(),
+        "the hide was for the id the driver returned; the row is visible again"
+    );
+    let other = subject.push_queued("second".to_string());
+    subject.queue.handed = Some(other);
+    subject.apply_session_update(crate::queue::SessionUpdate::TaskReturned { id });
+    assert_eq!(
+        subject.queue.handed,
+        Some(other),
+        "a hide held for another id is left alone"
+    );
+}
+
+#[test]
+fn a_retry_press_sends_the_waiting_prompts_run_again() {
+    // The retry of a task the driver handed back to the queue: the press
+    // sends the very `Run` an ordinary submission sends, for the prompt on
+    // screen — the id its row shows — and the press with the view past the
+    // end clamps and sends nothing. A bare app with no driver says so.
+    let mut subject = app();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    subject.set_submit_tx(tx);
+    let _first = subject.push_queued("first".to_string());
+    let second = subject.push_queued("second".to_string());
+    subject.queue.queue_mode = QueueMode::Focused;
+    subject.queue.queue_view = 1;
+    assert!(
+        subject.queue_focused_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)),
+        "the press is swallowed by the section"
+    );
+    let crate::queue::Submission::Run { id } = rx.try_recv().expect("the retry sends the run")
+    else {
+        panic!("the retry travels as a run");
+    };
+    assert_eq!(id, second, "the run names the prompt on screen");
+    assert_eq!(
+        subject.queued_len(),
+        2,
+        "the press sends; the prompt stays until the driver claims it"
+    );
+    subject.queue.queue_view = 9;
+    assert!(subject.queue_focused_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)));
+    assert!(
+        rx.try_recv().is_err(),
+        "a view past the end retries nothing"
+    );
+
+    let mut bare = app();
+    bare.push_queued("only".to_string());
+    bare.queue.queue_mode = QueueMode::Focused;
+    assert!(bare.queue_focused_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)));
+    assert_eq!(
+        bare.notice_text().as_deref(),
+        Some("the driver has gone — nothing more can be sent"),
+        "no driver to take the retry, the notice says so"
+    );
+}
+
+#[test]
 fn an_ask_never_arms_against_a_stale_view() {
     // The arming rule: an ask needs a prompt on screen. A view left
     // pointing past the end — a claim landed since the last frame
@@ -5247,6 +5312,53 @@ fn a_correction_the_refused_channel_hands_back_to_the_composer() {
             .as_deref()
             .is_some_and(|notice| notice.contains("the driver has gone")),
         "the notice names the dead driver"
+    );
+}
+
+#[test]
+fn an_edit_open_on_a_returned_task_saves_into_the_waiting_entry() {
+    // The driver hands a task back to the queue when the `--skill` preload
+    // cannot render, under the id it was claimed with. An edit opened on that
+    // row before the refusal still names it afterwards, so the save rewrites
+    // the returned entry: no correction goes out, and no obsolete copy of the
+    // task stays queued behind a retry.
+    let mut subject = app();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    subject.host.submit_tx = Some(tx);
+    let id = subject.push_queued("fill the form".to_string());
+    subject.queue.queue_mode = QueueMode::Focused;
+    subject.queue.queue_view = 0;
+    assert!(subject.queue_focused_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE)));
+    subject
+        .composer
+        .input
+        .set_text("the fixed wording".to_string());
+    // The claim takes the entry out; the refused render hands it back under
+    // the same id, which is what the driver's own return does.
+    let claimed = subject
+        .remove_queued(id)
+        .expect("the claim takes the entry");
+    assert_eq!(claimed, "fill the form");
+    subject
+        .state
+        .queued
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .restore(id, claimed);
+    assert_eq!(
+        subject.queue_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        Some(true),
+        "the save chord reaches the open edit"
+    );
+    assert_eq!(
+        subject.queued_at(0),
+        Some((id, "the fixed wording".to_string())),
+        "the returned task is the entry the save rewrote, under the id the edit named"
+    );
+    assert_eq!(subject.queued_len(), 1, "no obsolete copy stays queued");
+    assert!(
+        rx.try_recv().is_err(),
+        "the save landed in the waiting entry — no correction went out"
     );
 }
 

@@ -177,8 +177,7 @@ impl TuiApp {
         }
     }
 
-    /// Move the popup's highlight one row, wrapping at the ends, and
-    /// apply the row it lands on.
+    /// Move the popup's highlight one row, wrapping at the ends, and apply that row.
     ///
     /// An arrow is a selection in every popup: the composer takes the
     /// landed row — the command menu writes the command word, a value
@@ -186,12 +185,14 @@ impl TuiApp {
     /// composer, the highlight, and the palette never disagree about
     /// what is selected; the palette previews the theme the landed
     /// row names. Tab and Shift+Tab continue from the row the arrows
-    /// landed on; the keys share one position. Typing replaces the
-    /// applied row and restarts the filter from the prefix, and a
-    /// stale cycle position is clamped into whatever list the line now
-    /// filters to — a paste or an edit that shortened the candidates
-    /// can never leave the walk on an index that no longer exists,
-    /// the shape that swallowed the key.
+    /// landed on; the keys share one position. A cycle that still
+    /// holds the line — an applied row, a multiword skill name included
+    /// — keeps its position, the same test Tab's own path reads.
+    /// Typing replaces the applied row and restarts the filter from
+    /// the prefix, and a stale cycle position is clamped into whatever
+    /// list the line now filters to — a paste or an edit that
+    /// shortened the candidates can never leave the walk on an index
+    /// that no longer exists, the shape that swallowed the key.
     fn step_completion(&mut self, up: bool) -> bool {
         let Some((prefix, candidates)) = self.popup_candidates() else {
             return false;
@@ -201,9 +202,10 @@ impl TuiApp {
         let current = match &self.completion.completion {
             Some(cycle)
                 if cycle.prefix == prefix
-                    && line
-                        .strip_prefix(&cycle.prefix)
-                        .is_some_and(|rest| !rest.contains(char::is_whitespace)) =>
+                    && (CompletionState::cycle_holds_the_line(cycle, &line)
+                        || line
+                            .strip_prefix(&cycle.prefix)
+                            .is_some_and(|rest| !rest.contains(char::is_whitespace))) =>
             {
                 cycle.index.min(len.saturating_sub(1))
             }
@@ -443,11 +445,13 @@ impl TuiApp {
             .map(str::to_string)
             .collect();
         let presets: Vec<String> = self.config.permissions.presets.keys().cloned().collect();
+        let skills = self.user_invocable_skill_names();
         let sources = CompletionSources {
             models: &models,
             themes: &themes,
             keys: &keys,
             presets: &presets,
+            skills: &skills,
         };
         (
             completion_prefix(line),
@@ -560,23 +564,36 @@ pub(crate) struct CompletionCycle {
     pub(crate) window_start: usize,
 }
 
+/// The commands whose argument is one name that may carry spaces.
+///
+/// Their completion span runs from the command word, not the final token:
+/// `/preset rust d` completes to `/preset rust dev`, where the final-token
+/// rule would keep the typed `rust` and give `/preset rust rust dev`; `/skills`
+/// reads its name the same way, and `/skill`'s quoted name is one candidate
+/// the whole typed wording has to be replaced by. A span matches only where
+/// the command word ends there — the character after it is whitespace — so
+/// the shorter `/skill` never takes a `/skills` line (it is tried first for
+/// exactly that reason).
+const WHOLE_NAME_COMMANDS: [&str; 3] = ["/preset", "/skill", "/skills"];
+
 /// The part of a `/`-command line that completion leaves untouched.
 ///
 /// Everything up to and including the last whitespace, so completing a
 /// command argument keeps `/model ` or `/theme ` intact; with no whitespace
 /// yet the line is on its first word and only the leading `/` is kept, so a
-/// command name is completed onto a bare slash.
+/// command name is completed onto a bare slash. For the commands in
+/// [`WHOLE_NAME_COMMANDS`] the span stops after the command word instead, so
+/// the whole typed name stays the fragment.
 fn completion_prefix(line: &str) -> String {
-    // `/preset`'s argument is one name that may carry spaces, so its span
-    // runs from the command word: `/preset rust d` completes to
-    // `/preset rust dev`, where the final-token rule would keep the typed
-    // `rust` and give `/preset rust rust dev`.
-    if let Some(rest) = line.strip_prefix("/preset")
-        && let Some(argument_at) = rest
-            .char_indices()
-            .find_map(|(index, ch)| (!ch.is_whitespace()).then_some(index))
-    {
-        return line[.."/preset".len().saturating_add(argument_at)].to_string();
+    for command in WHOLE_NAME_COMMANDS {
+        if let Some(rest) = line.strip_prefix(command)
+            && rest.starts_with(char::is_whitespace)
+            && let Some(argument_at) = rest
+                .char_indices()
+                .find_map(|(index, ch)| (!ch.is_whitespace()).then_some(index))
+        {
+            return line[..command.len().saturating_add(argument_at)].to_string();
+        }
     }
     match line.char_indices().rev().find(|(_, ch)| ch.is_whitespace()) {
         Some((last, ch)) => line[..last.saturating_add(ch.len_utf8())].to_string(),

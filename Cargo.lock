@@ -733,6 +733,7 @@ dependencies = [
  "serde_yaml",
  "syn 2.0.119",
  "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "toml",
  "tracing",

@@ -276,8 +276,9 @@ impl TuiApp {
     /// Left and Right walk the waiting prompts and `Ctrl+W` steps the
     /// same walk forward, `e` lifts the shown one
     /// into the composer, `s` sends it to the turn in flight as guidance,
-    /// Delete or `d` takes it out of the queue for good, and Esc hands the
-    /// keyboard back. Whatever else arrives is
+    /// `r` re-sends it — the retry of a task the driver handed back to the
+    /// queue — Delete or `d` takes it out of the queue for good, and Esc
+    /// hands the keyboard back. Whatever else arrives is
     /// swallowed here rather than handed down: a letter typed while the
     /// user reads the backlog has nowhere it should be going, and letting
     /// it reach the composer would build a draft behind their back.
@@ -294,6 +295,7 @@ impl TuiApp {
                 self.queue.queue_mode = QueueMode::Plain;
             }
             KeyCode::Char('e') if bare => self.open_queue_edit(),
+            KeyCode::Char('r') if bare => self.retry_queued_row(),
             KeyCode::Delete | KeyCode::Char('d') if bare => {
                 let Some((id, _)) = self.queued_at(self.queue.queue_view) else {
                     self.clamp_queue_view();
@@ -767,6 +769,29 @@ impl TuiApp {
         }
     }
 
+    /// Send the shown prompt to the driver again: the retry of a task the
+    /// driver handed back to the queue.
+    ///
+    /// A task whose `--skill` preload could not render returns to the
+    /// waiting queue under the id it was claimed with — the driver refused
+    /// the turn before it went out, and nothing schedules that entry again
+    /// on its own, since a render that keeps failing would spin. This is
+    /// the user's own retry: the very [`crate::queue::Submission::Run`] an
+    /// ordinary submission sends, so the driver claims the entry, renders
+    /// the flag's skills again against the runner alive then, and runs the
+    /// task — or hands it back with a fresh notice while the render still
+    /// fails. A prompt already scheduled loses nothing: the driver claims
+    /// it once, and the extra `Run` finds its id gone.
+    fn retry_queued_row(&mut self) {
+        let Some((id, _)) = self.queued_at(self.queue.queue_view) else {
+            self.clamp_queue_view();
+            return;
+        };
+        if !self.host.send_queued_id(id) {
+            self.post_notice("the driver has gone — nothing more can be sent".to_string());
+        }
+    }
+
     /// Hand `text` to the run in flight, or send it as a turn —
     /// literally.
     ///
@@ -1071,7 +1096,7 @@ impl QueueState {
                 QueueAct::Drop => "drop this prompt? y/n",
             }
         } else if self.queue_mode == QueueMode::Focused {
-            "\u{2190}/\u{2192} walk  ctrl+w next  e edit  s guide  d drop  esc back"
+            "\u{2190}/\u{2192} walk  ctrl+w next  e edit  s guide  r retry  d drop  esc back"
         } else {
             "ctrl+w walk  ctrl+q hide"
         }

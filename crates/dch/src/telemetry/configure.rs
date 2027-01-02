@@ -2689,7 +2689,7 @@ mod tests {
 
     /// A run that resumed a session with one restored message.
     fn resumed() -> ResumeControl {
-        ResumeControl::Resumed(crate::resume::ResumeOutcome {
+        ResumeControl::Resumed(Box::new(crate::resume::ResumeOutcome {
             session_id: uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000002")
                 .expect("a uuid"),
             model: "test-model".to_string(),
@@ -2703,12 +2703,13 @@ mod tests {
             tokens: crate::session::SessionTokens::default(),
             machine_compactions: 0,
             title: None,
+            naming_subject: None,
             permission_mode: None,
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
             defaults_hash: None,
             saved_at: chrono::Utc::now(),
-        })
+        }))
     }
 
     /// The records `configure` staged for `instance`, read back once the

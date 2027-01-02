@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use super::commands::post_session_notice;
 use super::driver::{DriverContext, yield_the_running_row};
 use super::permissions_bridge::LoopGuidance;
-use super::session::{assemble_runner_builder, filtered_machine_history};
+use super::session::{assemble_runner_builder, filtered_machine_history, skills_notice};
 use super::transcript::TranscriptHandle;
 
 /// Refuse a mode move dated before a change the driver already made.
@@ -178,22 +178,26 @@ pub(crate) struct ModeMove {
     ///
     /// The config's own spelling, already validated by the display.
     pub(crate) mode: dch_config::PermissionMode,
+
     /// Whether the display's layer states the mode after the move.
     ///
     /// `true` sets the key on the driver's copy of the layer, `false`
     /// removes it; every other key is the driver's own.
     pub(crate) stated: bool,
+
     /// The display's overlay count when the command was keyed.
     ///
     /// Behind the driver's own, the move belongs to an ended session and
     /// is refused.
     pub(crate) generation: u64,
+
     /// The defaults a `/setg` of the mode just wrote, when one did.
     ///
     /// Adopted by the build that stands on them, and by nothing else: the
     /// context resolves from them, and the saver judges its next coupled edit
     /// against their pair, as the ordinary commit's adoption does.
     pub(crate) defaults: Option<Box<dch_config::DchConfig>>,
+
     /// The written defaults file's hash, beside `defaults`.
     ///
     /// Stamped on the context and the saver with the defaults when the
@@ -241,6 +245,36 @@ fn mode_moved_notice(
         )
     } else {
         format!("mode is {} — the next turn runs under it", mode.as_str())
+    }
+}
+
+/// Hand the display a rebuilt runner's skills.
+///
+/// Every rebuild discovers afresh, and `/skills`, completion and `/skill`'s
+/// name check resolve against these rows from the next frame; a display
+/// already gone hears nothing, which costs no one a row.
+pub(super) fn refresh_skills_rows(
+    session_tx: &mpsc::UnboundedSender<SessionUpdate>,
+    runner: &dch_loop::Runner,
+) {
+    if session_tx
+        .send(SessionUpdate::Skills {
+            notice: skills_notice(runner),
+        })
+        .is_err()
+    {
+        tracing::debug!("skills rows not delivered: the display is gone");
+    }
+}
+
+/// Say so when a mode restore's update finds the display gone.
+///
+/// Both restores of a refused move report the same way, so the warning is
+/// written once; the outcome is logged, never acted on, because there is no
+/// display left to act for.
+fn restore_delivered(sent: &Result<(), mpsc::error::SendError<SessionUpdate>>) {
+    if sent.is_err() {
+        tracing::warn!("mode restore landed but the display is gone");
     }
 }
 
@@ -393,6 +427,7 @@ pub(crate) async fn move_mode(
             context.settled_mode = mode;
             mode_moved(previous, mode, "user");
             *runner = built;
+            refresh_skills_rows(session_tx, runner);
             context.state.adopt_runner_handles(
                 runner.cancel_signal(),
                 Some(Arc::new(LoopGuidance {
@@ -417,25 +452,15 @@ pub(crate) async fn move_mode(
                 .is_some()
                 .then(|| restored_defaults_document(&context.defaults))
                 .flatten();
-            if session_tx
-                .send(SessionUpdate::ConfigRestored {
-                    overlay: context.overlay.clone(),
-                    defaults: kept_defaults,
-                    generation,
-                })
-                .is_err()
-            {
-                tracing::warn!("mode restore landed but the display is gone");
-            }
+            restore_delivered(&session_tx.send(SessionUpdate::ConfigRestored {
+                overlay: context.overlay.clone(),
+                defaults: kept_defaults,
+                generation,
+            }));
             publish_running_config(session_tx, context);
-            if session_tx
-                .send(SessionUpdate::PermissionMode {
-                    mode: context.settled_mode,
-                })
-                .is_err()
-            {
-                tracing::warn!("mode restore landed but the display is gone");
-            }
+            restore_delivered(&session_tx.send(SessionUpdate::PermissionMode {
+                mode: context.settled_mode,
+            }));
             post_session_notice(session_tx, mode_kept_notice(defaults_supplied, &err));
         }
     }
@@ -558,6 +583,7 @@ pub(crate) async fn switch_model(
             let window = built.context_window();
             context.state.context_window.store(window, Ordering::SeqCst);
             *runner = built;
+            refresh_skills_rows(session_tx, runner);
             context.state.adopt_runner_handles(
                 runner.cancel_signal(),
                 Some(Arc::new(LoopGuidance {
@@ -799,6 +825,7 @@ pub(crate) async fn apply_reconfigure(
             let window = built.context_window();
             context.state.context_window.store(window, Ordering::SeqCst);
             *runner = built;
+            refresh_skills_rows(session_tx, runner);
             context.state.adopt_runner_handles(
                 runner.cancel_signal(),
                 Some(Arc::new(LoopGuidance {
@@ -1195,6 +1222,7 @@ pub(crate) async fn switch_provider(
             );
             context.state.context_window.store(window, Ordering::SeqCst);
             *runner = built;
+            refresh_skills_rows(session_tx, runner);
             context.state.adopt_runner_handles(
                 runner.cancel_signal(),
                 Some(Arc::new(LoopGuidance {
@@ -1384,10 +1412,7 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         worker.join();
-        let committed = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
-            .await
-            .expect("the move reports its commit")
-            .expect("the session channel is open");
+        let committed = crate::tui::test_support::next_update(&mut session_rx).await;
         assert!(
             matches!(
                 committed,
@@ -1506,10 +1531,7 @@ mod tests {
         )
         .await;
         worker.join();
-        let committed = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
-            .await
-            .expect("the move reports its commit")
-            .expect("the session channel is open");
+        let committed = crate::tui::test_support::next_update(&mut session_rx).await;
         assert!(
             matches!(
                 committed,
@@ -2398,17 +2420,12 @@ mod tests {
             },
             parked_transcript(),
             session_tx,
+            Vec::new(),
         )));
-        let update = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
-            .await
-            .expect("a model update is published")
-            .expect("the session channel is open when the command lands");
+        let update = crate::tui::test_support::next_update(&mut session_rx).await;
         let update = match update {
             SessionUpdate::Notice { .. } => {
-                tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
-                    .await
-                    .expect("the verdict follows the receipt")
-                    .expect("the session channel is open")
+                crate::tui::test_support::next_update(&mut session_rx).await
             }
             verdict => verdict,
         };
@@ -2477,6 +2494,7 @@ mod tests {
             },
             parked_transcript(),
             session_tx,
+            Vec::new(),
         )));
         let mut notice = None;
         for _ in 0..3 {
@@ -2554,6 +2572,7 @@ mod tests {
             },
             parked_transcript(),
             session_tx,
+            Vec::new(),
         )));
         let notice = loop {
             let update = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
@@ -2723,6 +2742,7 @@ mod tests {
             },
             parked_transcript(),
             session_tx,
+            Vec::new(),
         )));
         let standing = Some(toml::Value::String("read_only".to_string()));
 
@@ -3002,6 +3022,7 @@ mod tests {
             },
             transcript.clone(),
             session_tx,
+            Vec::new(),
         )));
         let mut display = dch_config::SessionOverlay::new();
         display.set(
@@ -3195,6 +3216,7 @@ mod tests {
             },
             parked_transcript(),
             session_tx,
+            Vec::new(),
         )));
         let mut notice = None;
         let mut restored = None;
@@ -3349,6 +3371,7 @@ mod tests {
             },
             parked_transcript(),
             session_tx,
+            Vec::new(),
         )));
         let mut notice = None;
         for _ in 0..6 {
@@ -4944,6 +4967,120 @@ mod tests {
         );
     }
 
+    /// A context whose defaults and workdir carry one planted skill, for the rebuild row pins.
+    ///
+    /// The planted skill lives under the workdir's conventional `.agents/skills` root; every rebuild resolves its config from `defaults` and builds over `workdir`, so a switch that lands posts rows naming the planted skill.
+    fn planted_skills_context(
+        workdir: &std::path::Path,
+        models: Vec<dch_config::ModelProfile>,
+    ) -> DriverContext {
+        let (_, state) = TuiObserverState::new().into_observer();
+        let mut base = unreachable_config();
+        base.models = models;
+        DriverContext {
+            settled_mode: base.runner.permission_mode,
+            config: base.clone(),
+            defaults: Arc::new(base),
+            defaults_hash: None,
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
+            workdir: workdir.to_path_buf(),
+            sessions_root: crate::session::sessions_dir(),
+            state,
+            shutting_down: shutdown_flag(false),
+            lanes: InteractiveLanes::detached(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
+        }
+    }
+
+    /// The skill rows the session channel received, if the rebuild posted them.
+    ///
+    /// Drains everything the command sent: the rows are the update a rebuild hands the display first, and `None` is the pin failing.
+    fn posted_skill_rows(
+        session_rx: &mut mpsc::UnboundedReceiver<SessionUpdate>,
+    ) -> Option<Vec<String>> {
+        let mut rows = None;
+        while let Ok(update) = session_rx.try_recv() {
+            if let SessionUpdate::Skills { notice } = update {
+                rows = Some(notice.rows.iter().map(|row| row.name.clone()).collect());
+            }
+        }
+        rows
+    }
+
+    #[tokio::test]
+    async fn every_switch_publishes_the_rebuilt_runners_skill_rows() {
+        let workdir = tempfile::tempdir().expect("workdir");
+        std::fs::create_dir_all(workdir.path().join(".agents/skills/zeta")).expect("mkdirs");
+        std::fs::write(
+            workdir.path().join(".agents/skills/zeta/SKILL.md"),
+            "---\nname: zeta\ndescription: d.\n---\n# Z\n",
+        )
+        .expect("write the skill");
+        let elsewhere = dch_config::ModelProfile {
+            model: "elsewhere".to_string(),
+            ..dch_config::ModelProfile::default()
+        };
+        let commands = [
+            (
+                "a model switch",
+                SessionCommand::Model {
+                    name: "elsewhere".to_string(),
+                },
+            ),
+            (
+                "a mode move",
+                SessionCommand::Mode {
+                    mode: dch_config::PermissionMode::ReadOnly,
+                    stated: true,
+                    generation: 0,
+                    defaults: None,
+                    defaults_hash: None,
+                    defaults_written: true,
+                    deferred: None,
+                },
+            ),
+            (
+                "a provider switch",
+                SessionCommand::SwitchProvider {
+                    model: "elsewhere".to_string(),
+                    api_type: "openai".to_string(),
+                },
+            ),
+            (
+                "a reconfigure",
+                SessionCommand::Reconfigure {
+                    overlay: dch_config::SessionOverlay::new(),
+                    defaults: None,
+                    defaults_hash: None,
+                    rebuild: true,
+                    generation: 0,
+                    defaults_written: true,
+                },
+            ),
+        ];
+        for (what, command) in commands {
+            let mut runner = unreachable_runner().await;
+            let mut context = planted_skills_context(workdir.path(), vec![elsewhere.clone()]);
+            let (session_tx, mut session_rx) = mpsc::unbounded_channel();
+            apply_session_command(
+                &mut runner,
+                &parked_transcript(),
+                &session_tx,
+                command,
+                &mut context,
+            )
+            .await;
+            assert_eq!(
+                posted_skill_rows(&mut session_rx),
+                Some(vec!["zeta".to_owned()]),
+                "{what}: the rebuilt runner's rows are handed to the display — a silent rebuild leaves /skills and /skill resolving against the rows of the runner it replaced"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_provider_verdict_then_reconfigure_then_model_switch_keeps_the_entrys_endpoint() {
         // The credential-to-endpoint rule across three commands: the
@@ -5544,6 +5681,7 @@ mod tests {
             },
             parked_transcript(),
             session_tx,
+            Vec::new(),
         )));
         let mut receipt = None;
         for _ in 0..3 {
@@ -5641,11 +5779,9 @@ mod tests {
             },
             transcript.clone(),
             session_tx,
+            Vec::new(),
         )));
-        let update = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
-            .await
-            .expect("a model update is published")
-            .expect("the session channel is open when the command lands");
+        let update = crate::tui::test_support::next_update(&mut session_rx).await;
         // The switch posts its receipt first (the notice naming what
         // landed and at what window), then the verdict.
         let update = match update {
@@ -5657,10 +5793,7 @@ mod tests {
                     "the receipt names the model the loop runs and the engine's window, in the \
                      entry's own spelling: {text}"
                 );
-                tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
-                    .await
-                    .expect("the verdict follows the receipt")
-                    .expect("the session channel is open")
+                crate::tui::test_support::next_update(&mut session_rx).await
             }
             verdict => verdict,
         };
@@ -5813,6 +5946,7 @@ mod tests {
             },
             transcript,
             session_tx,
+            Vec::new(),
         )));
 
         // Type the command the way a user does: key by key, then Enter.
@@ -5829,10 +5963,7 @@ mod tests {
 
         // The driver's receipt comes first (the notice), then the
         // verdict; apply the verdict the way the run loop does.
-        let first = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
-            .await
-            .expect("the switch lands")
-            .expect("the session channel is open");
+        let first = crate::tui::test_support::next_update(&mut session_rx).await;
         let SessionUpdate::Notice { text: receipt } = first else {
             panic!("the driver's receipt comes first, got {first:?}")
         };
@@ -5916,6 +6047,7 @@ mod tests {
             },
             parked_transcript(),
             session_tx,
+            Vec::new(),
         )));
         let update = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
             .await
@@ -6261,6 +6393,7 @@ mod tests {
             },
             parked_transcript(),
             session_tx,
+            Vec::new(),
         )));
         let update = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
             .await

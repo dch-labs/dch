@@ -527,6 +527,7 @@ mod tests {
             tokens: crate::session::SessionTokens::default(),
             machine_compactions: 2,
             title: Some("earlier work".to_string()),
+            naming_subject: None,
             permission_mode: Some(dch_config::PermissionMode::default()),
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),

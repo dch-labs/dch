@@ -53,18 +53,24 @@ pub(crate) fn transcript_from(
     messages
 }
 
-/// The prompt a session's naming call coins from.
+/// The prompt a session's naming call coins from, its `--skill` preload cut away.
 ///
 /// The conversation's first user prompt: the first user message in the
 /// agent's history whose text parts carry words — for a resumed
 /// session, the prompt that opened its conversation — falling back to
 /// the prompt that armed the call when the history holds none, the
-/// fresh session's shape. A session whose naming call never answered
-/// thereby retries against its conversation's own opening ask rather
-/// than against whatever follow-up happened to arm the retry. The
-/// chosen message's text parts join with newlines, in order.
-pub(crate) fn naming_subject(messages: &[Message], claimed: &str) -> String {
-    messages
+/// fresh session's shape. `preload` is the instructions a `--skill` flag
+/// rendered ahead of the first turn: the preload and its blank line are
+/// cut from the front of the chosen prompt, so a title describes what the
+/// user asked rather than the skill the turn rode — a preload longer than
+/// the naming cap would otherwise fill the whole naming prompt. A
+/// preload-only prompt leaves nothing to name from and falls back to the
+/// arming prompt. A session whose naming call never answered thereby
+/// retries against its conversation's own opening ask rather than against
+/// whatever follow-up happened to arm the retry. The chosen message's text
+/// parts join with newlines, in order.
+pub(crate) fn naming_subject(messages: &[Message], claimed: &str, preload: Option<&str>) -> String {
+    let subject = messages
         .iter()
         .filter(|message| matches!(message.role, Role::User))
         .find_map(|message| {
@@ -79,7 +85,12 @@ pub(crate) fn naming_subject(messages: &[Message], claimed: &str) -> String {
                 .join("\n");
             (!text.is_empty()).then_some(text)
         })
-        .unwrap_or_else(|| claimed.to_string())
+        .unwrap_or_else(|| claimed.to_string());
+    match preload.and_then(|preload| subject.strip_prefix(&format!("{preload}\n\n"))) {
+        Some(rest) if !rest.trim().is_empty() => rest.to_owned(),
+        Some(_) => claimed.to_string(),
+        None => subject,
+    }
 }
 
 #[cfg(test)]
@@ -148,7 +159,7 @@ mod tests {
 
     #[test]
     fn a_fresh_history_names_from_the_claimed_prompt() {
-        let subject = naming_subject(&[], "do it now");
+        let subject = naming_subject(&[], "do it now", None);
         assert_eq!(
             subject, "do it now",
             "no history — the arming prompt is the subject"
@@ -162,7 +173,7 @@ mod tests {
             Message::assistant("the coast is mapped"),
             Message::user("now chart the tides"),
         ];
-        let subject = naming_subject(&history, "now chart the tides");
+        let subject = naming_subject(&history, "now chart the tides", None);
         assert_eq!(
             subject, "map the coastline roads",
             "the opening ask is the subject, not the arming follow-up"
@@ -176,7 +187,7 @@ mod tests {
             Message::assistant("quiet"),
             Message::user("the real opening ask"),
         ];
-        let subject = naming_subject(&history, "the arming prompt");
+        let subject = naming_subject(&history, "the arming prompt", None);
         assert_eq!(subject, "the real opening ask");
     }
 
@@ -194,7 +205,44 @@ mod tests {
             ],
         );
         let history = vec![opening, Message::assistant("done")];
-        let subject = naming_subject(&history, "the arming prompt");
+        let subject = naming_subject(&history, "the arming prompt", None);
         assert_eq!(subject, "map the coastline roads\n(start at the harbour)");
+    }
+
+    #[test]
+    fn a_preload_rides_no_naming_subject() {
+        let preload = "# SKILL\n\nDo the skill's steps.";
+        let typed = "fill the tax form";
+        let preloaded = format!("{preload}\n\n{typed}");
+        let history = vec![Message::user(preloaded.clone()), Message::assistant("done")];
+        assert_eq!(
+            naming_subject(&history, "later ask", Some(preload)),
+            typed,
+            "the preload comes off the history's opening turn before the title is coined"
+        );
+        assert_eq!(
+            naming_subject(&[], &preloaded, Some(preload)),
+            typed,
+            "a fresh session's arming prompt is stripped the same way"
+        );
+        assert_eq!(
+            naming_subject(&history, "later ask", None),
+            preloaded,
+            "no preload named, nothing to cut"
+        );
+        assert_eq!(
+            naming_subject(
+                &[Message::user("map the coastline roads")],
+                "later ask",
+                Some(preload)
+            ),
+            "map the coastline roads",
+            "a prompt the preload never rode stands whole"
+        );
+        assert_eq!(
+            naming_subject(&[], "later ask", Some(preload)),
+            "later ask",
+            "a prompt that is nothing but the preload names from the arming prompt"
+        );
     }
 }

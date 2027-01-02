@@ -48,12 +48,18 @@ pub use self::config::runner::{
     check_repetition_min_period_bytes,
 };
 pub use self::config::security::SecurityConfig;
+pub use self::config::skills::{
+    DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_CATALOG_CHARS, MIN_BODY_BYTES, MIN_CATALOG_CHARS,
+    SkillsConfig,
+};
 pub use self::config::telemetry::{
     CAPTURE_CONFIG_ALL, CaptureConfig, DetailConfig, LOG_LEVEL_NAMES, LangfuseTracesConfig,
     LogsConfig, MetricsModeConfig, ProtocolConfig, SinkConfig, TelemetryConfig,
     is_credential_header, is_log_level, require_secure_url, require_secure_url_from,
 };
-pub use self::config::{DchConfig, DchConfigError, LoadedConfig, config_dir, defaults_hash};
+pub use self::config::{
+    DchConfig, DchConfigError, LoadedConfig, config_dir, defaults_hash, home_dir,
+};
 
 #[cfg(test)]
 mod tests {

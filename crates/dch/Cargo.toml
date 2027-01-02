@@ -32,6 +32,9 @@ name = "release_gate"
 name = "resume_exactness"
 
 [[test]]
+name = "skills"
+
+[[test]]
 name = "smoke"
 
 [[test]]

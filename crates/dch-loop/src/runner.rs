@@ -137,6 +137,33 @@ pub struct Runner {
     /// abandoned ideas.
     claimed_once: bool,
 
+    /// The session's skills, discovered at build and shared by both registry legs.
+    ///
+    /// Empty when `[skills]` is off or nothing was found; the `Skill` tool's
+    /// schema and the `## Skill` catalog are both drawn from it.
+    skills: std::sync::Arc<dch_tools::skills::SkillIndex>,
+
+    /// What discovery would tell the user, in scan order.
+    ///
+    /// A malformed file, a shadowed name, a mismatched directory: the hosts
+    /// surface these through the startup notice, `/skills`, and the log.
+    skill_diagnostics: Vec<dch_tools::skills::SkillDiagnostic>,
+
+    /// The `disable` names that matched a real skill, sorted.
+    ///
+    /// So a host can say which of the user's `disable` entries did something.
+    skill_disabled: Vec<String>,
+
+    /// Whether a `[permissions]` rule denies the `Skill` tool, withholding the catalog.
+    ///
+    /// Skills may exist on disk and the session shows none, because the user said so; a host says that rather than listing nothing silently.
+    skills_denied_by_rule: bool,
+
+    /// The caps the `Skill` tool was built with, for a host that loads a skill itself.
+    ///
+    /// The `[skills]` budgets as the tool holds them, so a host's own `load_skill` cuts and lists exactly as the model's call would.
+    skill_options: dch_tools::skills::SkillToolOptions,
+
     /// The plan entries the last claim retired, awaiting the host.
     ///
     /// Cleared and refilled at every claim past the first that finds
@@ -443,6 +470,53 @@ impl Runner {
         self.inner.steering()
     }
 
+    /// The session's skills, discovered when the runner was built.
+    ///
+    /// The one index both registry legs and the catalog were built from; a
+    /// host lists it for `/skills` and reads a skill's body through
+    /// `dch_tools::skills::load_skill`. Rebuilt runners discover afresh —
+    /// nothing is carried, because a loaded body lives in the conversation.
+    #[must_use]
+    pub fn skills(&self) -> &std::sync::Arc<dch_tools::skills::SkillIndex> {
+        &self.skills
+    }
+
+    /// What skills discovery would tell the user, in scan order.
+    ///
+    /// A malformed file, a shadowed name, a mismatched directory: the hosts surface these through the startup notice, `/skills`, and the log.
+    #[must_use]
+    pub fn skill_diagnostics(&self) -> &[dch_tools::skills::SkillDiagnostic] {
+        &self.skill_diagnostics
+    }
+
+    /// The `[skills] disable` names that matched a real skill, sorted.
+    ///
+    /// Read-only; a name that matched nothing is not listed.
+    #[must_use]
+    pub fn skill_disabled(&self) -> &[String] {
+        &self.skill_disabled
+    }
+
+    /// Whether a `[permissions]` rule denied the `Skill` tool, withholding the catalog.
+    ///
+    /// The case a host explains to the user: skills may exist on disk, and
+    /// the session shows none of them because the user said so.
+    #[must_use]
+    pub fn skills_denied_by_rule(&self) -> bool {
+        self.skills_denied_by_rule
+    }
+
+    /// The caps the `Skill` tool runs under, as built from `[skills]`.
+    ///
+    /// The one construction: a host that loads a skill on the user's behalf —
+    /// `/skill`, the headless `--skill` flag — renders through
+    /// `dch_tools::skills::load_skill` with these, so the user's load and the
+    /// model's are cut and budgeted alike.
+    #[must_use]
+    pub fn skill_options(&self) -> dch_tools::skills::SkillToolOptions {
+        self.skill_options
+    }
+
     /// A reference to the shared runner context.
     ///
     /// The returned `RunnerContext` exposes the shared todo list (behind an
@@ -565,6 +639,29 @@ mod tests {
     use loopctl::observer::LoopObserver;
     use std::sync::Mutex;
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn the_offline_config_reads_no_user_skills() {
+        assert!(
+            !offline_config().skills.user,
+            "offline_config must keep the user-level skill roots off — `build` discovers skills, and on a developer machine a runner built from it would read `~/.dch|.agents|.claude/skills`, making a test's prompt the developer's installed skills; CI has no user skills and cannot see that, so the flag is asserted beside the runner-level check"
+        );
+        let dir = TempDir::new().expect("tempdir");
+        let runner = Runner::builder(&offline_config(), dir.path())
+            .build()
+            .await
+            .expect("constructs offline");
+        let user_skilled: Vec<String> = runner
+            .skills()
+            .iter()
+            .filter(|skill| skill.source.scope == dch_tools::skills::SkillScope::User)
+            .map(|skill| skill.name.clone())
+            .collect();
+        assert!(
+            user_skilled.is_empty(),
+            "a runner built from the offline config indexes no user-scope skill: {user_skilled:?}"
+        );
+    }
 
     #[test]
     fn the_compaction_notice_carries_only_measured_figures() {
@@ -1754,8 +1851,10 @@ mod tests {
     struct TurnStartGuidance {
         /// The loop's slot, attached once the built runner hands it out.
         slot: Mutex<Option<Arc<loopctl::engine::Steering>>>,
+
         /// The guidance the observer offers.
         text: String,
+
         /// Whether the run in flight accepted the offer.
         accepted: std::sync::atomic::AtomicBool,
     }

@@ -518,6 +518,24 @@ pub struct ConfigArgs {
     #[arg(long, help_heading = "Config")]
     pub unsafe_paths: bool,
 
+    /// Load a skill before the task runs; repeatable.
+    ///
+    /// Each name is one `/skills` lists: its instructions are rendered the way
+    /// the `Skill` tool renders them and placed before the task text in the
+    /// first turn — ahead of the first task submitted in an interactive
+    /// session, exactly as in a headless run — so the model starts with the
+    /// procedure in context. A name the session does not have, or one the
+    /// user may not invoke, ends the launch on the configuration error with
+    /// the available names listed — never a session that silently proceeds
+    /// without the skill.
+    #[arg(
+        long = "skill",
+        value_name = "NAME",
+        help_heading = "Config",
+        help = "Load a skill before the task runs; repeatable. The name is the one /skills lists"
+    )]
+    pub skill: Vec<String>,
+
     /// Disable secrets redaction for this run.
     ///
     /// Overrides a `true` (or absent) config value: tool output and tool
@@ -550,6 +568,14 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Args, clap::Error> {
         Args::try_parse_from(std::iter::once("dch").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn skill_flag_parses_repeatedly() {
+        let args = parse(&["--skill", "pdf", "--skill", "xlsx", "hi"]).expect("parses");
+        assert_eq!(args.config.skill, vec!["pdf".to_owned(), "xlsx".to_owned()]);
+        let bare = parse(&["hi"]).expect("parses");
+        assert!(bare.config.skill.is_empty(), "no flag, no skills");
     }
 
     #[test]

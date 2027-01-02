@@ -813,6 +813,7 @@ impl TranscriptHandle {
         let fresh = saver
             .with_identity(uuid::Uuid::new_v4(), model.to_string())
             .with_title(None)
+            .with_naming_subject(None)
             .with_permission_mode(None)
             .with_history(Vec::new());
         let id = fresh.session_id().to_string();
@@ -904,6 +905,7 @@ impl TranscriptHandle {
             .with_identity(id, model.to_string())
             .settled()
             .with_title(title)
+            .with_naming_subject(None)
             .with_permission_mode(permission_mode)
             .with_overlay(overlay.clone())
             .with_history(history)
@@ -1121,6 +1123,45 @@ impl TranscriptHandle {
         }
         let moved = saver.title() != Some(title.as_str());
         self.swap_saver(&mut saver, moved, |held| held.with_title(Some(title)));
+    }
+
+    /// The task-only subject the save target's naming call coins from.
+    ///
+    /// `None` until the session's naming arms and on sessions saved before
+    /// the record existed. Read under the saver lock alone, as the title
+    /// is: the naming path prefers a recorded subject over the one it
+    /// derives from the conversation, so a resumed session names from the
+    /// ask its opening turn carried rather than the skill body a `--skill`
+    /// flag wrapped round it.
+    pub(crate) fn naming_subject(&self) -> Option<String> {
+        self.saver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .naming_subject()
+            .map(str::to_owned)
+    }
+
+    /// Record the task-only naming subject on the save target, if it still
+    /// is that session.
+    ///
+    /// The naming path calls this as it arms the call — before the answer
+    /// lands — so a call that fails still leaves the subject on disk for
+    /// the retry a restarted session makes. The compare-and-set mirrors
+    /// [`set_title_for`](Self::set_title_for): a cell that moved onto
+    /// another session in the meantime is left carrying that session's own
+    /// subject, never the one armed for the retired conversation.
+    pub(crate) fn set_naming_subject_for(&self, id: uuid::Uuid, subject: String) {
+        let mut saver = self
+            .saver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if saver.session_id() != id {
+            return;
+        }
+        let moved = saver.naming_subject() != Some(subject.as_str());
+        self.swap_saver(&mut saver, moved, |held| {
+            held.with_naming_subject(Some(subject))
+        });
     }
 
     /// Record the session's permission-mode override on the save target.
@@ -12278,6 +12319,7 @@ mod tests {
             },
             transcript.clone(),
             session_tx,
+            Vec::new(),
         )));
         let mut first_done = false;
         for _ in 0..1800 {

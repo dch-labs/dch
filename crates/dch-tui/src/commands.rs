@@ -181,6 +181,35 @@ const REGISTRY: &[Spec] = &[
                  (`/help model`) shows that command's detail and aliases.",
     },
     Spec {
+        name: "skills",
+        aliases: &[],
+        category: Category::Help,
+        arg: ArgShape::Optional,
+        usage: "/skills [<name>]",
+        summary: "List the skills, or show one in detail.",
+        detail: "Lists every skill the session discovered — project, user, and \
+                 listed roots — one line each with its scope and description; \
+                 with a name, shows that skill's location, compatibility, \
+                 allowed-tools and invocation flags — the name is everything \
+                 after the command, spaces included. Discovery's warnings are \
+                 listed under the table. `/skill <name>` runs one.",
+    },
+    Spec {
+        name: "skill",
+        aliases: &[],
+        category: Category::Help,
+        arg: ArgShape::One,
+        usage: "/skill <name> [arguments…]",
+        summary: "Run a skill: its instructions load before your task.",
+        detail: "Renders the named skill the way the Skill tool does — the body \
+                 with its placeholders substituted from the arguments, and its \
+                 bundled files listed — and runs it as your next turn, so the \
+                 turn starts with the procedure in context. A name with spaces \
+                 is quoted: `/skill \"my skill\" args`. Refused for an unknown \
+                 name, a skill the model alone may invoke, and while a run is \
+                 in flight.",
+    },
+    Spec {
         name: "clear",
         aliases: &["new"],
         category: Category::Sessions,
@@ -726,6 +755,31 @@ pub enum Command {
         /// An unrecognised word is refused with the accepted levels.
         level: Option<String>,
     },
+
+    /// List the session's skills, or show one in detail (the `/skills` command).
+    ///
+    /// The display's half only: the listing is local — the rows came from the binary — and nothing rides the command lane.
+    Skills {
+        /// The skill to show in detail; `None` lists every skill.
+        ///
+        /// The whole argument as one name, its surrounding double quotes removed; an unknown name lists the names there are.
+        name: Option<String>,
+    },
+
+    /// Run a skill now: its instructions load into the coming turn (`/skill`).
+    ///
+    /// The display resolves the name and the flag, then sends `SessionCommand::LoadSkill`; the driver renders the body and runs it as the next turn, in the position this invocation holds.
+    Skill {
+        /// The skill's invocation name, as `/skills` lists it.
+        ///
+        /// The first word of the argument, or the quoted name when the argument opens with a double quote; the rest is the arguments.
+        name: String,
+
+        /// The user's arguments after the name, when any were given.
+        ///
+        /// `None` when nothing followed the name; otherwise the remaining text, trimmed of its leading spaces.
+        args: Option<String>,
+    },
 }
 
 /// What a submitted line parsed as.
@@ -870,6 +924,12 @@ pub struct CompletionSources<'a> {
     /// a bare `/preset` lists — so what Tab offers is what the command
     /// accepts, nothing else.
     pub presets: &'a [String],
+
+    /// The user-invocable skill names, for `/skill`'s and `/skills`' argument.
+    ///
+    /// The session's own index, filtered the way `/skill` filters it — a
+    /// skill the user may not invoke is not offered.
+    pub skills: &'a [String],
 }
 
 /// Parse one submitted line into what it asks for.
@@ -1064,10 +1124,18 @@ fn match_rank(candidate: &str, fragment: &str) -> Option<MatchRank> {
 ///
 /// Routes by name: `/model` draws from [`CompletionSources::models`], `/theme`
 /// from [`CompletionSources::themes`], `/set` and `/unset` from
-/// [`CompletionSources::keys`]. A value already typed complete is
-/// dropped, so a repeated `Tab` offers the rest rather than repeating itself.
-/// Case-insensitive, so a differently-cased fragment still finds its
-/// candidates, while the value itself is offered in its own spelling.
+/// [`CompletionSources::keys`], `/preset` from [`CompletionSources::presets`],
+/// `/skills` from [`CompletionSources::skills`] with the raw name matched
+/// against the typed fragment and the candidate offered in its plain spelling
+/// when [`whole_name`] reads that back unchanged, else in the quoted spelling
+/// [`quoted_name`] writes — a name carrying a quote or a backslash is quoted so
+/// the whole argument still names it, a name with only spaces stays plain —
+/// and `/skill` from the same names matched raw and offered in the spelling
+/// [`skill_invocation`] reads back ([`ranked_skill_candidates`]). A value
+/// already typed complete is dropped, so a repeated `Tab` offers the rest
+/// rather than repeating itself. Case-insensitive, so a differently-cased
+/// fragment still finds its candidates, while the value itself is offered in
+/// its own spelling.
 fn argument_candidates(name: &str, argument: &str, sources: CompletionSources<'_>) -> Vec<String> {
     const VERBOSITY_LEVELS: &[&str] = &["quiet", "normal", "verbose"];
     if name == "verbosity" {
@@ -1114,6 +1182,22 @@ fn argument_candidates(name: &str, argument: &str, sources: CompletionSources<'_
             .into_iter()
             .map(|(_, candidate)| candidate.to_string())
             .collect();
+    }
+    if name == "skills" {
+        let fragment = name_fragment(argument).unwrap_or_else(|| argument.to_owned());
+        return ranked_from_pool(sources.skills, &fragment)
+            .into_iter()
+            .map(|candidate| {
+                if whole_name(&candidate).as_deref() == Some(candidate.as_str()) {
+                    candidate
+                } else {
+                    quoted_name(&candidate)
+                }
+            })
+            .collect();
+    }
+    if name == "skill" {
+        return ranked_skill_candidates(sources.skills, argument);
     }
     let pool: &[String] = match name {
         "model" => sources.models,
@@ -1180,6 +1264,33 @@ fn ranked_from_pool(pool: &[String], argument: &str) -> Vec<String> {
     ranked
         .into_iter()
         .map(|(_, candidate)| candidate.clone())
+        .collect()
+}
+
+/// The `/skill` candidates: every raw name matching the fragment, offered in the spelling `/skill` reads back.
+///
+/// The typed fragment matches the names the index holds, before
+/// [`quoted_name`] escapes them — a name carrying a backslash or a space is
+/// reached by what the user actually types: `a\b` finds `a\bc`, and `"my s`
+/// finds `my skill` ([`name_fragment`] reads the quoted spelling's escapes
+/// back first). The candidate is offered quoted where the name needs it,
+/// since that is the spelling [`skill_invocation`] reads back, and a name
+/// already typed complete in that spelling is dropped, as in every other
+/// value position. A finished quoted name with argument words behind it
+/// offers nothing: a candidate would replace the arguments with the name.
+fn ranked_skill_candidates(skills: &[String], argument: &str) -> Vec<String> {
+    let Some(fragment) = name_fragment(argument) else {
+        return Vec::new();
+    };
+    let mut ranked: Vec<(MatchRank, &String)> = skills
+        .iter()
+        .filter(|skill| quoted_name(skill) != argument)
+        .filter_map(|skill| match_rank(skill, &fragment).map(|rank| (rank, skill)))
+        .collect();
+    ranked.sort_by_key(|&(rank, _)| rank);
+    ranked
+        .into_iter()
+        .map(|(_, skill)| quoted_name(skill))
         .collect()
 }
 
@@ -1258,6 +1369,13 @@ fn build_command(spec: &Spec, argument: &str) -> Parsed {
         "help" => Command::Help {
             topic: first_word(argument),
         },
+        "skills" => Command::Skills {
+            name: whole_name(argument),
+        },
+        "skill" => {
+            let (name, args) = skill_invocation(argument);
+            Command::Skill { name, args }
+        }
         "clear" => Command::Clear,
         "resume" => Command::Resume {
             target: first_word(argument),
@@ -1339,6 +1457,136 @@ fn first_word(argument: &str) -> Option<String> {
 /// only whitespace after it both read as acting bare.
 fn non_empty(argument: &str) -> Option<String> {
     (!argument.is_empty()).then(|| argument.to_string())
+}
+
+/// The whole argument as one name, its surrounding double quotes removed.
+///
+/// How `/skills` and `/preset` read their argument: the name is everything
+/// after the command, so a name with internal spaces is typed as it is —
+/// and the quoted spelling is accepted too, its escapes read exactly as
+/// [`quoted_name`] wrote them, so a name Tab quoted for `/skill` pastes into
+/// `/skills` unchanged. Empty, and a value that is nothing but quotes, are
+/// `None`.
+fn whole_name(argument: &str) -> Option<String> {
+    let trimmed = argument.trim();
+    if trimmed.chars().all(|c| c == '"') {
+        return None;
+    }
+    if let Some(quoted) = trimmed.strip_prefix('"')
+        && let Some((name, rest)) = read_quoted_name(quoted)
+        && rest.trim().is_empty()
+        && !name.is_empty()
+    {
+        return Some(name);
+    }
+    non_empty(trimmed)
+}
+
+/// The name and the argument string of a `/skill` invocation.
+///
+/// A leading double quote takes a name in the spelling [`quoted_name`]
+/// writes — internal whitespace, quotes and backslashes and all — to its
+/// closing quote, and everything after that quote is the argument string:
+/// the one reading that tells `my skill` apart from `my` followed by
+/// arguments. Without a quote the name is the first word and the argument
+/// string is the rest, as a one-word skill has always been invoked. An
+/// unterminated quote runs to the end of the argument, so a name is never
+/// silently cut short.
+fn skill_invocation(argument: &str) -> (String, Option<String>) {
+    if let Some(quoted) = argument.strip_prefix('"') {
+        return match read_quoted_name(quoted) {
+            Some((name, rest)) => (name, non_empty(rest.trim_start())),
+            None => (quoted.to_owned(), None),
+        };
+    }
+    let name = first_word(argument).unwrap_or_default();
+    let rest = argument.trim_start();
+    let after = rest.get(name.len()..).unwrap_or("").trim_start();
+    (name, non_empty(after))
+}
+
+/// A skill name in the spelling `/skill` and `/skills` read back for it.
+///
+/// Quoted — with `"` and `\` backslash-escaped inside — when the name holds
+/// whitespace, a double quote or a backslash, the characters a bare spelling
+/// would split on or misread; bare otherwise, so the common case stays
+/// short. [`read_quoted_name`] is the one reader of the escape rule, and
+/// [`skill_invocation`] and [`whole_name`] both go through it.
+fn quoted_name(name: &str) -> String {
+    if name
+        .chars()
+        .any(|c| c.is_whitespace() || c == '"' || c == '\\')
+    {
+        let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    } else {
+        name.to_owned()
+    }
+}
+
+/// The quoted skill name at the start of `text` — what sits after the opening quote — and the rest once it closes.
+///
+/// The escape rule [`quoted_name`] writes: inside the quotes `\"` and `\\`
+/// stand for the character itself, and a backslash before anything else is
+/// literal. `None` when the quote never closes, so the caller keeps its
+/// lenient reading of an unterminated quote; [`read_quoted_prefix`] is the
+/// same read without the closing requirement, for a name still being typed.
+fn read_quoted_name(text: &str) -> Option<(String, &str)> {
+    let (name, rest) = read_quoted_prefix(text);
+    rest.map(|rest| (name, rest))
+}
+
+/// The quoted name at the start of `text` read as far as the text goes, and the rest once the quote closes.
+///
+/// The one reader of the escape rule [`quoted_name`] writes: inside the
+/// quotes `\"` and `\\` stand for the character itself, and a backslash
+/// before anything else is literal. The rest is `None` while the quote is
+/// still open — a name the user has typed only halfway — so completion can
+/// match what the finished quote will spell.
+fn read_quoted_prefix(text: &str) -> (String, Option<&str>) {
+    let mut name = String::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some((index, c)) = chars.next() {
+        match c {
+            '"' => {
+                return (
+                    name,
+                    Some(text.get(index.saturating_add(1)..).unwrap_or("")),
+                );
+            }
+            '\\' => match chars.peek() {
+                Some(&(_, next)) if next == '"' || next == '\\' => {
+                    if let Some((_, escaped)) = chars.next() {
+                        name.push(escaped);
+                    }
+                }
+                _ => name.push('\\'),
+            },
+            other => name.push(other),
+        }
+    }
+    (name, None)
+}
+
+/// The name fragment a `/skill` or `/skills` argument stands for, its quoting decoded.
+///
+/// A leading double quote takes the text in the spelling [`quoted_name`]
+/// writes: the escapes read back through [`read_quoted_prefix`], and while
+/// the quote is still open the fragment is what has been typed so far, so
+/// completion matches a name against the characters the finished quote will
+/// spell — `/skill "my s` reaches `my skill`. Without a leading quote the
+/// argument is its own fragment. `None` once the quote closed and argument
+/// words follow the name: the name is finished, and a candidate would
+/// rewrite the arguments behind it.
+fn name_fragment(argument: &str) -> Option<String> {
+    let Some(quoted) = argument.strip_prefix('"') else {
+        return Some(argument.to_owned());
+    };
+    let (name, rest) = read_quoted_prefix(quoted);
+    match rest {
+        Some(rest) if !rest.trim().is_empty() => None,
+        _ => Some(name),
+    }
 }
 
 /// The display spelling of an [`ArgShape`]: the argument column's placeholder.
@@ -1423,6 +1671,7 @@ mod tests {
             themes,
             keys,
             presets,
+            skills: &[],
         }
     }
 
@@ -1495,6 +1744,225 @@ mod tests {
         assert_eq!(parse("hello"), Parsed::NotACommand);
         assert_eq!(parse("type /clear in the docs"), Parsed::NotACommand);
         assert_eq!(parse("  /help"), Parsed::NotACommand);
+    }
+
+    #[test]
+    fn a_skill_name_with_spaces_is_quoted_for_skill_and_whole_for_skills() {
+        assert_eq!(
+            parse(r#"/skill "my skill" fill the form"#),
+            Parsed::Command(Command::Skill {
+                name: "my skill".to_string(),
+                args: Some("fill the form".to_string()),
+            }),
+            "the quoted name runs to its closing quote; the rest is the argument string"
+        );
+        assert_eq!(
+            parse(r#"/skill "my skill""#),
+            Parsed::Command(Command::Skill {
+                name: "my skill".to_string(),
+                args: None,
+            })
+        );
+        assert_eq!(
+            parse(r#"/skill "unterminated"#),
+            Parsed::Command(Command::Skill {
+                name: "unterminated".to_string(),
+                args: None,
+            }),
+            "an unterminated quote runs to the end rather than cutting the name"
+        );
+        assert_eq!(
+            parse("/skill pdf a b"),
+            Parsed::Command(Command::Skill {
+                name: "pdf".to_string(),
+                args: Some("a b".to_string()),
+            }),
+            "a bare name is still the first word"
+        );
+        for line in ["/skills my skill", "/skills \"my skill\""] {
+            assert_eq!(
+                parse(line),
+                Parsed::Command(Command::Skills {
+                    name: Some("my skill".to_string())
+                }),
+                "{line}: /skills takes the whole argument as the name"
+            );
+        }
+        assert_eq!(
+            parse("/skills"),
+            Parsed::Command(Command::Skills { name: None })
+        );
+        assert_eq!(
+            parse("/skills \""),
+            Parsed::Command(Command::Skills { name: None }),
+            "a lone quote is no name"
+        );
+    }
+
+    #[test]
+    fn a_name_carrying_quotes_or_backslashes_round_trips_through_the_quoted_spelling() {
+        for name in [
+            "my \"skill\"",
+            "\"leading quote",
+            "a\\b",
+            "trailing \\",
+            "my skill",
+        ] {
+            let spelled = quoted_name(name);
+            assert_eq!(
+                parse(&format!("/skill {spelled} an arg")),
+                Parsed::Command(Command::Skill {
+                    name: name.to_owned(),
+                    args: Some("an arg".to_owned()),
+                }),
+                "{name}: via {spelled}"
+            );
+            assert_eq!(
+                parse(&format!("/skill {spelled}")),
+                Parsed::Command(Command::Skill {
+                    name: name.to_owned(),
+                    args: None,
+                }),
+                "{name}: via {spelled}"
+            );
+            assert_eq!(
+                parse(&format!("/skills {spelled}")),
+                Parsed::Command(Command::Skills {
+                    name: Some(name.to_owned()),
+                }),
+                "{name}: via {spelled}"
+            );
+        }
+        assert_eq!(quoted_name("pdf"), "pdf", "a plain name stays bare");
+        assert_eq!(quoted_name("my \"skill\""), "\"my \\\"skill\\\"\"");
+        assert_eq!(quoted_name("a\\b"), "\"a\\\\b\"");
+        let names = ["my \"skill\"".to_string()];
+        let sources = CompletionSources {
+            models: &[],
+            themes: &[],
+            keys: &[],
+            presets: &[],
+            skills: &names,
+        };
+        assert_eq!(
+            complete("/skill ", sources),
+            vec!["\"my \\\"skill\\\"\"".to_string()],
+            "completion emits the escaped spelling"
+        );
+    }
+
+    #[test]
+    fn skills_completion_quotes_a_name_whole_name_would_read_differently() {
+        let names = ["\"quoted\"".to_string(), "my skill".to_string()];
+        let sources = CompletionSources {
+            models: &[],
+            themes: &[],
+            keys: &[],
+            presets: &[],
+            skills: &names,
+        };
+        assert_eq!(
+            complete("/skills ", sources),
+            vec!["\"\\\"quoted\\\"\"".to_string(), "my skill".to_string()],
+            "a name the plain spelling would misread is offered quoted; a spaced name stays plain"
+        );
+        let spelled = quoted_name("\"quoted\"");
+        assert_eq!(
+            parse(&format!("/skills {spelled}")),
+            Parsed::Command(Command::Skills {
+                name: Some("\"quoted\"".to_string())
+            }),
+            "the offered spelling reads back as the name the index holds"
+        );
+    }
+
+    #[test]
+    fn skill_completion_offers_the_spelling_the_command_reads_back() {
+        let names = ["pdf".to_string(), "my skill".to_string()];
+        let sources = CompletionSources {
+            models: &[],
+            themes: &[],
+            keys: &[],
+            presets: &[],
+            skills: &names,
+        };
+        assert_eq!(
+            complete("/skill ", sources),
+            vec!["pdf".to_string(), "\"my skill\"".to_string()],
+            "a name with spaces is offered quoted"
+        );
+        assert_eq!(
+            complete("/skill my", sources),
+            vec!["\"my skill\"".to_string()],
+            "a bare fragment still finds the quoted spelling, so Tab writes the readable form"
+        );
+        assert_eq!(
+            complete("/skill \"my", sources),
+            vec!["\"my skill\"".to_string()]
+        );
+        assert_eq!(
+            complete("/skills my s", sources),
+            vec!["my skill".to_string()],
+            "/skills offers the plain name: its whole argument is the name"
+        );
+        assert_eq!(
+            complete("/skills \"my", sources),
+            vec!["my skill".to_string()],
+            "a quoted fragment finds the plain name too"
+        );
+        assert!(
+            complete("/skills \"my skill\"", sources).is_empty(),
+            "typed complete, nothing to offer"
+        );
+    }
+
+    #[test]
+    fn skill_completion_matches_the_raw_name_and_reads_the_quoted_fragment_back() {
+        let names = [
+            "a\\bc".to_string(),
+            "my skill".to_string(),
+            "pdf".to_string(),
+        ];
+        let sources = CompletionSources {
+            models: &[],
+            themes: &[],
+            keys: &[],
+            presets: &[],
+            skills: &names,
+        };
+        assert_eq!(
+            complete("/skill a\\b", sources),
+            vec!["\"a\\\\bc\"".to_string()],
+            "a fragment carrying a backslash reaches the raw name the quoted spelling escaped"
+        );
+        assert_eq!(
+            complete("/skill \"my s", sources),
+            vec!["\"my skill\"".to_string()],
+            "an open quote decodes to the fragment it will spell"
+        );
+        assert_eq!(
+            complete("/skill \"pd", sources),
+            vec!["pdf".to_string()],
+            "a plain name stays bare under the open quote"
+        );
+        assert_eq!(
+            complete("/skill \"a\\\\b", sources),
+            vec!["\"a\\\\bc\"".to_string()],
+            "the escapes inside an open quote read back to the characters they stand for"
+        );
+        assert!(
+            complete("/skill \"my skill\"", sources).is_empty(),
+            "typed complete in the quoted spelling, nothing to offer"
+        );
+        assert!(
+            complete("/skill \"my skill\" done", sources).is_empty(),
+            "a finished name with argument words behind it is not completed again"
+        );
+        assert_eq!(
+            complete("/skills \"a\\\\b", sources),
+            vec!["a\\bc".to_string()],
+            "/skills reads the same quoted fragment and offers the plain name"
+        );
     }
 
     #[test]
@@ -1840,6 +2308,7 @@ mod tests {
             themes: &themes,
             keys: &[],
             presets: &[],
+            skills: &[],
         };
         assert_eq!(
             complete("/theme li", sources),
@@ -1899,6 +2368,7 @@ mod tests {
             themes: &[],
             keys: &keys,
             presets: &[],
+            skills: &[],
         };
         let out = complete("/set dif", sources);
         assert!(out.contains(&"diff_layout".to_string()), "{out:?}");

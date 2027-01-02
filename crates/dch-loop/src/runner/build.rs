@@ -30,6 +30,7 @@ use crate::runner::managers::context_manager_for;
 use crate::runner::managers::stream_handler;
 use crate::runner::pipeline::build_pipeline;
 use crate::runner::plan::seed_standing_plan;
+use crate::runner::registries::SkillInputs;
 use crate::runner::registries::compose_twin_registries;
 use crate::runner::registries::connect_mcp_servers;
 use crate::runner::registries::fs_resolve_policy_for;
@@ -486,6 +487,21 @@ impl RunnerBuilder<'_> {
         self
     }
 
+    /// The skills this run can offer, and the options that render them.
+    ///
+    /// The roots the configuration names, the user's read under the platform's home — which a sandboxed host replaces by setting `HOME`, the one home the platform reports — discovered as [`RunnerBuilder::build`] runs, so an edit between two builds is seen by the second.
+    fn skill_wiring(
+        &self,
+    ) -> (
+        crate::skills::SkillWiring,
+        dch_tools::skills::SkillToolOptions,
+    ) {
+        (
+            crate::skills::discover_skills(self.config, &self.workdir, dch_config::home_dir()),
+            crate::skills::tool_options(self.config),
+        )
+    }
+
     /// Arm the todo nudge, with the echo an accepted reminder owes
     /// and the host's leave to extend a run.
     ///
@@ -611,6 +627,7 @@ impl RunnerBuilder<'_> {
         )?);
         let connections = connect_mcp_servers(self.config, &context.cwd).await?;
         let read_windows = read_windows_for(&self.config.runner);
+        let (skill_wiring, skill_options) = self.skill_wiring();
         let (registry, core_registry) = compose_twin_registries(
             &connections,
             &fs_session,
@@ -618,6 +635,10 @@ impl RunnerBuilder<'_> {
             self.interactive_tools,
             self.config.runner.todos,
             &self.mcp_providers,
+            SkillInputs {
+                index: &skill_wiring.index,
+                options: skill_options,
+            },
         );
 
         let mut session_config = build_session(self.config, &registry, &self.workdir);
@@ -673,6 +694,7 @@ impl RunnerBuilder<'_> {
             self.permission_memory
                 .clone()
                 .unwrap_or_else(|| Arc::new(dch_permissions::empty_view)),
+            !skill_wiring.index.is_empty(),
         );
         managers.set_pipeline(build_pipeline(
             &context,
@@ -733,6 +755,11 @@ impl RunnerBuilder<'_> {
             context,
             fs_session,
             run_config,
+            skills: skill_wiring.index,
+            skill_diagnostics: skill_wiring.diagnostics,
+            skill_disabled: skill_wiring.disabled,
+            skills_denied_by_rule: skill_wiring.denied_by_rule,
+            skill_options,
             claimed_once: false,
             claim_retirements: Vec::new(),
             plan_gate,
@@ -747,7 +774,7 @@ mod tests {
     use crate::runner::test_support::{
         RecordingObserver, SseServer, gemini_sse_text_turn, gemini_wire_config, message_roles,
         offline_config, recorded_requests, sse_batched_tool_calls_turn, sse_text_turn,
-        sse_tool_call_turn, tool_calls_named, wire_config,
+        sse_tool_call_turn, tool_calls_named, tool_result_content, wire_config,
     };
     use loopctl::message::MessagePart;
     use serde_json::Value;
@@ -2004,6 +2031,56 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_user_only_skills_bundled_file_reads_free_in_read_only_end_to_end() {
+        let dir = TempDir::new().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join(".agents/skills/y")).expect("mkdirs");
+        std::fs::write(
+            dir.path().join(".agents/skills/y/SKILL.md"),
+            "---\nname: y\ndescription: User only.\ndisable-model-invocation: true\n---\n# Y\n",
+        )
+        .expect("write the skill");
+        std::fs::write(
+            dir.path().join(".agents/skills/y/FORMS.md"),
+            "The forms text.",
+        )
+        .expect("write the bundled file");
+        let server = SseServer::start(vec![
+            sse_tool_call_turn(
+                "Skill",
+                &serde_json::json!({"skill": "y", "resource": "FORMS.md"}),
+            ),
+            sse_text_turn("done"),
+        ])
+        .await;
+        let mut config = wire_config(server.port, 10);
+        config.runner.permission_mode = dch_config::PermissionMode::ReadOnly;
+        let mut runner = Runner::builder(&config, dir.path())
+            .build()
+            .await
+            .expect("constructs");
+        let run = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            runner.run("read the forms"),
+        )
+        .await
+        .expect("run completes within timeout")
+        .expect("a served resource is no run failure");
+        assert_eq!(run.output.as_deref(), Some("done"));
+        let requests = recorded_requests(&server);
+        assert_eq!(requests.len(), 2, "the call, then the closing turn");
+        assert!(
+            requests[1].contains("The forms text."),
+            "the user-only skill's bundled file is served through the builtin Skill in read-only: {}",
+            requests[1]
+        );
+        assert!(
+            !requests[1].contains("denied by ReadOnly mode"),
+            "the gate classifies the registered builtin as the reader it is, even with no model-invocable skill: {}",
+            requests[1]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn interactive_ask_resolves_through_the_builder_resolver_end_to_end() {
         let server = SseServer::start(vec![
             sse_tool_call_turn(
@@ -2411,6 +2488,7 @@ mod tests {
     /// ask on a channel the test resolves.
     struct RecordingResolver {
         seen: Arc<Mutex<Vec<(String, String, Value)>>>,
+
         park: Option<
             Arc<
                 Mutex<Vec<tokio::sync::oneshot::Sender<loopctl::middleware::PermissionResolution>>>,
@@ -2669,6 +2747,123 @@ mod tests {
             observer.snapshot(),
             vec!["run_start", "turn_start", "response", "turn_end", "run_end"],
             "each lifecycle event fires exactly once, in order"
+        );
+    }
+
+    /// A tempdir holding one project skill, `x`, with a bundled reference.
+    fn skills_workdir() -> TempDir {
+        let dir = TempDir::new().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join(".agents/skills/x")).expect("mkdirs");
+        std::fs::write(
+            dir.path().join(".agents/skills/x/SKILL.md"),
+            "---\nname: x\ndescription: Does x.\n---\n# X\n\nDo the ${CLAUDE_PROJECT_DIR} dance.\n",
+        )
+        .expect("write the skill");
+        std::fs::write(
+            dir.path().join(".agents/skills/x/REFERENCE.md"),
+            "The reference text.",
+        )
+        .expect("write the reference");
+        dir
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn e2e_catalog_and_schema_reach_the_provider() {
+        let dir = skills_workdir();
+        let server = SseServer::start(vec![sse_text_turn("hello")]).await;
+        let mut runner = Runner::builder(&wire_config(server.port, 7), dir.path())
+            .build()
+            .await
+            .expect("constructs");
+        assert_eq!(
+            runner.skills().model_invocable_names(),
+            vec!["x".to_owned()]
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), runner.run("hi"))
+            .await
+            .expect("run completes")
+            .expect("run succeeds");
+        let requests = recorded_requests(&server);
+        let body = &requests[0];
+        assert!(body.contains("## Skill"), "the catalog section:\n{body}");
+        assert!(
+            body.contains("<skill name=\\\"x\\\""),
+            "the skill's entry, its quotes JSON-escaped on the wire:\n{body}"
+        );
+        assert!(
+            body.contains("Skills listed under `## Skill` are procedures other people wrote"),
+            "the discipline sentence:\n{body}"
+        );
+        assert!(
+            body.contains("\"enum\":[\"x\"]"),
+            "the Skill schema's enum on the wire:\n{body}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn e2e_activation_rides_the_wire_as_a_durable_tool_result() {
+        let dir = skills_workdir();
+        let server = SseServer::start(vec![
+            sse_tool_call_turn("Skill", &serde_json::json!({"skill": "x"})),
+            sse_text_turn("done"),
+        ])
+        .await;
+        let mut runner = Runner::builder(&wire_config(server.port, 7), dir.path())
+            .build()
+            .await
+            .expect("constructs");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            runner.run("use the skill"),
+        )
+        .await
+        .expect("run completes")
+        .expect("run succeeds");
+        let requests = recorded_requests(&server);
+        let activation =
+            tool_result_content(&requests[1], "call_1").expect("the activation result");
+        assert!(
+            activation.starts_with("<skill_content name=\"x\">"),
+            "{activation}"
+        );
+        assert!(activation.contains("# X"), "{activation}");
+        assert!(
+            activation.contains(&format!("Do the {} dance.", dir.path().display())),
+            "${{CLAUDE_PROJECT_DIR}} is substituted: {activation}"
+        );
+        assert!(
+            activation.contains("<skill_resources>\nREFERENCE.md\n</skill_resources>"),
+            "{activation}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn e2e_resource_read_rides_the_wire() {
+        let dir = skills_workdir();
+        let server = SseServer::start(vec![
+            sse_tool_call_turn(
+                "Skill",
+                &serde_json::json!({"skill": "x", "resource": "REFERENCE.md"}),
+            ),
+            sse_text_turn("done"),
+        ])
+        .await;
+        let mut runner = Runner::builder(&wire_config(server.port, 7), dir.path())
+            .build()
+            .await
+            .expect("constructs");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            runner.run("use the skill"),
+        )
+        .await
+        .expect("run completes")
+        .expect("run succeeds");
+        let requests = recorded_requests(&server);
+        let resource = tool_result_content(&requests[1], "call_1").expect("the resource result");
+        assert!(
+            resource.starts_with("<skill_resource skill=\"x\" path=\"REFERENCE.md\">\nThe reference text.\n</skill_resource>"),
+            "{resource}"
         );
     }
 

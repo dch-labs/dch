@@ -158,6 +158,26 @@ impl PromptQueue {
         found.is_some()
     }
 
+    /// Put a claimed prompt back under the id it was claimed with.
+    ///
+    /// The other direction of [`remove`](PromptQueue::remove) for a task
+    /// whose turn was refused before it went out: the driver hands the text
+    /// back so the user can retry it, and the entry keeps the id it carried
+    /// when it was claimed — so whatever already names that row, an edit
+    /// standing open on it or the retry the focused list sends, finds this
+    /// prompt and not one issued after it. `next_id` has moved past the id
+    /// and stays there: the same prompt is returning, not a new one, so the
+    /// promise that an id never names another prompt holds. A prompt
+    /// already waiting under that id takes the text in place rather than
+    /// gaining a second row.
+    pub fn restore(&mut self, id: u64, text: String) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+            entry.text = text;
+            return;
+        }
+        self.entries.push_back(QueuedPrompt { id, text });
+    }
+
     /// The prompt at position `index` in the waiting order.
     ///
     /// Position is a display coordinate — the panel counts rows, and so
@@ -505,6 +525,33 @@ pub enum SessionCommand {
         /// How many Compacted rows the display carries, for the
         /// machine snapshot this pass publishes.
         compactions: u32,
+    },
+
+    /// Load a skill's instructions for the conversation, run by the driver as the next turn.
+    ///
+    /// The display's half: the name is resolved against the session's skills
+    /// and is one the user may invoke — an unknown or model-only name never
+    /// reaches this lane. The driver's half: render the body through
+    /// dch-tools' `load_skill` — the one substitution implementation,
+    /// the same the `Skill` tool calls — with these arguments, and send the
+    /// rendered text as the very next turn, in the position this command
+    /// holds: nothing queued behind the invocation can run ahead of the
+    /// instructions. A render that fails posts a notice instead. The
+    /// conversation changes by that one turn, so the loop runs it as a turn
+    /// rather than as a between-turns act, and the boundary a correction
+    /// measures against retires with it.
+    LoadSkill {
+        /// The skill's invocation name, as `/skills` lists it.
+        ///
+        /// The index's key; the driver looks it up in the runner's own index.
+        name: String,
+
+        /// The user's arguments after the name, when any were given.
+        ///
+        /// Substituted for `$ARGUMENTS`, `$N`, and the skill's named
+        /// placeholders; `None` leaves every argument placeholder as written
+        /// and appends no `ARGUMENTS:` line.
+        args: Option<String>,
     },
 
     /// Apply the session's authoritative config overlay, or replace the
@@ -924,6 +971,20 @@ pub enum SessionUpdate {
         text: String,
     },
 
+    /// The session's skills as a rebuilt runner discovered them.
+    ///
+    /// Posted after every rebuild — a model, mode, provider or configuration
+    /// switch, a resume — because each rebuild discovers afresh and the
+    /// display's rows, completion and `/skill` name check must resolve
+    /// against the index the driver now holds. Taken silently: the report
+    /// joined the transcript at launch.
+    Skills {
+        /// The rebuilt runner's skills as the binary maps them.
+        ///
+        /// The rows, the diagnostics and the matched `disable` names — everything the launch notice carried, taken silently this time.
+        notice: crate::app::skills::SkillsNotice,
+    },
+
     /// The saved sessions under the root, newest first, for a picker.
     ///
     /// The answer to a [`SessionCommand::ListSessions`]: the catalog a
@@ -936,6 +997,22 @@ pub enum SessionUpdate {
         /// The listing's own order: the picker highlights the first
         /// row — the most recent conversation — on open.
         rows: Vec<SessionPick>,
+    },
+
+    /// The driver refused the claimed turn `id` and put its words back in the
+    /// waiting queue under that same id.
+    ///
+    /// Posted when the `--skill` preload could not render and the task
+    /// returned to the waiting list: the row was hidden as handed to the
+    /// driver, and that hide has no claim left to stand on, so the display
+    /// lifts it — the notice beside it tells the user to press `r` on the
+    /// row, and the row must be there to press.
+    TaskReturned {
+        /// The queue id the refused turn was claimed under.
+        ///
+        /// The id the entry came back with; a hide held for any other id is
+        /// left alone.
+        id: u64,
     },
 }
 
@@ -1103,6 +1180,56 @@ mod tests {
         assert_eq!(
             queue.get(0).map(|entry| entry.text.as_str()),
             Some("waiting")
+        );
+    }
+
+    #[test]
+    fn a_restored_prompt_keeps_its_id_and_waits_at_the_back() {
+        // The driver hands a refused task back: the entry returns under the
+        // id it was claimed with, so an edit standing open on that row still
+        // finds it, and no fresh id is spent on the same prompt.
+        let mut queue = PromptQueue::default();
+        let first = queue.push("fill the form".to_string());
+        let second = queue.push("the second".to_string());
+        let claimed = queue.remove(first).expect("the claim takes the entry");
+
+        queue.restore(first, claimed);
+
+        assert_eq!(
+            queue.get(1).map(|entry| (entry.id, entry.text.as_str())),
+            Some((first, "fill the form")),
+            "the returned prompt waits at the back under its own id"
+        );
+        assert_eq!(queue.index_of(first), Some(1));
+        assert!(queue.replace(first, "fill the form, reworded".to_string()));
+        assert_eq!(
+            queue.remove(first).as_deref(),
+            Some("fill the form, reworded"),
+            "a save into the returned row is what the next claim reads"
+        );
+        assert_eq!(
+            queue.push("issued after".to_string()),
+            second + 1,
+            "the id already issued is never handed out again"
+        );
+    }
+
+    #[test]
+    fn restoring_an_id_already_waiting_rewrites_it_in_place() {
+        let mut queue = PromptQueue::default();
+        let id = queue.push("the first wording".to_string());
+        queue.push("behind it".to_string());
+
+        queue.restore(id, "the returned wording".to_string());
+
+        assert_eq!(queue.len(), 2, "no second row appears for the same id");
+        assert_eq!(
+            queue.get(0).map(|entry| (entry.id, entry.text.as_str())),
+            Some((id, "the returned wording"))
+        );
+        assert_eq!(
+            queue.get(1).map(|entry| entry.text.as_str()),
+            Some("behind it")
         );
     }
 

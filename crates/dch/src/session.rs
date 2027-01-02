@@ -138,6 +138,15 @@ pub struct SessionSaver {
     /// so a resume carries the name forward under the same id.
     title: Option<String>,
 
+    /// The task-only subject the session's naming call coins from.
+    ///
+    /// The opening prompt with any `--skill` preload cut away, kept beside
+    /// the title so a naming retry on a resumed session — whose own flags
+    /// carry no `--skill` — still names from the user's ask rather than the
+    /// skill body the first turn carried. `None` until a subject is
+    /// computed and on every session saved before the field existed.
+    naming_subject: Option<String>,
+
     /// The session's permission-mode override, when it carries one.
     ///
     /// Set at launch from `--permission-mode` or the resumed file's
@@ -498,6 +507,17 @@ pub(crate) struct StoredSession {
     #[serde(default)]
     title: Option<String>,
 
+    /// The task-only opening prompt the session's naming call coins from.
+    ///
+    /// The opening prompt with any `--skill` preload cut away — written by
+    /// the host when the session's naming arms, so a naming retry on a
+    /// resumed session (whose own flags carry no `--skill`) still names
+    /// from the user's ask rather than the skill body the first turn
+    /// carried. Absent on files saved before the field existed; those fall
+    /// back to the history's own reading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    naming_subject: Option<String>,
+
     /// The permission mode this session runs under, when one was
     /// chosen for it.
     ///
@@ -552,13 +572,14 @@ pub(crate) struct StoredSession {
 /// The settings a saver carries beside the conversation.
 ///
 /// The block a save writes over the document — the model, the working
-/// directory, the title, the permission mode, the overlay, the defaults
-/// hash and the recall — read off the file at the save, so that what the
-/// save puts over it is only what this saver changed since its settings
-/// last stood as the file's ([`Changes`]), never its whole block over
-/// another instance's. The recall is a list that only grows: what the saver
-/// added since the file's list was its own follows the file's entries, and
-/// the composer caps its own copy of it on a resume.
+/// directory, the title, the naming subject, the permission mode, the
+/// overlay, the defaults hash and the recall — read off the file at the
+/// save, so that what the save puts over it is only what this saver
+/// changed since its settings last stood as the file's ([`Changes`]),
+/// never its whole block over another instance's. The recall is a list
+/// that only grows: what the saver added since the file's list was its
+/// own follows the file's entries, and the composer caps its own copy
+/// of it on a resume.
 #[derive(Clone, PartialEq)]
 pub(crate) struct Settings {
     /// The model the session's requests name.
@@ -579,6 +600,15 @@ pub(crate) struct Settings {
     /// `/clear`'s fresh conversation; a resume carries the resumed
     /// session's own.
     title: Option<String>,
+
+    /// The task-only opening prompt the session's naming call coins from.
+    ///
+    /// Computed when the session's naming arms — the opening prompt with
+    /// any `--skill` preload cut away — and kept beside the title so a
+    /// naming retry on a resumed session names from the ask, not the
+    /// skill. Dropped on a `/clear`'s fresh conversation with the title; a
+    /// resume carries the resumed session's own.
+    naming_subject: Option<String>,
 
     /// The permission mode the session runs under, when it settled one.
     ///
@@ -619,6 +649,7 @@ impl Settings {
             model: stored.model.clone(),
             workdir: stored.workdir.clone(),
             title: stored.title.clone(),
+            naming_subject: stored.naming_subject.clone(),
             permission_mode: stored.permission_mode,
             overlay: stored.config.clone(),
             defaults_hash: stored.defaults_hash,
@@ -660,6 +691,7 @@ impl Settings {
             model,
             workdir: _,
             title,
+            naming_subject: _,
             permission_mode,
             overlay,
             defaults_hash,
@@ -685,6 +717,7 @@ impl Settings {
         stored.model = self.model;
         stored.workdir = self.workdir;
         stored.title = self.title;
+        stored.naming_subject = self.naming_subject;
         stored.permission_mode = self.permission_mode;
         stored.config = self.overlay;
         stored.defaults_hash = self.defaults_hash;
@@ -779,6 +812,13 @@ struct Changes {
     /// untitled; the slot empty while the file's title stands.
     title: Option<(Option<String>, u64)>,
 
+    /// The naming subject moved to — `None` for none — and the revision.
+    ///
+    /// The task-only opening prompt when the session's naming arms, or a
+    /// `/clear`'s reset to none; the slot empty while the file's subject
+    /// stands.
+    naming_subject: Option<(Option<String>, u64)>,
+
     /// The permission mode moved to — `None` for none — and the revision.
     ///
     /// A `/mode` in this instance: only this mark lets a save put a mode
@@ -840,6 +880,7 @@ impl Default for Changes {
             model: None,
             workdir: None,
             title: None,
+            naming_subject: None,
             mode: None,
             hash: None,
             overlay: std::collections::BTreeMap::new(),
@@ -859,6 +900,7 @@ impl Changes {
         self.model.is_none()
             && self.workdir.is_none()
             && self.title.is_none()
+            && self.naming_subject.is_none()
             && self.mode.is_none()
             && self.hash.is_none()
             && self.overlay.is_empty()
@@ -954,6 +996,7 @@ impl Changes {
         Self::forget(&mut self.model, written);
         Self::forget(&mut self.workdir, written);
         Self::forget(&mut self.title, written);
+        Self::forget(&mut self.naming_subject, written);
         Self::forget(&mut self.mode, written);
         Self::forget(&mut self.hash, written);
         self.overlay.retain(|_, (_, at)| *at > written);
@@ -1027,6 +1070,10 @@ impl Changes {
             (CarriedKey::Model, self.model.as_ref().map(|(_, at)| at)),
             (CarriedKey::Workdir, self.workdir.as_ref().map(|(_, at)| at)),
             (CarriedKey::Title, self.title.as_ref().map(|(_, at)| at)),
+            (
+                CarriedKey::NamingSubject,
+                self.naming_subject.as_ref().map(|(_, at)| at),
+            ),
             (CarriedKey::Mode, self.mode.as_ref().map(|(_, at)| at)),
             (CarriedKey::Hash, self.hash.as_ref().map(|(_, at)| at)),
         ] {
@@ -1062,6 +1109,7 @@ impl Changes {
             model,
             workdir,
             title,
+            naming_subject,
             mode,
             hash,
             overlay,
@@ -1095,6 +1143,14 @@ impl Changes {
             &mut next,
             from,
             CarriedKey::Title,
+            carried,
+        );
+        Self::carry_slot(
+            naming_subject,
+            from.naming_subject.as_ref(),
+            &mut next,
+            from,
+            CarriedKey::NamingSubject,
             carried,
         );
         Self::carry_slot(
@@ -1229,6 +1285,7 @@ impl Changes {
             CarriedKey::Model => self.model.as_ref().map(|(_, at)| *at),
             CarriedKey::Workdir => self.workdir.as_ref().map(|(_, at)| *at),
             CarriedKey::Title => self.title.as_ref().map(|(_, at)| *at),
+            CarriedKey::NamingSubject => self.naming_subject.as_ref().map(|(_, at)| *at),
             CarriedKey::Mode => self.mode.as_ref().map(|(_, at)| *at),
             CarriedKey::Hash => self.hash.as_ref().map(|(_, at)| *at),
             CarriedKey::Overlay(keys) => self.overlay.get(keys).map(|(_, at)| *at),
@@ -1251,6 +1308,7 @@ impl Changes {
             CarriedKey::Model => self.model = None,
             CarriedKey::Workdir => self.workdir = None,
             CarriedKey::Title => self.title = None,
+            CarriedKey::NamingSubject => self.naming_subject = None,
             CarriedKey::Mode => self.mode = None,
             CarriedKey::Hash => self.hash = None,
             CarriedKey::Overlay(keys) => {
@@ -1290,6 +1348,9 @@ impl Changes {
         }
         if let Some((title, _)) = &self.title {
             file.title.clone_from(title);
+        }
+        if let Some((naming_subject, _)) = &self.naming_subject {
+            file.naming_subject.clone_from(naming_subject);
         }
         if let Some((mode, _)) = &self.mode {
             file.permission_mode = *mode;
@@ -1432,6 +1493,10 @@ enum CarriedKey {
     ///
     /// The record's `title` slot.
     Title,
+    /// The task-only opening prompt the session's naming call coins from.
+    ///
+    /// The record's `naming_subject` slot.
+    NamingSubject,
     /// The permission mode the session runs under.
     ///
     /// The record's `mode` slot; a standing override's marks are settled by
@@ -1719,6 +1784,7 @@ impl SessionSaver {
             model,
             workdir: None,
             title: None,
+            naming_subject: None,
             permission_mode: None,
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
@@ -1743,6 +1809,7 @@ impl SessionSaver {
             model,
             workdir: None,
             title: None,
+            naming_subject: None,
             permission_mode: None,
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
@@ -1832,6 +1899,7 @@ impl SessionSaver {
             model,
             workdir: self.workdir.clone(),
             title: self.title.clone(),
+            naming_subject: self.naming_subject.clone(),
             permission_mode: self.permission_mode,
             overlay: self.overlay.clone(),
             history,
@@ -2148,6 +2216,7 @@ impl SessionSaver {
             model: self.model.clone(),
             workdir: self.workdir.clone(),
             title: self.title.clone(),
+            naming_subject: self.naming_subject.clone(),
             permission_mode: self.permission_mode,
             overlay: self.overlay.clone(),
             history: self.history.clone(),
@@ -2166,6 +2235,9 @@ impl SessionSaver {
         }
         if let Some((title, _)) = &pending.title {
             copy.title.clone_from(title);
+        }
+        if let Some((naming_subject, _)) = &pending.naming_subject {
+            copy.naming_subject.clone_from(naming_subject);
         }
         if let Some((mode, _)) = &pending.mode {
             copy.permission_mode = *mode;
@@ -2312,6 +2384,23 @@ impl SessionSaver {
         self
     }
 
+    /// Record the task-only subject the session's naming call coins from.
+    ///
+    /// The host calls this when the session's naming arms — before the
+    /// naming call answers, so a call that fails still leaves the subject
+    /// on disk for the retry a resumed session makes. The subject is the
+    /// opening prompt with any `--skill` preload cut away; a session
+    /// whose file already carries one keeps it, and a `/clear`'s fresh
+    /// identity passes `None` to drop the ended conversation's.
+    #[must_use]
+    pub fn with_naming_subject(mut self, naming_subject: Option<String>) -> Self {
+        self.naming_subject.clone_from(&naming_subject);
+        self.changed(|changes| {
+            changes.naming_subject = Some((naming_subject, changes.mark()));
+        });
+        self
+    }
+
     /// Record the permission mode this session runs under.
     ///
     /// The session-level override: set at launch from
@@ -2338,6 +2427,20 @@ impl SessionSaver {
     #[must_use]
     pub fn title(&self) -> Option<&str> {
         self.title.as_deref()
+    }
+
+    /// The task-only subject the session's naming call coins from, when
+    /// one was recorded.
+    ///
+    /// `None` until the session's naming arms and on sessions saved before
+    /// the field existed: the naming paths fall back to the conversation's
+    /// own reading there. A recorded subject outlives the run that coined
+    /// it, so a resumed untitled session names from the ask its opening
+    /// turn carried, never the skill body a `--skill` flag wrapped round
+    /// it.
+    #[must_use]
+    pub fn naming_subject(&self) -> Option<&str> {
+        self.naming_subject.as_deref()
     }
 
     /// The directory the session runs in, as the envelope records it.
@@ -2908,6 +3011,7 @@ impl SessionSaver {
             tokens,
             workdir: settings.workdir,
             title: settings.title,
+            naming_subject: settings.naming_subject,
             permission_mode: settings.permission_mode,
             config: settings.overlay,
             history: settings.recall,
@@ -3132,6 +3236,7 @@ impl SessionSaver {
             model: self.model.clone(),
             workdir: self.workdir.clone(),
             title: self.title.clone(),
+            naming_subject: self.naming_subject.clone(),
             permission_mode: self.permission_mode,
             overlay: self.overlay.clone(),
             defaults_hash: self.defaults_hash,
@@ -3411,6 +3516,15 @@ pub(crate) struct LoadedSession {
     /// a resume never renames.
     pub(crate) title: Option<String>,
 
+    /// The task-only subject the session's naming call coins from.
+    ///
+    /// Carried out of the envelope so a resumed untitled session's naming
+    /// retry names from the ask its opening turn carried — the subject the
+    /// run that coined it recorded, with any `--skill` preload cut away —
+    /// rather than from the preloaded message the history holds. `None` on
+    /// sessions saved before the field existed.
+    pub(crate) naming_subject: Option<String>,
+
     /// The session's permission-mode override, when it has one.
     ///
     /// What a resumed host seeds its gate with instead of the
@@ -3483,6 +3597,7 @@ pub(crate) fn load_with_envelope_in(
         tokens: stored.tokens,
         saved_at: stored.saved_at,
         title: stored.title.clone(),
+        naming_subject: stored.naming_subject.clone(),
         permission_mode: stored.permission_mode,
         overlay: stored.config.clone(),
         history: stored.history.clone(),
@@ -4459,6 +4574,7 @@ mod tests {
             tokens: SessionTokens::default(),
             workdir: None,
             title: None,
+            naming_subject: None,
             permission_mode,
             config: overlay,
             history: recall,
@@ -7627,6 +7743,52 @@ mod tests {
                 .title,
             None,
             "an envelope written before titles existed reads as untitled"
+        );
+    }
+
+    #[test]
+    fn a_saver_round_trips_its_naming_subject_through_the_envelope() {
+        // The envelope's naming-subject field, both directions through real
+        // serialization: a saver that recorded the task-only subject lands
+        // it in the file and the load reads it back for the resume, and an
+        // envelope written before the field existed loads without one — the
+        // naming path then falls back to the history's own reading.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        saver(dir.path(), id)
+            .with_naming_subject(Some("fill the tax form".to_string()))
+            .save(&sample_messages(), SessionTokens::default())
+            .expect("the subject-bearing save lands");
+        let loaded = load_with_meta_in(id, dir.path()).expect("the envelope loads");
+        assert_eq!(
+            loaded.naming_subject.as_deref(),
+            Some("fill the tax form"),
+            "the task-only subject rides the envelope to the resume path"
+        );
+        assert_eq!(
+            loaded.title, None,
+            "a recorded subject names no title: the retry is still owed"
+        );
+
+        let legacy = Uuid::new_v4();
+        let path = dir.path().join(legacy.to_string()).join("session.json");
+        std::fs::create_dir_all(path.parent().expect("the session dir")).expect("mkdir");
+        std::fs::write(
+            &path,
+            format!(
+                "{{\"format\":\"{FORMAT}\",\"session_id\":\"{legacy}\",\
+                 \"model\":\"test-model\",\"saved_at\":\"2026-09-16T12:00:00Z\",\
+                 \"messages\":[],\"tokens\":{{\"cumulative_input\":0,\
+                 \"cumulative_output\":0}}}}"
+            ),
+        )
+        .expect("write a subject-less envelope");
+        assert_eq!(
+            load_with_meta_in(legacy, dir.path())
+                .expect("the legacy envelope loads")
+                .naming_subject,
+            None,
+            "an envelope written before the field existed reads without a subject"
         );
     }
 

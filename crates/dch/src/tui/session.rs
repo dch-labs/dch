@@ -207,12 +207,14 @@ pub(crate) fn launch_saver(
         flag_model,
         coupling,
         redact,
+        naming_subject,
     } = resumed;
     let built = crate::session::SessionSaver::with_model(
         session_id,
         document_model.unwrap_or_else(|| model.clone()),
     )
     .with_title(title)
+    .with_naming_subject(naming_subject)
     .with_permission_mode(permission_mode)
     .with_overlay(overlay.clone())
     .with_history(history)
@@ -308,6 +310,15 @@ pub(crate) struct ResumedFacts {
     /// flag's name, so the layer, the envelope and the next resume agree on
     /// the model the session last ran.
     pub(crate) flag_model: Option<String>,
+
+    /// The task-only subject the resumed session's naming call coins from.
+    ///
+    /// The subject the run that coined it recorded, any `--skill` preload
+    /// cut away: carried onto the saver so a naming retry on a restarted
+    /// session names from the user's ask rather than the preloaded opening
+    /// turn its history holds. `None` for a fresh start and for sessions
+    /// saved before the record existed.
+    pub(crate) naming_subject: Option<String>,
 }
 
 /// The launch identity and the save target it writes through.
@@ -351,6 +362,7 @@ pub(crate) fn launch_identity(
     let mut resumed_permission_mode: Option<dch_config::PermissionMode> = None;
     let mut resumed_history: Vec<String> = Vec::new();
     let mut resumed_model: Option<String> = None;
+    let mut resumed_subject: Option<String> = None;
     let session_id = match control {
         ResumeControl::Resumed(outcome) => {
             resumed_machine = outcome.machine;
@@ -358,6 +370,7 @@ pub(crate) fn launch_identity(
             resumed_permission_mode = outcome.permission_mode;
             resumed_history = outcome.history;
             resumed_model = Some(outcome.model);
+            resumed_subject = outcome.naming_subject;
             app.seed_messages(outcome.messages);
             outcome.session_id
         }
@@ -401,6 +414,7 @@ pub(crate) fn launch_identity(
                     .map(str::to_string),
                 coupling: launch.coupling,
                 redact: launch.redacts_recall(),
+                naming_subject: resumed_subject,
             },
         ),
         session_id,
@@ -673,19 +687,21 @@ fn open_session_terminal(
     Ok((guard, terminal))
 }
 
-/// Spawn the driver loop that owns the runner for the session's
-/// life.
+/// Spawn the driver loop that owns the runner for the session's life.
 ///
 /// The engine enters on the boxed future the session runs it
 /// through, holding the runner, both channel halves, and the
 /// context it drives under; the handle comes back for the exit's
-/// bounded join — nothing else waits on the run.
+/// bounded join — nothing else waits on the run. The `--skill` names
+/// travel with it, for the loop to render against whichever runner's
+/// first task runs ([`run_driver_loop`]).
 fn spawn_session_driver(
     runner: dch_loop::Runner,
     submit_rx: mpsc::UnboundedReceiver<dch_tui::Submission>,
     driver_context: DriverContext,
     initial_transcript: TranscriptHandle,
     session_tx: mpsc::UnboundedSender<SessionUpdate>,
+    requested_skills: Vec<String>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(Box::pin(run_driver_loop(
         runner,
@@ -693,7 +709,100 @@ fn spawn_session_driver(
         driver_context,
         initial_transcript,
         session_tx,
+        requested_skills,
     )))
+}
+
+/// Why `name` is not a skill the user may run from `runner`'s index, if it is not.
+///
+/// The rule the headless flag holds: an unknown name and a model-only one
+/// are alike refused, and the message lists the names there are to run —
+/// user-invocable ones only, since the listing is what the user may pick
+/// from.
+fn skill_unavailable(runner: &dch_loop::Runner, name: &str) -> Option<String> {
+    if runner
+        .skills()
+        .get(name)
+        .is_some_and(|skill| skill.user_invocable)
+    {
+        return None;
+    }
+    let available = runner
+        .skills()
+        .iter()
+        .filter(|skill| skill.user_invocable)
+        .map(|skill| skill.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "--skill {name:?} is not a skill this session can run; the names available are: {available}"
+    ))
+}
+
+/// Check the `--skill` flag's names against the launch runner, or name the ones there are.
+///
+/// The launch half of the flag: each name must be one the user may invoke,
+/// under the rule the headless flag holds — an unknown or model-only name is
+/// the configuration error that ends the launch rather than a session that
+/// silently proceeds without the skill. The bodies render later, against the
+/// runner whose first task runs ([`render_requested_skills`]), so a
+/// `/resume` before the first task fills the placeholders for the session
+/// that runs it.
+///
+/// # Errors
+///
+/// The message naming the skill for a name the session cannot run.
+fn validate_requested_skills(runner: &dch_loop::Runner, names: &[String]) -> Result<(), String> {
+    for name in names {
+        if let Some(reason) = skill_unavailable(runner, name) {
+            return Err(reason);
+        }
+    }
+    Ok(())
+}
+
+/// The `--skill` preloads rendered for the turn about to run.
+///
+/// Each name renders through [`dch_tools::skills::load_skill`] against the
+/// runner whose turn it precedes — its session id and working directory
+/// fill the placeholders — joined with a blank line between them, so an
+/// interactive session started with the flag begins its first task with the
+/// instructions in context, exactly as a headless run does. Rendering at the
+/// first task is what keeps `${CLAUDE_SESSION_ID}` and
+/// `${CLAUDE_PROJECT_DIR}` true across a `/resume`: the adopted runner
+/// answers with the resumed session's own figures.
+///
+/// # Errors
+///
+/// The message naming the skill for a name the runner does not hold or the
+/// user may not run, or a file that cannot be read or rendered.
+pub(super) fn render_requested_skills(
+    runner: &dch_loop::Runner,
+    names: &[String],
+) -> Result<String, String> {
+    let session_id = runner.session_id().to_string();
+    let cwd = runner.context().cwd.display().to_string();
+    let options = runner.skill_options();
+    let mut texts = Vec::with_capacity(names.len());
+    for name in names {
+        if let Some(reason) = skill_unavailable(runner, name) {
+            return Err(reason);
+        }
+        let text = dch_tools::skills::load_skill(
+            runner.skills(),
+            name,
+            None,
+            dch_tools::skills::ActivationContext {
+                cwd: &cwd,
+                session_id: &session_id,
+            },
+            options,
+        )
+        .map_err(|err| format!("--skill {name:?}: {err}"))?;
+        tracing::info!(target: "dch::skills", skill = %name, "loaded for the session's first turn");
+        texts.push(text);
+    }
+    Ok(texts.join("\n\n"))
 }
 
 /// Wire the display's own stop onto the live runner's signal.
@@ -825,6 +934,7 @@ pub(crate) async fn run_tui_session(
             recorder: &telemetry,
             install: &install,
         },
+        &args.config.skill,
     ))
     .await;
     crate::telemetry::flush_exporters(&telemetry.handle, std::time::Duration::from_secs(2)).await;
@@ -835,22 +945,97 @@ pub(crate) async fn run_tui_session(
     outcome
 }
 
+/// The skills notice the display takes after a runner build: rows, diagnostics, matched `disable` names.
+///
+/// One `format!` per skill; the description's first line only (already
+/// sanitised by discovery), the scope as the word the listing prints, and a
+/// `detail` line carrying compatibility, allowed tools, and the two
+/// invocation flags. Built at launch for [`TuiApp::set_skills`] and after
+/// every rebuild — the rows must be the runner's that holds them now.
+pub(crate) fn skills_notice(runner: &dch_loop::Runner) -> dch_tui::app::skills::SkillsNotice {
+    use dch_tools::skills::SkillMeta;
+    use dch_tools::skills::SkillScope;
+
+    fn detail(skill: &SkillMeta) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(compatibility) = &skill.compatibility {
+            parts.push(format!("compatibility: {compatibility}"));
+        }
+        if let Some(tools) = &skill.allowed_tools {
+            parts.push(format!("allowed-tools: {tools} (shown, not enforced)"));
+        }
+        parts.push(if skill.model_invocable {
+            "model-invocable: yes".to_owned()
+        } else {
+            "model-invocable: no — the user runs it with /skill".to_owned()
+        });
+        parts.push(if skill.user_invocable {
+            "user-invocable: yes".to_owned()
+        } else {
+            "user-invocable: no — the model loads it on a match".to_owned()
+        });
+        parts.join(" · ")
+    }
+
+    let rows = runner
+        .skills()
+        .iter()
+        .map(|skill| dch_tui::app::skills::SkillRow {
+            name: skill.name.clone(),
+            description: skill
+                .description
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_owned(),
+            scope: match skill.source.scope {
+                SkillScope::Project => "project",
+                SkillScope::User => "user",
+                SkillScope::Extra => "extra",
+            },
+            location: skill.skill_dir.display().to_string(),
+            detail: detail(skill),
+            argument_hint: skill.argument_hint.clone(),
+            user_invocable: skill.user_invocable,
+        })
+        .collect();
+    let diagnostics = runner
+        .skill_diagnostics()
+        .iter()
+        .map(|diagnostic| format!("{}: {}", diagnostic.path.display(), diagnostic.message))
+        .collect();
+    dch_tui::app::skills::SkillsNotice {
+        rows,
+        diagnostics,
+        disabled: runner.skill_disabled().to_vec(),
+    }
+}
+
 /// The session, under a recorder that stands.
 ///
 /// Everything from the cwd on: the display state, the runner, the signal
 /// bridge, the driver and the terminal, to the exit lines. The recorder's
 /// flush and drop are the caller's, [`run_tui_session`]'s, so an error
-/// here is reported as soon as it is known.
+/// here is reported as soon as it is known. `requested_skills` are the
+/// `--skill` names: checked against the launch runner before the terminal is
+/// entered, and handed to the driver to render for the first turn — against
+/// the runner that runs it, so a `/resume` before the first task fills the
+/// placeholders for the session it runs — so an interactive session started
+/// with the flag begins its first task with the instructions in context,
+/// exactly as a headless run does — and a name the session cannot run is the
+/// same configuration error, raised before the terminal is entered.
 ///
 /// # Errors
 ///
 /// A human-readable message when the cwd cannot be read, the session's
-/// runner cannot be constructed, or the terminal fails.
+/// runner cannot be constructed, a `--skill` name is not one the session can
+/// run, or the terminal fails.
 async fn session_under_recorder(
     control: ResumeControl,
     launch: &mut LaunchConfig,
     notices: &crate::telemetry::OperatorNotices,
     telemetry: &SessionTelemetry<'_>,
+    requested_skills: &[String],
 ) -> Result<(), String> {
     let config = launch.effective.clone();
     let flag_mode = config.runner.permission_mode;
@@ -871,6 +1056,8 @@ async fn session_under_recorder(
     let composer_history = dch_tui::input::ComposerHistory::new();
     let mut app = TuiApp::from_observer_state(config, state.clone());
     app.set_guidance(guidance);
+    app.set_skills(skills_notice(&runner));
+
     seed_resumed_recall(&control, &composer_history, &mut app);
     let (submit_rx, session_tx) = wire_display_app(
         &mut app,
@@ -892,6 +1079,7 @@ async fn session_under_recorder(
         post_session_notice(&notice_lane, text.to_owned());
     });
     let resumed = matches!(control, ResumeControl::Resumed(_));
+    validate_requested_skills(&runner, requested_skills)?;
     let (saver, _session_id, resumed_machine) = launch_identity(
         (&mut app, &state),
         control,
@@ -946,6 +1134,7 @@ async fn session_under_recorder(
         driver_context,
         initial_transcript,
         session_tx,
+        requested_skills.to_vec(),
     );
 
     let session = close_the_session_run(
@@ -1892,6 +2081,7 @@ async fn adopt_resumed_runner(
     match built {
         Ok(built) => {
             context.lanes.attach(&built);
+            super::rebuilds::refresh_skills_rows(session_tx, &built);
             Some(built)
         }
         Err(err) => {
@@ -2148,6 +2338,9 @@ pub(crate) async fn resume_into_session(
         },
     );
     report_set_aside(session_tx, &set_aside);
+    if let Some(subject) = outcome.naming_subject.clone() {
+        transcript.set_naming_subject_for(target, subject);
+    }
     if let Some(model) = context
         .flags
         .get("api.model")
@@ -2280,6 +2473,7 @@ mod tests {
             tokens: crate::session::SessionTokens::default(),
             machine_compactions: 0,
             title: Some("the file's title".to_string()),
+            naming_subject: None,
             permission_mode: None,
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
@@ -3297,6 +3491,7 @@ mod tests {
             tokens: crate::session::SessionTokens::default(),
             machine_compactions: 0,
             title: None,
+            naming_subject: None,
             permission_mode: None,
             overlay,
             history: Vec::new(),
@@ -3320,7 +3515,7 @@ mod tests {
         let (telemetry, _join) = recorder_over(&kept);
         let (saver, _, _) = launch_identity(
             (&mut app, &state),
-            ResumeControl::Resumed(outcome),
+            ResumeControl::Resumed(Box::new(outcome)),
             (&runner, &telemetry),
             &launch,
             dch_config::PermissionMode::Interactive,
@@ -3393,6 +3588,7 @@ mod tests {
             tokens: crate::session::SessionTokens::default(),
             machine_compactions: 0,
             title: None,
+            naming_subject: None,
             permission_mode: None,
             overlay: stored,
             history: Vec::new(),
@@ -3426,7 +3622,7 @@ mod tests {
         let (telemetry, _join) = recorder_over(&kept);
         let (saver, _, _) = launch_identity(
             (&mut app, &state),
-            ResumeControl::Resumed(outcome),
+            ResumeControl::Resumed(Box::new(outcome)),
             (&runner, &telemetry),
             &launch,
             dch_config::PermissionMode::Interactive,
@@ -3516,6 +3712,7 @@ mod tests {
             tokens: crate::session::SessionTokens::default(),
             machine_compactions: 0,
             title: None,
+            naming_subject: None,
             permission_mode: None,
             overlay: stored.clone(),
             history: Vec::new(),
@@ -3541,7 +3738,7 @@ mod tests {
         let (telemetry, _join) = recorder_over(&kept);
         let (saver, _, _) = launch_identity(
             (&mut app, &state),
-            ResumeControl::Resumed(outcome),
+            ResumeControl::Resumed(Box::new(outcome)),
             (&runner, &telemetry),
             &launch,
             dch_config::PermissionMode::Interactive,
@@ -3630,6 +3827,7 @@ mod tests {
             tokens: crate::session::SessionTokens::default(),
             machine_compactions: 0,
             title: Some("the saved title".to_string()),
+            naming_subject: None,
             permission_mode: Some(dch_config::PermissionMode::Auto),
             overlay: stored,
             history: Vec::new(),
@@ -3653,7 +3851,7 @@ mod tests {
         let (telemetry, _join) = recorder_over(&kept);
         let (saver, _, _) = launch_identity(
             (&mut app, &state),
-            ResumeControl::Resumed(outcome),
+            ResumeControl::Resumed(Box::new(outcome)),
             (&runner, &telemetry),
             &launch,
             dch_config::PermissionMode::ReadOnly,
@@ -3734,6 +3932,7 @@ mod tests {
             tokens: crate::session::SessionTokens::default(),
             machine_compactions: 0,
             title: None,
+            naming_subject: None,
             permission_mode: None,
             overlay: stored.clone(),
             history: Vec::new(),
@@ -3758,7 +3957,7 @@ mod tests {
         };
         let (saver, id, _machine) = launch_identity(
             (&mut app, &state),
-            ResumeControl::Resumed(outcome()),
+            ResumeControl::Resumed(Box::new(outcome())),
             (&runner, &telemetry),
             &launch,
             dch_config::PermissionMode::Interactive,
@@ -3808,7 +4007,7 @@ mod tests {
         let (telemetry, _join) = recorder_over(&kept);
         let (saver, _, _) = launch_identity(
             (&mut app, &state),
-            ResumeControl::Resumed(outcome()),
+            ResumeControl::Resumed(Box::new(outcome())),
             (&runner, &telemetry),
             &launch,
             dch_config::PermissionMode::Interactive,
@@ -5301,13 +5500,14 @@ mod tests {
             machine: None,
             machine_compactions: 0,
             title: None,
+            naming_subject: None,
             permission_mode: None,
             overlay: dch_config::SessionOverlay::new(),
             history: vec!["first".to_string(), "second".to_string()],
             defaults_hash: None,
             saved_at: chrono::Utc::now(),
         };
-        seed_resumed_recall(&ResumeControl::Resumed(outcome), &cell, &mut app);
+        seed_resumed_recall(&ResumeControl::Resumed(Box::new(outcome)), &cell, &mut app);
         assert_eq!(
             cell.snapshot(),
             vec!["first".to_string(), "second".to_string()],
@@ -5352,13 +5552,14 @@ mod tests {
             machine: Some(Vec::new()),
             machine_compactions: 0,
             title: None,
+            naming_subject: None,
             permission_mode: None,
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
             defaults_hash: None,
             saved_at: chrono::Utc::now(),
         };
-        let history = resume_history_for_launch(&ResumeControl::Resumed(outcome), false);
+        let history = resume_history_for_launch(&ResumeControl::Resumed(Box::new(outcome)), false);
         assert!(
             history.is_some_and(|history| history.is_empty()),
             "a resumed control mounts its own machine record, whatever it holds"
@@ -5430,6 +5631,7 @@ mod tests {
             machine: None,
             machine_compactions: 0,
             title: None,
+            naming_subject: None,
             permission_mode: None,
             overlay: dch_config::SessionOverlay::new(),
             history: Vec::new(),
@@ -5672,6 +5874,135 @@ mod notice_tests {
             lines,
             vec!["dch: the http sink was taken out", "dch: disk gone"],
             "each notice, in order, on the terminal"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_skill_flag_names_check_at_launch_and_render_for_the_first_turn() {
+        use super::{render_requested_skills, validate_requested_skills};
+        let dir = tempfile::tempdir().expect("workdir");
+        for (name, extra) in [("pdf", ""), ("secret", "user-invocable: false\n")] {
+            std::fs::create_dir_all(dir.path().join(".agents/skills").join(name)).expect("mkdirs");
+            std::fs::write(
+                dir.path()
+                    .join(".agents/skills")
+                    .join(name)
+                    .join("SKILL.md"),
+                format!(
+                    "---\nname: {name}\ndescription: d.\n{extra}---\n# {name}\n\nBody at ${{CLAUDE_SESSION_ID}}.\n"
+                ),
+            )
+            .expect("write the skill");
+        }
+        let runner =
+            dch_loop::Runner::builder(&crate::tui::test_support::unreachable_config(), dir.path())
+                .build()
+                .await
+                .expect("constructs offline");
+        assert!(
+            validate_requested_skills(&runner, &[]).is_ok(),
+            "no flag, nothing to check"
+        );
+        assert!(
+            validate_requested_skills(&runner, &["pdf".to_owned(), "pdf".to_owned()]).is_ok(),
+            "each flag name is one the user may run"
+        );
+        let prefix = render_requested_skills(&runner, &["pdf".to_owned(), "pdf".to_owned()])
+            .expect("renders");
+        assert_eq!(
+            prefix.matches("<skill_content name=\"pdf\">").count(),
+            2,
+            "each flag renders once, joined with a blank line: {prefix}"
+        );
+        assert!(
+            prefix.contains("Body at ") && prefix.ends_with("</skill_resources>"),
+            "{prefix}"
+        );
+        assert!(
+            prefix.contains(&format!("Body at {}.", runner.session_id())),
+            "the placeholders fill from the runner whose turn the preload precedes: {prefix}"
+        );
+
+        let unknown = validate_requested_skills(&runner, &["nope".to_owned()])
+            .expect_err("an unknown name ends the launch");
+        assert!(
+            unknown.contains("--skill \"nope\"")
+                && unknown.contains("the names available are: pdf"),
+            "{unknown}"
+        );
+        let model_only = validate_requested_skills(&runner, &["secret".to_owned()])
+            .expect_err("a model-only name ends the launch");
+        assert!(
+            model_only.contains("\"secret\"") && model_only.contains("names available are: pdf"),
+            "the listing offers only what the user may run: {model_only}"
+        );
+        let gone = render_requested_skills(&runner, &["nope".to_owned()])
+            .expect_err("a name the runner cannot run does not render");
+        assert!(
+            gone.contains("--skill \"nope\"") && gone.contains("names available are: pdf"),
+            "the render refuses by the same rule the launch check holds: {gone}"
+        );
+    }
+
+    #[tokio::test]
+    async fn adopting_a_resumed_runner_publishes_its_skill_rows() {
+        use super::adopt_resumed_runner;
+        use crate::tui::driver::{DriverContext, RunOverrides};
+        use dch_tui::SessionUpdate;
+        use std::sync::Arc;
+        use tokio::sync::mpsc;
+        let workdir = tempfile::tempdir().expect("workdir");
+        std::fs::create_dir_all(workdir.path().join(".agents/skills/zeta")).expect("mkdirs");
+        std::fs::write(
+            workdir.path().join(".agents/skills/zeta/SKILL.md"),
+            "---\nname: zeta\ndescription: d.\n---\n# Z\n",
+        )
+        .expect("write the skill");
+        let config = crate::tui::test_support::unreachable_config();
+        let (_, state) = dch_tui::TuiObserverState::new().into_observer();
+        let context = DriverContext {
+            settled_mode: config.runner.permission_mode,
+            config: config.clone(),
+            defaults: Arc::new(config.clone()),
+            defaults_hash: None,
+            overlay: dch_config::SessionOverlay::new(),
+            flags: Arc::new(dch_config::SessionOverlay::new()),
+            workdir: workdir.path().to_path_buf(),
+            sessions_root: workdir.path().to_path_buf(),
+            state,
+            shutting_down: crate::tui::test_support::shutdown_flag(false),
+            lanes: crate::tui::permissions_bridge::InteractiveLanes::detached(),
+            overrides: RunOverrides {
+                permission_named: false,
+            },
+        };
+        let (session_tx, mut session_rx) = mpsc::unbounded_channel();
+        let adopted = adopt_resumed_runner(
+            &context,
+            &config,
+            &[],
+            "board",
+            uuid::Uuid::new_v4(),
+            &session_tx,
+        )
+        .await;
+        assert!(adopted.is_some(), "the resumed runner was built");
+        let mut rows = None;
+        while let Ok(update) = session_rx.try_recv() {
+            if let SessionUpdate::Skills { notice } = update {
+                rows = Some(
+                    notice
+                        .rows
+                        .iter()
+                        .map(|row| row.name.clone())
+                        .collect::<Vec<_>>(),
+                );
+            }
+        }
+        assert_eq!(
+            rows,
+            Some(vec!["zeta".to_owned()]),
+            "the adopted runner's rows are handed to the display"
         );
     }
 }

@@ -69,6 +69,7 @@ struct CannedResponse {
 #[derive(Clone, Default)]
 pub struct Latch {
     taken: Arc<(Mutex<usize>, std::sync::Condvar)>,
+
     gate: Arc<(Mutex<Gate>, std::sync::Condvar)>,
 }
 
@@ -76,6 +77,7 @@ pub struct Latch {
 #[derive(Default)]
 struct Gate {
     permits: usize,
+
     open: bool,
 }
 
@@ -212,6 +214,14 @@ pub struct CannedServer {
     /// Shared with the accept thread, which appends as requests land;
     /// tests snapshot it to assert on what the model was shown.
     requests: Arc<Mutex<Vec<String>>>,
+
+    /// Every session-title request body received so far, in arrival order.
+    ///
+    /// Kept apart from the turn bodies the way the in-crate servers keep
+    /// them: the naming side-call is no conversation turn, so the turn
+    /// count stays clean while a scenario reads what the title ask
+    /// carried.
+    namings: Arc<Mutex<Vec<String>>>,
 }
 
 impl CannedServer {
@@ -400,6 +410,8 @@ impl CannedServer {
         let port = listener.local_addr().expect("bound address").port();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&requests);
+        let namings = Arc::new(Mutex::new(Vec::new()));
+        let recorded_namings = Arc::clone(&namings);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else {
@@ -409,6 +421,9 @@ impl CannedServer {
                     continue;
                 };
                 if request.contains(dch_loop::NAME_SYSTEM_PROMPT) {
+                    if let Ok(mut log) = recorded_namings.lock() {
+                        log.push(request);
+                    }
                     answer_naming(&mut stream);
                     continue;
                 }
@@ -425,7 +440,11 @@ impl CannedServer {
                 stream.write_all(body.as_bytes()).ok();
             }
         });
-        Self { port, requests }
+        Self {
+            port,
+            requests,
+            namings,
+        }
     }
 
     /// An SSE server whose every scripted response carries the three
@@ -482,6 +501,8 @@ impl CannedServer {
         let port = listener.local_addr().expect("bound address").port();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&requests);
+        let namings = Arc::new(Mutex::new(Vec::new()));
+        let recorded_namings = Arc::clone(&namings);
         std::thread::spawn(move || {
             let mut queue = std::collections::VecDeque::from(responses);
             for stream in listener.incoming() {
@@ -493,6 +514,9 @@ impl CannedServer {
                 };
                 let logged = request;
                 let naming = logged.contains(dch_loop::NAME_SYSTEM_PROMPT);
+                if naming && let Ok(mut log) = recorded_namings.lock() {
+                    log.push(logged.clone());
+                }
                 if !naming && let Ok(mut log) = recorded.lock() {
                     log.push(logged.clone());
                 }
@@ -569,7 +593,11 @@ impl CannedServer {
                 }
             }
         });
-        Self { port, requests }
+        Self {
+            port,
+            requests,
+            namings,
+        }
     }
 
     /// The port the canned endpoint listens on.
@@ -591,6 +619,17 @@ impl CannedServer {
     /// the provider turns ran.
     pub fn requests(&self) -> Vec<String> {
         self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The session-title request bodies received so far, in arrival order.
+    ///
+    /// The naming side-call's own record, so a scenario reads exactly what
+    /// the title ask carried — the provider-turn list stays the turns.
+    pub fn naming_requests(&self) -> Vec<String> {
+        self.namings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
@@ -1170,6 +1209,15 @@ impl Sandbox {
         self.server.requests()
     }
 
+    /// The recorded session-title request bodies so far.
+    ///
+    /// The sandbox's window onto [`CannedServer::naming_requests`]: what
+    /// the binary's naming side-call asked, in arrival order — the turns
+    /// `requests` lists never include it.
+    pub fn naming_requests(&self) -> Vec<String> {
+        self.server.naming_requests()
+    }
+
     /// Append `extra` to the sandbox's config file.
     ///
     /// Scenarios that need runner-side knobs — a compactor selection,
@@ -1255,6 +1303,17 @@ impl Sandbox {
                 delay,
             },
         );
+        Self::configured(server, api_extra, runner_extra)
+    }
+
+    /// A sandbox over a server that decides per request, under extra `[api]` and
+    /// `[runner]` lines — a small context window or a chosen compactor, for the
+    /// pins that need a run to compact mid-flight.
+    pub fn with_server_configured(
+        server: CannedServer,
+        api_extra: &str,
+        runner_extra: &str,
+    ) -> Self {
         Self::configured(server, api_extra, runner_extra)
     }
 

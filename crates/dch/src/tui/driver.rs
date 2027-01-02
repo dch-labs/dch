@@ -3,6 +3,7 @@
 //! context, overrides, and shared state every run is built
 //! from.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -16,6 +17,7 @@ use tokio::sync::mpsc;
 
 use super::commands::apply_session_command;
 use super::commands::post_session_notice;
+use super::commands::render_skill_turn;
 use super::corrections::{
     apply_correction_cut, exit_owns_cancel, pull_corrected_wording, pull_pending_correction,
     rescue_correction_text, rescue_stranded_corrections,
@@ -66,6 +68,62 @@ fn push_queued(state: &TuiObserverState, text: String) -> u64 {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(text)
+}
+
+/// Put a claimed prompt back where the waiting section shows it, under its own id.
+///
+/// The [`push_queued`] of a prompt the driver had already claimed: a turn the
+/// `--skill` preload refused returns its words to the waiting queue, and the
+/// entry keeps the id it was claimed with, so whatever already names that
+/// row — an edit the user has open on it, the retry `r` sends — still finds
+/// this prompt. A fresh id would leave the open edit with nothing to save
+/// into and send its words as a correction instead, the obsolete text
+/// staying queued behind the retry. A turn no queued entry submitted has no
+/// id to keep and waits the [`push_queued`] way.
+fn restore_queued(state: &TuiObserverState, claimed: Option<u64>, text: String) {
+    let Some(id) = claimed else {
+        push_queued(state, text);
+        return;
+    };
+    state
+        .queued
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .restore(id, text);
+}
+
+/// Return a turn its `--skill` preload refused to the waiting queue.
+///
+/// A `/skill` invocation waits as itself — the spelling [`deferred_skill_row`]
+/// builds — with its name and arguments remembered in `turns` for the retry to
+/// render again; a task waits under the id it was claimed with
+/// ([`restore_queued`]) and the display is told to lift that id's hide
+/// ([`SessionUpdate::TaskReturned`]). The claim is retired either way.
+fn return_refused_turn(
+    context: &DriverContext,
+    session_tx: &mpsc::UnboundedSender<SessionUpdate>,
+    turns: &mut TurnState,
+    invocation: Option<DeferredSkill>,
+    claimed: Option<u64>,
+    text: String,
+) {
+    if let Some(skill) = invocation {
+        let row = deferred_skill_row(&skill);
+        let id = push_queued(&context.state, row);
+        turns.deferred_skills.insert(id, skill);
+    } else {
+        restore_queued(&context.state, claimed, text);
+        if let Some(id) = claimed
+            && session_tx.send(SessionUpdate::TaskReturned { id }).is_err()
+        {
+            tracing::warn!(
+                id,
+                "the display is gone; the returned task is not announced"
+            );
+        }
+    }
+    context.state.live_claim.store(u64::MAX, Ordering::SeqCst);
+    turns.last_claim = None;
 }
 
 /// Post a run's failure as the transcript's error row.
@@ -283,7 +341,13 @@ pub(crate) struct DriverContext {
 /// its subject, and the caller hands that subject over — the claimed
 /// prompt for a fresh session, the restored history's first user
 /// prompt for a resumed one whose naming never answered (see
-/// [`crate::messages::naming_subject`]). A prompt still waiting —
+/// [`crate::messages::naming_subject`]). The subject a session already
+/// recorded on its saver wins over the one handed in: a restarted
+/// session's file carries the task-only ask the run that coined it
+/// saved, so its retry never feeds the naming call the `--skill`
+/// preload the saved opening turn still carries — and the subject is
+/// recorded on the saver as the call arms, so a call that fails still
+/// leaves it on disk for the retry. A prompt still waiting —
 /// queued behind a run, or dropped — has not opened anything. A
 /// session that already carries a title (a resume, or an earlier
 /// answer that landed) is never renamed; a call already in flight for
@@ -295,6 +359,27 @@ pub(crate) struct DriverContext {
 /// for, and a call that fails or outlives its bound leaves the
 /// session as it was — unnamed, its slot settled, and named on a
 /// later claim.
+/// Name the turn about to run, when its session still stands untitled.
+///
+/// The subject is the session's own naming subject with the `--skill` preload
+/// cut away — the text held by a spent preload, when this turn rides one —
+/// so the title names what the user asked rather than the skill it rode
+/// ([`crate::messages::naming_subject`]).
+fn name_turn(
+    runner: &dch_loop::Runner,
+    transcript: &TranscriptHandle,
+    context: &DriverContext,
+    preload: Option<&SkillPreload>,
+    text: &str,
+) {
+    let held = match preload {
+        Some(SkillPreload::Spent { text, .. }) => Some(text.as_str()),
+        _ => None,
+    };
+    let naming_prompt = crate::messages::naming_subject(&runner.committed_history(), text, held);
+    name_session_if_owed(transcript, context, &naming_prompt);
+}
+
 pub(crate) fn name_session_if_owed(
     transcript: &TranscriptHandle,
     context: &DriverContext,
@@ -304,11 +389,15 @@ pub(crate) fn name_session_if_owed(
     if transcript.has_title() || !transcript.arm_naming(id) {
         return;
     }
+    let subject = transcript
+        .naming_subject()
+        .unwrap_or_else(|| naming_prompt.to_string());
+    transcript.set_naming_subject_for(id, subject.clone());
     let transcript = transcript.clone();
     let holder = transcript.clone();
     let api = context.config.api.clone();
     let tap = crate::telemetry::wire_tap(&context.lanes.telemetry);
-    let prompt = naming_prompt.to_string();
+    let prompt = subject;
     let task = tokio::spawn(async move {
         let title = tokio::time::timeout(
             std::time::Duration::from_secs(30),
@@ -349,27 +438,433 @@ pub(crate) fn retirement_publisher(
     }
 }
 
-/// Apply one queued command and retire the boundary it ended.
+/// The state the driver's submission loop carries from turn to turn.
+///
+/// The claim a correction measures its cut against, the entry a cancelled
+/// turn was interrupted for, and the `/skill` invocations a refused `--skill`
+/// preload returned to the queue — the facts a later submission reads.
+struct TurnState {
+    /// The last claim a submission opened.
+    ///
+    /// The boundary a correction measures its cut against; `None` once a
+    /// replacing command, a rendered `/skill` turn or a landed cut retires it.
+    last_claim: Option<crate::tui::corrections::ClaimBoundary>,
+
+    /// The queued entry whose turn a cancellation interrupted.
+    ///
+    /// The correction that names it next replaces the cancelled turn rather
+    /// than landing beside it.
+    interrupted_for: Option<u64>,
+
+    /// The `/skill` invocations a refused `--skill` preload returned to the queue.
+    ///
+    /// Keyed by the queue id the row waits under: the retry claims that id and
+    /// renders the invocation against the runner alive then, instead of
+    /// sending the text an earlier session's placeholders were substituted
+    /// into.
+    deferred_skills: BTreeMap<u64, DeferredSkill>,
+}
+
+/// A `/skill` invocation waiting in the queue for its retry.
+///
+/// The name and the argument string the invocation carried, kept so the retry
+/// renders them afresh — the rendering `/skill` does, against whichever runner
+/// runs the turn then.
+struct DeferredSkill {
+    /// The skill's invocation name, as [`render_skill_turn`] looks it up.
+    ///
+    /// The index key the user typed after `/skill`; the retry renders it
+    /// against the runner alive then.
+    name: String,
+
+    /// The user's arguments after the name, when any were given.
+    ///
+    /// Substituted for the placeholders the way the original invocation was;
+    /// `None` when the invocation carried none.
+    args: Option<String>,
+}
+
+/// What one submission became: the turn's text and the facts the loop reads about it.
+///
+/// Every arm of [`submission_turn`] fills it, so the loop reads one shape
+/// whatever the submission was.
+struct PendingTurn {
+    /// The text the turn sends — the user's words, or a `/skill` invocation's
+    /// rendered instructions.
+    ///
+    /// What the loop hands the runner; a refused `--skill` preload returns an
+    /// ordinary task's text to the queue under its id, while an invocation's
+    /// text is dropped and rendered afresh on the retry.
+    text: String,
+
+    /// The queued entry the turn came from, when one was claimed.
+    ///
+    /// The id the `--skill` prefix is remembered against, and the one a
+    /// refused preload restores the task under.
+    claimed: Option<u64>,
+
+    /// Whether the submission cut a superseded turn out of the history.
+    ///
+    /// The one fact the preload's replay is owed to ([`preload_replay_due`]).
+    cut: bool,
+
+    /// The `/skill` invocation the turn renders, when it was one.
+    ///
+    /// Kept so a `--skill` preload that refuses the turn returns the
+    /// invocation to the queue and renders it again on the retry.
+    invocation: Option<DeferredSkill>,
+}
+
+/// Apply one queued between-turns command and retire the boundary it ended.
 ///
 /// A command that replaced the conversation — a landed rotation, an
 /// adopted resume — takes the recorded claim with it: the runner the
 /// boundary named is gone, and a correction naming that runner must
 /// not rewind its replacement with the old prefix. A command that
 /// left the conversation unchanged keeps both states, so its own
-/// correction semantics still apply.
+/// correction semantics still apply. A `/skill` invocation never comes
+/// here: the loop renders it as a turn before this is reached.
 async fn apply_command_and_retire_boundary(
     runner: &mut dch_loop::Runner,
     transcript: &TranscriptHandle,
     session_tx: &mpsc::UnboundedSender<SessionUpdate>,
     command: SessionCommand,
     context: &mut DriverContext,
-    last_claim: &mut Option<crate::tui::corrections::ClaimBoundary>,
-    interrupted_for: &mut Option<u64>,
+    turns: &mut TurnState,
 ) {
     let replaced = apply_session_command(runner, transcript, session_tx, command, context).await;
     if replaced {
-        *last_claim = None;
-        *interrupted_for = None;
+        turns.last_claim = None;
+        turns.interrupted_for = None;
+    }
+}
+
+/// The row a deferred `/skill` invocation waits under.
+///
+/// The command as a user knows it — `/skill` and the name, then the arguments
+/// when the invocation carried them — so the waiting row reads as the
+/// invocation it is, not as the instructions it would have rendered.
+fn deferred_skill_row(skill: &DeferredSkill) -> String {
+    match &skill.args {
+        Some(args) => format!("/skill {} {args}", skill.name),
+        None => format!("/skill {}", skill.name),
+    }
+}
+
+/// The session's `--skill` preload, through its life in the driver.
+///
+/// The flag names skills, and the instructions those skills spell ride
+/// ahead of the first turn the loop sends, whatever submitted it — a queued
+/// prompt, a correction, or a `/skill` invocation's own instructions. The
+/// instructions render against the runner whose turn they precede, so a
+/// `/resume` before the first task fills `${CLAUDE_SESSION_ID}` and
+/// `${CLAUDE_PROJECT_DIR}` for the session that runs it, and a turn the
+/// engine refused before committing anything hands the names back to
+/// waiting: the retry renders them again, against the session alive then.
+enum SkillPreload {
+    /// The flag named these skills and nothing has rendered yet.
+    ///
+    /// The next turn to go out renders them and carries them; a render
+    /// that fails refuses that turn and leaves the names waiting for the
+    /// retry.
+    Requested(Vec<String>),
+
+    /// The rendered instructions a turn carried, spent on the queued entry `claimed` names.
+    ///
+    /// `claimed` is `None` for a turn no entry queued, a `/skill`
+    /// invocation's own instructions. A correction that cut this entry's
+    /// turn away carries the same text again while the history has lost it
+    /// ([`preload_replay_due`]); a turn the engine refused before
+    /// committing anything puts the names back in waiting
+    /// ([`restore_unspent_preload`]).
+    Spent {
+        /// The queued entry the preload rode, when one was claimed.
+        ///
+        /// `None` for a turn no queued entry submitted — a `/skill`
+        /// invocation's own instructions — which owes no replay by id.
+        claimed: Option<u64>,
+
+        /// The `--skill` names the text was rendered from, kept for a refused turn's retry.
+        ///
+        /// A turn the engine refused before committing anything puts these
+        /// back in waiting, and the next turn renders them again against
+        /// whichever runner runs it then.
+        names: Vec<String>,
+
+        /// The rendered instructions, as they rode the turn.
+        ///
+        /// The text a correction of the entry gets again while the history
+        /// has lost it, and the opening [`history_carries_preload`] looks
+        /// for.
+        text: String,
+    },
+}
+
+/// Put the session's `--skill` preload ahead of the turn about to go out.
+///
+/// The one place the preload meets a turn. Names still waiting render here,
+/// against `runner` — the one whose turn it is — and ride this turn;
+/// a render that fails is the submission's refusal: the error comes back,
+/// the names stay waiting for the retry, and the turn does not go out.
+/// Rendered instructions are spent on `claimed`'s entry and remembered
+/// there; a correction of that very entry gets them again only when
+/// `replay` says so — the correction cut the turn that carried them out of
+/// the history, or the turn never committed — so a rewording of the first
+/// task never drops the skill the session was started with. While a
+/// committed turn still carries the preload, or for any other turn, the
+/// text goes out as written: one preload per model request, never two. The
+/// pair carries the turn's text and whether it rode the preload, which
+/// [`restore_unspent_preload`] reads back after the run.
+///
+/// # Errors
+///
+/// The message naming the skill when the flag's names cannot render against
+/// `runner` — an unknown or model-only name, or a file that cannot be read
+/// or rendered — which refuses the turn.
+fn carry_skill_preload(
+    preload: &mut Option<SkillPreload>,
+    claimed: Option<u64>,
+    replay: bool,
+    runner: &dch_loop::Runner,
+    text: &str,
+) -> Result<(String, bool), String> {
+    match preload.take() {
+        None => Ok((text.to_owned(), false)),
+        Some(SkillPreload::Requested(names)) => {
+            match super::session::render_requested_skills(runner, &names) {
+                Ok(rendered) => {
+                    *preload = Some(SkillPreload::Spent {
+                        claimed,
+                        names,
+                        text: rendered.clone(),
+                    });
+                    Ok((format!("{rendered}\n\n{text}"), true))
+                }
+                Err(reason) => {
+                    *preload = Some(SkillPreload::Requested(names));
+                    Err(reason)
+                }
+            }
+        }
+        Some(SkillPreload::Spent {
+            claimed: rode,
+            names,
+            text: held,
+        }) => {
+            if !replay {
+                *preload = Some(SkillPreload::Spent {
+                    claimed: rode,
+                    names,
+                    text: held,
+                });
+                return Ok((text.to_owned(), false));
+            }
+            let carried = format!("{held}\n\n{text}");
+            *preload = Some(SkillPreload::Spent {
+                claimed: rode,
+                names,
+                text: held,
+            });
+            Ok((carried, true))
+        }
+    }
+}
+
+/// Whether the preload's replay is owed on `claimed`'s turn.
+///
+/// Owed when the correction cut the turn the preload rode out of the
+/// committed history (`cut`) and the entry is the one the preload was spent
+/// on: the rewording stands where the skill did, so the skill rides it. A
+/// correction that cut nothing — the claim retired by a replacing command,
+/// another turn claimed since — owes nothing back however the ids line up:
+/// the stored text was rendered for a turn that is not this one, and its
+/// placeholders name a session this turn is not running in. A standing copy
+/// in the history means a request built on it already carries the preload,
+/// so a replay beside it would put two copies before the model; a turn no
+/// entry queued rode the preload once and owes nothing back.
+fn preload_replay_due(
+    runner: &dch_loop::Runner,
+    preload: Option<&SkillPreload>,
+    claimed: Option<u64>,
+    cut: bool,
+) -> bool {
+    if !cut {
+        return false;
+    }
+    let Some(SkillPreload::Spent {
+        claimed: rode,
+        text: held,
+        ..
+    }) = preload
+    else {
+        return false;
+    };
+    matches!(rode, Some(id) if Some(*id) == claimed)
+        && !history_carries_preload(&runner.committed_history(), held)
+}
+
+/// Whether a committed user message already carries the `--skill` preload.
+///
+/// The history check [`preload_replay_due`] reads: a turn sent with the
+/// preload ahead of its text opens with the preload and a blank line, so any
+/// user message beginning that way means the preload stands in the
+/// conversation already.
+fn history_carries_preload(history: &[loopctl::message::Message], preload: &str) -> bool {
+    let opening = format!("{preload}\n\n");
+    history.iter().any(|message| {
+        matches!(message.role, loopctl::message::Role::User)
+            && message.parts.iter().any(|part| match part {
+                loopctl::message::MessagePart::Text { text } => text.starts_with(&opening),
+                _ => false,
+            })
+    })
+}
+
+/// Put a preload that reached no history back in waiting for the next turn.
+///
+/// A turn the engine refused before writing anything — the window guard
+/// rejecting the first task outright — leaves no committed message carrying
+/// the preload it rode, and the queued entry the preload was spent against
+/// is gone, so the next claim cannot replay it by id: without this the
+/// session would run on with the flag's skill silently dropped. When the
+/// turn carried the preload and `history` holds no message carrying it, the
+/// names go back to waiting: the next turn renders them again, against the
+/// runner alive then, and carries what they spell — the retry after a
+/// `/resume` names the resumed session, never the one the refused attempt
+/// named.
+fn restore_unspent_preload(
+    preload: &mut Option<SkillPreload>,
+    carried: bool,
+    history: &[loopctl::message::Message],
+) {
+    if !carried {
+        return;
+    }
+    let Some(SkillPreload::Spent {
+        claimed,
+        names,
+        text,
+    }) = preload.take()
+    else {
+        return;
+    };
+    if history_carries_preload(history, &text) {
+        *preload = Some(SkillPreload::Spent {
+            claimed,
+            names,
+            text,
+        });
+    } else {
+        *preload = Some(SkillPreload::Requested(names));
+    }
+}
+
+/// Take one submission and produce the turn it asks the loop to send, if any.
+///
+/// A run claims its queued entry and records the claim the corrections
+/// measure against; a correction cuts the turn it supersedes where the claim
+/// still names it; a command either acts between turns and yields nothing, or
+/// — a `/skill` invocation — renders its instructions here, in the command's
+/// own position, so nothing queued behind the invocation can run ahead of
+/// them. A rendered skill turn becomes the latest turn and retires the claim
+/// with it: a correction naming the prompt that ran before it must not
+/// rewind across the instructions it does not name. A refusal or a render
+/// failure posts its notice, leaves the claim standing, and yields nothing.
+/// The turn comes back with the queued entry it was taken from, when one was
+/// claimed — what the `--skill` prefix is remembered against — and with
+/// whether the submission cut a superseded turn out of the history, the one
+/// fact the preload's replay is owed to ([`preload_replay_due`]). A claimed
+/// row that a refused preload returned as a `/skill` invocation renders that
+/// invocation again against `runner`; a row reworded while it waited is the
+/// user's own words and runs as written.
+async fn submission_turn(
+    runner: &mut dch_loop::Runner,
+    submission: Submission,
+    context: &mut DriverContext,
+    transcript: &TranscriptHandle,
+    session_tx: &mpsc::UnboundedSender<SessionUpdate>,
+    turns: &mut TurnState,
+) -> Option<PendingTurn> {
+    match submission {
+        Submission::Run { id } => {
+            let text = take_queued(&context.state, id, &context.shutting_down)?;
+            let text = match turns.deferred_skills.remove(&id) {
+                Some(skill) if text == deferred_skill_row(&skill) => {
+                    match render_skill_turn(runner, &skill.name, skill.args.as_deref()) {
+                        Ok(rendered) => rendered,
+                        Err(reason) => {
+                            post_session_notice(
+                                session_tx,
+                                format!("skill {:?} was not loaded: {reason}", skill.name),
+                            );
+                            restore_queued(&context.state, Some(id), text);
+                            turns.deferred_skills.insert(id, skill);
+                            return None;
+                        }
+                    }
+                }
+                _ => text,
+            };
+            let history = std::sync::Arc::new(runner.committed_history());
+            turns.last_claim = Some((id, history.len(), history));
+            context.state.live_claim.store(id, Ordering::SeqCst);
+            turns.interrupted_for = None;
+            Some(PendingTurn {
+                text,
+                claimed: Some(id),
+                cut: false,
+                invocation: None,
+            })
+        }
+        Submission::Correct { id, text } => {
+            let interrupted = turns
+                .interrupted_for
+                .take()
+                .is_some_and(|cancelled| cancelled == id);
+            let cut = cut_superseded_turn(
+                runner,
+                &context.state,
+                &mut turns.last_claim,
+                id,
+                interrupted,
+            );
+            Some(PendingTurn {
+                text,
+                claimed: Some(id),
+                cut,
+                invocation: None,
+            })
+        }
+        Submission::Command { command } => match command {
+            SessionCommand::LoadSkill { name, args } => {
+                match render_skill_turn(runner, &name, args.as_deref()) {
+                    Ok(text) => {
+                        turns.last_claim = None;
+                        turns.interrupted_for = None;
+                        Some(PendingTurn {
+                            text,
+                            claimed: None,
+                            cut: false,
+                            invocation: Some(DeferredSkill { name, args }),
+                        })
+                    }
+                    Err(reason) => {
+                        post_session_notice(
+                            session_tx,
+                            format!("skill {name:?} was not loaded: {reason}"),
+                        );
+                        None
+                    }
+                }
+            }
+            between => {
+                Box::pin(apply_command_and_retire_boundary(
+                    runner, transcript, session_tx, between, context, turns,
+                ))
+                .await;
+                None
+            }
+        },
     }
 }
 
@@ -384,19 +879,44 @@ fn publish_claim_echo(context: &DriverContext, transcript: &TranscriptHandle, te
         .push_sent(transcript.current_session_id(), text.to_string());
 }
 
+/// Arm the turn about to run: the run's start mark, the claim's echo, and the
+/// cancellation cells a fresh turn owns.
+///
+/// The echo the user reads is published under the session the save target
+/// names — the one a `/resume` or `/clear` applied ahead of the claim left —
+/// and both cancel cells start clean, so the turn's own cancellation is the
+/// first one they hear.
+fn arm_turn(context: &DriverContext, transcript: &TranscriptHandle, text: &str) {
+    context.state.mark_run_started();
+    publish_claim_echo(context, transcript, text);
+    context
+        .state
+        .cancel_signal
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .reset();
+    context
+        .state
+        .correction_cancel
+        .store(u64::MAX, Ordering::SeqCst);
+}
+
 /// Cut a correction's superseded turn when the claim still names it.
 ///
 /// The claim taken here is the driver's whole correction state: a
 /// claim for another turn is left untouched, so an older correction
 /// runs as an ordinary turn, and the claimed prefix rides beside the
-/// length for the boundary check the cut performs.
+/// length for the boundary check the cut performs. The answer is whether
+/// the cut landed: only a cut leaves the history without the superseded
+/// turn, and the `--skill` preload's replay hangs on exactly that
+/// ([`preload_replay_due`]).
 fn cut_superseded_turn(
     runner: &mut dch_loop::Runner,
     state: &TuiObserverState,
     last_claim: &mut Option<crate::tui::corrections::ClaimBoundary>,
     id: u64,
     interrupted: bool,
-) {
+) -> bool {
     let superseded = if last_claim
         .as_ref()
         .is_some_and(|(claimed, _, _)| *claimed == id)
@@ -409,6 +929,9 @@ fn cut_superseded_turn(
         superseded.map(|(_, before, claimed)| (before, std::sync::Arc::clone(&claimed)))
     {
         apply_correction_cut(runner, state, before, interrupted, &claimed);
+        true
+    } else {
+        false
     }
 }
 
@@ -457,16 +980,33 @@ fn cut_superseded_turn(
 /// into the transcript echo's shared buffer: their words left the
 /// queue with the claim, so an unclaimed row is the only durable
 /// hand-back they take.
+///
+/// A `/skill` command is the one command that is a turn: its rendered
+/// instructions are sent from the slot the command holds, so a task the
+/// user queued right behind the invocation cannot run ahead of them.
+/// `requested_skills` are the session's `--skill` names — the flag's
+/// skills, checked before the terminal opened — rendered for the first turn
+/// the loop sends, against the runner whose turn it is, and attached again
+/// to a correction that cuts that turn away ([`carry_skill_preload`]), never
+/// to a turn another session runs. A turn whose preload cannot render never
+/// goes out: its words return to the waiting queue under the entry they
+/// were claimed with, and the names stay for the retry.
 pub(crate) async fn run_driver_loop(
     mut runner: dch_loop::Runner,
     mut receiver: mpsc::UnboundedReceiver<Submission>,
     mut context: DriverContext,
     transcript: TranscriptHandle,
     session_tx: mpsc::UnboundedSender<SessionUpdate>,
+    requested_skills: Vec<String>,
 ) {
-    let mut last_claim: Option<crate::tui::corrections::ClaimBoundary> = None;
+    let mut turns = TurnState {
+        last_claim: None,
+        interrupted_for: None,
+        deferred_skills: BTreeMap::new(),
+    };
     let mut revived: std::collections::VecDeque<Submission> = std::collections::VecDeque::new();
-    let mut interrupted_for: Option<u64> = None;
+    let mut preload: Option<SkillPreload> =
+        (!requested_skills.is_empty()).then_some(SkillPreload::Requested(requested_skills));
     context.state.record_todos_undone(runner.todo_undone());
     loop {
         if context.shutting_down.load(Ordering::SeqCst) {
@@ -490,58 +1030,52 @@ pub(crate) async fn run_driver_loop(
             revived.push_front(submission);
             break;
         }
-        let text = match submission {
-            Submission::Run { id } => {
-                let Some(text) = take_queued(&context.state, id, &context.shutting_down) else {
-                    continue;
-                };
-                let claimed = std::sync::Arc::new(runner.committed_history());
-                last_claim = Some((id, claimed.len(), claimed));
-                context.state.live_claim.store(id, Ordering::SeqCst);
-                interrupted_for = None;
-                text
-            }
-            Submission::Correct { id, text } => {
-                let interrupted = interrupted_for
-                    .take()
-                    .is_some_and(|cancelled| cancelled == id);
-                cut_superseded_turn(
-                    &mut runner,
-                    &context.state,
-                    &mut last_claim,
-                    id,
-                    interrupted,
-                );
-                text
-            }
-            Submission::Command { command } => {
-                Box::pin(apply_command_and_retire_boundary(
-                    &mut runner,
-                    &transcript,
+        let Some(PendingTurn {
+            text: turn_text,
+            claimed,
+            cut,
+            invocation,
+        }) = submission_turn(
+            &mut runner,
+            submission,
+            &mut context,
+            &transcript,
+            &session_tx,
+            &mut turns,
+        )
+        .await
+        else {
+            continue;
+        };
+        let replay = preload_replay_due(&runner, preload.as_ref(), claimed, cut);
+        let (text, carried) = match carry_skill_preload(
+            &mut preload,
+            claimed,
+            replay,
+            &runner,
+            &turn_text,
+        ) {
+            Ok(carried) => carried,
+            Err(reason) => {
+                post_session_notice(
                     &session_tx,
-                    command,
-                    &mut context,
-                    &mut last_claim,
-                    &mut interrupted_for,
-                ))
-                .await;
+                    format!(
+                        "the --skill preload was not rendered: {reason} — the task waits in the queue; r on its row retries it"
+                    ),
+                );
+                return_refused_turn(
+                    &context,
+                    &session_tx,
+                    &mut turns,
+                    invocation,
+                    claimed,
+                    turn_text,
+                );
                 continue;
             }
         };
-        let naming_prompt = crate::messages::naming_subject(&runner.committed_history(), &text);
-        name_session_if_owed(&transcript, &context, &naming_prompt);
-        context.state.mark_run_started();
-        publish_claim_echo(&context, &transcript, &text);
-        context
-            .state
-            .cancel_signal
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .reset();
-        context
-            .state
-            .correction_cancel
-            .store(u64::MAX, Ordering::SeqCst);
+        name_turn(&runner, &transcript, &context, preload.as_ref(), &text);
+        arm_turn(&context, &transcript, &text);
         let result = runner.run(&text).await;
         context.state.live_claim.store(u64::MAX, Ordering::SeqCst);
         let resolved = Arc::new(runner.committed_history());
@@ -552,6 +1086,7 @@ pub(crate) async fn run_driver_loop(
             &resolved,
         );
         context.state.record_todos_undone(runner.todo_undone());
+        restore_unspent_preload(&mut preload, carried, &resolved);
         if let Err(err) = &result {
             context
                 .state
@@ -562,7 +1097,7 @@ pub(crate) async fn run_driver_loop(
             if exit_owns_cancel(err, &context.shutting_down) {
                 post_run_error(&context.state, err);
                 if let Some(corrected) =
-                    pull_corrected_wording(last_claim.clone(), &mut receiver, &mut revived)
+                    pull_corrected_wording(turns.last_claim.clone(), &mut receiver, &mut revived)
                 {
                     rescue_correction_text(&context.state, corrected);
                 } else {
@@ -579,7 +1114,8 @@ pub(crate) async fn run_driver_loop(
             } else {
                 u64::MAX
             };
-            let names_this_turn = last_claim
+            let names_this_turn = turns
+                .last_claim
                 .as_ref()
                 .is_none_or(|(claimed, _, _)| *claimed == interrupted_id);
             let correction = if interrupted_id != u64::MAX
@@ -591,7 +1127,7 @@ pub(crate) async fn run_driver_loop(
                 None
             };
             if let Some(cancelled_for) = correction {
-                interrupted_for = Some(cancelled_for);
+                turns.interrupted_for = Some(cancelled_for);
             } else {
                 land_run_error(
                     &context.state,
@@ -641,6 +1177,31 @@ pub(crate) async fn drive_submissions(
     shutting_down: Arc<AtomicBool>,
     transcript: TranscriptHandle,
 ) {
+    drive_submissions_with(
+        runner,
+        receiver,
+        state,
+        shutting_down,
+        transcript,
+        Vec::new(),
+    )
+    .await;
+}
+
+/// [`drive_submissions`] with `--skill` names for the first turn.
+///
+/// The rig for the preload pins: the same context and parked transcript, and
+/// the names the flag carried, rendered against the runner as the first turn
+/// goes out, exactly as [`run_driver_loop`] renders them.
+#[cfg(test)]
+pub(crate) async fn drive_submissions_with(
+    runner: dch_loop::Runner,
+    receiver: mpsc::UnboundedReceiver<Submission>,
+    state: TuiObserverState,
+    shutting_down: Arc<AtomicBool>,
+    transcript: TranscriptHandle,
+    requested_skills: Vec<String>,
+) {
     let (session_tx, _session_rx) = mpsc::unbounded_channel();
     state.adopt_runner_handles(runner.cancel_signal(), None);
     Box::pin(run_driver_loop(
@@ -664,6 +1225,7 @@ pub(crate) async fn drive_submissions(
         },
         transcript,
         session_tx,
+        requested_skills,
     ))
     .await;
 }
@@ -879,6 +1441,7 @@ mod tests {
                 },
                 parked_transcript(),
                 session_tx,
+                Vec::new(),
             ),
         )
         .await
@@ -1008,6 +1571,7 @@ mod tests {
                 },
                 parked_transcript(),
                 session_tx,
+                Vec::new(),
             ),
         )
         .await
@@ -1546,6 +2110,1240 @@ mod tests {
         // on it — the claim was already observed at the seam every turn
         // takes.
         driver.abort();
+    }
+
+    #[tokio::test]
+    async fn the_spent_preload_rides_a_correction_that_cut_its_turn_alone() {
+        let runner = unreachable_runner().await;
+        let mut preload = Some(SkillPreload::Spent {
+            claimed: Some(7),
+            names: vec!["pdf".to_owned()],
+            text: "# PDF".to_owned(),
+        });
+        assert_eq!(
+            carry_skill_preload(&mut preload, Some(8), false, &runner, "next task")
+                .expect("a spent preload never refuses a turn"),
+            ("next task".to_owned(), false),
+            "a later task rides no preload, so none is carried"
+        );
+        assert_eq!(
+            carry_skill_preload(&mut preload, Some(7), true, &runner, "fill it again")
+                .expect("a spent preload never refuses a turn"),
+            ("# PDF\n\nfill it again".to_owned(), true),
+            "a correction that cut the carrying turn away carries the skill again"
+        );
+        assert_eq!(
+            carry_skill_preload(&mut preload, Some(7), false, &runner, "rewritten beside it")
+                .expect("a spent preload never refuses a turn"),
+            ("rewritten beside it".to_owned(), false),
+            "a correction beside a standing preload does not replay it"
+        );
+        assert!(
+            matches!(
+                &preload,
+                Some(SkillPreload::Spent {
+                    claimed: Some(7),
+                    names,
+                    text,
+                }) if names.first().is_some_and(|name| name == "pdf") && text == "# PDF"
+            ),
+            "the spent preload keeps its entry, names and text for the rest of the session"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_requested_preload_renders_on_the_turn_it_rides_and_waits_when_it_cannot() {
+        let dir = tempfile::tempdir().expect("workdir");
+        std::fs::create_dir_all(dir.path().join(".agents/skills/pdf")).expect("mkdirs");
+        std::fs::write(
+            dir.path().join(".agents/skills/pdf/SKILL.md"),
+            "---\nname: pdf\ndescription: d.\n---\n# PDF\n\nFill the form.\n",
+        )
+        .expect("write the skill");
+        let runner =
+            dch_loop::Runner::builder(&crate::tui::test_support::unreachable_config(), dir.path())
+                .build()
+                .await
+                .expect("offline runner construction");
+        let mut preload = Some(SkillPreload::Requested(vec!["pdf".to_owned()]));
+        let (text, carried) =
+            carry_skill_preload(&mut preload, Some(4), false, &runner, "fill the form")
+                .expect("the flag's skill renders");
+        assert!(carried, "the turn rode the preload it rendered");
+        assert!(
+            text.starts_with("<skill_content name=\"pdf\">") && text.ends_with("\n\nfill the form"),
+            "the instructions sit ahead of the task's own text: {text}"
+        );
+        assert!(
+            matches!(
+                &preload,
+                Some(SkillPreload::Spent {
+                    claimed: Some(4),
+                    ..
+                })
+            ),
+            "the rendered preload is spent on the claim it rode"
+        );
+
+        let mut missing = Some(SkillPreload::Requested(vec!["nope".to_owned()]));
+        let reason = carry_skill_preload(&mut missing, Some(5), false, &runner, "fill the form")
+            .expect_err("a name the runner cannot run refuses the turn");
+        assert!(reason.contains("--skill \"nope\""), "{reason}");
+        assert!(
+            matches!(
+                &missing,
+                Some(SkillPreload::Requested(names))
+                    if names.first().is_some_and(|name| name == "nope")
+            ),
+            "the names stay waiting for the retry a refused render leaves them to"
+        );
+    }
+
+    #[test]
+    fn the_history_check_reads_only_a_user_turn_opening_with_the_preload() {
+        let preload = "# PRELOAD-MARKER";
+        let carrying = loopctl::message::Message::user(format!("{preload}\n\nfill the form"));
+        let plain = loopctl::message::Message::user("something else");
+        let talking = loopctl::message::Message::assistant(format!("{preload}\n\nquoted back"));
+        let abutting = loopctl::message::Message::user(format!("{preload}fill the form"));
+        assert!(history_carries_preload(&[plain.clone(), carrying], preload));
+        assert!(!history_carries_preload(&[plain], preload));
+        assert!(
+            !history_carries_preload(&[talking], preload),
+            "an assistant message naming the preload is not the preload standing in the conversation"
+        );
+        assert!(
+            !history_carries_preload(&[abutting], preload),
+            "the preload is carried only ahead of a blank line, as carry_skill_preload writes it"
+        );
+    }
+
+    #[test]
+    fn a_preload_that_reached_no_history_waits_for_the_next_claim() {
+        let marker = "# PRELOAD-MARKER";
+        let carrying = loopctl::message::Message::user(format!("{marker}\n\nfill the form"));
+        let mut preload = Some(SkillPreload::Spent {
+            claimed: Some(7),
+            names: vec!["marker".to_owned()],
+            text: marker.to_owned(),
+        });
+        restore_unspent_preload(&mut preload, true, &[carrying]);
+        assert!(
+            matches!(
+                &preload,
+                Some(SkillPreload::Spent {
+                    claimed: Some(7),
+                    ..
+                })
+            ),
+            "a turn standing in the history keeps the preload spent, not waiting"
+        );
+        restore_unspent_preload(&mut preload, true, &[]);
+        assert!(
+            matches!(
+                &preload,
+                Some(SkillPreload::Requested(names))
+                    if names.first().is_some_and(|name| name == "marker")
+            ),
+            "a turn that committed nothing hands the names back to waiting"
+        );
+        restore_unspent_preload(&mut preload, false, &[]);
+        assert!(
+            matches!(&preload, Some(SkillPreload::Requested(_))),
+            "a turn that rode no preload restores nothing and leaves the waiting names alone"
+        );
+        let mut gone = None;
+        restore_unspent_preload(&mut gone, true, &[]);
+        assert!(gone.is_none(), "a session with no preload restores nothing");
+    }
+
+    #[tokio::test]
+    async fn the_skill_flag_prefix_rides_the_first_task_alone() {
+        let server = SseServer::start_timed(vec![
+            (sse_text_turn("one"), std::time::Duration::ZERO),
+            (sse_text_turn("two"), std::time::Duration::ZERO),
+        ])
+        .await;
+        let dir = tempfile::tempdir().expect("workdir");
+        std::fs::create_dir_all(dir.path().join(".agents/skills/pdf")).expect("mkdirs");
+        std::fs::write(
+            dir.path().join(".agents/skills/pdf/SKILL.md"),
+            "---\nname: pdf\ndescription: d.\n---\n# PDF\n\nFill the form.\n",
+        )
+        .expect("write the skill");
+        let mut config = sse_config(server.port);
+        config.api.context_window = Some(200_000);
+        let runner = dch_loop::Runner::builder(&config, dir.path())
+            .build()
+            .await
+            .expect("offline runner construction");
+        let names = vec!["pdf".to_owned()];
+        let preload = crate::tui::session::render_requested_skills(&runner, &names)
+            .expect("the flag's skill renders");
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (tx, rx) = mpsc::unbounded_channel();
+        queue_prompt(&state, &tx, "fill the form");
+        queue_prompt(&state, &tx, "and this one too");
+        drop(tx);
+
+        let driver = tokio::spawn(drive_submissions_with(
+            runner,
+            rx,
+            state.clone(),
+            shutdown_flag(false),
+            parked_transcript(),
+            names,
+        ));
+        wait_until(|| claimed(&state).len() == 2).await;
+        let sent = claimed(&state);
+        assert_eq!(
+            sent[0],
+            format!("{preload}\n\nfill the form"),
+            "the flag's instructions sit ahead of the first task's text, as the headless flag places them"
+        );
+        assert_eq!(sent[1], "and this one too", "spent once");
+        driver.abort();
+    }
+
+    #[tokio::test]
+    async fn the_skill_flag_preload_survives_a_first_turn_the_window_refused() {
+        let server =
+            SseServer::start_timed(vec![(sse_text_turn("settled"), std::time::Duration::ZERO)])
+                .await;
+        let dir = tempfile::tempdir().expect("workdir");
+        std::fs::create_dir_all(dir.path().join(".agents/skills/bulk")).expect("mkdirs");
+        std::fs::write(
+            dir.path().join(".agents/skills/bulk/SKILL.md"),
+            "---\nname: bulk\ndescription: d.\n---\n# Bulk\n\nFill the form.\n",
+        )
+        .expect("write the skill");
+        let mut config = sse_config(server.port);
+        config.api.context_window = Some(9_750);
+        let runner = dch_loop::Runner::builder(&config, dir.path())
+            .build()
+            .await
+            .expect("offline runner construction");
+        let names = vec!["bulk".to_owned()];
+        let preload = crate::tui::session::render_requested_skills(&runner, &names)
+            .expect("the flag's skill renders");
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let huge = "x".repeat(40_000);
+        queue_prompt(&state, &tx, &huge);
+        queue_prompt(&state, &tx, "the second");
+        drop(tx);
+
+        let driver = tokio::spawn(drive_submissions_with(
+            runner,
+            rx,
+            state.clone(),
+            shutdown_flag(false),
+            parked_transcript(),
+            names,
+        ));
+        wait_until(|| {
+            claimed(&state).len() == 2
+                && server
+                    .bodies()
+                    .iter()
+                    .filter(|body| body.contains("\"messages\""))
+                    .count()
+                    == 1
+        })
+        .await;
+        driver.abort();
+        let sent = claimed(&state);
+        assert!(
+            sent[0].starts_with(&preload) && sent[0].ends_with(&huge),
+            "the precondition this test exists for: the first task carried the preload \
+             into the turn the window then refused"
+        );
+        let errors: Vec<String> = state.errors.lock().map_or_else(
+            |_| Vec::new(),
+            |errors| errors.iter().map(|failure| failure.text.clone()).collect(),
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("Context window exceeded")),
+            "the window guard is what refused the first turn — a 9,750 window fits the preload plus a small task but not the first task's own prompt, so the smaller next task reaches the provider only if the preload waited for its claim: {errors:?}"
+        );
+        assert_eq!(
+            sent[1],
+            format!("{preload}\n\nthe second"),
+            "the next task claims the preload the refused turn never committed: the guard rejected the first task before anything of it committed, so the preload stood in no history and the claim names another entry — waiting instead of being silently dropped with the refused turn"
+        );
+        let bodies: Vec<String> = server
+            .bodies()
+            .into_iter()
+            .filter(|body| body.contains("\"messages\""))
+            .collect();
+        assert_eq!(
+            bodies.len(),
+            1,
+            "only the smaller task reached the provider: {} errors={errors:?}",
+            bodies.len()
+        );
+        assert!(
+            bodies[0].contains("<skill_content name=\\\"bulk\\\">"),
+            "the request that went out carries the flag's skill: {}",
+            bodies[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_resume_before_the_first_task_renders_the_skill_flag_for_the_resumed_session() {
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(root.join(".agents/skills/sess")).expect("mkdirs");
+        std::fs::write(
+            root.join(".agents/skills/sess/SKILL.md"),
+            "---\nname: sess\ndescription: d.\n---\n# Sess\n\nsid=${CLAUDE_SESSION_ID}\n",
+        )
+        .expect("write the skill");
+        let target = uuid::Uuid::new_v4();
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            target,
+            "test-model".to_string(),
+            root.clone(),
+        ));
+        saver
+            .save_at(
+                &[dch_tui::TuiMessage::User {
+                    text: "the resumed turn".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    steered: false,
+                    unsent: false,
+                }],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the resumed session lands");
+        let config = unreachable_config();
+        let runner = dch_loop::Runner::builder(&config, &root)
+            .build()
+            .await
+            .expect("offline runner construction");
+        let launch_id = runner.session_id();
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        tx.send(Submission::Command {
+            command: SessionCommand::Resume {
+                id: target.to_string(),
+            },
+        })
+        .expect("driver channel open");
+        queue_prompt(&state, &tx, "the first task");
+        drop(tx);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            run_driver_loop(
+                runner,
+                rx,
+                DriverContext {
+                    settled_mode: config.runner.permission_mode,
+                    config: config.clone(),
+                    defaults: Arc::new(config.clone()),
+                    defaults_hash: None,
+                    overlay: dch_config::SessionOverlay::new(),
+                    flags: Arc::new(dch_config::SessionOverlay::new()),
+                    workdir: root.clone(),
+                    sessions_root: root.clone(),
+                    state: state.clone(),
+                    shutting_down: shutdown_flag(false),
+                    lanes: InteractiveLanes::detached(),
+                    overrides: RunOverrides {
+                        permission_named: false,
+                    },
+                },
+                parked_transcript(),
+                session_tx,
+                vec!["sess".to_owned()],
+            ),
+        )
+        .await
+        .expect("the loop ends once the channel closes");
+        let sent = claimed(&state);
+        assert_eq!(
+            sent.len(),
+            1,
+            "only the task echoes; the resume is no turn: {sent:?}"
+        );
+        assert!(
+            sent[0].contains(&format!("sid={target}")),
+            "the preload names the resumed session the task runs under — the `--skill` names render as the first turn goes out, against the runner alive then, so a `/resume` queued ahead of the first task fills `${{CLAUDE_SESSION_ID}}` with the resumed session's own id: {}",
+            sent[0]
+        );
+        assert!(
+            !sent[0].contains(&format!("sid={launch_id}")),
+            "not the session the terminal opened on: {}",
+            sent[0]
+        );
+        assert!(
+            sent[0].ends_with("\n\nthe first task"),
+            "the preload sits ahead of the task's own text: {}",
+            sent[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_correction_after_a_resume_does_not_replay_the_previous_sessions_preload() {
+        let server = SseServer::start_timed(vec![
+            (sse_text_turn("alpha-answer"), std::time::Duration::ZERO),
+            (sse_text_turn("beta-answer"), std::time::Duration::ZERO),
+        ])
+        .await;
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(root.join(".agents/skills/marker")).expect("mkdirs");
+        std::fs::write(
+            root.join(".agents/skills/marker/SKILL.md"),
+            "---\nname: marker\ndescription: d.\n---\n# PRELOAD-MARKER\n\nsid=${CLAUDE_SESSION_ID}\n",
+        )
+        .expect("write the skill");
+        let target = uuid::Uuid::new_v4();
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            target,
+            "test-model".to_string(),
+            root.clone(),
+        ));
+        saver
+            .save_at(
+                &[dch_tui::TuiMessage::User {
+                    text: "the resumed turn".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    steered: false,
+                    unsent: false,
+                }],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the resumed session lands");
+        let mut config = sse_config(server.port);
+        config.api.context_window = Some(200_000);
+        let runner = dch_loop::Runner::builder(&config, &root)
+            .build()
+            .await
+            .expect("offline runner construction");
+        let launch_id = runner.session_id();
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        let claim = queue_prompt(&state, &tx, "first");
+        tx.send(Submission::Command {
+            command: SessionCommand::Resume {
+                id: target.to_string(),
+            },
+        })
+        .expect("driver channel open");
+        correct_prompt(&tx, claim, "first rewritten");
+        drop(tx);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            run_driver_loop(
+                runner,
+                rx,
+                DriverContext {
+                    settled_mode: config.runner.permission_mode,
+                    config: config.clone(),
+                    defaults: Arc::new(config.clone()),
+                    defaults_hash: None,
+                    overlay: dch_config::SessionOverlay::new(),
+                    flags: Arc::new(dch_config::SessionOverlay::new()),
+                    workdir: root.clone(),
+                    sessions_root: root.clone(),
+                    state: state.clone(),
+                    shutting_down: shutdown_flag(false),
+                    lanes: InteractiveLanes::detached(),
+                    overrides: RunOverrides {
+                        permission_named: false,
+                    },
+                },
+                parked_transcript(),
+                session_tx,
+                vec!["marker".to_owned()],
+            ),
+        )
+        .await
+        .expect("the loop ends once the channel closes");
+        let bodies: Vec<String> = server
+            .bodies()
+            .into_iter()
+            .filter(|body| body.contains("\"messages\""))
+            .collect();
+        assert_eq!(
+            bodies.len(),
+            2,
+            "the task, then its correction in the resumed session: {}",
+            bodies.len()
+        );
+        assert_eq!(
+            bodies[0].matches("PRELOAD-MARKER").count(),
+            1,
+            "the task in the first session carried the flag's preload once: {}",
+            bodies[0]
+        );
+        assert!(
+            bodies[1].contains("first rewritten"),
+            "the correction ran as the resumed session's own turn: {}",
+            bodies[1]
+        );
+        assert!(
+            !bodies[1].contains("PRELOAD-MARKER"),
+            "the correction replays no stored preload text — the /resume retired the claim from the session the text was rendered for, so nothing cut the carrying turn and nothing is owed back: {}",
+            bodies[1]
+        );
+        assert!(
+            !bodies[1].contains(&format!("sid={launch_id}")),
+            "nor the placeholders the text was filled in under: {}",
+            bodies[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_resume_after_a_refused_first_turn_renders_the_preload_for_the_resumed_session() {
+        let server =
+            SseServer::start_timed(vec![(sse_text_turn("settled"), std::time::Duration::ZERO)])
+                .await;
+        let dir = tempfile::tempdir().expect("sessions tempdir");
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(root.join(".agents/skills/sess")).expect("mkdirs");
+        std::fs::write(
+            root.join(".agents/skills/sess/SKILL.md"),
+            "---\nname: sess\ndescription: d.\n---\n# Sess\n\nsid=${CLAUDE_SESSION_ID}\n",
+        )
+        .expect("write the skill");
+        let target = uuid::Uuid::new_v4();
+        let saver = Arc::new(crate::session::SessionSaver::with_base_dir(
+            target,
+            "test-model".to_string(),
+            root.clone(),
+        ));
+        saver
+            .save_at(
+                &[dch_tui::TuiMessage::User {
+                    text: "the resumed turn".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    steered: false,
+                    unsent: false,
+                }],
+                crate::session::SessionTokens::default(),
+                chrono::Utc::now(),
+            )
+            .expect("the resumed session lands");
+        let mut config = sse_config(server.port);
+        config.api.context_window = Some(9_750);
+        let runner = dch_loop::Runner::builder(&config, &root)
+            .build()
+            .await
+            .expect("offline runner construction");
+        let launch_id = runner.session_id();
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        let huge = "x".repeat(40_000);
+        queue_prompt(&state, &tx, &huge);
+        tx.send(Submission::Command {
+            command: SessionCommand::Resume {
+                id: target.to_string(),
+            },
+        })
+        .expect("driver channel open");
+        queue_prompt(&state, &tx, "the second");
+        drop(tx);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            run_driver_loop(
+                runner,
+                rx,
+                DriverContext {
+                    settled_mode: config.runner.permission_mode,
+                    config: config.clone(),
+                    defaults: Arc::new(config.clone()),
+                    defaults_hash: None,
+                    overlay: dch_config::SessionOverlay::new(),
+                    flags: Arc::new(dch_config::SessionOverlay::new()),
+                    workdir: root.clone(),
+                    sessions_root: root.clone(),
+                    state: state.clone(),
+                    shutting_down: shutdown_flag(false),
+                    lanes: InteractiveLanes::detached(),
+                    overrides: RunOverrides {
+                        permission_named: false,
+                    },
+                },
+                parked_transcript(),
+                session_tx,
+                vec!["sess".to_owned()],
+            ),
+        )
+        .await
+        .expect("the loop ends once the channel closes");
+        let sent = claimed(&state);
+        assert_eq!(
+            sent.len(),
+            2,
+            "the refused first task and the second task both echo: {sent:?}"
+        );
+        let errors: Vec<String> = state.errors.lock().map_or_else(
+            |_| Vec::new(),
+            |errors| errors.iter().map(|failure| failure.text.clone()).collect(),
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("Context window exceeded")),
+            "the window guard is what refused the first turn: {errors:?}"
+        );
+        assert!(
+            sent[0].starts_with("<skill_content name=\"sess\">"),
+            "the refused attempt carried the launch session's preload: {}",
+            sent[0]
+        );
+        assert!(
+            sent[1].starts_with("<skill_content name=\"sess\">"),
+            "the retry renders the names again instead of reusing the refused attempt's text: {}",
+            sent[1]
+        );
+        assert!(
+            sent[1].ends_with("\n\nthe second"),
+            "the preload sits ahead of the retry's own text: {}",
+            sent[1]
+        );
+        assert!(
+            sent[1].contains(&format!("sid={target}")),
+            "the retry names the resumed session the task runs under: {}",
+            sent[1]
+        );
+        assert!(
+            !sent[1].contains(&format!("sid={launch_id}")),
+            "never the session the refused attempt named: {}",
+            sent[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_preload_that_cannot_render_keeps_the_task_from_going_out() {
+        let server =
+            SseServer::start_timed(vec![(sse_text_turn("settled"), std::time::Duration::ZERO)])
+                .await;
+        let dir = tempfile::tempdir().expect("workdir");
+        let skill_md = dir.path().join(".agents/skills/pdf/SKILL.md");
+        std::fs::create_dir_all(dir.path().join(".agents/skills/pdf")).expect("mkdirs");
+        std::fs::write(
+            &skill_md,
+            "---\nname: pdf\ndescription: d.\n---\n# PDF\n\nFill the form.\n",
+        )
+        .expect("write the skill");
+        let mut config = sse_config(server.port);
+        config.api.context_window = Some(200_000);
+        let runner = dch_loop::Runner::builder(&config, dir.path())
+            .build()
+            .await
+            .expect("offline runner construction");
+        let names = vec!["pdf".to_owned()];
+        let preload = crate::tui::session::render_requested_skills(&runner, &names)
+            .expect("the flag's skill renders");
+        std::fs::remove_file(&skill_md).expect("the skill file is gone before the first task");
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (session_tx, mut session_rx) = mpsc::unbounded_channel();
+        let first = queue_prompt(&state, &tx, "fill the form");
+
+        let driver = tokio::spawn(Box::pin(run_driver_loop(
+            runner,
+            rx,
+            DriverContext {
+                settled_mode: config.runner.permission_mode,
+                config: config.clone(),
+                defaults: Arc::new(config.clone()),
+                defaults_hash: None,
+                overlay: dch_config::SessionOverlay::new(),
+                flags: Arc::new(dch_config::SessionOverlay::new()),
+                workdir: dir.path().to_path_buf(),
+                sessions_root: crate::session::sessions_dir(),
+                state: state.clone(),
+                shutting_down: shutdown_flag(false),
+                lanes: InteractiveLanes::detached(),
+                overrides: RunOverrides {
+                    permission_named: false,
+                },
+            },
+            parked_transcript(),
+            session_tx,
+            names,
+        )));
+        // The refusal lands as a notice on the session channel: waiting for
+        // it is what proves the turn was refused rather than still queued.
+        let notice = tokio::time::timeout(std::time::Duration::from_secs(10), session_rx.recv())
+            .await
+            .expect("the refusal posts its notice")
+            .expect("the session channel is open");
+        let SessionUpdate::Notice { text } = notice else {
+            panic!("the refusal's update is a notice, got {notice:?}");
+        };
+        assert!(
+            text.contains("the --skill preload was not rendered")
+                && text.contains("r on its row retries it"),
+            "the notice says what refused and how the waiting task is retried — the queue's own key sends the `Run` this test hands the driver below: {text}"
+        );
+        let returned = tokio::time::timeout(std::time::Duration::from_secs(10), session_rx.recv())
+            .await
+            .expect("the refusal announces the returned task")
+            .expect("the session channel is open");
+        assert_eq!(
+            returned,
+            SessionUpdate::TaskReturned { id: first },
+            "the display is told the id whose hide must go, so the row `r` names is on screen"
+        );
+        wait_until(|| !queued_prompts(&state).is_empty()).await;
+        assert_eq!(
+            queued_prompts(&state),
+            vec![(first, "fill the form".to_string())],
+            "the refused task waits again under the id it was claimed with — the row an open edit and the retry both name is the one that came back"
+        );
+        assert!(
+            claimed(&state).is_empty(),
+            "the refused task never went out — the flag's skill is owed to the task, not best-effort: a preload that cannot render refuses the turn, and the `--skill` names wait for the retry the user's next claim makes: {:?}",
+            claimed(&state)
+        );
+        assert!(
+            server.bodies().is_empty(),
+            "nothing reached the provider: {:?}",
+            server.bodies()
+        );
+        {
+            let errors = state.errors.lock().expect("errors lock");
+            assert!(
+                errors.is_empty(),
+                "the refusal is a notice, not a run's error row: {errors:?}"
+            );
+        }
+
+        std::fs::write(
+            &skill_md,
+            "---\nname: pdf\ndescription: d.\n---\n# PDF\n\nFill the form.\n",
+        )
+        .expect("the skill file is back for the retry");
+        let retry = queued_prompts(&state)
+            .into_iter()
+            .find(|(id, _)| *id == first)
+            .map(|(id, _)| id)
+            .expect("the refused task waits in the queue");
+        tx.send(Submission::Run { id: retry })
+            .expect("driver channel open");
+        wait_until(|| {
+            claimed(&state).len() == 1
+                && server
+                    .bodies()
+                    .iter()
+                    .filter(|body| body.contains("\"messages\""))
+                    .count()
+                    == 1
+        })
+        .await;
+        driver.abort();
+        assert_eq!(
+            claimed(&state)[0],
+            format!("{preload}\n\nfill the form"),
+            "the retry carries the preload the flag named, rendered now that it can"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_skill_invocation_a_refused_preload_returns_is_rendered_again_on_its_retry() {
+        let server =
+            SseServer::start_timed(vec![(sse_text_turn("settled"), std::time::Duration::ZERO)])
+                .await;
+        let dir = tempfile::tempdir().expect("workdir");
+        let bulk = dir.path().join(".agents/skills/bulk/SKILL.md");
+        let other = dir.path().join(".agents/skills/other/SKILL.md");
+        std::fs::create_dir_all(dir.path().join(".agents/skills/bulk")).expect("mkdirs");
+        std::fs::create_dir_all(dir.path().join(".agents/skills/other")).expect("mkdirs");
+        std::fs::write(
+            &bulk,
+            "---\nname: bulk\ndescription: d.\n---\n# Bulk\n\nBody.\n",
+        )
+        .expect("write the bulk skill");
+        std::fs::write(
+            &other,
+            "---\nname: other\ndescription: d.\n---\n# Other\n\nFIRST WORDING.\n",
+        )
+        .expect("write the other skill");
+        let mut config = sse_config(server.port);
+        config.api.context_window = Some(200_000);
+        let runner = dch_loop::Runner::builder(&config, dir.path())
+            .build()
+            .await
+            .expect("offline runner construction");
+        std::fs::remove_file(&bulk).expect("the preload skill goes before the invocation");
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        let driver = tokio::spawn(Box::pin(run_driver_loop(
+            runner,
+            rx,
+            DriverContext {
+                settled_mode: config.runner.permission_mode,
+                config: config.clone(),
+                defaults: Arc::new(config.clone()),
+                defaults_hash: None,
+                overlay: dch_config::SessionOverlay::new(),
+                flags: Arc::new(dch_config::SessionOverlay::new()),
+                workdir: dir.path().to_path_buf(),
+                sessions_root: crate::session::sessions_dir(),
+                state: state.clone(),
+                shutting_down: shutdown_flag(false),
+                lanes: InteractiveLanes::detached(),
+                overrides: RunOverrides {
+                    permission_named: false,
+                },
+            },
+            parked_transcript(),
+            session_tx,
+            vec!["bulk".to_owned()],
+        )));
+        tx.send(Submission::Command {
+            command: SessionCommand::LoadSkill {
+                name: "other".to_owned(),
+                args: None,
+            },
+        })
+        .expect("driver channel open");
+        wait_until(|| !queued_prompts(&state).is_empty()).await;
+        let rows = queued_prompts(&state);
+        assert_eq!(
+            rows.len(),
+            1,
+            "the refused invocation waits as one row: {rows:?}"
+        );
+        assert_eq!(
+            rows[0].1, "/skill other",
+            "the row is the invocation the user typed, not the instructions it would have rendered"
+        );
+        // The preload's skill is restored and the invoked skill reworded: a
+        // retry that renders the invocation again sends the new wording.
+        std::fs::write(
+            &bulk,
+            "---\nname: bulk\ndescription: d.\n---\n# Bulk\n\nBody.\n",
+        )
+        .expect("write the bulk skill back");
+        std::fs::write(
+            &other,
+            "---\nname: other\ndescription: d.\n---\n# Other\n\nSECOND WORDING.\n",
+        )
+        .expect("reword the other skill");
+        let id = rows[0].0;
+        tx.send(Submission::Run { id })
+            .expect("driver channel open");
+        wait_until(|| !server.bodies().is_empty()).await;
+        let body = server.bodies().join("\n");
+        assert!(
+            body.contains("SECOND WORDING"),
+            "the retry renders the invocation against the runner alive then: {body}"
+        );
+        assert!(
+            !body.contains("FIRST WORDING"),
+            "never the text the refused turn had already rendered: {body}"
+        );
+        driver.abort();
+    }
+
+    #[tokio::test]
+    async fn the_skill_flag_preload_stays_out_of_the_sessions_naming_call() {
+        let server =
+            SseServer::start_timed(vec![(sse_text_turn("ok"), std::time::Duration::ZERO)]).await;
+        let dir = tempfile::tempdir().expect("workdir");
+        std::fs::create_dir_all(dir.path().join(".agents/skills/big")).expect("mkdirs");
+        std::fs::write(
+            dir.path().join(".agents/skills/big/SKILL.md"),
+            format!(
+                "---\nname: big\ndescription: d.\n---\n# Big\n\n{}\n",
+                "SKILLBODY".repeat(400)
+            ),
+        )
+        .expect("write the skill");
+        let mut config = sse_config(server.port);
+        config.api.context_window = Some(200_000);
+        let runner = dch_loop::Runner::builder(&config, dir.path())
+            .build()
+            .await
+            .expect("offline runner construction");
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        queue_prompt(&state, &tx, "fill the tax form");
+        drop(tx);
+
+        let driver = tokio::spawn(Box::pin(run_driver_loop(
+            runner,
+            rx,
+            DriverContext {
+                settled_mode: config.runner.permission_mode,
+                config: config.clone(),
+                defaults: Arc::new(config.clone()),
+                defaults_hash: None,
+                overlay: dch_config::SessionOverlay::new(),
+                flags: Arc::new(dch_config::SessionOverlay::new()),
+                workdir: dir.path().to_path_buf(),
+                sessions_root: crate::session::sessions_dir(),
+                state: state.clone(),
+                shutting_down: shutdown_flag(false),
+                lanes: InteractiveLanes::detached(),
+                overrides: RunOverrides {
+                    permission_named: false,
+                },
+            },
+            parked_transcript(),
+            session_tx,
+            vec!["big".to_owned()],
+        )));
+        wait_until(|| server.naming_bodies().len() == 1).await;
+        let naming = server.naming_bodies();
+        let body = naming.first().expect("the naming call went out");
+        assert!(
+            body.contains("fill the tax form"),
+            "the title coins from the user's own task: {body}"
+        );
+        assert!(
+            !body.contains("SKILLBODY"),
+            "the skill's body stays out of the naming call — it would fill the whole cap: {body}"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(30), driver)
+            .await
+            .expect("the run settles and the loop ends once the channel closes")
+            .expect("the driver task itself does not panic");
+    }
+
+    #[tokio::test]
+    async fn a_skill_invocation_runs_ahead_of_the_task_queued_behind_it() {
+        let server = SseServer::start_timed(vec![
+            (sse_text_turn("one"), std::time::Duration::ZERO),
+            (sse_text_turn("two"), std::time::Duration::ZERO),
+        ])
+        .await;
+        let dir = tempfile::tempdir().expect("workdir");
+        std::fs::create_dir_all(dir.path().join(".agents/skills/pdf")).expect("mkdirs");
+        std::fs::write(
+            dir.path().join(".agents/skills/pdf/SKILL.md"),
+            "---\nname: pdf\ndescription: d.\n---\n# PDF\n\nFill the form.\n",
+        )
+        .expect("write the skill");
+        let mut config = sse_config(server.port);
+        config.api.context_window = Some(200_000);
+        let runner = dch_loop::Runner::builder(&config, dir.path())
+            .build()
+            .await
+            .expect("offline runner construction");
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(Submission::Command {
+            command: SessionCommand::LoadSkill {
+                name: "pdf".to_owned(),
+                args: None,
+            },
+        })
+        .expect("driver channel open");
+        queue_prompt(&state, &tx, "fill the form");
+        drop(tx);
+
+        let driver = spawn_driver(runner, rx, state.clone(), shutdown_flag(false));
+        wait_until(|| claimed(&state).len() == 2).await;
+        let sent = claimed(&state);
+        assert!(
+            sent[0].contains("<skill_content name=\"pdf\">") && sent[0].contains("Fill the form."),
+            "the instructions run from the invocation's own slot, ahead of what was queued behind: {sent:?}"
+        );
+        assert_eq!(sent[1], "fill the form");
+        driver.abort();
+    }
+
+    #[tokio::test]
+    async fn a_correction_that_cut_its_preloaded_turn_replays_the_preload_once() {
+        let server = SseServer::start_timed(vec![
+            (sse_text_turn("alpha-answer"), std::time::Duration::ZERO),
+            (sse_text_turn("beta-answer"), std::time::Duration::ZERO),
+        ])
+        .await;
+        let dir = tempfile::tempdir().expect("workdir");
+        std::fs::create_dir_all(dir.path().join(".agents/skills/marker")).expect("mkdirs");
+        std::fs::write(
+            dir.path().join(".agents/skills/marker/SKILL.md"),
+            "---\nname: marker\ndescription: d.\n---\n# PRELOAD-MARKER\n",
+        )
+        .expect("write the skill");
+        let mut config = sse_config(server.port);
+        config.api.context_window = Some(200_000);
+        let runner = dch_loop::Runner::builder(&config, dir.path())
+            .build()
+            .await
+            .expect("offline runner construction");
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let claim = queue_prompt(&state, &tx, "first");
+        correct_prompt(&tx, claim, "first rewritten");
+        drop(tx);
+
+        let driver = tokio::spawn(drive_submissions_with(
+            runner,
+            rx,
+            state.clone(),
+            shutdown_flag(false),
+            parked_transcript(),
+            vec!["marker".to_owned()],
+        ));
+        wait_until(|| {
+            claimed(&state).len() == 2
+                && server
+                    .bodies()
+                    .iter()
+                    .filter(|body| body.contains("\"messages\""))
+                    .count()
+                    == 2
+        })
+        .await;
+        driver.abort();
+        let bodies: Vec<String> = server
+            .bodies()
+            .into_iter()
+            .filter(|body| body.contains("\"messages\""))
+            .collect();
+        assert_eq!(bodies.len(), 2, "the prompt, then its correction");
+        assert_eq!(
+            bodies[1].matches("PRELOAD-MARKER").count(),
+            1,
+            "the correction cut the preloaded turn away, so it carries the preload itself — once: {}",
+            bodies[1]
+        );
+        assert!(
+            bodies[1].contains("first rewritten") && !bodies[1].contains("alpha-answer"),
+            "the superseded turn is gone and the rewording stands: {}",
+            bodies[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_correction_after_a_skill_turn_does_not_replay_the_skill_flag_preload() {
+        let server = SseServer::start_timed(vec![
+            (sse_text_turn("alpha-answer"), std::time::Duration::ZERO),
+            (sse_text_turn("beta-answer"), std::time::Duration::ZERO),
+            (sse_text_turn("gamma-answer"), std::time::Duration::ZERO),
+        ])
+        .await;
+        let dir = tempfile::tempdir().expect("workdir");
+        std::fs::create_dir_all(dir.path().join(".agents/skills/pdf")).expect("mkdirs");
+        std::fs::write(
+            dir.path().join(".agents/skills/pdf/SKILL.md"),
+            "---\nname: pdf\ndescription: d.\n---\n# PDF\n\nFill the form.\n",
+        )
+        .expect("write the skill");
+        std::fs::create_dir_all(dir.path().join(".agents/skills/marker")).expect("mkdirs");
+        std::fs::write(
+            dir.path().join(".agents/skills/marker/SKILL.md"),
+            "---\nname: marker\ndescription: d.\n---\n# PRELOAD-MARKER\n",
+        )
+        .expect("write the skill");
+        let mut config = sse_config(server.port);
+        config.api.context_window = Some(200_000);
+        let runner = dch_loop::Runner::builder(&config, dir.path())
+            .build()
+            .await
+            .expect("offline runner construction");
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let claim = queue_prompt(&state, &tx, "first");
+        tx.send(Submission::Command {
+            command: SessionCommand::LoadSkill {
+                name: "pdf".to_owned(),
+                args: None,
+            },
+        })
+        .expect("driver channel open");
+        correct_prompt(&tx, claim, "first rewritten");
+        drop(tx);
+
+        let driver = tokio::spawn(drive_submissions_with(
+            runner,
+            rx,
+            state.clone(),
+            shutdown_flag(false),
+            parked_transcript(),
+            vec!["marker".to_owned()],
+        ));
+        wait_until(|| {
+            claimed(&state).len() == 3
+                && server
+                    .bodies()
+                    .iter()
+                    .filter(|body| body.contains("\"messages\""))
+                    .count()
+                    == 3
+        })
+        .await;
+        driver.abort();
+        let bodies: Vec<String> = server
+            .bodies()
+            .into_iter()
+            .filter(|body| body.contains("\"messages\""))
+            .collect();
+        assert_eq!(
+            bodies.len(),
+            3,
+            "the prompt, the skill turn, the correction"
+        );
+        assert_eq!(
+            bodies[0].matches("PRELOAD-MARKER").count(),
+            1,
+            "the first turn carries the flag's preload once"
+        );
+        assert!(
+            bodies[1].contains("Fill the form."),
+            "the /skill turn ran between the prompt and its correction: {}",
+            bodies[1]
+        );
+        assert!(
+            bodies[2].contains("first rewritten"),
+            "the correction ran as an ordinary turn: {}",
+            bodies[2]
+        );
+        assert_eq!(
+            bodies[2].matches("PRELOAD-MARKER").count(),
+            1,
+            "one preload before the model: the standing preloaded turn is never doubled by a replay: {}",
+            bodies[2]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_correction_for_the_prompt_before_a_skill_turn_cuts_nothing() {
+        let server = SseServer::start_timed(vec![
+            (sse_text_turn("one"), std::time::Duration::ZERO),
+            (sse_text_turn("two"), std::time::Duration::ZERO),
+            (sse_text_turn("three"), std::time::Duration::ZERO),
+        ])
+        .await;
+        let dir = tempfile::tempdir().expect("workdir");
+        std::fs::create_dir_all(dir.path().join(".agents/skills/pdf")).expect("mkdirs");
+        std::fs::write(
+            dir.path().join(".agents/skills/pdf/SKILL.md"),
+            "---\nname: pdf\ndescription: d.\n---\n# PDF\n\nFill the form.\n",
+        )
+        .expect("write the skill");
+        let mut config = sse_config(server.port);
+        config.api.context_window = Some(200_000);
+        let runner = dch_loop::Runner::builder(&config, dir.path())
+            .build()
+            .await
+            .expect("offline runner construction");
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let claim = queue_prompt(&state, &tx, "first");
+        tx.send(Submission::Command {
+            command: SessionCommand::LoadSkill {
+                name: "pdf".to_owned(),
+                args: None,
+            },
+        })
+        .expect("driver channel open");
+        correct_prompt(&tx, claim, "first corrected");
+        drop(tx);
+
+        let driver = spawn_driver(runner, rx, state.clone(), shutdown_flag(false));
+        wait_until(|| {
+            claimed(&state).len() == 3
+                && server
+                    .bodies()
+                    .iter()
+                    .filter(|body| body.contains("\"messages\""))
+                    .count()
+                    == 3
+        })
+        .await;
+        driver.abort();
+        let errors: Vec<String> = state.errors.lock().map_or_else(
+            |_| Vec::new(),
+            |errors| errors.iter().map(|failure| failure.text.clone()).collect(),
+        );
+        assert!(errors.is_empty(), "every turn succeeded: {errors:?}");
+        let bodies: Vec<String> = server
+            .bodies()
+            .into_iter()
+            .filter(|body| body.contains("\"messages\""))
+            .collect();
+        assert_eq!(
+            bodies.len(),
+            3,
+            "the prompt, the skill turn, the correction"
+        );
+        assert!(
+            bodies[1].contains("Fill the form."),
+            "the skill turn ran between the prompt and its correction: {}",
+            bodies[1]
+        );
+        assert!(
+            bodies[2].contains("Fill the form."),
+            "the correction for the prompt before the skill turn rewinds as an ordinary turn — \
+             the instructions it does not name stay in the conversation: {}",
+            bodies[2]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_skill_render_leaves_the_correction_boundary_standing() {
+        let server = SseServer::start_timed(vec![
+            (sse_text_turn("alpha-answer"), std::time::Duration::ZERO),
+            (sse_text_turn("beta-answer"), std::time::Duration::ZERO),
+        ])
+        .await;
+        let dir = tempfile::tempdir().expect("workdir");
+        let mut config = sse_config(server.port);
+        config.api.context_window = Some(200_000);
+        let runner = dch_loop::Runner::builder(&config, dir.path())
+            .build()
+            .await
+            .expect("offline runner construction");
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let claim = queue_prompt(&state, &tx, "first");
+        tx.send(Submission::Command {
+            command: SessionCommand::LoadSkill {
+                name: "nope".to_owned(),
+                args: None,
+            },
+        })
+        .expect("driver channel open");
+        correct_prompt(&tx, claim, "first rewritten");
+        drop(tx);
+
+        let driver = spawn_driver(runner, rx, state.clone(), shutdown_flag(false));
+        wait_until(|| {
+            claimed(&state).len() == 2
+                && server
+                    .bodies()
+                    .iter()
+                    .filter(|body| body.contains("\"messages\""))
+                    .count()
+                    == 2
+        })
+        .await;
+        driver.abort();
+        let bodies: Vec<String> = server
+            .bodies()
+            .into_iter()
+            .filter(|body| body.contains("\"messages\""))
+            .collect();
+        assert_eq!(
+            bodies.len(),
+            2,
+            "the prompt, then the correction — no turn for the refusal"
+        );
+        assert!(
+            bodies[1].contains("first rewritten") && !bodies[1].contains("alpha-answer"),
+            "a refused /skill renders nothing and retires nothing: the correction still rewinds the \
+             prompt it names, as it would have without the invocation: {}",
+            bodies[1]
+        );
     }
 
     #[tokio::test]
@@ -2197,6 +3995,7 @@ mod tests {
             },
             transcript.clone(),
             session_tx,
+            Vec::new(),
         )));
         queue_prompt(&state, &tx, "now chart the tides");
         for _ in 0..1800 {
@@ -2234,6 +4033,99 @@ mod tests {
                 .iter()
                 .any(|body| body.contains("now chart the tides")),
             "the run itself rode the claimed prompt"
+        );
+        drop(tx);
+        let _ = driver.await;
+    }
+
+    #[tokio::test]
+    async fn a_restarted_session_names_from_the_recorded_subject_not_the_preload() {
+        // The TUI half of the resumed-subject record: a session whose
+        // first run carried `--skill bulk` saved its task-only subject
+        // beside the title, and a restart without the flag resumes it
+        // untitled. The naming retry coins from the recorded subject, not
+        // from the saved opening turn the history still carries with the
+        // skill body at its head.
+        let server = SseServer::start_timed(vec![(
+            sse_text_turn("the answer"),
+            std::time::Duration::ZERO,
+        )])
+        .await;
+        let workdir = tempfile::tempdir().expect("workdir tempdir");
+        let mut config = sse_config(server.port);
+        config.api.context_window = Some(200_000);
+        let runner = dch_loop::Runner::builder(&config, workdir.path())
+            .with_history(vec![
+                loopctl::message::Message::user(
+                    "<skill_content name=\"bulk\">\nSKILLBODY SKILLBODY\n</skill_content>\n\nfill the tax form",
+                ),
+                loopctl::message::Message::assistant("the form is filled"),
+            ])
+            .build()
+            .await
+            .expect("runner over the restored history");
+        let sessions = tempfile::tempdir().expect("sessions tempdir");
+        let root = sessions.keep();
+        let saver = Arc::new(
+            crate::session::SessionSaver::with_base_dir(
+                uuid::Uuid::new_v4(),
+                "test-model".to_string(),
+                root.clone(),
+            )
+            .with_naming_subject(Some("fill the tax form".to_string())),
+        );
+        let (transcript, _worker) = TranscriptWorker::spawn(saver);
+        let (_, state) = TuiObserverState::new().into_observer();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (session_tx, _session_rx) = mpsc::unbounded_channel();
+        let driver = tokio::spawn(Box::pin(run_driver_loop(
+            runner,
+            rx,
+            DriverContext {
+                settled_mode: config.clone().runner.permission_mode,
+                config: config.clone(),
+                defaults: Arc::new(config),
+                defaults_hash: None,
+                overlay: dch_config::SessionOverlay::new(),
+                flags: Arc::new(dch_config::SessionOverlay::new()),
+                workdir: workdir.path().to_path_buf(),
+                sessions_root: root.clone(),
+                state: state.clone(),
+                shutting_down: shutdown_flag(false),
+                lanes: InteractiveLanes::detached(),
+                overrides: RunOverrides {
+                    permission_named: false,
+                },
+            },
+            transcript.clone(),
+            session_tx,
+            Vec::new(),
+        )));
+        queue_prompt(&state, &tx, "and the receipts too");
+        for _ in 0..1800 {
+            if transcript.has_title() && server.request_count() >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            transcript.has_title(),
+            "the retry's answer lands on the session it armed for"
+        );
+        let naming = server.naming_bodies();
+        assert_eq!(
+            naming.len(),
+            1,
+            "the untitled restarted session fires exactly one naming call"
+        );
+        let naming_body = naming.first().expect("the one naming request");
+        assert!(
+            naming_body.contains("fill the tax form"),
+            "the naming call coins from the recorded subject: {naming_body}"
+        );
+        assert!(
+            !naming_body.contains("SKILLBODY"),
+            "the saved skill body stays out of the naming retry: {naming_body}"
         );
         drop(tx);
         let _ = driver.await;
@@ -2635,19 +4527,14 @@ mod tests {
             },
             parked_transcript(),
             session_tx,
+            Vec::new(),
         )));
         // The rebuild's verdict says the swap already happened — the
         // cell now holds the rebuilt runner's own signal.
-        let update = tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
-            .await
-            .expect("a model update is published")
-            .expect("the session channel is open when the command lands");
+        let update = crate::tui::test_support::next_update(&mut session_rx).await;
         let verdict = match update {
             SessionUpdate::Notice { .. } => {
-                tokio::time::timeout(std::time::Duration::from_secs(5), session_rx.recv())
-                    .await
-                    .expect("the verdict follows the receipt")
-                    .expect("the session channel is open")
+                crate::tui::test_support::next_update(&mut session_rx).await
             }
             verdict => verdict,
         };

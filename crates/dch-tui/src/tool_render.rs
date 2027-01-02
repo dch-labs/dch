@@ -100,7 +100,10 @@ const SUMMARY_WIDTH: usize = 96;
 /// dispatch time, so a capped stash never loses a parseability it
 /// never had. Batch tools carry their count in the value ("a.rs (3
 /// edits)", "a.rs (2 more)", "12 items"): the count lives in the
-/// full JSON, so it is decided here or not at all.
+/// full JSON, so it is decided here or not at all. A `Skill` call
+/// reading a bundled file carries the resource beside the skill in
+/// the form the summary reads back, so the summary the stash feeds
+/// names the read and not a load.
 #[must_use]
 pub fn display_input(name: &str, input: &serde_json::Value) -> String {
     let compact = input.to_string();
@@ -118,7 +121,40 @@ pub fn display_input(name: &str, input: &serde_json::Value) -> String {
             Some(count) => format!("{count} items"),
             None => value,
         },
+        "Skill" => match resource_of(&compact) {
+            Some(resource) => format!("{value}{SKILL_RESOURCE_ARROW}{resource}"),
+            None => value,
+        },
         _ => value,
+    }
+}
+
+/// The separator between a skill and the bundled file a stashed `Skill` call names.
+///
+/// Spaced, so the raw value reads as a phrase in the detail rows as well as splitting cleanly for the summary.
+const SKILL_RESOURCE_ARROW: &str = " → ";
+
+/// The bundled file a `Skill` call's JSON names, when it names one.
+///
+/// The `resource` field of the call's input; `None` for a load and for any input that does not parse as the object the tool takes.
+fn resource_of(compact: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(compact)
+        .ok()?
+        .get("resource")?
+        .as_str()
+        .map(ToOwned::to_owned)
+}
+
+/// The skill and the bundled file a `Skill` summary names, from either form its input takes.
+///
+/// The full JSON of the call when the renderer has it, or the stashed spelling [`display_input`] made — `pdf` for a load, `pdf → FORMS.md` for a read — so the summary is the same whichever path the row came by.
+fn skill_call_parts(input: &str, value: &str) -> (String, Option<String>) {
+    if let Some(resource) = resource_of(input) {
+        return (value.to_owned(), Some(resource));
+    }
+    match value.rsplit_once(SKILL_RESOURCE_ARROW) {
+        Some((skill, resource)) => (skill.to_owned(), Some(resource.to_owned())),
+        None => (value.to_owned(), None),
     }
 }
 
@@ -149,6 +185,7 @@ pub fn humanize_tool_summary(name: &str, input: &str) -> String {
         "Grep" => format!("Grep {value}"),
         "CodeSearch" => format!("Searching {value}"),
         "Tree" => format!("Tree {value}"),
+        "Skill" => skill_summary(input, &value),
         "TodoWrite" => {
             let count = if value.is_empty() {
                 "several items"
@@ -162,6 +199,27 @@ pub fn humanize_tool_summary(name: &str, input: &str) -> String {
                 name.to_string()
             } else {
                 format!("{name}: {value}")
+            }
+        }
+    }
+}
+
+/// The summary of a `Skill` tool call: loading a skill, or reading one of its files.
+///
+/// A call without `resource` loads the body — `Loading skill pdf…`; one with
+/// it reads a bundled file — `Reading FORMS.md of pdf`. The generic
+/// `Skill: pdf` would hide which of the two a row was. Both forms of `input`
+/// are read — the call's JSON, or the stashed value [`display_input`] made
+/// from it — so a running row and a completed row say the same thing.
+fn skill_summary(input: &str, value: &str) -> String {
+    let (skill, resource) = skill_call_parts(input, value);
+    match resource {
+        Some(resource) => format!("Reading {resource} of {skill}"),
+        None => {
+            if skill.ends_with('…') {
+                format!("Loading skill {skill}")
+            } else {
+                format!("Loading skill {skill}…")
             }
         }
     }
@@ -183,6 +241,7 @@ fn extract_primary_value(name: &str, input: &str) -> String {
         }
         "Bash" => &["command"],
         "Glob" | "Grep" | "CodeSearch" => &["pattern", "query"],
+        "Skill" => &["skill"],
         _ => &[],
     };
     let Ok(parsed) = serde_json::from_str::<serde_json::Value>(input) else {
@@ -470,6 +529,36 @@ mod tests {
             elapsed.style.fg,
             Some(theme.ui.assistant_message_fg),
             "the elapsed keeps the reply register"
+        );
+    }
+
+    #[test]
+    fn tool_render_summarises_skill_loads() {
+        assert_eq!(
+            humanize_tool_summary("Skill", "{\"skill\": \"pdf\"}"),
+            "Loading skill pdf…"
+        );
+        assert_eq!(
+            humanize_tool_summary("Skill", "{\"skill\": \"pdf\", \"resource\": \"FORMS.md\"}"),
+            "Reading FORMS.md of pdf"
+        );
+    }
+
+    #[test]
+    fn tool_render_reads_a_resource_read_from_the_stashed_value_too() {
+        let read = serde_json::json!({"skill": "pdf", "resource": "FORMS.md"});
+        let stashed = display_input("Skill", &read);
+        assert_eq!(
+            humanize_tool_summary("Skill", &stashed),
+            "Reading FORMS.md of pdf",
+            "the observer stores display_input's value, and the row summaries read that: {stashed}"
+        );
+        let load = serde_json::json!({"skill": "pdf"});
+        let stashed = display_input("Skill", &load);
+        assert_eq!(stashed, "pdf", "a load stashes the bare name");
+        assert_eq!(
+            humanize_tool_summary("Skill", &stashed),
+            "Loading skill pdf…"
         );
     }
 }

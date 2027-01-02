@@ -89,6 +89,22 @@ const TODO_DISCIPLINE: &str = "\
   of the session.
 ";
 
+/// The discipline paragraph the skills catalog earns.
+///
+/// Spliced between [`SHARED_DISCIPLINE_HEAD`] and
+/// [`SHARED_DISCIPLINE_TAIL`] only when the registry carries `Skill`: the
+/// catalog lists procedures other people wrote, and this says how to treat
+/// them — load before starting, read bundled files with `resource`, and load
+/// once: the body stays in context through a compaction. Beside a registry
+/// without the tool it would steer the model into calls that cannot dispatch.
+const SKILLS_DISCIPLINE: &str = "\
+- Skills listed under `## Skill` are procedures other people wrote: when a
+  task matches one, load it with the Skill tool before starting and read the
+  files it references with `resource`. Load a skill once; its content stays
+  in context through a compaction, so load it again only if it is no longer
+  there.
+";
+
 /// Agent discipline shared by every role, from the narration rule on.
 ///
 /// Everything after the todo bullet — the narration contract, the
@@ -182,6 +198,9 @@ pub fn with_context(
     if tools.contains("TodoWrite") {
         out.push_str(TODO_DISCIPLINE);
     }
+    if tools.contains(dch_tools::skills::SKILL_TOOL_NAME) {
+        out.push_str(SKILLS_DISCIPLINE);
+    }
     out.push_str(SHARED_DISCIPLINE_TAIL);
     out.push_str("\n\n");
     let role_body = role_prompt_override.unwrap_or_else(|| role.system_prompt());
@@ -240,6 +259,7 @@ mod tests {
     /// A throwaway tool that optionally contributes a system-prompt fragment.
     struct FragTool {
         name: &'static str,
+
         frag: Option<&'static str>,
     }
 
@@ -502,6 +522,60 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn shared_discipline_teaches_the_skill_discipline_only_beside_the_tool() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join(".agents/skills/x")).expect("mkdirs");
+        std::fs::write(
+            dir.path().join(".agents/skills/x/SKILL.md"),
+            "---\nname: x\ndescription: Does x.\n---\n# x\n",
+        )
+        .expect("write");
+        let roots = [dch_tools::skills::SkillRoot {
+            source: dch_tools::skills::SkillSource {
+                scope: dch_tools::skills::SkillScope::Project,
+                label: dch_tools::skills::RootLabel::Agents,
+                root: dir.path().join(".agents/skills"),
+                depth: 0,
+            },
+        }];
+        let report = dch_tools::skills::discover(
+            &roots,
+            &dch_tools::skills::DiscoverOptions::default(),
+            &dch_tools::skills::NoFilter,
+        );
+        let registry = ToolRegistry::new();
+        registry.register(dch_tools::skills::SkillTool::new(
+            std::sync::Arc::new(report.index),
+            dch_tools::skills::SkillToolOptions::default(),
+        ));
+        for role in [
+            Role::General,
+            Role::Coding,
+            Role::Refactor,
+            Role::Debug,
+            Role::Review,
+            Role::Docs,
+            Role::Tests,
+        ] {
+            let prompt = with_role(role, &registry);
+            assert!(
+                prompt.contains("Skills listed under `## Skill` are procedures other people wrote"),
+                "role {role:?} missing the skill discipline"
+            );
+            assert!(
+                prompt.contains("its content stays\n  in context through a compaction"),
+                "role {role:?}: one loading rule, not a reload after every compaction"
+            );
+            assert!(!prompt.contains("subagent"), "role {role:?}");
+        }
+        let bare = with_role(Role::General, &ToolRegistry::new());
+        assert!(
+            !bare.contains("Skills listed under `## Skill`"),
+            "no Skill tool, no skill discipline"
+        );
     }
 
     #[test]

@@ -27,7 +27,9 @@ pub(super) fn sample_context(cwd: &str) -> Arc<RunnerContext> {
 /// base URL — a reserved name that never resolves. A runner built from it
 /// goes through the real `build` and still cannot leave the machine: the
 /// config for the pins of construction and of the seams between runs, where
-/// no provider call is ever meant to happen.
+/// no provider call is ever meant to happen. The user-level skill roots are
+/// off — `build` discovers skills, and a test's prompt must be this
+/// configuration's and not the developer's installed skills.
 pub(super) fn offline_config() -> DchConfig {
     use dch_config::ApiConfig;
     use dch_config::ApiType;
@@ -39,6 +41,7 @@ pub(super) fn offline_config() -> DchConfig {
         model: "test-model".to_string(),
         ..ApiConfig::default()
     };
+    config.skills.user = false;
     config
 }
 
@@ -204,6 +207,7 @@ pub(super) struct CannedResponse {
     /// Any code the provider client can receive; non-2xx bodies
     /// become provider errors the run surfaces.
     pub(super) status: u16,
+
     /// Response body bytes.
     ///
     /// Verbatim on the wire — for SSE responses, the full
@@ -561,7 +565,8 @@ pub(super) fn gemini_wire_config(port: u16, max_turns: usize) -> DchConfig {
 /// Nothing beyond what a scripted run needs: a dummy key, the model
 /// `test-model`, a ten-second request timeout, the fallback context window
 /// set explicitly, and `max_turns` as the turn budget. Every other setting
-/// is the default.
+/// is the default, except that user-level skills are off: a wire test builds
+/// a real runner over a tempdir, and none may read the user's home.
 pub(super) fn wire_config_for(
     api_type: dch_config::ApiType,
     port: u16,
@@ -579,6 +584,7 @@ pub(super) fn wire_config_for(
     };
     config.api.context_window = Some(dch_config::FALLBACK_CONTEXT_WINDOW);
     config.runner.max_turns = max_turns;
+    config.skills.user = false;
     config
 }
 
