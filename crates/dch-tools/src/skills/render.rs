@@ -447,7 +447,9 @@ pub struct Substitution {
 /// for every name in the skill's `arguments` list, positionally. A `$word`
 /// outside that list is left as written — a shell snippet in a skill must
 /// survive — and with no arguments every argument placeholder is left as
-/// written too. A backslash before any placeholder makes it literal.
+/// written too. A backslash before a recognised placeholder makes it literal
+/// and goes with it; a backslash anywhere else — before a `$word` that is not
+/// a placeholder, such as `$HOME` — is copied as written.
 ///
 /// The render is streamed under `max_bytes`: no replacement is ever built into
 /// a string longer than the bound, so a body of repeated `$ARGUMENTS` with
@@ -526,7 +528,7 @@ enum Piece<'a> {
 
 /// The body as pieces: verbatim stretches and placeholder markers, in order.
 ///
-/// The scan behind [`substitute`] and [`consumes_arguments`], so the two cannot disagree about what a placeholder is worth. A backslash before a placeholder ends the verbatim stretch before the backslash and the marker itself follows as its own verbatim piece, marker intact.
+/// The scan behind [`substitute`] and [`consumes_arguments`], so the two cannot disagree about what a placeholder is worth. A backslash before a recognised placeholder ends the verbatim stretch before the backslash and the marker itself follows as its own verbatim piece, marker intact; a backslash before anything else stays in the verbatim text it was written in.
 fn pieces<'a>(
     text: &'a str,
     meta: &'a SkillMeta,
@@ -592,12 +594,13 @@ impl<'a> Iterator for Scan<'a> {
             self.queued = Some(replaced);
             return Some(Piece::Verbatim(before));
         }
-        let skip = if escaped {
+        let escaped_placeholder = escaped && found.is_some();
+        let skip = if escaped_placeholder {
             found.map_or(1, |(len, _)| len)
         } else {
             1
         };
-        let kept = if escaped {
+        let kept = if escaped_placeholder {
             before
                 .get(..before.len().saturating_sub(1))
                 .unwrap_or(before)
@@ -1055,6 +1058,23 @@ mod tests {
             ROOMY,
         );
         assert_eq!(done.text, "price $5 and \\$1 and a lone $");
+    }
+
+    #[test]
+    fn a_backslash_before_an_unknown_variable_stays_where_it_was_written() {
+        let m = meta("x", "d");
+        let done = substitute(
+            "echo \\$HOME and \\${HOME} and \\$1",
+            &m,
+            Some("a"),
+            ctx(),
+            ROOMY,
+        );
+        assert_eq!(
+            done.text, "echo \\$HOME and \\${HOME} and $1",
+            "the escape stays before a name no placeholder claims; a recognised placeholder keeps its own rule"
+        );
+        assert!(!done.consumed);
     }
 
     #[test]

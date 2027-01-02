@@ -998,6 +998,22 @@ pub enum SessionUpdate {
         /// row — the most recent conversation — on open.
         rows: Vec<SessionPick>,
     },
+
+    /// The driver refused the claimed turn `id` and put its words back in the
+    /// waiting queue under that same id.
+    ///
+    /// Posted when the `--skill` preload could not render and the task
+    /// returned to the waiting list: the row was hidden as handed to the
+    /// driver, and that hide has no claim left to stand on, so the display
+    /// lifts it — the notice beside it tells the user to press `r` on the
+    /// row, and the row must be there to press.
+    TaskReturned {
+        /// The queue id the refused turn was claimed under.
+        ///
+        /// The id the entry came back with; a hide held for any other id is
+        /// left alone.
+        id: u64,
+    },
 }
 
 /// The token accounting a resumed session restores, as the driver read it

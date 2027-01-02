@@ -1125,7 +1125,11 @@ fn match_rank(candidate: &str, fragment: &str) -> Option<MatchRank> {
 /// Routes by name: `/model` draws from [`CompletionSources::models`], `/theme`
 /// from [`CompletionSources::themes`], `/set` and `/unset` from
 /// [`CompletionSources::keys`], `/preset` from [`CompletionSources::presets`],
-/// `/skills` from [`CompletionSources::skills`] as the names are spelled,
+/// `/skills` from [`CompletionSources::skills`] with the raw name matched
+/// against the typed fragment and the candidate offered in its plain spelling
+/// when [`whole_name`] reads that back unchanged, else in the quoted spelling
+/// [`quoted_name`] writes — a name carrying a quote or a backslash is quoted so
+/// the whole argument still names it, a name with only spaces stays plain —
 /// and `/skill` from the same names matched raw and offered in the spelling
 /// [`skill_invocation`] reads back ([`ranked_skill_candidates`]). A value
 /// already typed complete is dropped, so a repeated `Tab` offers the rest
@@ -1181,7 +1185,16 @@ fn argument_candidates(name: &str, argument: &str, sources: CompletionSources<'_
     }
     if name == "skills" {
         let fragment = name_fragment(argument).unwrap_or_else(|| argument.to_owned());
-        return ranked_from_pool(sources.skills, &fragment);
+        return ranked_from_pool(sources.skills, &fragment)
+            .into_iter()
+            .map(|candidate| {
+                if whole_name(&candidate).as_deref() == Some(candidate.as_str()) {
+                    candidate
+                } else {
+                    quoted_name(&candidate)
+                }
+            })
+            .collect();
     }
     if name == "skill" {
         return ranked_skill_candidates(sources.skills, argument);
@@ -1835,6 +1848,31 @@ mod tests {
             complete("/skill ", sources),
             vec!["\"my \\\"skill\\\"\"".to_string()],
             "completion emits the escaped spelling"
+        );
+    }
+
+    #[test]
+    fn skills_completion_quotes_a_name_whole_name_would_read_differently() {
+        let names = ["\"quoted\"".to_string(), "my skill".to_string()];
+        let sources = CompletionSources {
+            models: &[],
+            themes: &[],
+            keys: &[],
+            presets: &[],
+            skills: &names,
+        };
+        assert_eq!(
+            complete("/skills ", sources),
+            vec!["\"\\\"quoted\\\"\"".to_string(), "my skill".to_string()],
+            "a name the plain spelling would misread is offered quoted; a spaced name stays plain"
+        );
+        let spelled = quoted_name("\"quoted\"");
+        assert_eq!(
+            parse(&format!("/skills {spelled}")),
+            Parsed::Command(Command::Skills {
+                name: Some("\"quoted\"".to_string())
+            }),
+            "the offered spelling reads back as the name the index holds"
         );
     }
 

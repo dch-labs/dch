@@ -5025,6 +5025,26 @@ fn a_steer_act_refuses_to_duplicate_a_claimed_prompt() {
 }
 
 #[test]
+fn a_task_returned_by_the_driver_has_the_hide_that_named_it_lifted() {
+    let mut subject = app();
+    let id = subject.push_queued("waiting".to_string());
+    subject.queue.handed = Some(id);
+    subject.apply_session_update(crate::queue::SessionUpdate::TaskReturned { id });
+    assert!(
+        subject.queue.handed.is_none(),
+        "the hide was for the id the driver returned; the row is visible again"
+    );
+    let other = subject.push_queued("second".to_string());
+    subject.queue.handed = Some(other);
+    subject.apply_session_update(crate::queue::SessionUpdate::TaskReturned { id });
+    assert_eq!(
+        subject.queue.handed,
+        Some(other),
+        "a hide held for another id is left alone"
+    );
+}
+
+#[test]
 fn a_retry_press_sends_the_waiting_prompts_run_again() {
     // The retry of a task the driver handed back to the queue: the press
     // sends the very `Run` an ordinary submission sends, for the prompt on

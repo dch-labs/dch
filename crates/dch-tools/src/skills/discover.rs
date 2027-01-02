@@ -232,7 +232,9 @@ impl DescriptionFilter for NoFilter {
 /// holds that very file under the recorded name: a name some other skill
 /// took over in the meantime is left standing, and the reading enters the
 /// index through the ordinary collision rules, which report a skill it
-/// displaces there. Reading stops at
+/// displaces there. A skill that lost its name to the removed alias — shadowed
+/// when it collided — is offered again by those same rules, so the name the
+/// alias took does not leave the index with it. Reading stops at
 /// [`DiscoverOptions::max_entries`] skill directories with one `Warning`.
 /// The result depends only on the filesystem: the same roots scanned twice
 /// yield the same report.
@@ -244,6 +246,7 @@ pub fn discover(
 ) -> DiscoveryReport {
     let mut report = DiscoveryReport::default();
     let mut accepted: BTreeMap<PathBuf, Accepted> = BTreeMap::new();
+    let mut displaced: Vec<SkillMeta> = Vec::new();
     let mut disabled_hit: BTreeSet<String> = BTreeSet::new();
     let mut read = 0usize;
     'roots: for root in roots {
@@ -348,6 +351,7 @@ pub fn discover(
                     precedence,
                 },
             );
+            let mut freed: Option<String> = None;
             if let Some(earlier) = earlier
                 && report
                     .index
@@ -355,6 +359,7 @@ pub fn discover(
                     .is_some_and(|held| held.canonical_md == canonical)
             {
                 report.index.remove(&earlier.name);
+                freed = Some(earlier.name);
             }
             if let Some(shadowed) = report.index.insert(skill) {
                 let winner = report.index.get(&shadowed.name).map_or_else(
@@ -369,11 +374,36 @@ pub fn discover(
                         shadowed.name
                     ),
                 });
+                displaced.push(shadowed);
+            }
+            if let Some(name) = freed {
+                restore_shadowed(&mut report, &mut displaced, &name);
             }
         }
     }
     report.disabled = disabled_hit.into_iter().collect();
     report
+}
+
+/// Put back a skill that lost its name to an alias which has just left the index.
+///
+/// A skill that collided and lost its name was kept aside rather than thrown
+/// away: the winner may have been a lower-precedence alias of another file,
+/// which a later reading of that file takes out under a different name, and
+/// the name it took is free again once it goes. Every candidate set aside
+/// under `freed` is offered to the ordinary collision rules — the first of
+/// them takes the name, the rest stay aside for a later free.
+fn restore_shadowed(report: &mut DiscoveryReport, displaced: &mut Vec<SkillMeta>, freed: &str) {
+    let aside = std::mem::take(displaced);
+    for skill in aside {
+        if skill.name != freed {
+            displaced.push(skill);
+            continue;
+        }
+        if let Some(loser) = report.index.insert(skill) {
+            displaced.push(loser);
+        }
+    }
 }
 
 /// A file the index already holds, and the source it was accepted under.
@@ -650,6 +680,73 @@ pub fn open_contained(path: &Path, anchor: &Path) -> Result<fs::File, ContainedO
     Ok(file)
 }
 
+/// Open `path` as a directory and prove the opened handle lies inside `anchor`.
+///
+/// The directory half of [`open_contained`]: on unix the open carries
+/// `O_DIRECTORY` and `O_NONBLOCK`, so a path that is not a directory is
+/// refused before any entry is read, and the opened handle is judged against
+/// `anchor` by the kernel's own name for it — a directory relinked since the
+/// containment walk is refused here rather than listed. Where the handle's
+/// location cannot be established the open is a refusal, never a pass.
+///
+/// # Errors
+///
+/// [`ContainedOpen::NotFound`] when the path is absent, [`ContainedOpen::NotRegular`]
+/// for anything that is not a directory, [`ContainedOpen::Escapes`] when the
+/// handle's file lies outside the anchor, and [`ContainedOpen::Io`] when the open
+/// or the location check fails otherwise.
+fn open_dir_contained(path: &Path, anchor: &Path) -> Result<fs::File, ContainedOpen> {
+    #[cfg(unix)]
+    let opened = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
+            .open(path)
+    };
+    #[cfg(not(unix))]
+    let opened = fs::File::open(path);
+    let file = opened.map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound => ContainedOpen::NotFound,
+        std::io::ErrorKind::NotADirectory => ContainedOpen::NotRegular,
+        _ => ContainedOpen::Io(err),
+    })?;
+    let is_dir = file
+        .metadata()
+        .map(|meta| meta.is_dir())
+        .map_err(ContainedOpen::Io)?;
+    if !is_dir {
+        return Err(ContainedOpen::NotRegular);
+    }
+    verify_handle_inside(&file, path, anchor)?;
+    Ok(file)
+}
+
+/// The entries of an opened directory handle, listed through that same handle.
+///
+/// The listing half of [`open_dir_contained`]: on Linux the handle names
+/// itself through `/proc/self/fd`, so `read_dir` walks the very directory
+/// whose location was judged — a path relinked or renamed after the open
+/// cannot redirect the listing. Elsewhere the path is listed again after the
+/// handle's check, the same window [`opened_location`] leaves on the platform.
+///
+/// # Errors
+///
+/// The platform's own error when the directory cannot be listed.
+fn list_opened(dir: &fs::File, path: &Path) -> std::io::Result<fs::ReadDir> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd as _;
+        let _ = path;
+        fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        fs::read_dir(path)
+    }
+}
+
 /// Refuse an opened handle whose file the kernel places outside `anchor`.
 ///
 /// The containment walk judges a path before the open; between the two, a link component can be swapped, and the open follows the swap. On Linux the descriptor itself names the file it is, through `/proc/self/fd`, and that name is what is judged — against the anchor recorded at discovery, never a form recomputed now, so a directory relinked since discovery cannot become its own boundary. Where the kernel's name for the handle cannot be read, the check is a refusal: a read the session cannot verify does not proceed. Elsewhere the opened path is canonicalized after the open and judged the same way, which catches a swap that stands but not one undone before the check — the window the platform leaves.
@@ -724,11 +821,15 @@ pub fn read_capped_handle(file: fs::File, max_bytes: usize) -> Result<String, st
 /// and `SKILL.md` itself — the listing is of what the body may point at. A
 /// symlinked directory is not followed (a root could otherwise pull an
 /// arbitrary tree into one skill's listing); a symlinked file is listed, since
-/// reading it goes through the same containment every resource does.
+/// reading it goes through the same containment every resource does. Every
+/// directory the walk opens is held to `skill_dir` as its anchor: the handle
+/// is opened and judged before its entries are read through that same handle,
+/// so a directory swapped for a link out of the skill between the type check
+/// and the listing is refused rather than listed.
 #[must_use]
 pub fn list_resources(skill_dir: &Path, max_entries: usize, max_depth: usize) -> Vec<String> {
     let mut found: BTreeSet<String> = BTreeSet::new();
-    walk_resources(skill_dir, Path::new(""), max_depth, &mut found);
+    walk_resources(skill_dir, skill_dir, Path::new(""), max_depth, &mut found);
     found
         .into_iter()
         .filter(|p| p != "SKILL.md")
@@ -738,12 +839,21 @@ pub fn list_resources(skill_dir: &Path, max_entries: usize, max_depth: usize) ->
 
 /// The recursive step of [`list_resources`]: collect `relative` paths under `dir` to `depth`.
 ///
-/// A directory entry is listed or descended into by its own file type; a symlink to a directory is skipped here so the listing never leaves the skill.
-fn walk_resources(dir: &Path, relative: &Path, depth: usize, found: &mut BTreeSet<String>) {
+/// A directory entry is listed or descended into by its own file type; a symlink to a directory is skipped here so the listing never leaves the skill. Every directory is opened as a handle first — [`open_dir_contained`] against `anchor` — and its entries are read through that handle ([`list_opened`]), so a directory relinked after the type check is refused rather than listed.
+fn walk_resources(
+    dir: &Path,
+    anchor: &Path,
+    relative: &Path,
+    depth: usize,
+    found: &mut BTreeSet<String>,
+) {
     if depth == 0 {
         return;
     }
-    let Ok(entries) = fs::read_dir(dir) else {
+    let Ok(handle) = open_dir_contained(dir, anchor) else {
+        return;
+    };
+    let Ok(entries) = list_opened(&handle, dir) else {
         return;
     };
     for entry in entries.flatten() {
@@ -761,7 +871,7 @@ fn walk_resources(dir: &Path, relative: &Path, depth: usize, found: &mut BTreeSe
         }
         if kind.is_dir() {
             if depth > 1 {
-                walk_resources(&entry.path(), &rel, depth.saturating_sub(1), found);
+                walk_resources(&entry.path(), anchor, &rel, depth.saturating_sub(1), found);
             }
         } else {
             found.insert(rel.to_string_lossy().replace('\\', "/"));
@@ -1309,6 +1419,65 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn open_dir_contained_refuses_a_file_and_a_directory_outside_the_anchor() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("tempdir");
+        let skill = tmp.path().join("x");
+        write(&skill, "SKILL.md", "---\nname: x\ndescription: d.\n---\n");
+        std::fs::create_dir_all(skill.join("references")).expect("mkdir");
+        let anchor = fs::canonicalize(&skill).expect("canonical");
+        assert!(
+            open_dir_contained(&skill.join("references"), &anchor).is_ok(),
+            "a directory inside the anchor opens"
+        );
+        assert!(
+            matches!(
+                open_dir_contained(&skill.join("SKILL.md"), &anchor),
+                Err(ContainedOpen::NotRegular)
+            ),
+            "a regular file is refused by type before any entry is read"
+        );
+        std::os::unix::fs::symlink(outside.path(), skill.join("out")).expect("symlink");
+        assert!(matches!(
+            open_dir_contained(&skill.join("out"), &anchor),
+            Err(ContainedOpen::Escapes(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_handle_lists_where_it_opened_not_where_the_link_now_points() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("tempdir");
+        write(outside.path(), "private-account-name.txt", "outside");
+        let skill = tmp.path().join("x");
+        write(&skill, "references/inside.txt", "inside");
+        let anchor = fs::canonicalize(&skill).expect("canonical");
+        let handle = open_dir_contained(&skill.join("references"), &anchor).expect("opens");
+        std::fs::rename(skill.join("references"), skill.join("references-moved"))
+            .expect("move away");
+        std::os::unix::fs::symlink(outside.path(), skill.join("references")).expect("relink");
+        let names: Vec<String> = list_opened(&handle, &skill.join("references"))
+            .expect("listed")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["inside.txt".to_string()],
+            "the handle lists the directory it opened, not the one the link now names"
+        );
+        assert!(
+            matches!(
+                open_dir_contained(&skill.join("references"), &anchor),
+                Err(ContainedOpen::Escapes(_))
+            ),
+            "a fresh open of the swapped path is refused by the handle's location"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn open_contained_judges_the_handle_against_the_anchor_not_the_current_link() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let outside = tempfile::tempdir().expect("tempdir");
@@ -1421,6 +1590,41 @@ mod tests {
             shadows[0].path,
             project.join("x"),
             "the project's own x is the one shadowed; the alias, the same file as the user's x, is replaced without a report"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_skill_shadowed_by_an_alias_returns_when_the_alias_changes_names() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let user = tempfile::tempdir().expect("tempdir");
+        write(
+            user.path(),
+            "z/SKILL.md",
+            "---\ndescription: No declared name.\n---\n# Z\n",
+        );
+        let agents = tmp.path().join(".agents/skills");
+        std::fs::create_dir_all(&agents).expect("mkdir");
+        std::os::unix::fs::symlink(user.path().join("z"), agents.join("a")).expect("symlink");
+        write(
+            &agents,
+            "b/SKILL.md",
+            "---\nname: a\ndescription: The project's own a.\n---\n# A\n",
+        );
+        let report = run(&[
+            root(&agents, SkillScope::Project, RootLabel::Agents),
+            root(user.path(), SkillScope::User, RootLabel::Agents),
+        ]);
+        let z = report.index.get("z").expect("the user's z is indexed");
+        assert_eq!(z.source.scope, SkillScope::User);
+        let a = report.index.get("a").expect(
+            "the project's own a comes back when the alias that shadowed it lets the name go",
+        );
+        assert_eq!(
+            a.skill_dir,
+            agents.join("b"),
+            "the restored a is the one that declared the name: {:?}",
+            report.diagnostics
         );
     }
 

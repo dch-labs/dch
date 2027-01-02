@@ -108,10 +108,13 @@ pub(crate) fn tool_options(config: &DchConfig) -> SkillToolOptions {
 /// repository — is not a project root, so the user's own roots stay user
 /// roots for a workdir inside it. Without a git root the workdir alone is a
 /// project root. The list is finally sorted by [`SkillSource::precedence`]
-/// — the order the index's "higher wins, first read wins a tie" insertion and
-/// the shadow reports assume — which, because the label outranks the depth,
-/// interleaves the directories by label; the sort is stable, so listed
-/// directories keep their order.
+/// with the highest precedence first, so the discovery entry budget is spent
+/// from the top down: a lower-precedence root can never take the room a
+/// higher one needs, however many skills it holds. The index's "higher wins,
+/// first read wins a tie" rules read the same either way. Because the label
+/// outranks the depth the directories interleave by label; the sort is
+/// stable, so roots of equal precedence — the listed directories above all —
+/// keep the order they were built in.
 #[must_use]
 pub(crate) fn skill_roots(
     config: &DchConfig,
@@ -163,7 +166,7 @@ pub(crate) fn skill_roots(
             });
         }
     }
-    roots.sort_by_key(|root| root.source.precedence());
+    roots.sort_by_key(|root| std::cmp::Reverse(root.source.precedence()));
     roots
 }
 
@@ -328,15 +331,15 @@ mod tests {
         let git_root = tmp.path();
         let middle = tmp.path().join("a");
         let expected = [
-            (git_root.join(".claude/skills"), 2),
-            (middle.join(".claude/skills"), 1),
-            (workdir.join(".claude/skills"), 0),
-            (git_root.join(".agents/skills"), 2),
-            (middle.join(".agents/skills"), 1),
-            (workdir.join(".agents/skills"), 0),
-            (git_root.join(".dch/skills"), 2),
-            (middle.join(".dch/skills"), 1),
             (workdir.join(".dch/skills"), 0),
+            (middle.join(".dch/skills"), 1),
+            (git_root.join(".dch/skills"), 2),
+            (workdir.join(".agents/skills"), 0),
+            (middle.join(".agents/skills"), 1),
+            (git_root.join(".agents/skills"), 2),
+            (workdir.join(".claude/skills"), 0),
+            (middle.join(".claude/skills"), 1),
+            (git_root.join(".claude/skills"), 2),
         ];
         for (root, (path, depth)) in roots.iter().zip(expected) {
             assert_eq!(root.source.root, path);
@@ -380,7 +383,7 @@ mod tests {
         let roots = skill_roots(&no_project, tmp.path(), Some(home.clone()));
         assert_eq!(roots.len(), 3);
         assert!(roots.iter().all(|r| r.source.scope == SkillScope::User));
-        assert_eq!(roots[2].source.root, home.join(".dch/skills"));
+        assert_eq!(roots[0].source.root, home.join(".dch/skills"));
 
         let no_user = config_with("[skills]\nuser = false\n");
         let roots = skill_roots(&no_user, tmp.path(), Some(home));
@@ -408,7 +411,7 @@ mod tests {
     }
 
     #[test]
-    fn skill_roots_order_is_lowest_precedence_first() {
+    fn skill_roots_order_is_highest_precedence_first() {
         let tmp = tempfile::tempdir().expect("tempdir");
         mkdirs(&tmp.path().join(".git"));
         mkdirs(&tmp.path().join("sub"));
@@ -416,23 +419,74 @@ mod tests {
         let home = tmp.path().join("home");
         let roots = skill_roots(&config, &tmp.path().join("sub"), Some(home.clone()));
         let expected = [
+            (home.join(".dch/skills"), SkillScope::User),
+            (home.join(".agents/skills"), SkillScope::User),
+            (home.join(".claude/skills"), SkillScope::User),
+            (tmp.path().join("sub/.dch/skills"), SkillScope::Project),
+            (tmp.path().join(".dch/skills"), SkillScope::Project),
+            (tmp.path().join("sub/.agents/skills"), SkillScope::Project),
+            (tmp.path().join(".agents/skills"), SkillScope::Project),
+            (tmp.path().join("sub/.claude/skills"), SkillScope::Project),
+            (tmp.path().join(".claude/skills"), SkillScope::Project),
             (PathBuf::from("/opt/a"), SkillScope::Extra),
             (PathBuf::from("/opt/b"), SkillScope::Extra),
-            (tmp.path().join(".claude/skills"), SkillScope::Project),
-            (tmp.path().join("sub/.claude/skills"), SkillScope::Project),
-            (tmp.path().join(".agents/skills"), SkillScope::Project),
-            (tmp.path().join("sub/.agents/skills"), SkillScope::Project),
-            (tmp.path().join(".dch/skills"), SkillScope::Project),
-            (tmp.path().join("sub/.dch/skills"), SkillScope::Project),
-            (home.join(".claude/skills"), SkillScope::User),
-            (home.join(".agents/skills"), SkillScope::User),
-            (home.join(".dch/skills"), SkillScope::User),
         ];
         assert_eq!(roots.len(), expected.len(), "{roots:?}");
         for (root, (path, scope)) in roots.iter().zip(expected) {
             assert_eq!(root.source.root, path);
             assert_eq!(root.source.scope, scope, "{}", root.source.root.display());
         }
+    }
+
+    #[test]
+    fn the_entry_budget_is_spent_from_the_highest_precedence_root_down() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        mkdirs(&tmp.path().join(".git"));
+        let home = tmp.path().join("home");
+        for (root, name) in [
+            (home.join(".dch/skills"), "x"),
+            (tmp.path().join(".dch/skills"), "a"),
+            (tmp.path().join(".dch/skills"), "b"),
+        ] {
+            mkdirs(&root.join(name));
+            std::fs::write(
+                root.join(name).join("SKILL.md"),
+                format!(
+                    "---\nname: {name}\ndescription: from {} .\n---\n",
+                    root.display()
+                ),
+            )
+            .expect("write");
+        }
+        let roots = skill_roots(&DchConfig::default(), tmp.path(), Some(home));
+        let options = DiscoverOptions {
+            disabled: &[],
+            max_file_bytes: MAX_FILE_BYTES,
+            max_entries: 2,
+            max_resource_entries: MAX_RESOURCE_ENTRIES,
+        };
+        let report = discover(&roots, &options, &NoFilter);
+        assert!(
+            report.index.get("x").is_some(),
+            "the user's skill is read before the project's fillers spend the budget: {:?}",
+            report.index.all_names()
+        );
+        assert!(
+            report.index.get("a").is_some(),
+            "the first project skill fits"
+        );
+        assert!(
+            report.index.get("b").is_none(),
+            "the budget ran out at the project root, not before it"
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("more than 2 skills found")),
+            "{:?}",
+            report.diagnostics
+        );
     }
 
     #[test]

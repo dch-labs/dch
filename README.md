@@ -347,7 +347,7 @@ Bundled files (`references/`, `scripts/`) are read on demand through the `Skill`
 `resource` field, contained to the skill's directory; nothing in a skill runs by itself.
 
 ```bash
-mkdir -p ~/.dch/skills/release-notes
+mkdir -p ~/.dch/skills/release-notes/references
 cat > ~/.dch/skills/release-notes/SKILL.md <<'EOF2'
 ---
 name: release-notes
@@ -358,6 +358,11 @@ arguments: from, to
 # Release notes
 1. Run `git log $from..$to --oneline` and group by area.
 2. Draft under Added / Changed / Fixed; match references/style.md (read it with `resource`).
+EOF2
+cat > ~/.dch/skills/release-notes/references/style.md <<'EOF2'
+# Release-note style
+- One line per change, grouped under Added / Changed / Fixed.
+- Name the commit for every entry.
 EOF2
 ```
 

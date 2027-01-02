@@ -1249,6 +1249,11 @@ impl TuiApp {
                 // queued this, and the panel's config may lag it by a resume.
                 self.config_state.overlay_generation = generation;
             }
+            SessionUpdate::TaskReturned { id } => {
+                if self.queue.handed == Some(id) {
+                    self.queue.handed = None;
+                }
+            }
             SessionUpdate::Notice { text } => self.post_notice(text),
             SessionUpdate::SessionCatalog { rows } => self.open_session_picker(rows),
         }
